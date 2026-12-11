@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.security.authz.store;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.ElasticsearchSecurityException;
-import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.stats.TransportNodesStatsAction;
@@ -68,7 +67,6 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
-import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.EmptyRequest;
@@ -159,6 +157,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -574,21 +573,8 @@ public class CompositeRolesStoreTests extends ESTestCase {
 
     /** The store completes subscribers of a pending lookup on the generic pool. Running it inline keeps tests that don't target that synchronous. */
     private static ThreadPool threadPoolWithInlineGenericExecutor() {
-        // Tests that do not fire timeouts, including the multi-threaded ones, discard them so no shared state is needed.
-        return threadPoolCapturingTimeouts(task -> {});
-    }
-
-    /**
-     * A mock pool is needed to fire lookup timeouts on demand instead of waiting for them. Scheduled tasks are passed to {@code onSchedule},
-     * which may be called from several threads, so a test can run them by hand, and the generic executor runs tasks inline.
-     */
-    private static ThreadPool threadPoolCapturingTimeouts(Consumer<Runnable> onSchedule) {
         final ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        when(threadPool.schedule(any(Runnable.class), any(TimeValue.class), any(Executor.class))).thenAnswer(invocation -> {
-            onSchedule.accept(invocation.getArgument(0));
-            return mock(Scheduler.ScheduledCancellable.class);
-        });
         return threadPool;
     }
 
@@ -628,6 +614,26 @@ public class CompositeRolesStoreTests extends ESTestCase {
         ApiKeyService apiKeyService,
         ThreadPool threadPool
     ) {
+        return setupRolesStoreForRequestedNames(
+            settings,
+            threadContext,
+            rolesHandler,
+            privilegesHandler,
+            apiKeyService,
+            threadPool,
+            CompositeRolesStore.DEFAULT_LOOKUP_TIMEOUT
+        );
+    }
+
+    private CompositeRolesStore setupRolesStoreForRequestedNames(
+        Settings settings,
+        ThreadContext threadContext,
+        BiConsumer<Set<String>, ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler,
+        ApiKeyService apiKeyService,
+        ThreadPool threadPool,
+        TimeValue lookupTimeout
+    ) {
         // Control async callbacks without starting security-index or file-watcher infrastructure.
         final FileRolesStore fileRolesStore = mock(FileRolesStore.class);
         doCallRealMethod().when(fileRolesStore).accept(anySet(), anyActionListener());
@@ -663,7 +669,8 @@ public class CompositeRolesStoreTests extends ESTestCase {
             TestRestrictedIndices.RESTRICTED_INDICES,
             mockRoleBuildingExecutor,
             descriptors -> {},
-            List.of()
+            List.of(),
+            lookupTimeout
         );
     }
 
@@ -1028,58 +1035,39 @@ public class CompositeRolesStoreTests extends ESTestCase {
         assertNotNull(retry.actionGet());
     }
 
-    /** A lookup that never completes is failed and evicted after the timeout, and later requests start a fresh one. */
-    public void testStuckLookupTimesOutAndCanBeRetried() {
-        final List<Runnable> scheduled = new ArrayList<>();
-        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+    /** A lookup that never completes stops being joined after the timeout, but those already waiting on it are not completed. */
+    public void testStuckLookupIsNotJoinedAfterTimeout() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new CopyOnWriteArrayList<>();
         final CompositeRolesStore store = setupRolesStoreForRequestedNames(
             Settings.EMPTY,
             new ThreadContext(Settings.EMPTY),
             (requestedNames, listener) -> retrievals.add(listener),
             listener -> fail("unexpected application privileges"),
             mock(ApiKeyService.class),
-            threadPoolCapturingTimeouts(scheduled::add)
+            threadPoolWithInlineGenericExecutor(),
+            TimeValue.timeValueMillis(50)
         );
-        final PlainActionFuture<Role> first = new PlainActionFuture<>();
-        final PlainActionFuture<Role> joined = new PlainActionFuture<>();
-        getRoleForRoleNames(store, Set.of("shared-role"), first);
-        getRoleForRoleNames(store, Set.of("shared-role"), joined);
+        final PlainActionFuture<Role> stuck = startRoleLookup(store, Set.of("shared-role"));
         assertThat(retrievals, hasSize(1));
-        assertThat(scheduled, hasSize(1));
-        assertFalse(first.isDone());
 
-        scheduled.getFirst().run();
-        assertThat(expectThrows(ElasticsearchTimeoutException.class, first::actionGet).getMessage(), containsString("timed out"));
-        expectThrows(ElasticsearchTimeoutException.class, joined::actionGet);
+        // Expiry is lazy, so keep asking until a request no longer joins the stuck lookup.
+        final AtomicReference<PlainActionFuture<Role>> fresh = new AtomicReference<>();
+        assertTrue(waitUntil(() -> {
+            final PlainActionFuture<Role> attempt = startRoleLookup(store, Set.of("shared-role"));
+            if (retrievals.size() == 2) {
+                fresh.set(attempt);
+                return true;
+            }
+            return false;
+        }));
+        assertFalse(stuck.isDone());
 
-        // A late answer from the stuck provider must not change the outcome or complete anything twice.
-        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
-        expectThrows(ElasticsearchTimeoutException.class, first::actionGet);
-
-        final PlainActionFuture<Role> retry = new PlainActionFuture<>();
-        getRoleForRoleNames(store, Set.of("shared-role"), retry);
-        assertThat(retrievals, hasSize(2));
         retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
-        assertNotNull(retry.actionGet());
-    }
+        assertNotNull(fresh.get().actionGet());
 
-    /** A timed out lookup of a role reference that includes superuser falls back to superuser, like any other failure. */
-    public void testStuckLookupIncludingSuperuserFallsBackToSuperuser() {
-        final List<Runnable> scheduled = new ArrayList<>();
-        final CompositeRolesStore store = setupRolesStoreForRequestedNames(
-            Settings.EMPTY,
-            new ThreadContext(Settings.EMPTY),
-            (requestedNames, listener) -> {},
-            listener -> fail("unexpected application privileges"),
-            mock(ApiKeyService.class),
-            threadPoolCapturingTimeouts(scheduled::add)
-        );
-        final PlainActionFuture<Role> future = new PlainActionFuture<>();
-        getRoleForRoleNames(store, Set.of("superuser", "shared-role"), future);
-        assertThat(scheduled, hasSize(1));
-
-        scheduled.getFirst().run();
-        assertThat(future.actionGet().names(), arrayContaining("superuser"));
+        // The stuck lookup still completes its own subscribers if the provider eventually answers.
+        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertNotNull(stuck.actionGet());
     }
 
     /** Synchronous failures clear the shared entry so later requests can retry. */
@@ -1153,35 +1141,8 @@ public class CompositeRolesStoreTests extends ESTestCase {
         }
     }
 
-    /** Unrelated invalidations retain the role but suppress late negative-cache writes. */
-    public void testUnrelatedInvalidationPreservesPendingRoleResult() {
-        for (Consumer<CompositeRolesStore> invalidate : List.<Consumer<CompositeRolesStore>>of(
-            store -> store.invalidate("another-role"),
-            store -> store.invalidateClusterScopedRoles(Set.of("another-role")),
-            store -> store.removeProject(randomUniqueProjectId())
-        )) {
-            final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
-            final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
-            final Set<String> names = Set.of("shared-role", "missing-role");
-            final PlainActionFuture<Role> first = startRoleLookup(store, names);
-            invalidate.accept(store);
-
-            final PlainActionFuture<Role> joined = startRoleLookup(store, names);
-            assertThat(retrievals, hasSize(1));
-            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
-            final Role role = first.actionGet();
-            assertSame(role, joined.actionGet());
-            assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
-
-            final PlainActionFuture<Role> cached = startRoleLookup(store, names);
-            assertTrue("unrelated invalidation must preserve the completed role", cached.isDone());
-            assertSame(role, cached.actionGet());
-            assertThat(retrievals, hasSize(1));
-        }
-    }
-
-    /** Evicted lookups finish without removing replacement loads. */
-    public void testEvictionDoesNotCancelPendingRoleLookups() {
+    /** Pending lookups live outside the bounded role cache, so a full cache never evicts one or causes a duplicate lookup. */
+    public void testPendingRoleLookupsAreNotEvictedByCacheCapacity() {
         final Settings settings = Settings.builder()
             .put(SECURITY_ENABLED_SETTINGS)
             .put("xpack.security.authz.store.roles.cache.max_size", 1)
@@ -1195,23 +1156,51 @@ public class CompositeRolesStoreTests extends ESTestCase {
                 retrievals::add,
                 listener -> fail("unexpected application privileges")
             );
-            final PlainActionFuture<Role> old = startRoleLookup(store, Set.of("shared-role"));
+            final PlainActionFuture<Role> first = startRoleLookup(store, Set.of("shared-role"));
             final PlainActionFuture<Role> other = startRoleLookup(store, Set.of("other-role"));
-            final PlainActionFuture<Role> fresh = startRoleLookup(store, Set.of("shared-role"));
-            assertThat(retrievals, hasSize(3));
-
-            final IllegalStateException failure = new IllegalStateException("evicted lookup failed");
-            retrievals.getFirst().onFailure(failure);
-            assertSame(failure, expectThrows(IllegalStateException.class, old::actionGet));
             final PlainActionFuture<Role> joined = startRoleLookup(store, Set.of("shared-role"));
-            assertThat(retrievals, hasSize(3));
+            assertThat(retrievals, hasSize(2));
 
             retrievals.get(1)
                 .onResponse(RoleRetrievalResult.success(Set.of(new RoleDescriptor("other-role", new String[] { "monitor" }, null, null))));
             assertThat(other.actionGet().names(), arrayContaining("other-role"));
-            retrievals.get(2).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
-            assertSame(fresh.actionGet(), joined.actionGet());
-            assertSame(fresh.actionGet(), getRoleForRoleNames(store, "shared-role"));
+            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            assertSame(first.actionGet(), joined.actionGet());
+            assertThat(retrievals, hasSize(2));
+        }
+    }
+
+    /** A lookup is only shared by callers that saw the same invalidations, and one started before an invalidation does not write caches. */
+    public void testInvalidationStartsFreshLookupAndSuppressesStaleCacheWrites() {
+        for (Consumer<CompositeRolesStore> invalidate : List.<Consumer<CompositeRolesStore>>of(
+            store -> store.invalidate("another-role"),
+            store -> store.invalidateClusterScopedRoles(Set.of("another-role")),
+            store -> store.removeProject(randomUniqueProjectId())
+        )) {
+            final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+            final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+            final Set<String> names = Set.of("shared-role", "missing-role");
+            final PlainActionFuture<Role> first = startRoleLookup(store, names);
+            invalidate.accept(store);
+
+            // The caller after the invalidation must not join the lookup that started before it.
+            final PlainActionFuture<Role> second = startRoleLookup(store, names);
+            assertThat(retrievals, hasSize(2));
+
+            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            final Role firstRole = first.actionGet();
+            assertFalse(second.isDone());
+            assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+            retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            final Role secondRole = second.actionGet();
+            assertNotSame(firstRole, secondRole);
+            assertTrue(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+            final PlainActionFuture<Role> cached = startRoleLookup(store, names);
+            assertTrue("the lookup that started after the invalidation must be cached", cached.isDone());
+            assertSame(secondRole, cached.actionGet());
+            assertThat(retrievals, hasSize(2));
         }
     }
 

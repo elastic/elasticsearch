@@ -32,7 +32,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.license.XPackLicenseState;
-import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.Subject;
@@ -117,16 +116,18 @@ public class CompositeRolesStore {
     private static final int ROLE_DESCRIPTOR_FORK_THRESHOLD = 100;
     private static final int INDEX_PRIVILEGE_FORK_THRESHOLD = 1000;
     /**
-     * A lookup that has not completed after this long is failed and evicted. Shared lookups serve every later caller, so without a bound
-     * a role provider that never responds would hang all of them, where previously it would hang a single request.
+     * Pending lookups older than this are no longer joined. Lookups are expected to complete, so this only keeps a lookup that never
+     * does from capturing every later request for the same role. Requests already waiting on it are not completed.
      */
-    private static final TimeValue LOOKUP_TIMEOUT = TimeValue.timeValueMinutes(2);
+    static final TimeValue DEFAULT_LOOKUP_TIMEOUT = TimeValue.timeValueMinutes(2);
 
     private final RoleProviders roleProviders;
     private final NativePrivilegeStore privilegeStore;
     private final ProjectResolver projectResolver;
     private final FieldPermissionsCache fieldPermissionsCache;
-    private final Cache<ProjectScoped<RoleKey>, SubscribableListener<Role>> roleCache;
+    private final Cache<ProjectScoped<RoleKey>, Role> roleCache;
+    /** Pending lookups, shared by callers that saw the same invalidation counters. They are never part of {@link #roleCache}. */
+    private final Cache<InFlightKey, SubscribableListener<Role>> inFlightLookups;
     private final Cache<ProjectScoped<String>, Boolean> negativeLookupCache;
     private final ReleasableLock cacheUpdateLock;
     private final ReleasableLock cacheInvalidationLock;
@@ -143,7 +144,6 @@ public class CompositeRolesStore {
     private final Executor roleBuildingExecutor;
     /** Subscribers of a pending lookup are completed here, so a burst does not run serially on the thread that finishes the lookup. */
     private final Executor lookupCompletionExecutor;
-    private final ThreadPool threadPool;
     private final List<ImplicitPrivilegesProvider> implicitPrivilegesProviders;
     private final boolean dlsFlsEnabled;
 
@@ -164,6 +164,44 @@ public class CompositeRolesStore {
         Consumer<Collection<RoleDescriptor>> effectiveRoleDescriptorsConsumer,
         List<ImplicitPrivilegesProvider> implicitPrivilegesProviders
     ) {
+        this(
+            settings,
+            clusterService,
+            roleProviders,
+            privilegeStore,
+            threadContext,
+            licenseState,
+            fieldPermissionsCache,
+            apiKeyService,
+            serviceAccountService,
+            projectResolver,
+            dlsBitsetCache,
+            restrictedIndices,
+            roleBuildingExecutor,
+            effectiveRoleDescriptorsConsumer,
+            implicitPrivilegesProviders,
+            DEFAULT_LOOKUP_TIMEOUT
+        );
+    }
+
+    CompositeRolesStore(
+        Settings settings,
+        ClusterService clusterService,
+        RoleProviders roleProviders,
+        NativePrivilegeStore privilegeStore,
+        ThreadContext threadContext,
+        XPackLicenseState licenseState,
+        FieldPermissionsCache fieldPermissionsCache,
+        ApiKeyService apiKeyService,
+        ServiceAccountService serviceAccountService,
+        ProjectResolver projectResolver,
+        DocumentSubsetBitsetCache dlsBitsetCache,
+        RestrictedIndices restrictedIndices,
+        Executor roleBuildingExecutor,
+        Consumer<Collection<RoleDescriptor>> effectiveRoleDescriptorsConsumer,
+        List<ImplicitPrivilegesProvider> implicitPrivilegesProviders,
+        TimeValue lookupTimeout
+    ) {
         new ProjectDeletedListener(this::removeProject).attach(clusterService);
 
         this.roleProviders = roleProviders;
@@ -183,7 +221,7 @@ public class CompositeRolesStore {
         this.projectResolver = projectResolver;
         this.dlsBitsetCache = Objects.requireNonNull(dlsBitsetCache);
         this.fieldPermissionsCache = Objects.requireNonNull(fieldPermissionsCache);
-        CacheBuilder<ProjectScoped<RoleKey>, SubscribableListener<Role>> builder = CacheBuilder.builder();
+        CacheBuilder<ProjectScoped<RoleKey>, Role> builder = CacheBuilder.builder();
         final int cacheSize = CACHE_SIZE_SETTING.get(settings);
         if (cacheSize >= 0) {
             builder.setMaximumWeight(cacheSize);
@@ -230,8 +268,8 @@ public class CompositeRolesStore {
         this.anonymousUser = new AnonymousUser(settings);
         this.threadContext = threadContext;
         this.roleBuildingExecutor = roleBuildingExecutor;
-        this.threadPool = clusterService.threadPool();
-        this.lookupCompletionExecutor = threadPool.generic();
+        this.lookupCompletionExecutor = clusterService.threadPool().generic();
+        this.inFlightLookups = CacheBuilder.<InFlightKey, SubscribableListener<Role>>builder().setExpireAfterWrite(lookupTimeout).build();
         this.implicitPrivilegesProviders = implicitPrivilegesProviders;
         this.dlsFlsEnabled = XPackSettings.DLS_FLS_ENABLED.get(settings);
     }
@@ -314,81 +352,79 @@ public class CompositeRolesStore {
         }
 
         final var cacheKey = new ProjectScoped<>(projectId, roleKey);
-        // Lock-free fast path: a completed or pending lookup is joined without the update lock and without allocating.
-        final SubscribableListener<Role> existingLookup = roleCache.get(cacheKey);
-        if (existingLookup != null) {
-            existingLookup.addListener(roleActionListener, lookupCompletionExecutor, threadContext);
+        final Role cachedRole = roleCache.get(cacheKey);
+        if (cachedRole != null) {
+            roleActionListener.onResponse(cachedRole);
             return;
         }
-        final SubscribableListener<Role> newLookup = new SubscribableListener<>();
+        // Only callers that saw the same invalidation counters share a lookup, so invalidations never have to touch pending ones.
+        final var invalidationCounters = new InvalidationCounters(numInvalidation.getOrDefault(projectId, 0L), numGlobalInvalidation.get());
+        final var inFlightKey = new InFlightKey(cacheKey, invalidationCounters);
+        final var newLookup = new SubscribableListener<Role>();
         final SubscribableListener<Role> sharedLookup;
-        final InvalidationCounters invalidationCounters;
-        try (ReleasableLock ignored = cacheUpdateLock.acquire()) {
-            invalidationCounters = new InvalidationCounters(numInvalidation.getOrDefault(projectId, 0L), numGlobalInvalidation.get());
-            // Register the listener before resolution can complete synchronously.
-            sharedLookup = roleCache.computeIfAbsent(cacheKey, key -> newLookup);
+        try {
+            sharedLookup = inFlightLookups.computeIfAbsent(inFlightKey, key -> newLookup);
         } catch (ExecutionException e) {
             roleActionListener.onFailure(e);
             return;
         }
-
         sharedLookup.addListener(roleActionListener, lookupCompletionExecutor, threadContext);
         if (sharedLookup != newLookup) {
             // Only the caller that resolves descriptors records deprecations.
             return;
         }
 
+        // Another lookup may have cached the role between the cache read above and registering this lookup.
+        final Role roleCachedMeanwhile = roleCache.get(cacheKey);
+        if (roleCachedMeanwhile != null) {
+            inFlightLookups.invalidate(inFlightKey, sharedLookup);
+            try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                sharedLookup.onResponse(roleCachedMeanwhile);
+            }
+            return;
+        }
+
+        // Complete in an empty context, so subscribers cannot inherit response headers from the completing thread.
+        final ActionListener<Role> sharedLookupCompletion = ActionListener.runBefore(
+            new ContextPreservingActionListener<>(threadContext::newEmptyContext, sharedLookup).delegateResponse((subscribers, e) -> {
+                // Because superuser does not have write access to restricted indices, it is valid to mix superuser with other roles to
+                // gain addition access. However, if retrieving those roles fails for some reason, then that could leave admins in a
+                // situation where they are unable to administer their cluster (in order to resolve the problem that is leading to
+                // failures in role retrieval). So if a role reference includes superuser, but role retrieval failed, we fallback to the
+                // static superuser role.
+                if (includesSuperuserRole(roleReference)) {
+                    logger.warn(
+                        () -> format(
+                            "there was a failure resolving the roles [%s], falling back to the [%s] role instead",
+                            roleReference.id(),
+                            Strings.arrayToCommaDelimitedString(superuserRole.names())
+                        ),
+                        e
+                    );
+                    subscribers.onResponse(superuserRole);
+                } else {
+                    subscribers.onFailure(e);
+                }
+            }),
+            // Remove the lookup first, so a retry from a subscriber's callback starts a fresh lookup instead of joining this one.
+            () -> inFlightLookups.invalidate(inFlightKey, sharedLookup)
+        );
+
         // Detach the shared lookup from caller authentication while preserving project and tracing headers.
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
-            // The retrieval completes this and the timeout can fail it; both complete the shared lookup via the listener below.
-            final SubscribableListener<Role> roleResolution = new SubscribableListener<>();
-            roleResolution.addTimeout(LOOKUP_TIMEOUT, threadPool, lookupCompletionExecutor);
-            // Complete in an empty context, so subscribers cannot inherit response headers from the completing thread.
-            roleResolution.addListener(
-                new ContextPreservingActionListener<>(threadContext::newEmptyContext, sharedLookup).delegateResponse((subscribers, e) -> {
-                    // Evict before notifying subscribers so a retry starts a fresh lookup instead of joining the failed one.
-                    invalidateRoleCache(cacheKey, sharedLookup);
-                    // Because superuser does not have write access to restricted indices, it is valid to mix superuser with other roles to
-                    // gain addition access. However, if retrieving those roles fails for some reason, then that could leave admins in a
-                    // situation where they are unable to administer their cluster (in order to resolve the problem that is leading to
-                    // failures
-                    // in role retrieval). So if a role reference includes superuser, but role retrieval failed, we fallback to the static
-                    // superuser role.
-                    if (includesSuperuserRole(roleReference)) {
-                        logger.warn(
-                            () -> format(
-                                "there was a failure resolving the roles [%s], falling back to the [%s] role instead",
-                                roleReference.id(),
-                                Strings.arrayToCommaDelimitedString(superuserRole.names())
-                            ),
-                            e
-                        );
-                        subscribers.onResponse(superuserRole);
-                    } else {
-                        subscribers.onFailure(e);
-                    }
-                })
-            );
-
             ActionListener.run(ActionListener.<RolesRetrievalResult>wrap(rolesRetrievalResult -> {
                 rolesFromOwnLookup.addAll(rolesRetrievalResult.getRoleDescriptors());
                 if (rolesRetrievalResult == RolesRetrievalResult.EMPTY) {
-                    invalidateRoleCache(cacheKey, sharedLookup);
-                    roleResolution.onResponse(Role.EMPTY);
+                    sharedLookupCompletion.onResponse(Role.EMPTY);
                     return;
                 }
                 if (rolesRetrievalResult == RolesRetrievalResult.SUPERUSER) {
-                    invalidateRoleCache(cacheKey, sharedLookup);
-                    roleResolution.onResponse(superuserRole);
+                    sharedLookupCompletion.onResponse(superuserRole);
                     return;
-                }
-                if (rolesRetrievalResult.isSuccess() == false) {
-                    // Partial results are returned to current subscribers but not kept in the cache.
-                    invalidateRoleCache(cacheKey, sharedLookup);
                 }
 
                 final ActionRunnable<Role> buildRole = ActionRunnable.wrap(
-                    roleResolution,
+                    sharedLookupCompletion,
                     buildListener -> buildRoleAndCacheMissingRoles(cacheKey, rolesRetrievalResult, invalidationCounters, buildListener)
                 );
                 if (shouldForkRoleBuilding(rolesRetrievalResult.getRoleDescriptors())) {
@@ -396,14 +432,7 @@ public class CompositeRolesStore {
                 } else {
                     buildRole.run();
                 }
-            }, roleResolution::onFailure), retrievalListener -> roleReference.resolve(roleReferenceResolver, retrievalListener));
-        }
-    }
-
-    private void invalidateRoleCache(ProjectScoped<RoleKey> cacheKey, SubscribableListener<Role> sharedLookup) {
-        try (ReleasableLock ignored = cacheUpdateLock.acquire()) {
-            // Remove only this lookup's entry, leaving any replacement intact.
-            roleCache.invalidate(cacheKey, sharedLookup);
+            }, sharedLookupCompletion::onFailure), retrievalListener -> roleReference.resolve(roleReferenceResolver, retrievalListener));
         }
     }
 
@@ -468,20 +497,21 @@ public class CompositeRolesStore {
             privilegeStore,
             restrictedIndices,
             listener.delegateFailureAndWrap((delegate, role) -> {
-                if (rolesRetrievalResult.isSuccess() && rolesRetrievalResult.getMissingRoles().isEmpty() == false) {
-                    // Counter changes guard negative-cache writes; matching role listeners are removed by invalidation.
+                // Partial results are returned to current subscribers but not kept in either cache.
+                if (role != null && rolesRetrievalResult.isSuccess()) {
                     try (ReleasableLock ignored = cacheUpdateLock.acquire()) {
                         /* The role was built asynchronously, so an invalidation may have completed since this resolution
                          * captured the invalidation counters. Holding the read side of the shared cache lock makes this
                          * check-then-write atomic with respect to invalidations, which clear both caches and bump the
                          * counters under the write side (see invalidateCachesThenBumpCounter): if an invalidation
                          * completed after the counters were captured, the check below fails and we skip writing the
-                         * missing-role markers rather than cache a potentially stale negative lookup.
+                         * role and the missing-role markers rather than cache a potentially stale result.
                          *
                          * Per-project invalidation counter and the global invalidation counter must be unchanged before we cache
                          */
                         if (invalidationCounters.projectInvalidation() == numInvalidation.getOrDefault(cacheKey.projectId(), 0L)
                             && invalidationCounters.globalInvalidation() == numGlobalInvalidation.get()) {
+                            roleCache.computeIfAbsent(cacheKey, (s) -> role);
                             for (String missingRole : rolesRetrievalResult.getMissingRoles()) {
                                 negativeLookupCache.computeIfAbsent(
                                     new ProjectScoped<>(cacheKey.projectId(), missingRole),
@@ -935,15 +965,19 @@ public class CompositeRolesStore {
 
     /**
      * Clears matching role and negative-lookup entries and then advances the invalidation counter under
-     * {@link #cacheInvalidationLock}. A removed pending role lookup can still complete for its existing subscribers.
-     * Later requests use a fresh lookup because completion only updates the removed listener.
+     * {@link #cacheInvalidationLock}. Pending lookups are not touched: they can still complete for their existing subscribers, and
+     * later requests start a fresh lookup because they see the advanced counter.
      * <p>
-     * {@link #cacheUpdateLock} serializes role lookup registration and guarded negative-cache writes with both cache clears.
-     * A lookup that started before invalidation checks the counter before writing missing-role entries.
+     * {@link #cacheUpdateLock} serializes guarded cache writes with both cache clears. A lookup that started before invalidation
+     * checks the counter before writing its role or missing-role entries.
+     * <p>
+     * Lookup registration reads the counters without a lock, so a request that reads them after the clear but before the bump can
+     * still join a lookup that started before the invalidation. That lookup's result is never cached, and the invalidation has not
+     * returned to its caller yet, so this is the same outcome as the request having arrived just before the invalidation.
      *
      * @param clearRoleCache          clears the relevant entries from the role cache
      * @param clearNegativeCache      clears the relevant entries from the negative-lookup cache
-     * @param bumpInvalidationCounter advances the counter used to guard negative-cache writes
+     * @param bumpInvalidationCounter advances the counter used to guard cache writes
      */
     private void invalidateCachesThenBumpCounter(Runnable clearRoleCache, Runnable clearNegativeCache, Runnable bumpInvalidationCounter) {
         try (ReleasableLock ignored = cacheInvalidationLock.acquire()) {
@@ -1111,6 +1145,9 @@ public class CompositeRolesStore {
         }
     }
 
-    // Guards negative-cache writes against invalidation during role resolution.
+    // Guards cache writes against invalidation during role resolution.
     private record InvalidationCounters(long projectInvalidation, long globalInvalidation) {}
+
+    // Callers share a pending lookup only if they saw the same invalidation counters.
+    private record InFlightKey(ProjectScoped<RoleKey> cacheKey, InvalidationCounters invalidationCounters) {}
 }

@@ -218,7 +218,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testDropBeforeExpansionInForkBranchIsConsistent() {
         assertConsistent(
             nestedAnalyzer().query(
-                "FROM ne | FORK (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku) (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)"
+                "FROM ne | FORK (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku) "
+                    + "(RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)"
             )
         );
     }

@@ -16,7 +16,6 @@ import org.elasticsearch.simdvec.AshBlockScorer;
 import org.elasticsearch.simdvec.AshFastScan;
 import org.elasticsearch.simdvec.ScoringQuery;
 import org.elasticsearch.simdvec.SimdVecLibrary;
-import org.elasticsearch.simdvec.internal.HeapBufferScratch;
 
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
@@ -48,7 +47,6 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
     private final ScoringQuery.OffHeapCopy tablesCopy = new ScoringQuery.OffHeapCopy();
     private final SegmentBufferScratch scratch = new SegmentBufferScratch();
     private final SegmentBufferScratch tailScratch = new SegmentBufferScratch();
-    private final HeapBufferScratch tailBytes = new HeapBufferScratch();
     private final SegmentBufferScratch scoresScratch = new SegmentBufferScratch();
 
     private NativeAshFastScanScorer(IndexInput in, int nDims, int bitsPerDim) {
@@ -70,14 +68,15 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
                 codes -> DISTANCE_FUNCS.ashFastScanBulk(codes, tables, pairs, scoresSegment)
             );
         } else {
-            byte[] packed = tailBytes.apply(blockSize * pairs);
-            in.readBytes(packed, 0, blockSize * pairs);
             MemorySegment spread = tailScratch.apply(AshFastScan.BLOCK_SIZE * pairs);
+            // the scores of the padding vectors are discarded; zeroing them only keeps the kernel's input deterministic
             spread.fill((byte) 0);
-            for (int p = 0; p < pairs; p++) {
-                MemorySegment.copy(packed, p * blockSize, spread, ValueLayout.JAVA_BYTE, (long) p * AshFastScan.BLOCK_SIZE, blockSize);
-            }
-            DISTANCE_FUNCS.ashFastScanBulk(spread, tables, pairs, scoresSegment);
+            IndexInputUtils.withVoidSlice(in, (long) blockSize * pairs, scratch, packed -> {
+                for (int p = 0; p < pairs; p++) {
+                    MemorySegment.copy(packed, (long) p * blockSize, spread, (long) p * AshFastScan.BLOCK_SIZE, blockSize);
+                }
+                DISTANCE_FUNCS.ashFastScanBulk(spread, tables, pairs, scoresSegment);
+            });
         }
         MemorySegment.copy(scoresSegment, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }

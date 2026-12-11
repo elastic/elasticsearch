@@ -528,8 +528,9 @@ public class IndexResolver {
      *                                 kill switch). When {@code false}, {@code flattened} fields are resolved as
      *                                 {@link DataType#UNSUPPORTED}, reverting to pre-flattened-support behavior.
      * @param namedFields the names the query uses, which may be keys, or {@code null} if the query reads no keys
-     * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} does. When
-     *                    {@code false} it left them out, so no field is looked up as a nested one and the private schema is not built.
+     * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} or
+     *                    {@code NESTED_ANY} does. When {@code false} it left them out, so no field is looked up as a nested one
+     *                    and the private schema is not built.
      */
     public record FieldsInfo(
         FieldCapabilitiesResponse caps,

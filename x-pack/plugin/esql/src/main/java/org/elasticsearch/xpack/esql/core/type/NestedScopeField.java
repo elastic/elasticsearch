@@ -26,8 +26,8 @@ import java.util.TreeMap;
 
 /**
  * Analysis-only schema for fields under a mapped {@code nested} object. It is requested only by a query that uses
- * {@code NESTED_EXPAND}, and it stays out of ordinary field resolution so a query without that command still hides
- * nested fields.
+ * {@code NESTED_EXPAND} or {@code NESTED_ANY}, and it stays out of ordinary field resolution so a query without them still
+ * hides nested fields.
  */
 public final class NestedScopeField extends EsField {
     public static final String NAMESPACE = "$$nested_scope";

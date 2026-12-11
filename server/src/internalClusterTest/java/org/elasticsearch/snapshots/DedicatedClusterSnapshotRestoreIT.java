@@ -205,11 +205,18 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
         } catch (RepositoryException ex) {
             // The stopped node was the master, which fails pending deletes on master failover. Retry the delete on the new master.
             assertThat(ExceptionsHelper.unwrap(ex, NotMasterException.class), instanceOf(NotMasterException.class));
-            try {
-                assertAcked(clusterAdmin().prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap").get());
-            } catch (SnapshotMissingException e) {
-                // The original delete already completed
-            }
+            assertBusy(() -> {
+                try {
+                    assertAcked(clusterAdmin().prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap").get());
+                } catch (SnapshotMissingException e) {
+                    // The original delete already completed
+                } catch (RepositoryException e) {
+                    if (ExceptionsHelper.unwrap(e, NotMasterException.class) == null) {
+                        throw e;
+                    }
+                    throw new AssertionError("delete failed on master failover, retrying", e);
+                }
+            });
         }
 
         logger.info("--> making sure that snapshot no longer exists");

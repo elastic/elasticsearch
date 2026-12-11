@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.stateless.cache;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
-import org.apache.lucene.index.IndexFileNames;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
@@ -42,7 +41,6 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
-import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
@@ -86,7 +84,6 @@ import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAc
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
-import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
@@ -101,11 +98,8 @@ import org.elasticsearch.xpack.stateless.recovery.TransportRegisterCommitForReco
 import org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PrewarmWaitOutcome;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -113,7 +107,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.UnaryOperator;
 
 import static java.util.stream.Collectors.counting;
 import static java.util.stream.Collectors.groupingBy;
@@ -1858,9 +1851,9 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         ensureGreen(indexName);
     }
 
-    /// relocates a primary with recent id lookups and checks that the target caches the terms dictionary (`.tim`)of the `_id` field
-    /// before the handoff, if its prewarming is enabled
-    public void testIdTermsDictionaryIsWarmedBeforeRelocationHandoff() throws Exception {
+    /// relocates a primary with recent id lookups and checks that id lookups on the new primary read from the object store
+    /// only if the `_id` terms dictionary is not prewarmed
+    public void testIdLookupsAfterRelocationAreServedFromCache() throws Exception {
         final boolean prewarmIdDictionary = randomBoolean();
         final var nodeSettings = Settings.builder()
             // no background writes of the indexing buffer, which would create extra segments
@@ -1889,9 +1882,12 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
         );
         ensureGreen(indexName);
 
-        // all docs have the same `other` value, so that the largest terms dictionary is the `_id` one
-        indexDocs(indexName, 10_000, UnaryOperator.identity(), ESTestCase::randomUUID, () -> Map.of("other", "value"));
-        // nothing wrote a segment before, so the flush writes all docs in a single segment, with a single `_id` terms dictionary
+        // we use random ids so that `_id`s cannot compress well and `_id` terms dictionary is large enough to span many regions than
+        // what the header and footer warming would cover
+        final List<String> ids = randomList(10_000, 10_000, ESTestCase::randomUUID);
+        final var nextId = ids.iterator();
+        indexDocs(indexName, ids.size(), nextId::next);
+        // nothing wrote a segment before, so the flush writes all docs in a single segment
         flush(indexName);
 
         final IndexShard sourceShard = findIndexShard(indexName);
@@ -1899,69 +1895,31 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             getShardEngine(sourceShard, IndexEngine.class).hasRecentIdLookup(ID_LOOKUP_RECENCY_THRESHOLD_SETTING.getDefault(nodeSettings))
         );
 
-        // hold the handoff, so that only the warming has read the commit on the target when we check its cache
-        final var releaseHandoff = new CountDownLatch(1);
-        MockTransportService.getInstance(targetNode)
-            .addRequestHandlingBehavior(PRIMARY_CONTEXT_HANDOFF_ACTION_NAME, (handler, request, channel, task) -> {
-                safeAwait(releaseHandoff);
-                handler.messageReceived(request, channel, task);
-            });
+        // the early warming (before the handoff) is what caches the files the lookups read
         final PlainActionFuture<CompletedWarmingDetails> earlyWarmingDone = new PlainActionFuture<>();
         runOnWarmingComplete(targetNode, Type.INDEXING_EARLY, earlyWarmingDone);
 
-        try {
-            // trigger the relocation
-            updateIndexSettings(Settings.builder().put("index.routing.allocation.require._name", targetNode), indexName);
-
-            final var commitFiles = new HashMap<>(safeGet(earlyWarmingDone).commit().commitFiles());
-
-            // a compound segment's `.tim` is a slice of its `.cfs` located with the `.cfe` (read on the source)
-            for (var cfe : commitFiles.keySet().stream().filter(name -> name.endsWith(".cfe")).toList()) {
-                final var segment = IndexFileNames.parseSegmentName(cfe);
-                final var cfs = commitFiles.get(segment + ".cfs");
-                Lucene90CompoundEntriesReader.readEntries(sourceShard.store().directory(), cfe)
-                    .forEach(
-                        // entries are named without the segment (e.g., `_IdLucene104_0.tim`)
-                        (name, entry) -> commitFiles.put(
-                            segment + name,
-                            new BlobLocation(cfs.blob(), cfs.offset() + entry.offset(), entry.length())
-                        )
-                    );
-            }
-
-            // the largest terms dictionary is the `_id` one, since `other` has a single term
-            final var idTermsDictionary = commitFiles.keySet()
-                .stream()
-                .filter(name -> name.endsWith(".tim"))
-                .max(Comparator.comparingLong(name -> commitFiles.get(name).fileLength()))
-                .orElseThrow();
-            assertTrue(idTermsDictionary, IdPostingsFormat.isIdPostingsFile(idTermsDictionary));
-
-            final BlobLocation blobLocation = commitFiles.get(idTermsDictionary);
-            final var cacheService = internalCluster().getInstance(StatelessPlugin.SharedBlobCacheServiceSupplier.class, targetNode).get();
-            final long regionSize = cacheService.getRegionSize();
-            final long end = blobLocation.offset() + blobLocation.fileLength();
-            final var cacheFile = cacheService.getCacheFile(
-                new FileCacheKey(sourceShard.shardId(), blobLocation.primaryTerm(), blobLocation.blobName()),
-                end,
-                SharedBlobCacheService.CacheMissHandler.NOOP,
-                0L
-            );
-            // without a full warm only the file's first 1 KB and its footer are warmed, which leaves some of its regions uncached
-            // when it is larger than 4 regions
-            assertThat(idTermsDictionary, blobLocation.fileLength(), greaterThan(4 * regionSize));
-            // `tryRead` returns true only if the bytes are cached, and false for a read across regions, so we read region by region
-            boolean fullyCached = true;
-            for (long position = blobLocation.offset(); position < end;) {
-                final long regionEnd = Math.min(end, ((position / regionSize) + 1) * regionSize);
-                fullyCached = fullyCached && cacheFile.tryRead(ByteBuffer.allocate(Math.toIntExact(regionEnd - position)), position);
-                position = regionEnd;
-            }
-            assertThat(fullyCached, equalTo(prewarmIdDictionary));
-        } finally {
-            releaseHandoff.countDown();
-        }
+        // trigger the relocation
+        updateIndexSettings(Settings.builder().put("index.routing.allocation.require._name", targetNode), indexName);
         ensureGreen(indexName);
+        safeGet(earlyWarmingDone);
+
+        final IndexShard targetShard = findIndexShard(indexName);
+        assertThat(targetShard.routingEntry().currentNodeId(), equalTo(getNodeId(targetNode)));
+        final var directory = BlobStoreCacheDirectory.unwrapDirectory(targetShard.store().directory());
+        final long bytesReadBeforeLookups = directory.totalBytesReadFromObjectStore();
+
+        // overwriting a doc resolves its version through a Lucene `_id` lookup, as the new engine's version map does not know the id
+        final var nextIdToOverwrite = ids.iterator();
+        indexDocs(indexName, ids.size(), nextIdToOverwrite::next);
+
+        // without the prewarmed dictionary, we'll end up having misses
+        // and hence more bytes read from the object store after the `indexDocs`
+        assertThat(
+            "object store bytes read by id lookups",
+            directory.totalBytesReadFromObjectStore(),
+            prewarmIdDictionary ? equalTo(bytesReadBeforeLookups) : greaterThan(bytesReadBeforeLookups)
+        );
     }
 
     private static double assertPrewarmWaitOutcome(String node, PrewarmWaitOutcome expectedOutcome) {

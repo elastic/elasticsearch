@@ -193,7 +193,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertConsistent(plan);
     }
 
-    public void testKeepBeforeExpansionIsConsistent() {
+    public void testKeepAfterExpansionIsConsistent() {
         assertConsistent(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku"));
     }
 
@@ -215,13 +215,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | NESTED_EXPAND items | NESTED_EXPAND events | KEEP items.sku"));
     }
 
-    public void testDropBeforeExpansionInForkBranchIsConsistent() {
+    public void testRenameBeforeExpansionInForkBranchIsConsistent() {
         assertConsistent(
             nestedAnalyzer().query(
                 "FROM ne | FORK (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku) "
                     + "(RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)"
             )
         );
+    }
+
+    public void testExpansionInForkBranchWithoutKeepIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | FORK (NESTED_EXPAND items) (NESTED_EXPAND items)"));
+    }
+
+    public void testDropAfterForkOfExpansionsIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | FORK (NESTED_EXPAND items) (NESTED_EXPAND items) | DROP id"));
     }
 
     public void testMatchOnExpandedChildIsRejected() {

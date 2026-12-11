@@ -27,6 +27,7 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.inference.DecisionQuestions;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.core.capabilities.UnresolvedException;
@@ -77,6 +78,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
+import org.elasticsearch.xpack.esql.plan.logical.inference.DecisionTestUtils;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -570,6 +572,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 DenseVector.OutputNaming.explicit(randomAlphaOfLength(5)),
                 DenseVector.OutputNaming.suffixed(randomAlphaOfLength(4))
             );
+        } else if (argClass == DecisionQuestions.class) {
+            // DecisionQuestions is a record and cannot be mocked.
+            return DecisionTestUtils.randomDecisionQuestions();
         } else if (argClass == ResolvingProject.Command.class) {
             return RESOLVING_PROJECT_COMMAND;
         } else if (argClass == AttributeSet.class) {

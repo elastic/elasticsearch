@@ -39,6 +39,7 @@ import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
+import org.elasticsearch.xpack.core.inference.action.DecisionAction;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.action.RerankAction;
@@ -177,6 +178,8 @@ public abstract class InferenceOperatorTestCase<InferenceResultsType extends Inf
                             inputs = embeddingRequest.getEmbeddingRequest().inputs().stream().map(group -> group.value().value()).toList();
                         } else if (action instanceof RerankAction && request instanceof RerankAction.Request rerankRequest) {
                             inputs = rerankRequest.getRerankRequest().inputs().stream().map(InferenceString::value).toList();
+                        } else if (action instanceof DecisionAction && request instanceof DecisionAction.Request decisionRequest) {
+                            inputs = List.of(decisionRequest.getDecisionRequest().input().value());
                         } else {
                             listener.onFailure(new UnsupportedOperationException("Unexpected action: " + action));
                             return;

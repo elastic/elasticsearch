@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -168,6 +169,9 @@ public class ApproximationSupportTests extends ESTestCase {
     private static final Set<Class<? extends LogicalPlan>> UNSUPPORTED_COMMANDS = Set.of(
         // HIGHLIGHT is not supported;
         Highlight.class,
+
+        // DECISION is not supported;
+        Decision.class,
 
         // PromQL plans are not supported yet.
         // They require chained stats commands.

@@ -161,6 +161,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
@@ -10104,6 +10105,44 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         var knn = knns.get(0);
         assertThat(knn.isRuntimeSearch(), is(true));
         assertThat(knn.implicitK(), nullValue());
+    }
+
+    public void testDecisionHasNoRowLimit() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | where keyword != "x"
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | limit 5000
+            """;
+
+        var optimized = planDecision(query);
+
+        var decision = as(optimized, Decision.class);
+        var limit = as(decision.child(), Limit.class);
+        assertThat(limit.limit().fold(FoldContext.small()), equalTo(5000));
+        as(limit.child(), Filter.class);
+    }
+
+    public void testDecisionFilterPushedBelow() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        var query = """
+            from types
+            | decision p = predicate("P?") on text with { "inference_id" : "decision-inference-id" }
+            | where keyword != "x" and p > 0.5
+            """;
+
+        var optimized = planDecision(query);
+
+        var limit = as(optimized, Limit.class);
+        var filterAbove = as(limit.child(), Filter.class);
+        var decision = as(filterAbove.child(), Decision.class);
+        assertThat(Expressions.names(filterAbove.condition().references()), contains("p"));
+        as(decision.child(), Filter.class);
+    }
+
+    private LogicalPlan planDecision(String query) {
+        return logicalOptimizerWithLatestVersion.optimize(typesAnalyzer().minimumTransportVersion(TransportVersion.current()).query(query));
     }
 
     public void testKnnWithRerankWithoutLimit() {

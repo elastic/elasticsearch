@@ -68,6 +68,7 @@ options {
  * all other commands.
  */
 import ChangePoint,
+       Decision,
        Dedup,
        DenseVector,
        Enrich,

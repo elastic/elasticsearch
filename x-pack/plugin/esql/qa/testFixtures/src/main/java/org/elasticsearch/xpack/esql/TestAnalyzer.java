@@ -625,6 +625,7 @@ public class TestAnalyzer {
     public TestAnalyzer addAnalysisTestsInferenceResolution() {
         addInferenceResolution("reranking-inference-id", TaskType.RERANK);
         addInferenceResolution("completion-inference-id", TaskType.COMPLETION);
+        addInferenceResolution("decision-inference-id", TaskType.DECISION);
         addInferenceResolution("text-embedding-inference-id", TaskType.TEXT_EMBEDDING);
         addInferenceResolution("embedding-inference-id", TaskType.EMBEDDING);
         addInferenceResolution("chat-completion-inference-id", TaskType.CHAT_COMPLETION);

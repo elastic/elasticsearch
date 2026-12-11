@@ -16,6 +16,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.inference.action.DecisionAction;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
@@ -140,6 +141,10 @@ public class InferenceService {
      */
     public void executeRerankInference(RerankAction.Request request, ActionListener<InferenceAction.Response> listener) {
         executeAsyncWithOrigin(client, INFERENCE_ORIGIN, RerankAction.INSTANCE, request, listener);
+    }
+
+    public void executeDecisionInference(DecisionAction.Request request, ActionListener<InferenceAction.Response> listener) {
+        executeAsyncWithOrigin(client, INFERENCE_ORIGIN, DecisionAction.INSTANCE, request, listener);
     }
 
     public ThreadPool threadPool() {

@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -100,6 +101,13 @@ public abstract class ApproximationTestCase extends ESTestCase {
     }
 
     static Predicate<SampledAggregate> withProbability(double probability) {
+        return sampledAggregate -> {
+            double actualProbability = (double) Foldables.literalValueOf(sampledAggregate.sampleProbability());
+            return Math.abs(actualProbability - probability) / probability < 1e-9;
+        };
+    }
+
+    static Predicate<SampledTimeSeriesAggregate> withTimeSeriesProbability(double probability) {
         return sampledAggregate -> {
             double actualProbability = (double) Foldables.literalValueOf(sampledAggregate.sampleProbability());
             return Math.abs(actualProbability - probability) / probability < 1e-9;

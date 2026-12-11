@@ -175,8 +175,8 @@ public class BasicQueryClient implements QueryClient {
         for (Map.Entry<String, IdsQueryBuilder> entry : queries.entrySet()) {
             IdsQueryBuilder idQuery = entry.getValue();
             SearchSourceBuilder builder = SearchSourceBuilder.searchSource()
-                // make sure to fetch the whole source
-                .fetchSource(FetchSourceContext.FETCH_SOURCE)
+                // make sure to fetch the whole source, unless the caller reads none
+                .fetchSource(FetchSourceContext.of(cfg.fetchSource()))
                 .trackTotalHits(false)
                 .trackScores(false)
                 .query(idQuery)

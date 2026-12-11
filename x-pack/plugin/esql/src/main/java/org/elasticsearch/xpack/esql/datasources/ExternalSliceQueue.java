@@ -115,6 +115,10 @@ public final class ExternalSliceQueue {
     private volatile Exception failure;
     /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
     private volatile boolean closed;
+    /** Coordinator handle for slot fan-out continuations; closed on drop, failure, exhaustion, or queue close. */
+    @Nullable
+    private final Releasable fanOut;
+    private boolean fanOutClosed;
 
     /**
      * One LIST+filter page that has not been planned yet. {@code resume} is the token
@@ -169,6 +173,7 @@ public final class ExternalSliceQueue {
             this.lock = null;
             this.pending = null;
             this.continuation = null;
+            this.fanOut = null;
             this.discovered = this.splits.length;
             this.residentFiles = 0;
         } else {
@@ -178,6 +183,7 @@ public final class ExternalSliceQueue {
             this.pending = new ArrayDeque<>(splits.size());
             Releasable firstPage = continuation.planningReservation();
             this.continuation = firstPage == null ? continuation : continuation.withoutPlanningReservation();
+            this.fanOut = continuation.resume().fanOut();
             this.cancelSignal = continuation.seed().isCancelled();
             this.discovered = splits.size();
             int files = fileCount(splits);
@@ -527,9 +533,23 @@ public final class ExternalSliceQueue {
             prefetchInFlight = null;
         }
         closeListing(dropped);
+        closeFanOut();
         if (inflight != null && inflight.isDone() == false) {
             inflight.onResponse(null);
         }
+    }
+
+    private void closeFanOut() {
+        if (fanOut == null || lock == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (fanOutClosed) {
+                return;
+            }
+            fanOutClosed = true;
+        }
+        Releasables.close(fanOut);
     }
 
     /**
@@ -711,6 +731,7 @@ public final class ExternalSliceQueue {
         final Releasable leftover;
         final boolean drop;
         final Exception storedFailure;
+        final boolean exhausted;
         boolean owned = false;
         try {
             SplitThresholdSkip.SplitOrder order = this.splitOrder;
@@ -725,6 +746,7 @@ public final class ExternalSliceQueue {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
+                    exhausted = false;
                     storedFailure = failure;
                     started = null;
                     prefetchCont = null;
@@ -733,6 +755,7 @@ public final class ExternalSliceQueue {
                     leftover = appendPage(result, sortedPage, order);
                     owned = true;
                     drop = false;
+                    exhausted = continuation == null;
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -753,6 +776,9 @@ public final class ExternalSliceQueue {
             throw e;
         }
         Releasables.close(leftover);
+        if (exhausted) {
+            closeFanOut();
+        }
         if (drop) {
             if (listener.isDone() == false) {
                 if (storedFailure != null) {
@@ -846,6 +872,7 @@ public final class ExternalSliceQueue {
         }
         closeListing(dropped);
         Releasables.close(refunds);
+        closeFanOut();
         if (inflight != null && inflight.isDone() == false) {
             inflight.onFailure(e);
         }

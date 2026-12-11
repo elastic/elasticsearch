@@ -171,11 +171,14 @@ public class IpLocationGenerator implements CommandGenerator {
     public ValidationResult validateOutput(
         List<CommandDescription> previousCommands,
         CommandDescription commandDescription,
-        List<Column> previousColumns,
+        List<Column> previousOutputColumns,
         List<List<Object>> previousOutput,
-        List<Column> columns,
+        List<Column> outputColumns,
         List<List<Object>> output
     ) {
+        // Under LOAD_ALL the _unmapped_fields column stays last, after the columns this command adds.
+        List<Column> previousColumns = CommandGenerator.withoutUnmappedFieldsColumn(previousOutputColumns);
+        List<Column> columns = CommandGenerator.withoutUnmappedFieldsColumn(outputColumns);
         if (commandDescription == EMPTY_DESCRIPTION) {
             return VALIDATION_OK;
         }

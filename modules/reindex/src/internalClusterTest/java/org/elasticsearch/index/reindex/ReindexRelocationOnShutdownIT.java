@@ -212,7 +212,11 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
         // The destination index starts empty, so every first write is a create and a doc written twice would count as an update
-        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue());
+        assertEquals(
+            "relocated reindex must not write any doc twice",
+            0,
+            ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue()
+        );
 
         // Asserts that the reindexing task is relocated to another node and succeeds
         assertBusy(() -> {

@@ -434,7 +434,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      * The bulk built from the front of a page and how many hits it took, including hits that added no entry because they were
      * rejected by {@link #accept} or turned into a noop by the script.
      */
-    private record BuiltBulk(BulkRequest request, int hitsTaken) {}
+    private record BulkChunk(BulkRequest request, int hitsTaken) {}
 
     /**
      * Builds a bulk from the front of {@code docs}, stopping at about {@code budgetInBytes}. A doc is left for the next bulk when its
@@ -448,7 +448,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      * @param pageReserved whether the page the docs come from is reserved. If so, source bytes that a request shares with its doc
      *                    (no script or conversion copied them) are already reserved, and are left out here.
      */
-    private BuiltBulk buildBulk(
+    private BulkChunk buildBulk(
         List<? extends PaginatedHitSource.Hit> docs,
         long budgetInBytes,
         AtomicLong bulkReservedBytes,
@@ -461,7 +461,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
                 RequestWrapper<?> built = copyMetadata(buildRequest(doc), doc);
-                // The first doc always goes in, so one bigger than the whole budget goes out alone instead of never.
+                // Stop before the doc that would take the bulk over budget, unless the bulk is empty. A doc bigger than
+                // the whole budget still has to go somewhere, so it goes out in a bulk of its own.
                 if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes(built) > budgetInBytes) {
                     break;
                 }
@@ -489,7 +490,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             circuitBreaker.addEstimateBytesAndMaybeBreak(remaining, bulkBreakerLabel);
             bulkReservedBytes.addAndGet(remaining);
         }
-        return new BuiltBulk(bulkRequest, hitsTaken);
+        return new BulkChunk(bulkRequest, hitsTaken);
     }
 
     /**
@@ -682,7 +683,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             long reserved = bulkReservedBytes.getAndSet(0);
             if (reserved > 0) circuitBreaker.addWithoutBreaking(-reserved);
         };
-        final BuiltBulk built;
+        final BulkChunk built;
         try {
             built = buildBulk(
                 asyncResponse.peekHits(hitsAvailable),

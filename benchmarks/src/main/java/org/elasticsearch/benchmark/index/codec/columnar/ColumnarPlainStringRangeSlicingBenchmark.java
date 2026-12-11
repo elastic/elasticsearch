@@ -87,6 +87,7 @@ public class ColumnarPlainStringRangeSlicingBenchmark extends AbstractStringRang
         prefix = new BytesRef(lower.bytes, lower.offset, Math.max(1, lower.length - 3));
     }
 
+    /** Asks for the lower bound of the range, so {@code selectivity} does not change this query or {@link #prefixQuery}. */
     @Benchmark
     public void termQuery(Blackhole bh) throws IOException {
         bh.consume(column.queryTerm(term));

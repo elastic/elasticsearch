@@ -1045,6 +1045,28 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertThat(respMap.get("values"), equalTo(List.of(List.of(10.0))));
     }
 
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's document level security.
+     */
+    public void testDocumentLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("user3", "from index | inline stats total = sum(value) | stats rows = count(*), total = max(total)");
+        assertOK(resp);
+        assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 10.0))));
+    }
+
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's field level security.
+     */
+    public void testFieldLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("fls_user", "from index | inline stats m = max(value) | sort value | limit 1");
+        assertOK(resp);
+        Map<String, Object> respMap = entityAsMap(resp);
+        @SuppressWarnings("unchecked")
+        List<String> columns = ((List<Map<String, Object>>) respMap.get("columns")).stream().map(c -> (String) c.get("name")).toList();
+        assertThat(columns, hasItem("m"));
+        assertThat(columns, not(hasItem("org")));
+    }
+
     public void testDocumentLevelSecurityFromStar() throws Exception {
         Response resp = runESQLCommand("user3", "from in*x | stats sum=sum(value)");
         assertOK(resp);

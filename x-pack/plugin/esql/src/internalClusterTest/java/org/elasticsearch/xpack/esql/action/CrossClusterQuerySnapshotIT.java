@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
@@ -15,11 +16,13 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -34,6 +37,11 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
     private static final int DOCS = 20;
 
     @Override
+    protected Map<String, Boolean> skipUnavailableForRemoteClusters() {
+        return Map.of(REMOTE_CLUSTER_1, true, REMOTE_CLUSTER_2, true);
+    }
+
+    @Override
     protected Collection<Class<? extends Plugin>> nodePlugins(String clusterAlias) {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins(clusterAlias));
         plugins.add(MockTransportService.TestPlugin.class);
@@ -45,6 +53,7 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
      */
     @Before
     public void createIndices() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         for (String cluster : List.of(LOCAL_CLUSTER, REMOTE_CLUSTER_1)) {
             Client client = client(cluster);
             assertAcked(client.admin().indices().prepareCreate(INDEX).setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
@@ -84,6 +93,41 @@ public class CrossClusterQuerySnapshotIT extends AbstractCrossClusterTestCase {
             clearRules(REMOTE_CLUSTER_1);
         }
         assertThat(executions.get(), equalTo(2));
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * A remote cluster that is unavailable when the snapshot is taken is skipped by the whole query, not read by some executions.
+     */
+    public void testRemoteClusterTheSnapshotSkipped() {
+        for (TransportService transportService : cluster(REMOTE_CLUSTER_1).getInstances(TransportService.class)) {
+            ((MockTransportService) transportService).addRequestHandlingBehavior(
+                TransportSearchShardsAction.REMOTE_TYPE.name(),
+                (handler, request, channel, task) -> channel.sendResponse(new IllegalStateException("unavailable on purpose"))
+            );
+        }
+        try {
+            try (
+                var response = runQuery(
+                    "FROM "
+                        + INDEX
+                        + ","
+                        + REMOTE_CLUSTER_1
+                        + ":"
+                        + INDEX
+                        + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)",
+                    true
+                )
+            ) {
+                assertThat(EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of((long) DOCS, (long) DOCS)));
+                assertThat(
+                    response.getExecutionInfo().getCluster(REMOTE_CLUSTER_1).getStatus(),
+                    equalTo(EsqlExecutionInfo.Cluster.Status.SKIPPED)
+                );
+            }
+        } finally {
+            clearRules(REMOTE_CLUSTER_1);
+        }
         assertNoSnapshotLeft();
     }
 

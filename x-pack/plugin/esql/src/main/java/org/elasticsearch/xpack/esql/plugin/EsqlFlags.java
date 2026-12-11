@@ -59,6 +59,13 @@ public class EsqlFlags {
     public static final FeatureFlag FETCH_PHASE_FEATURE_FLAG = new FeatureFlag("esql_fetch_phase");
 
     /**
+     * Builds where a query that reads its indices in more than one execution reads them through one snapshot, see
+     * {@link QuerySnapshots}. It is on in snapshot builds and off in release builds unless the
+     * {@code es.esql_query_snapshot_feature_flag_enabled} system property turns it on.
+     */
+    public static final FeatureFlag QUERY_SNAPSHOT_FEATURE_FLAG = new FeatureFlag("esql_query_snapshot");
+
+    /**
      * Lets the coordinator load the columns a query only needs after a {@code TopN} for the rows that survive it, instead
      * of loading them on every data node for every candidate row, when that is likely faster. See
      * {@link FetchPhaseMode#AUTO}. Read on the coordinator when it plans a query, the plan carries the decision to the

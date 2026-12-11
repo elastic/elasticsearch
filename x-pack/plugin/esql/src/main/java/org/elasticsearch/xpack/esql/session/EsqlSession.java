@@ -1133,6 +1133,16 @@ public class EsqlSession {
         OpenPointInTimeRequest openRequest = QuerySnapshots.openRequest(plan, flags, configuration, minimumVersion, request.filter());
         ActionListener<QuerySnapshot> opened = listener.delegateFailure((l, snapshot) -> {
             executionInfo.querySnapshot(snapshot);
+            // a cluster the snapshot skipped is skipped by every execution, rather than read in some of them
+            snapshot.skippedClusters()
+                .forEach(
+                    (alias, cause) -> EsqlCCSUtils.markClusterWithFinalStateAndNoShards(
+                        executionInfo,
+                        alias,
+                        EsqlExecutionInfo.Cluster.Status.SKIPPED,
+                        cause
+                    )
+                );
             ActionListener.run(ActionListener.runAfter(l, () -> QuerySnapshots.close(services.client(), snapshot)), execution::accept);
         });
         // planning goes on in the context of the user, on a search thread

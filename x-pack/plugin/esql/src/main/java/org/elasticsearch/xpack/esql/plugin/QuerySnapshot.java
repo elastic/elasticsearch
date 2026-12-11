@@ -17,7 +17,6 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
@@ -28,25 +27,25 @@ import java.util.function.Supplier;
 public final class QuerySnapshot {
     private final BytesReference pointInTimeId;
     private final Map<ShardId, SearchContextIdForNode> shards;
-    private final Set<String> skippedClusters;
+    private final Map<String, Exception> skippedClusters;
     private final Supplier<ThreadContext.StoredContext> owner;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /**
      * @param pointInTimeId the id of the point in time
      * @param shards          the reader of each shard it holds, and the cluster and node that hold it
-     * @param skippedClusters the clusters it skipped because they were unavailable
+     * @param skippedClusters the clusters it skipped because they were unavailable, with why
      * @param owner           the thread context of the user who runs the query, who renews and closes it
      */
     QuerySnapshot(
         BytesReference pointInTimeId,
         Map<ShardId, SearchContextIdForNode> shards,
-        Set<String> skippedClusters,
+        Map<String, Exception> skippedClusters,
         Supplier<ThreadContext.StoredContext> owner
     ) {
         this.pointInTimeId = pointInTimeId;
         this.shards = Map.copyOf(shards);
-        this.skippedClusters = Set.copyOf(skippedClusters);
+        this.skippedClusters = Map.copyOf(skippedClusters);
         this.owner = owner;
     }
 
@@ -63,11 +62,19 @@ public final class QuerySnapshot {
     }
 
     /**
-     * The readers it holds on {@code clusterAlias}, or {@code null} if it skipped that cluster, which then reads its latest version.
+     * The clusters it skipped because they were unavailable, with why. The query skips them too, see
+     * {@link org.elasticsearch.xpack.esql.session.EsqlSession}.
+     */
+    public Map<String, Exception> skippedClusters() {
+        return skippedClusters;
+    }
+
+    /**
+     * The readers it holds on {@code clusterAlias}, or {@code null} if it skipped that cluster.
      */
     @Nullable
     SnapshotReaders readers(String clusterAlias) {
-        if (skippedClusters.contains(clusterAlias)) {
+        if (skippedClusters.containsKey(clusterAlias)) {
             return null;
         }
         Map<ShardId, SearchContextIdForNode> readers = new HashMap<>();

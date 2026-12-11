@@ -15,8 +15,8 @@ import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.RenewPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
-import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
@@ -39,8 +39,11 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 
-import java.util.HashSet;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Supplier;
@@ -59,11 +62,12 @@ public final class QuerySnapshots {
     private QuerySnapshots() {}
 
     /**
-     * Whether {@code plan} reads its indices through a snapshot: it runs in more than one execution, and every node of the query
-     * can read one.
+     * Whether {@code plan} reads its indices through a snapshot: the build has {@link EsqlFlags#QUERY_SNAPSHOT_FEATURE_FLAG}, the plan
+     * runs in more than one execution, and every node of the query can read one.
      */
     public static boolean needed(LogicalPlan plan, TransportVersion minimumVersion) {
-        return minimumVersion.supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)
+        return EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()
+            && minimumVersion.supports(DataNodeRequest.ESQL_QUERY_SNAPSHOT)
             && plan.anyMatch(p -> p instanceof SubPlanJoin join && join.needsSubPlan())
             && PlannerUtils.snapshotRelations(plan).isEmpty() == false;
     }
@@ -108,8 +112,8 @@ public final class QuerySnapshots {
     }
 
     /**
-     * The point in time of a query's snapshot, on the index expressions it reads, qualified by their cluster. can_match skips
-     * shards with {@code filter}.
+     * The point in time of a query's snapshot, on the index expressions it reads, qualified by their cluster, resolved as
+     * {@code FROM} resolves them. can_match skips shards with {@code filter}.
      *
      * @param allowPartialResults whether it opens without the shards that fail
      * @param keepAlive           how long a reader lives without being used
@@ -120,7 +124,7 @@ public final class QuerySnapshots {
         boolean allowPartialResults,
         TimeValue keepAlive
     ) {
-        OpenPointInTimeRequest request = new OpenPointInTimeRequest(indices).indicesOptions(SearchRequest.DEFAULT_INDICES_OPTIONS)
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest(indices).indicesOptions(IndexResolver.DEFAULT_OPTIONS)
             .keepAlive(keepAlive)
             .allowPartialSearchResults(allowPartialResults);
         request.indexFilter(filter);
@@ -164,13 +168,18 @@ public final class QuerySnapshots {
         );
     }
 
-    private static Set<String> skippedClusters(OpenPointInTimeResponse response) {
-        Set<String> skipped = new HashSet<>();
+    private static Map<String, Exception> skippedClusters(OpenPointInTimeResponse response) {
+        Map<String, Exception> skipped = new HashMap<>();
         SearchResponse.Clusters clusters = response.getClusters();
         if (clusters != null) {
             for (String alias : clusters.getClusterAliases()) {
-                if (clusters.getCluster(alias).getStatus() == SearchResponse.Cluster.Status.SKIPPED) {
-                    skipped.add(alias);
+                SearchResponse.Cluster cluster = clusters.getCluster(alias);
+                if (cluster.getStatus() == SearchResponse.Cluster.Status.SKIPPED) {
+                    List<ShardSearchFailure> failures = cluster.getFailures();
+                    Exception cause = failures.isEmpty() == false && failures.getFirst().getCause() instanceof Exception e
+                        ? e
+                        : new IllegalStateException("remote cluster [" + alias + "] was unavailable when the query's snapshot was taken");
+                    skipped.put(alias, cause);
                 }
             }
         }

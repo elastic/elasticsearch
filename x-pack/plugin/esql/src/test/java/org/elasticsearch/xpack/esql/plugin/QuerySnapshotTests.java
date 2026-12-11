@@ -78,12 +78,14 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     /**
-     * A cluster the point in time skipped has no readers, so it reads its latest version as it would without a snapshot.
+     * A cluster the point in time skipped has no readers, and the query skips it.
      */
     public void testSkippedClusterHasNoReaders() {
         ShardId local = new ShardId(new Index("local", "uuid-1"), 0);
         SearchContextIdForNode reader = new SearchContextIdForNode(null, "node-1", new ShardSearchContextId("session", 1));
-        QuerySnapshot snapshot = new QuerySnapshot(new BytesArray("pit"), Map.of(local, reader), Set.of("cluster-a"), () -> () -> {});
+        Exception down = new IllegalStateException("down");
+        QuerySnapshot snapshot = new QuerySnapshot(new BytesArray("pit"), Map.of(local, reader), Map.of("cluster-a", down), () -> () -> {});
+        assertThat(snapshot.skippedClusters(), equalTo(Map.of("cluster-a", down)));
         assertThat(snapshot.readers("cluster-a"), nullValue());
         assertThat(snapshot.readers("").readers(), equalTo(Map.of(local, reader)));
     }
@@ -93,6 +95,7 @@ public class QuerySnapshotTests extends ESTestCase {
      * doesn't resolve, are covered by {@code QuerySnapshotExecutionsIT}.
      */
     public void testNeededByPlansThatReadTheirIndicesMoreThanOnce() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         TransportVersion current = TransportVersion.current();
         assertTrue(QuerySnapshots.needed(optimized("FROM employees | INLINE STATS m = MAX(salary) | LIMIT 10"), current));
         assertFalse(QuerySnapshots.needed(optimized("FROM employees | STATS m = MAX(salary) | LIMIT 10"), current));
@@ -102,6 +105,7 @@ public class QuerySnapshotTests extends ESTestCase {
      * A query with a node that can't read a snapshot takes none.
      */
     public void testNotNeededWhenANodeCantReadASnapshot() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         LogicalPlan plan = optimized("FROM employees | INLINE STATS m = MAX(salary) | LIMIT 10");
         assertTrue(QuerySnapshots.needed(plan, TransportVersion.current()));
         assertFalse(QuerySnapshots.needed(plan, TransportVersionUtils.getPreviousVersion(DataNodeRequest.ESQL_QUERY_SNAPSHOT)));
@@ -238,6 +242,6 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     private static QuerySnapshot snapshot(Map<ShardId, SearchContextIdForNode> shards) {
-        return new QuerySnapshot(new BytesArray("pit"), shards, Set.of(), () -> () -> {});
+        return new QuerySnapshot(new BytesArray("pit"), shards, Map.of(), () -> () -> {});
     }
 }

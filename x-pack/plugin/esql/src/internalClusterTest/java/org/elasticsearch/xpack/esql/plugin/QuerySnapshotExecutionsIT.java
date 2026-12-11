@@ -14,7 +14,9 @@ import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -36,6 +38,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * A query that reads its indices in more than one execution reads them through one snapshot: a write that becomes visible between
@@ -57,6 +60,7 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
      */
     @Before
     public void createIndex() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
         assertAcked(prepareCreate(INDEX).setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
         List<IndexRequestBuilder> docs = new ArrayList<>();
         for (int i = 0; i < DOCS; i++) {
@@ -215,6 +219,128 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
             clearRules();
         }
         assertNoSnapshotLeft();
+    }
+
+    /**
+     * An index the query excludes isn't held: a shard of it that would fail when the snapshot is taken doesn't fail the query.
+     */
+    public void testExcludedIndexIsNotHeld() {
+        assertAcked(prepareCreate("test-excluded").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("test-excluded").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        failOpeningReadersOf("test-excluded");
+        try {
+            EsqlQueryRequest request = syncEsqlQueryRequest(
+                "FROM test*,-test-excluded | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+            ).allowPartialResults(false);
+            try (var response = run(request)) {
+                assertThat(EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of((long) DOCS, (long) DOCS)));
+            }
+        } finally {
+            clearRules();
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * A missing index in {@code FROM} is resolved as it is without a snapshot.
+     */
+    public void testMissingIndex() {
+        assertSameAsOneExecution(INDEX + ",missing");
+    }
+
+    /**
+     * A closed index in {@code FROM} is resolved as it is without a snapshot.
+     */
+    public void testClosedIndex() {
+        assertAcked(prepareCreate("test-closed").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        ensureGreen("test-closed");
+        assertAcked(indicesAdmin().prepareClose("test-closed"));
+        assertSameAsOneExecution(INDEX + ",test-closed");
+    }
+
+    /**
+     * A shard that moves to another node between two executions isn't read at its latest version on its new copy: the copy reopens
+     * the snapshot's reader if it can, and the shard fails otherwise.
+     */
+    public void testShardThatMovesBetweenExecutions() {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        String holder = clusterService().state()
+            .nodes()
+            .get(clusterService().state().routingTable().index(INDEX).shard(0).primaryShard().currentNodeId())
+            .getName();
+        AtomicInteger requests = new AtomicInteger();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+                    if (requests.incrementAndGet() == 2) {
+                        updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", holder), INDEX);
+                        ensureGreen(INDEX);
+                        assertBusy(() -> assertThat(nodeHolding(INDEX), not(equalTo(holder))));
+                        // the old copy, and the reader it held, are gone
+                        IndicesService indices = internalCluster().getInstance(IndicesService.class, holder);
+                        assertBusy(() -> assertFalse(indices.hasIndex(resolveIndex(INDEX))));
+                        prepareIndex(INDEX).setSource("v", DOCS).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+                    }
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+        try {
+            EsqlQueryRequest request = syncEsqlQueryRequest(
+                "FROM " + INDEX + " | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"
+            ).allowPartialResults(true);
+            try (var response = run(request)) {
+                // the new copy reopens the snapshot's reader if it can, otherwise the shard fails: it never reads the latest version
+                if (response.isPartial() == false) {
+                    assertThat(EsqlTestUtils.getValuesList(response).getFirst(), equalTo(List.of((long) DOCS, (long) DOCS)));
+                }
+            }
+        } finally {
+            clearRules();
+        }
+        assertThat(requests.get(), equalTo(2));
+        assertNoSnapshotLeft();
+    }
+
+    private String nodeHolding(String index) {
+        var state = clusterService().state();
+        return state.nodes().get(state.routingTable().index(index).shard(0).primaryShard().currentNodeId()).getName();
+    }
+
+    /**
+     * Runs a query that reads {@code from} twice and one that reads it once, and checks they succeed or fail alike.
+     */
+    private void assertSameAsOneExecution(String from) {
+        String once = "FROM " + from + " | STATS c = COUNT(*)";
+        String twice = "FROM " + from + " | INLINE STATS c = COUNT(*) | STATS c = MAX(c)";
+        Exception onceFailure = null;
+        List<Object> onceValues = null;
+        try {
+            onceValues = values(once);
+        } catch (Exception e) {
+            onceFailure = e;
+        }
+        if (onceFailure == null) {
+            assertThat(values(twice), equalTo(onceValues));
+        } else {
+            Exception twiceFailure = expectThrows(Exception.class, () -> values(twice));
+            assertThat(twiceFailure.getClass(), equalTo(onceFailure.getClass()));
+        }
+        assertNoSnapshotLeft();
+    }
+
+    private void failOpeningReadersOf(String index) {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(
+                    TransportOpenPointInTimeAction.OPEN_SHARD_READER_CONTEXT_NAME,
+                    (handler, request, channel, task) -> {
+                        if (List.of(((IndicesRequest) request).indices()).contains(index)) {
+                            throw new IllegalStateException("failed on purpose");
+                        }
+                        handler.messageReceived(request, channel, task);
+                    }
+                );
+        }
     }
 
     private List<Object> values(String query) {

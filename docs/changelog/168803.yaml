@@ -1,5 +1,12 @@
 area: ES|QL
+breaking:
+  area: ES|QL
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: Allow `_tsid` only in query output
 issues: []
 pr: 168803
 summary: Support `_tsid` in VALUES
-type: bug
+type: breaking

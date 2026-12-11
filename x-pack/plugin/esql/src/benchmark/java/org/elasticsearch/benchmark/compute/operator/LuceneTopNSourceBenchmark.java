@@ -182,7 +182,7 @@ public class LuceneTopNSourceBenchmark {
     @Param({ "1", "4" })
     public int drivers;
 
-    @Param({ "lucene" })
+    @Param({ "lucene", "batched" })
     public String collector;
 
     private Directory directory;
@@ -258,7 +258,8 @@ public class LuceneTopNSourceBenchmark {
             false,
             () -> 0,
             QueryWarnings.NOOP,
-            new SharedSortBound(sorts.size())
+            new SharedSortBound(sorts.size()),
+            LuceneTopNSourceOperator.CollectorKind.valueOf(collector.toUpperCase(Locale.ROOT))
         );
         // Like a node, create the operators of every driver before any of them runs
         List<SourceOperator> operators = new ArrayList<>(drivers);
@@ -484,18 +485,20 @@ public class LuceneTopNSourceBenchmark {
                             for (String query : List.of("match_all", "range", "terms")) {
                                 for (int limit : new int[] { 1, 100, 10_000 }) {
                                     for (int drivers : new int[] { 1, 4 }) {
-                                        LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
-                                        bench.mode = mode;
-                                        bench.indexSort = indexSort;
-                                        bench.timestamps = timestamps;
-                                        bench.segments = segments;
-                                        bench.docs = 20_000;
-                                        bench.order = order;
-                                        bench.query = query;
-                                        bench.limit = limit;
-                                        bench.drivers = drivers;
-                                        bench.collector = "lucene";
-                                        bench.check();
+                                        for (String collector : List.of("lucene", "batched")) {
+                                            LuceneTopNSourceBenchmark bench = new LuceneTopNSourceBenchmark();
+                                            bench.mode = mode;
+                                            bench.indexSort = indexSort;
+                                            bench.timestamps = timestamps;
+                                            bench.segments = segments;
+                                            bench.docs = 20_000;
+                                            bench.order = order;
+                                            bench.query = query;
+                                            bench.limit = limit;
+                                            bench.drivers = drivers;
+                                            bench.collector = collector;
+                                            bench.check();
+                                        }
                                     }
                                 }
                             }
@@ -525,6 +528,8 @@ public class LuceneTopNSourceBenchmark {
                             + limit
                             + " drivers "
                             + drivers
+                            + " collector "
+                            + collector
                             + "] expected "
                             + summary(expected)
                             + " but got "

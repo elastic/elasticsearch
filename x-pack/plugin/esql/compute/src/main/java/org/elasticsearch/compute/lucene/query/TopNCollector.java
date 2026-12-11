@@ -9,6 +9,7 @@ package org.elasticsearch.compute.lucene.query;
 
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
 
@@ -16,7 +17,7 @@ import java.io.IOException;
  * Collects the top N documents of one shard for a driver of a {@link LuceneTopNSourceOperator}. The operator hands it the
  * slices of the shard it reads, one range of documents at a time, then emits the {@link #hits}.
  */
-interface TopNCollector {
+interface TopNCollector extends Releasable {
     ShardContext shardContext();
 
     /**

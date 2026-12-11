@@ -1,0 +1,231 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.planner;
+
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.ReaderUtil;
+import org.apache.lucene.index.SortedNumericDocValues;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
+import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.Bits;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
+import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
+import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
+import org.elasticsearch.compute.lucene.query.SharedSortBound;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.cache.query.TrivialQueryCachingPolicy;
+import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MapperServiceTestCase;
+import org.elasticsearch.index.query.TermQueryBuilder;
+import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.search.sort.SortOrder;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+import static org.hamcrest.Matchers.equalTo;
+
+/**
+ * Checks the sort keys of the top N of {@link LuceneTopNSourceOperator.CollectorKind#BATCHED} and {@link LuceneTopNSourceOperator.CollectorKind#LUCENE}
+ * against the top N of every matching document, on fields with missing and multiple values, ties, and random index sorts.
+ */
+public class BatchedTopNCollectorTests extends MapperServiceTestCase {
+    private static final long START = 1_600_000_000_000L;
+
+    public void testTopN() throws IOException {
+        String type = randomFrom("date", "date_nanos", "long");
+        Settings.Builder settings = Settings.builder();
+        if (randomBoolean()) {
+            settings.putList("index.sort.field", "v");
+            settings.putList("index.sort.order", randomFrom("asc", "desc"));
+            settings.putList("index.sort.missing", randomFrom("_first", "_last"));
+        }
+        MapperService mapperService = createMapperService(settings.build(), """
+            {"_doc": {"properties": {"v": {"type": "%s"}, "k": {"type": "keyword"}}}}""".formatted(type));
+        int docCount = between(0, 3000);
+        int distinct = between(1, 100);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < docCount; i++) {
+                int values = randomFrom(0, 1, 1, 1, 1, 2, 3);
+                iw.addDocuments(mapperService.documentMapper().parse(source(Integer.toString(i), b -> {
+                    b.field("k", randomFrom("a", "b", "c"));
+                    if (values == 1) {
+                        b.field("v", value(type, distinct));
+                    } else if (values > 1) {
+                        b.startArray("v");
+                        for (int v = 0; v < values; v++) {
+                            b.value(value(type, distinct));
+                        }
+                        b.endArray();
+                    }
+                }, null)).docs());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                null,
+                TrivialQueryCachingPolicy.NEVER,
+                false
+            );
+            var ctx = createSearchExecutionContext(mapperService, searcher);
+            ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+            Query query = randomBoolean() ? new MatchAllDocsQuery() : new TermQueryBuilder("k", "a").toQuery(ctx);
+            boolean ascending = randomBoolean();
+            String missing = randomFrom("_first", "_last");
+            FieldSortBuilder sort = new FieldSortBuilder("v").order(ascending ? SortOrder.ASC : SortOrder.DESC).missing(missing);
+            int limit = between(1, 300);
+            List<Long> expected = topN(reader, limit, ascending, "_first".equals(missing), docsOf(searcher, query));
+            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
+                List<Integer> emitted = run(shardContext, query, List.of(sort), limit, kind);
+                List<Long> actual = topN(reader, limit, ascending, "_first".equals(missing), emitted);
+                assertThat(kind + " " + sort + " limit " + limit, actual, equalTo(expected));
+            }
+        });
+    }
+
+    private static Object value(String type, int distinct) {
+        long v = randomIntBetween(0, distinct);
+        return switch (type) {
+            case "date" -> START + v * 1000;
+            case "date_nanos" -> START + v;
+            case "long" -> v - distinct / 2;
+            default -> throw new IllegalArgumentException(type);
+        };
+    }
+
+    private List<Integer> run(
+        ShardContext shardContext,
+        Query query,
+        List<SortBuilder<?>> sorts,
+        int limit,
+        LuceneTopNSourceOperator.CollectorKind kind
+    ) throws IOException {
+        int drivers = between(1, 3);
+        LuceneTopNSourceOperator.Factory factory = new LuceneTopNSourceOperator.Factory(
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            c -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+            randomFrom(DataPartitioning.SHARD, DataPartitioning.SEGMENT, DataPartitioning.DOC),
+            LuceneTopNSourceOperator.autoStrategy(sorts, false, LuceneSliceQueue.MIN_DOCS_PER_SLICE),
+            drivers,
+            between(1, 100),
+            limit,
+            sorts,
+            Long.BYTES,
+            false,
+            () -> 0,
+            QueryWarnings.NOOP,
+            randomBoolean() ? new SharedSortBound(sorts.size()) : null,
+            kind
+        );
+        LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        List<SourceOperator> operators = new ArrayList<>();
+        List<Integer> docs = new ArrayList<>();
+        try {
+            for (int d = 0; d < drivers; d++) {
+                operators.add(factory.get(new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null)));
+            }
+            List<LeafReaderContext> leaves = shardContext.searcher().getIndexReader().leaves();
+            for (SourceOperator operator : operators) {
+                while (operator.isFinished() == false) {
+                    Page page = operator.getOutput();
+                    if (page == null) {
+                        continue;
+                    }
+                    try {
+                        DocVector vector = ((DocBlock) page.getBlock(0)).asVector();
+                        for (int p = 0; p < page.getPositionCount(); p++) {
+                            docs.add(leaves.get(vector.segments().getInt(p)).docBase + vector.docs().getInt(p));
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+        } finally {
+            Releasables.close(operators);
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+        return docs;
+    }
+
+    private static List<Integer> docsOf(IndexSearcher searcher, Query query) throws IOException {
+        List<Integer> docs = new ArrayList<>();
+        Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1);
+        for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+            Scorer scorer = weight.scorer(leaf);
+            if (scorer == null) {
+                continue;
+            }
+            Bits liveDocs = leaf.reader().getLiveDocs();
+            DocIdSetIterator it = scorer.iterator();
+            for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
+                if (liveDocs == null || liveDocs.get(doc)) {
+                    docs.add(leaf.docBase + doc);
+                }
+            }
+        }
+        return docs;
+    }
+
+    /**
+     * The keys of the best {@code limit} of {@code docs}, ordered on the smallest value ascending or the largest descending. Which
+     * of the documents that tie are returned isn't defined, so only their keys are compared.
+     */
+    private static List<Long> topN(DirectoryReader reader, int limit, boolean ascending, boolean missingFirst, List<Integer> docs)
+        throws IOException {
+        List<long[]> keyed = new ArrayList<>();
+        for (int doc : docs) {
+            keyed.add(new long[] { key(reader, doc, ascending, missingFirst), doc });
+        }
+        keyed.sort(Comparator.<long[]>comparingLong(k -> k[0]).thenComparingLong(k -> k[1]));
+        return keyed.stream().limit(limit).map(k -> k[0]).toList();
+    }
+
+    private static long key(DirectoryReader reader, int doc, boolean ascending, boolean missingFirst) throws IOException {
+        List<LeafReaderContext> leaves = reader.leaves();
+        LeafReaderContext leaf = leaves.get(ReaderUtil.subIndex(doc, leaves));
+        SortedNumericDocValues dv = DocValues.getSortedNumeric(leaf.reader(), "v");
+        if (dv.advanceExact(doc - leaf.docBase) == false) {
+            return missingFirst ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
+        long value = dv.nextValue();
+        for (int i = 1; i < dv.docValueCount(); i++) {
+            long other = dv.nextValue();
+            value = ascending ? Math.min(value, other) : Math.max(value, other);
+        }
+        return ascending ? value : ~value;
+    }
+}

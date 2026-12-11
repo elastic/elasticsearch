@@ -66,6 +66,20 @@ import java.util.stream.Collectors;
 public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     /**
+     * The {@link TopNCollector} an operator collects with.
+     */
+    public enum CollectorKind {
+        /**
+         * The top N collectors of Lucene.
+         */
+        LUCENE,
+        /**
+         * {@link BatchedTopNCollector} when it supports the sort, the top N collectors of Lucene otherwise.
+         */
+        BATCHED
+    }
+
+    /**
      * {@link DataPartitioning#AUTO} strategy for a field-sorted TopN. {@link LuceneSliceQueue.PartitioningStrategy#DOC}
      * parallelizes a scan-dominant TopN across sub-segment slices, but for a sort that Lucene can short-circuit
      * sub-segment slicing only adds overhead, so we keep {@link LuceneSliceQueue.PartitioningStrategy#SEGMENT} when:
@@ -140,6 +154,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         final PerShardCollectorProvider perShardCollectorProvider;
         @Nullable
         private final SharedSortBound sortBound;
+        private final CollectorKind collectorKind;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -190,6 +205,44 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             QueryWarnings singleValueQueryWarnings,
             @Nullable SharedSortBound sortBound
         ) {
+            this(
+                contexts,
+                queryFunction,
+                dataPartitioning,
+                autoStrategy,
+                taskConcurrency,
+                maxPageSize,
+                limit,
+                sorts,
+                estimatedPerRowSortSize,
+                needsScore,
+                directoryBytesRead,
+                singleValueQueryWarnings,
+                sortBound,
+                CollectorKind.LUCENE
+            );
+        }
+
+        /**
+         * @param sortBound     the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
+         * @param collectorKind the collector the operators collect with
+         */
+        public Factory(
+            IndexedByShardId<? extends ShardContext> contexts,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            DataPartitioning.AutoStrategy autoStrategy,
+            int taskConcurrency,
+            int maxPageSize,
+            int limit,
+            List<SortBuilder<?>> sorts,
+            long estimatedPerRowSortSize,
+            boolean needsScore,
+            LongSupplier directoryBytesRead,
+            QueryWarnings singleValueQueryWarnings,
+            @Nullable SharedSortBound sortBound,
+            CollectorKind collectorKind
+        ) {
             super(
                 contexts,
                 queryFunction,
@@ -212,6 +265,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             // Create provider once - will be shared across all operators
             this.perShardCollectorProvider = new PerShardCollectorProvider(limit, needsScore, sorts);
             this.sortBound = sortBound;
+            this.collectorKind = collectorKind;
         }
 
         @Override
@@ -228,7 +282,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 perShardCollectorProvider,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                sortBound
+                sortBound,
+                collectorKind
             );
         }
 
@@ -277,6 +332,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
      */
     @Nullable
     private final LuceneTopNCollector.SharedBound sharedBound;
+    private final CollectorKind collectorKind;
 
     public LuceneTopNSourceOperator(
         IndexedByShardId<? extends ShardContext> contexts,
@@ -321,6 +377,38 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         QueryWarnings singleValueQueryWarnings,
         @Nullable SharedSortBound sortBound
     ) {
+        this(
+            contexts,
+            driverContext,
+            maxPageSize,
+            sorts,
+            estimatedPerRowSortSize,
+            limit,
+            sliceQueue,
+            needsScore,
+            perShardCollectorProvider,
+            directoryBytesRead,
+            singleValueQueryWarnings,
+            sortBound,
+            CollectorKind.LUCENE
+        );
+    }
+
+    public LuceneTopNSourceOperator(
+        IndexedByShardId<? extends ShardContext> contexts,
+        DriverContext driverContext,
+        int maxPageSize,
+        List<SortBuilder<?>> sorts,
+        long estimatedPerRowSortSize,
+        int limit,
+        LuceneSliceQueue sliceQueue,
+        boolean needsScore,
+        PerShardCollectorProvider perShardCollectorProvider,
+        LongSupplier directoryBytesRead,
+        QueryWarnings singleValueQueryWarnings,
+        @Nullable SharedSortBound sortBound,
+        CollectorKind collectorKind
+    ) {
         super(contexts, driverContext, maxPageSize, sliceQueue, directoryBytesRead, singleValueQueryWarnings, false);
         this.driverContext = driverContext;
         this.sorts = sorts;
@@ -328,6 +416,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         this.limit = limit;
         this.needsScore = needsScore;
         this.perShardCollectorProvider = perShardCollectorProvider;
+        this.collectorKind = collectorKind;
         // The other sort keys only order the rows that tie on the first one, so the bound only needs the first key
         if (sortBound != null
             && sortBound.sharedWith(sorts.size())
@@ -386,6 +475,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             }
 
             if (collector == null || collector.shardContext().index() != scorer.shardContext().index()) {
+                Releasables.close(collector);
+                collector = null;
                 collector = newCollector(scorer.shardContext());
             }
             collector.collect(scorer);
@@ -417,6 +508,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     }
 
     private TopNCollector newCollector(ShardContext shardContext) throws IOException {
+        if (collectorKind == CollectorKind.BATCHED && BatchedTopNCollector.supports(shardContext, sorts, needsScore)) {
+            return new BatchedTopNCollector(shardContext, driverContext, sorts, limit, sharedBound);
+        }
         return new LuceneTopNCollector(shardContext, perShardCollectorProvider, limit, sorts.size(), needsScore, sharedBound);
     }
 
@@ -506,7 +600,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
     @Override
     protected void additionalClose() {
-        Releasables.close(() -> driverContext.breaker().addWithoutBreaking(-reserveSize()));
+        Releasables.close(collector, () -> driverContext.breaker().addWithoutBreaking(-reserveSize()));
     }
 
     private long reserveSize() {

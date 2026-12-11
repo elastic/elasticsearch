@@ -1,0 +1,514 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.compute.lucene.query;
+
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.PointValues;
+import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSelector;
+import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.util.IntroSelector;
+import org.apache.lucene.util.IntroSorter;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.query.LuceneOperator.LuceneScorer;
+import org.elasticsearch.compute.lucene.read.ComputeBlockLoaderFactory;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.NumberFieldMapper;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.search.sort.SortOrder;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.List;
+
+/**
+ * Collects the top N documents on one long or date field, a batch of matching documents at a time.
+ * <p>
+ *     The matching documents of a range are gathered first, then their keys are read in one call with the field's
+ *     {@link BlockLoader}. Keys that can't beat the N-th best key so far are dropped, the others are appended to the
+ *     candidates. Once the candidates outgrow the limit they are cut back to the best N, which sets the bound. The bound
+ *     skips the blocks of the field's {@link DocValuesSkipper} and whole segments, and is shared with the other drivers
+ *     of the request when the field is a date.
+ * </p>
+ * <p>
+ *     Keys are kept so that a smaller key is better: a descending sort stores the complement of the value. Ties go to
+ *     the smaller doc id, like Lucene's collectors.
+ * </p>
+ */
+final class BatchedTopNCollector implements TopNCollector {
+    /**
+     * The matching documents read in one call.
+     */
+    static final int BATCH = 4096;
+    /**
+     * The documents a range of the scorer covers.
+     */
+    private static final int RANGE = 4096;
+
+    private final ShardContext shardContext;
+    private final CircuitBreaker breaker;
+    private final ComputeBlockLoaderFactory loaderFactory;
+    private final BlockLoader loader;
+    private final String field;
+    private final int limit;
+    private final boolean ascending;
+    private final boolean missingFirst;
+    /**
+     * The key of documents without a value.
+     */
+    private final long missingKey;
+    @Nullable
+    private final LuceneTopNCollector.SharedBound shared;
+    @Nullable
+    private final DateFieldMapper.Resolution resolution;
+    private final boolean hasPoints;
+
+    /**
+     * The candidates: keys and shard doc ids. They are cut back to the best {@link #limit} when {@link #size} reaches
+     * {@link #compactAt}.
+     */
+    private final long[] keys;
+    private final int[] docs;
+    private final int compactAt;
+    private int size;
+    private final long reservedBytes;
+    /**
+     * Whether {@link #boundKey} holds the N-th best key.
+     */
+    private boolean hasBound;
+    private long boundKey;
+
+    private final int[] batch = new int[BATCH + RANGE];
+    private int batchSize;
+    private final BatchDocs batchDocs = new BatchDocs();
+    private final LeafCollector leafCollector = new LeafCollector() {
+        @Override
+        public void setScorer(Scorable scorer) {}
+
+        @Override
+        public void collect(int doc) {
+            batch[batchSize++] = doc;
+        }
+    };
+
+    private LuceneScorer scorer;
+    private LeafReaderContext leaf;
+    @Nullable
+    private BlockLoader.ColumnAtATimeReader reader;
+    /**
+     * Whether the leaf is sorted on the same key in the same order, so its first N matching documents beat the rest.
+     */
+    private boolean leafSortedOnKey;
+    /**
+     * The matching documents the current scorer found.
+     */
+    private long scorerMatches;
+    @Nullable
+    private BlockSkipper blockSkipper;
+
+    private final Selector selector = new Selector();
+    private final Sorter sorter = new Sorter();
+
+    /**
+     * Whether this collector supports the sort of a query.
+     */
+    static boolean supports(ShardContext shardContext, List<SortBuilder<?>> sorts, boolean needsScore) {
+        if (needsScore || sorts.size() != 1 || (sorts.getFirst() instanceof FieldSortBuilder) == false) {
+            return false;
+        }
+        FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
+        if (sort.getNestedSort() != null || sort.sortMode() != null || sort.getNumericType() != null) {
+            return false;
+        }
+        if (sort.missing() != null && "_first".equals(sort.missing()) == false && "_last".equals(sort.missing()) == false) {
+            return false;
+        }
+        MappedFieldType fieldType = shardContext.fieldType(sort.getFieldName());
+        if (fieldType == null || fieldType.hasDocValues() == false) {
+            return false;
+        }
+        return fieldType instanceof DateFieldMapper.DateFieldType
+            || (fieldType instanceof NumberFieldMapper.NumberFieldType number && number.numberType() == NumberFieldMapper.NumberType.LONG);
+    }
+
+    BatchedTopNCollector(
+        ShardContext shardContext,
+        DriverContext driverContext,
+        List<SortBuilder<?>> sorts,
+        int limit,
+        @Nullable LuceneTopNCollector.SharedBound shared
+    ) {
+        assert supports(shardContext, sorts, false);
+        FieldSortBuilder sort = (FieldSortBuilder) sorts.getFirst();
+        MappedFieldType fieldType = shardContext.fieldType(sort.getFieldName());
+        this.shardContext = shardContext;
+        this.breaker = driverContext.breaker();
+        this.field = fieldType.name();
+        this.limit = limit;
+        this.ascending = sort.order() == SortOrder.ASC;
+        // Without a missing value, documents without a value sort last
+        this.missingFirst = "_first".equals(sort.missing());
+        this.missingKey = missingFirst ? Long.MIN_VALUE : Long.MAX_VALUE;
+        this.shared = shared;
+        this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
+        this.hasPoints = fieldType.indexType().hasPoints();
+        this.compactAt = Math.max(2 * limit, limit + BATCH);
+        long bytes = (long) (compactAt + BATCH + RANGE) * (Long.BYTES + Integer.BYTES) + RamUsageEstimator.sizeOf(batch);
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "esql batched topn");
+        this.reservedBytes = bytes;
+        this.keys = new long[compactAt + BATCH + RANGE];
+        this.docs = new int[compactAt + BATCH + RANGE];
+        this.loader = shardContext.blockLoader(
+            sort.getFieldName(),
+            false,
+            MappedFieldType.FieldExtractPreference.DOC_VALUES,
+            null,
+            null,
+            ByteSizeValue.ZERO,
+            ByteSizeValue.ZERO
+        );
+        this.loaderFactory = new ComputeBlockLoaderFactory(driverContext.blockFactory());
+    }
+
+    @Override
+    public ShardContext shardContext() {
+        return shardContext;
+    }
+
+    @Override
+    public void collect(LuceneScorer scorer) throws IOException {
+        if (scorer != this.scorer) {
+            flush();
+            startScorer(scorer);
+            if (scorer.isDone()) {
+                return;
+            }
+        }
+        int numDocs = skipBlocks(scorer);
+        if (scorer.isDone() == false) {
+            scorer.scoreNextRange(leafCollector, leaf.reader().getLiveDocs(), numDocs);
+        }
+        if (batchSize >= BATCH || scorer.isDone()) {
+            flush();
+            if (leafSortedOnKey && scorerMatches >= limit) {
+                // The rest of the slice sorts after the first N documents it matched
+                scorer.markAsDone();
+            }
+        }
+    }
+
+    private void startScorer(LuceneScorer scorer) throws IOException {
+        this.scorer = scorer;
+        this.scorerMatches = 0;
+        this.blockSkipper = null;
+        if (scorer.leafReaderContext() != leaf) {
+            Releasables.close(reader);
+            reader = null;
+            leaf = scorer.leafReaderContext();
+            leafSortedOnKey = sortedOnKey(leaf.reader());
+        }
+        if (hasBound() && cannotBeatBound(leaf.reader())) {
+            scorer.markAsDone();
+        }
+    }
+
+    /**
+     * Reads the keys of the gathered documents and keeps those that can beat the bound.
+     */
+    private void flush() throws IOException {
+        if (batchSize == 0) {
+            return;
+        }
+        scorerMatches += batchSize;
+        if (reader == null || reader.canReuse(batch[0]) == false) {
+            Releasables.close(reader);
+            var newReader = loader.columnAtATimeReader(leaf);
+            if (newReader == null) {
+                throw new IllegalStateException("field [" + field + "] can't be read a column at a time");
+            }
+            reader = newReader.apply(breaker);
+        }
+        batchDocs.count = batchSize;
+        boolean bounded = hasBound();
+        long bound = bounded ? effectiveBoundKey() : 0;
+        int docBase = leaf.docBase;
+        try (Block block = (Block) reader.read(loaderFactory, batchDocs, 0, false)) {
+            LongBlock values = (LongBlock) block;
+            for (int i = 0; i < batchSize; i++) {
+                long key = key(values, i);
+                if (bounded == false || key <= bound) {
+                    keys[size] = key;
+                    docs[size] = docBase + batch[i];
+                    size++;
+                }
+            }
+        }
+        batchSize = 0;
+        if (size >= compactAt || (this.hasBound == false && size >= limit)) {
+            compact();
+        }
+    }
+
+    private long key(LongBlock values, int position) {
+        int count = values.getValueCount(position);
+        if (count == 0) {
+            return missingKey;
+        }
+        int first = values.getFirstValueIndex(position);
+        long value = values.getLong(first);
+        // A descending sort reads the largest value, an ascending one the smallest
+        for (int v = 1; v < count; v++) {
+            long other = values.getLong(first + v);
+            value = ascending ? Math.min(value, other) : Math.max(value, other);
+        }
+        return ascending ? value : ~value;
+    }
+
+    /**
+     * Cuts the candidates back to the best {@link #limit} and sets the bound to the worst of them.
+     */
+    private void compact() {
+        selector.select(0, size, limit - 1);
+        size = limit;
+        hasBound = true;
+        boundKey = keys[limit - 1];
+        offerBound();
+    }
+
+    private boolean hasBound() {
+        return hasBound || sharedBoundKey() != null;
+    }
+
+    /**
+     * The best of this collector's bound and the bound shared with the other drivers, as a key.
+     */
+    private long effectiveBoundKey() {
+        Long shared = sharedBoundKey();
+        if (hasBound == false) {
+            return shared;
+        }
+        return shared == null ? boundKey : Math.min(boundKey, shared);
+    }
+
+    @Nullable
+    private Long sharedBoundKey() {
+        if (resolution == null) {
+            return null;
+        }
+        Long value = shared.sortBound().bound(shared.field(), shared.ascending(), resolution);
+        return value == null ? null : ascending ? value : ~value;
+    }
+
+    private void offerBound() {
+        // Documents without a value sort with the extreme values, which aren't a bound
+        if (resolution != null && boundKey != Long.MIN_VALUE && boundKey != Long.MAX_VALUE) {
+            shared.sortBound().offer(shared.field(), shared.ascending(), resolution, value(boundKey));
+        }
+    }
+
+    private long value(long key) {
+        return ascending ? key : ~key;
+    }
+
+    /**
+     * Skips the blocks of the field's skipper that can't beat the bound and returns the documents to score next.
+     */
+    private int skipBlocks(LuceneScorer scorer) throws IOException {
+        if (hasBound() == false) {
+            return RANGE;
+        }
+        long bound = value(effectiveBoundKey());
+        if (blockSkipper == null) {
+            blockSkipper = new BlockSkipper(scorer, field, missingFirst);
+        }
+        return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, RANGE);
+    }
+
+    /**
+     * Whether no document of the segment can beat the bound.
+     */
+    private boolean cannotBeatBound(LeafReader reader) throws IOException {
+        long min;
+        long max;
+        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
+        if (skipper != null) {
+            if (missingFirst && skipper.docCount() != reader.maxDoc()) {
+                return false;
+            }
+            min = skipper.minValue();
+            max = skipper.maxValue();
+        } else if (hasPoints) {
+            PointValues points = reader.getPointValues(field);
+            if (points == null) {
+                // No document has a value
+                return missingFirst == false;
+            }
+            if (missingFirst && points.getDocCount() != reader.maxDoc()) {
+                return false;
+            }
+            min = LongPoint.decodeDimension(points.getMinPackedValue(), 0);
+            max = LongPoint.decodeDimension(points.getMaxPackedValue(), 0);
+        } else {
+            return false;
+        }
+        long bound = value(effectiveBoundKey());
+        return ascending ? min > bound : max < bound;
+    }
+
+    /**
+     * Whether the segment is sorted first on the key, in the same order and with documents without a value in the same place.
+     */
+    private boolean sortedOnKey(LeafReader reader) throws IOException {
+        Sort indexSort = reader.getMetaData().sort();
+        if (indexSort == null || (indexSort.getSort()[0] instanceof SortedNumericSortField) == false) {
+            return false;
+        }
+        SortedNumericSortField first = (SortedNumericSortField) indexSort.getSort()[0];
+        if (first.getField().equals(field) == false || first.getNumericType() != SortField.Type.LONG) {
+            return false;
+        }
+        if (first.getReverse() == ascending) {
+            return false;
+        }
+        // The index sort reads the largest value when descending and the smallest when ascending, like the query
+        if (first.getSelector() != (ascending ? SortedNumericSelector.Type.MIN : SortedNumericSelector.Type.MAX)) {
+            return false;
+        }
+        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
+        if (skipper != null && skipper.docCount() == reader.maxDoc()) {
+            return true;
+        }
+        return first.getMissingValue() instanceof Long missing && missing == value(missingKey);
+    }
+
+    @Override
+    public Hits hits() {
+        try {
+            flush();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        sorter.sort(0, size);
+        int count = Math.min(size, limit);
+        int[] result = new int[count];
+        System.arraycopy(docs, 0, result, 0, count);
+        return new Hits(result, null);
+    }
+
+    @Override
+    public void close() {
+        Releasables.close(reader, loaderFactory, () -> breaker.addWithoutBreaking(-reservedBytes));
+    }
+
+    private int compare(int i, int j) {
+        int cmp = Long.compare(keys[i], keys[j]);
+        return cmp != 0 ? cmp : Integer.compare(docs[i], docs[j]);
+    }
+
+    private void swap(int i, int j) {
+        long key = keys[i];
+        keys[i] = keys[j];
+        keys[j] = key;
+        int doc = docs[i];
+        docs[i] = docs[j];
+        docs[j] = doc;
+    }
+
+    private final class Selector extends IntroSelector {
+        private long pivotKey;
+        private int pivotDoc;
+
+        @Override
+        protected void setPivot(int i) {
+            pivotKey = keys[i];
+            pivotDoc = docs[i];
+        }
+
+        @Override
+        protected int comparePivot(int j) {
+            int cmp = Long.compare(pivotKey, keys[j]);
+            return cmp != 0 ? cmp : Integer.compare(pivotDoc, docs[j]);
+        }
+
+        @Override
+        protected void swap(int i, int j) {
+            BatchedTopNCollector.this.swap(i, j);
+        }
+
+        @Override
+        protected int compare(int i, int j) {
+            return BatchedTopNCollector.this.compare(i, j);
+        }
+    }
+
+    private final class Sorter extends IntroSorter {
+        private long pivotKey;
+        private int pivotDoc;
+
+        @Override
+        protected void setPivot(int i) {
+            pivotKey = keys[i];
+            pivotDoc = docs[i];
+        }
+
+        @Override
+        protected int comparePivot(int j) {
+            int cmp = Long.compare(pivotKey, keys[j]);
+            return cmp != 0 ? cmp : Integer.compare(pivotDoc, docs[j]);
+        }
+
+        @Override
+        protected void swap(int i, int j) {
+            BatchedTopNCollector.this.swap(i, j);
+        }
+
+        @Override
+        protected int compare(int i, int j) {
+            return BatchedTopNCollector.this.compare(i, j);
+        }
+    }
+
+    /**
+     * The gathered documents of the current batch, in increasing order.
+     */
+    private final class BatchDocs implements BlockLoader.Docs {
+        private int count;
+
+        @Override
+        public int count() {
+            return count;
+        }
+
+        @Override
+        public int get(int i) {
+            return batch[i];
+        }
+
+        @Override
+        public boolean mayContainDuplicates() {
+            return false;
+        }
+    }
+}

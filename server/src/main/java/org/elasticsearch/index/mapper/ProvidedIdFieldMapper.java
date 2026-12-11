@@ -22,6 +22,7 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.util.BigArrays;
@@ -353,6 +354,11 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     @Override
     public boolean isColumnarMode() {
         return mode == Mode.COLUMNAR;
+    }
+
+    @Override
+    public StringColumnOptions columnarStringOptions() {
+        return mode == Mode.COLUMNAR ? COLUMNAR_STRING_OPTIONS : null;
     }
 
     @Override

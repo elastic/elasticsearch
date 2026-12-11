@@ -49,14 +49,23 @@ public final class SubPlans {
     /**
      * A sub-plan that can run now.
      *
-     * @param id             the id of the holder its result goes to
-     * @param kind           see {@link SubPlanJoin#subPlanKind}
-     * @param origin         the source of the join that reads the result
-     * @param isSubqueryJoin see {@link SubPlanJoin#isSubqueryJoin}
+     * @param id                    the id of the holder its result goes to
+     * @param kind                  see {@link SubPlanJoin#subPlanKind}
+     * @param origin                the source of the join that reads the result
+     * @param isSubqueryJoin        see {@link SubPlanJoin#isSubqueryJoin}
      * @param resultSentToDataNodes see {@link SubPlanJoin#sendsResultToDataNodes}
-     * @param plan           the plan to run, which has no holders
+     * @param checkCopiedResultSize see {@link SubPlanJoin#checksCopiedResultSize}
+     * @param plan                  the plan to run, which has no holders
      */
-    public record SubPlan(int id, String kind, Source origin, boolean isSubqueryJoin, boolean resultSentToDataNodes, LogicalPlan plan) {}
+    public record SubPlan(
+        int id,
+        String kind,
+        Source origin,
+        boolean isSubqueryJoin,
+        boolean resultSentToDataNodes,
+        boolean checkCopiedResultSize,
+        LogicalPlan plan
+    ) {}
 
     /**
      * A sub-plan that has not run: the right side its join had, in which the stub of an {@code INLINE STATS} is still a stub.
@@ -67,6 +76,7 @@ public final class SubPlans {
         private final Source origin;
         private final boolean isSubqueryJoin;
         private final boolean resultSentToDataNodes;
+        private final boolean checkCopiedResultSize;
         private LogicalPlan rightSide;
 
         Pending(SubPlanJoin join, LogicalPlan rightSide) {
@@ -74,6 +84,7 @@ public final class SubPlans {
             this.origin = join.source();
             this.isSubqueryJoin = join.isSubqueryJoin();
             this.resultSentToDataNodes = join.sendsResultToDataNodes();
+            this.checkCopiedResultSize = join.checksCopiedResultSize();
             this.rightSide = rightSide;
         }
     }
@@ -197,7 +208,15 @@ public final class SubPlans {
         Pending subPlan = pending.get(first.getKey());
         LogicalPlan plan = first.getValue();
         plan.setOptimized();
-        return new SubPlan(first.getKey(), subPlan.kind, subPlan.origin, subPlan.isSubqueryJoin, subPlan.resultSentToDataNodes, plan);
+        return new SubPlan(
+            first.getKey(),
+            subPlan.kind,
+            subPlan.origin,
+            subPlan.isSubqueryJoin,
+            subPlan.resultSentToDataNodes,
+            subPlan.checkCopiedResultSize,
+            plan
+        );
     }
 
     /**

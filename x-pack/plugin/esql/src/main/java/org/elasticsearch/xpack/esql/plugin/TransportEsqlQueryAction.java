@@ -73,6 +73,7 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.EsqlResponseListener;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
@@ -567,10 +568,12 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         var qp = executionInfo.queryProfile();
         // Read once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
-        long executionCpu = ci.cpuNanos();
-        long readCpu = ci.readCpuNanos();
-        long planningCpu = qp.planningCpuNanos();
-        long splitDiscoveryCpu = qp.splitDiscoveryCpuNanos();
+        // QueryCost is also what the response profile shows as the cost, so that the two cannot differ.
+        QueryCost cost = QueryCost.of(qp, ci.cpuNanos(), ci.readCpuNanos());
+        long executionCpu = cost.executionCpuNanos();
+        long readCpu = cost.readCpuNanos();
+        long planningCpu = cost.planningCpuNanos();
+        long splitDiscoveryCpu = cost.splitDiscoveryCpuNanos();
         // APM and phone-home CPU recording — independent of the billing listener so that a failure
         // here never silently suppresses the billing call below. The CPU of the queries that did not succeed is recorded apart from
         // the one of those that succeeded, which is what is billed, so that the latter keeps matching the billing signal.

@@ -65,12 +65,19 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
 
     public static final String DROP_NULL_COLUMNS_OPTION = "drop_null_columns";
 
+    /** Name of the cost of a query over external sources in the profile. */
+    public static final String COST_FIELD = "cost";
+
     /** Schema and chunked writer for the value of the response's {@code profile} field. */
     public static final ProfileSchema<ProfileValue> PROFILE_SCHEMA = ProfileSchema.chunked(
         ProfileValue.class,
         (value, params) -> Iterators.concat(ChunkedToXContentHelper.startObject(), Iterators.single((builder, chunkParams) -> {
             if (value.queryProfile() != null) {
                 EsqlQueryProfile.PROFILE_SCHEMA.write(builder, value.queryProfile(), chunkParams);
+            }
+            if (value.cost() != null) {
+                builder.field(COST_FIELD);
+                QueryCost.PROFILE_SCHEMA.write(builder, value.cost(), chunkParams);
             }
             return builder;
         }),
@@ -85,13 +92,17 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
         )
     )
         .include(EsqlQueryProfile.PROFILE_SCHEMA)
+        .optional(COST_FIELD, QueryCost.PROFILE_SCHEMA.schema())
         .required("drivers", ProfileSchema.array(ProfileSchema.ref("DriverProfile")))
         .required("plans", ProfileSchema.array(ProfileSchema.ref("PlanProfile")))
         .required("minimumTransportVersion", ProfileSchema.nullable(ProfileSchema.integer()))
         .build();
 
-    /** Values needed to render the flattened {@code profile} response object. */
-    public record ProfileValue(Profile profile, @Nullable EsqlQueryProfile queryProfile) {}
+    /**
+     * Values needed to render the flattened {@code profile} response object. {@code cost} is null for a query that read no external
+     * source.
+     */
+    public record ProfileValue(Profile profile, @Nullable EsqlQueryProfile queryProfile, @Nullable QueryCost cost) {}
 
     private final List<ColumnInfoImpl> columns;
     private final List<Page> pages;
@@ -573,7 +584,7 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             content.add(ChunkedToXContentHelper.field("_clusters", executionInfo, params));
         }
         if (profile != null) {
-            content.add(profileXContent(profile, executionInfo).toXContentChunked(params));
+            content.add(profileXContent(profile, executionInfo, cpuNanos, readCpuNanos).toXContentChunked(params));
         }
         content.add(ChunkedToXContentHelper.endObject());
 
@@ -701,10 +712,23 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
         return pages.stream().mapToLong(Page::getPositionCount).sum();
     }
 
-    public static ChunkedToXContent profileXContent(Profile profile, @Nullable EsqlExecutionInfo executionInfo) {
+    /**
+     * The profile of a query. {@code cpuNanos} and {@code readCpuNanos} are the driver CPU of the query, as in the response root: with
+     * the planning and split discovery CPU they make the {@code cost} of a query that read an external source.
+     */
+    public static ChunkedToXContent profileXContent(
+        Profile profile,
+        @Nullable EsqlExecutionInfo executionInfo,
+        long cpuNanos,
+        long readCpuNanos
+    ) {
+        EsqlQueryProfile queryProfile = executionInfo == null ? null : executionInfo.queryProfile();
+        QueryCost cost = executionInfo != null && executionInfo.externalSource()
+            ? QueryCost.of(queryProfile, cpuNanos, readCpuNanos)
+            : null;
         return params -> Iterators.concat(
             ChunkedToXContentHelper.chunk((builder, chunkParams) -> builder.field("profile")),
-            PROFILE_SCHEMA.toXContentChunked(new ProfileValue(profile, executionInfo == null ? null : executionInfo.queryProfile()), params)
+            PROFILE_SCHEMA.toXContentChunked(new ProfileValue(profile, queryProfile, cost), params)
         );
     }
 

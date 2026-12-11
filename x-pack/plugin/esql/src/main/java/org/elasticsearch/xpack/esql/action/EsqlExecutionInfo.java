@@ -82,6 +82,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public static final TransportVersion EXECUTION_METADATA_VERSION = TransportVersion.fromName("esql_execution_metadata");
     public static final TransportVersion EXECUTION_CLUSTER_NAME_VERSION = TransportVersion.fromName("esql_cluster_name");
     public static final TransportVersion EXECUTION_PROFILE_FORMAT_VERSION = TransportVersion.fromName("esql_profile_format");
+    private static final TransportVersion ESQL_EXECUTION_INFO_EXTERNAL_SOURCE = TransportVersion.fromName(
+        "esql_execution_info_external_source"
+    );
     public static final TransportVersion EXECUTION_DROP_SKIP_UNAVAILABLE_VERSION = TransportVersion.fromName("esql_drop_skip_unavailable");
 
     public enum IncludeExecutionMetadata {
@@ -145,11 +148,11 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private transient ExternalPlanningReservation externalPlanning;
     private transient boolean hasLinkedProjects;
     /**
-     * Whether the analyzed plan contained an external relation. Runtime-only coordinator state: it is not serialized
-     * ({@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does not read it). Gates query
-     * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
+     * Whether the analyzed plan contained an external relation. Gates query metering independently of the scan counters,
+     * so an external-source query that ends up scanning nothing is still metered. It is serialized so that a stored async
+     * response, which is read back on another node, still shows the cost of the query in its profile.
      */
-    private transient volatile boolean externalSource;
+    private volatile boolean externalSource;
     // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
@@ -204,6 +207,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.queryProfile = in.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)
             ? EsqlQueryProfile.readFrom(in)
             : new EsqlQueryProfile();
+        // Read back on the node that serves a stored async response, where the cost of the query is rendered from it.
+        this.externalSource = in.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE) && in.readBoolean();
     }
 
     @Override
@@ -224,6 +229,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         out.writeBoolean(isPartial);
         if (out.getTransportVersion().supports(ESQL_QUERY_PLANNING_DURATION)) {
             queryProfile.writeTo(out);
+        }
+        if (out.getTransportVersion().supports(ESQL_EXECUTION_INFO_EXTERNAL_SOURCE)) {
+            out.writeBoolean(externalSource);
         }
 
         assert inSubplan == false : "Should not be serializing execution info while in subplans";
@@ -291,7 +299,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.externalPlanning = reservation;
     }
 
-    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. Not serialized. */
+    /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. */
     public void markExternalSource() {
         this.externalSource = true;
     }

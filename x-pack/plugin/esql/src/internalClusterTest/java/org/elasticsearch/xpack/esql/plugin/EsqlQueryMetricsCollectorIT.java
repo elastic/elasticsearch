@@ -12,15 +12,29 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.CheckedBiConsumer;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.xcontent.ChunkedToXContent;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
+import org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlPluginWithEnterpriseOrTrialLicense;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
@@ -232,6 +246,130 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             telemetry,
             ExternalSourceMetrics.CPU_COMPONENT_SPLIT_DISCOVERY,
             QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS
+        );
+    }
+
+    /**
+     * The cost in the profile is the quantity the listener got for the same query: every component, and the sum, which is the
+     * same number the metering code adds up.
+     */
+    public void testProfileCostMatchesMeteredQuantity() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), createCsv(5));
+        String datasetName = registerDataset("profile_cost_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        lastMetrics = null;
+        Map<String, Object> cost;
+        try (var response = run(syncEsqlQueryRequest("FROM " + datasetName + " | LIMIT 10").profile(true), TIMEOUT)) {
+            cost = costOf(response);
+        }
+        assertThat(lastMetrics, notNullValue());
+        assertCostMatchesMetrics(cost);
+    }
+
+    /** A stored async response is read back from the system index, and still shows the cost. */
+    public void testStoredAsyncResponseShowsCost() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), createCsv(5));
+        String datasetName = registerDataset("profile_cost_async_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        lastMetrics = null;
+        String id;
+        try (
+            var response = client().execute(
+                EsqlQueryAction.INSTANCE,
+                EsqlQueryRequest.asyncEsqlQueryRequest("FROM " + datasetName + " | LIMIT 10")
+                    .profile(true)
+                    .waitForCompletionTimeout(TIMEOUT)
+                    .keepOnCompletion(true)
+            ).actionGet(TIMEOUT)
+        ) {
+            id = response.asyncExecutionId().orElseThrow();
+            assertCostMatchesMetrics(costOf(response));
+        }
+        try (var stored = EsqlAsyncTestUtils.getAsyncResponse(client(), id)) {
+            assertCostMatchesMetrics(costOf(stored));
+        }
+    }
+
+    /** The footer of a stream carries the profile, and its cost is the quantity the listener got for the query. */
+    @SuppressWarnings("unchecked")
+    public void testStreamFooterShowsCost() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.ndjson"), createNdjson(100));
+        registerDataset("profile_cost_stream_ds", dir.resolve("data.ndjson").toUri().toString(), Map.of());
+
+        lastMetrics = null;
+        var subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
+        var stream = StreamQueryTestUtils.executeStreamRequest(
+            client(),
+            syncEsqlQueryRequest("FROM profile_cost_stream_ds | LIMIT 200").profile(true),
+            subscriber
+        );
+        var footer = stream.publisher().footer();
+        assertThat(footer.profile(), notNullValue());
+        Map<String, Object> footerMap;
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            builder.startObject();
+            var chunks = footer.profile().toXContentChunked(ToXContent.EMPTY_PARAMS);
+            while (chunks.hasNext()) {
+                chunks.next().toXContent(builder, ToXContent.EMPTY_PARAMS);
+            }
+            builder.endObject();
+            footerMap = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+        }
+        assertThat(lastMetrics, notNullValue());
+        assertCostMatchesMetrics((Map<String, Object>) ((Map<String, Object>) footerMap.get("profile")).get(EsqlQueryResponse.COST_FIELD));
+    }
+
+    public void testNoProfileCostWithoutProfileOrExternalSource() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("data.csv"), createCsv(5));
+        String datasetName = registerDataset("profile_nocost_ds", dir.resolve("data.csv").toUri().toString(), Map.of("format", "csv"));
+
+        try (var response = run(syncEsqlQueryRequest("FROM " + datasetName + " | LIMIT 10"), TIMEOUT)) {
+            assertThat(response.profile(), nullValue());
+            assertThat(responseMap(response).containsKey("profile"), equalTo(false));
+        }
+        try (var response = run(syncEsqlQueryRequest("ROW a=1").profile(true), TIMEOUT)) {
+            assertThat(costOf(response), nullValue());
+        }
+        createIndex("profile_cost_index");
+        client().prepareIndex("profile_cost_index").setId("1").setSource("a", 1).setRefreshPolicy(IMMEDIATE).get();
+        try (var response = run(syncEsqlQueryRequest("FROM profile_cost_index | LIMIT 10").profile(true), TIMEOUT)) {
+            assertThat(costOf(response), nullValue());
+        }
+    }
+
+    private static Map<String, Object> responseMap(EsqlQueryResponse response) throws IOException {
+        return XContentHelper.convertToMap(
+            JsonXContent.jsonXContent,
+            Strings.toString(ChunkedToXContent.wrapAsToXContent(response)),
+            false
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> costOf(EsqlQueryResponse response) throws IOException {
+        return (Map<String, Object>) ((Map<String, Object>) responseMap(response).get("profile")).get(EsqlQueryResponse.COST_FIELD);
+    }
+
+    private static void assertCostMatchesMetrics(Map<String, Object> cost) {
+        assertThat(cost, notNullValue());
+        long planning = lastMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS);
+        long splitDiscovery = lastMetrics.get(QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS);
+        long execution = lastMetrics.get(QueryMetricsListener.CPU_NANOS);
+        long read = lastMetrics.get(QueryMetricsListener.READ_CPU_NANOS);
+        assertThat(((Number) cost.get("planning_cpu_nanos")).longValue(), equalTo(planning));
+        assertThat(((Number) cost.get("split_discovery_cpu_nanos")).longValue(), equalTo(splitDiscovery));
+        assertThat(((Number) cost.get("cpu_nanos")).longValue(), equalTo(execution));
+        assertThat(((Number) cost.get("read_cpu_nanos")).longValue(), equalTo(read));
+        assertThat(
+            ((Number) cost.get(QueryCost.UNIT_NAME)).doubleValue(),
+            equalTo(QueryMetricsListener.billedCpuNanos(planning, splitDiscovery, execution, read) / 1e9)
         );
     }
 

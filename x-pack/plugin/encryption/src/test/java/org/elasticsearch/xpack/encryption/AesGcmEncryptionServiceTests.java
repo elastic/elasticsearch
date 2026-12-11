@@ -172,7 +172,7 @@ public class AesGcmEncryptionServiceTests extends ESTestCase {
             );
             assertThat(e.serviceState(), equalTo(state));
             assertThat(e.getMessage(), containsString(state.displayValue()));
-            assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+            assertThat(e.status(), equalTo(expectedStatus(state)));
         }
     }
 
@@ -190,7 +190,7 @@ public class AesGcmEncryptionServiceTests extends ESTestCase {
                 () -> service.decrypt(encrypted)
             );
             assertThat(e.serviceState(), equalTo(state));
-            assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+            assertThat(e.status(), equalTo(expectedStatus(state)));
         }
     }
 
@@ -262,5 +262,9 @@ public class AesGcmEncryptionServiceTests extends ESTestCase {
         EncryptedData encrypted = service.encrypt(plaintext);
         byte[] decrypted = service.decrypt(encrypted);
         assertArrayEquals(plaintext, decrypted);
+    }
+
+    private static RestStatus expectedStatus(EncryptionServiceState state) {
+        return state == EncryptionServiceState.DISABLED ? RestStatus.BAD_REQUEST : RestStatus.INTERNAL_SERVER_ERROR;
     }
 }

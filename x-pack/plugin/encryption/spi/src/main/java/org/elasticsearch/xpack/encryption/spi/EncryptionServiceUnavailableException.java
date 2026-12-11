@@ -24,6 +24,7 @@ public class EncryptionServiceUnavailableException extends ElasticsearchExceptio
 
     public EncryptionServiceUnavailableException(EncryptionServiceState state) {
         super("cluster state encryption is unavailable (" + state.displayValue() + "). " + state.actionableHint());
+        assert state != EncryptionServiceState.READY : "a ready service reports EncryptionKeyNotYetAvailableException instead";
         this.serviceState = state;
     }
 
@@ -34,7 +35,11 @@ public class EncryptionServiceUnavailableException extends ElasticsearchExceptio
 
     @Override
     public RestStatus status() {
-        return RestStatus.SERVICE_UNAVAILABLE;
+        return switch (serviceState) {
+            case DISABLED -> RestStatus.BAD_REQUEST;
+            case UNAVAILABLE_MISSING_PASSWORD, UNAVAILABLE_DECRYPTION_FAILED -> RestStatus.INTERNAL_SERVER_ERROR;
+            case READY -> RestStatus.SERVICE_UNAVAILABLE;
+        };
     }
 
     @Override

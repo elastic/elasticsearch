@@ -11,6 +11,8 @@ package org.elasticsearch.snapshots;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -110,6 +112,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -222,6 +225,8 @@ public final class RestoreService implements ClusterStateApplier {
 
     private final IndexMetadataRestoreTransformer indexMetadataRestoreTransformer;
 
+    private final SnapshotGlobalStateTransformer snapshotGlobalStateTransformer;
+
     private final FeatureService featureService;
 
     private volatile boolean refreshRepositoryUuidOnRestore;
@@ -245,7 +250,8 @@ public final class RestoreService implements ClusterStateApplier {
         IndexMetadataRestoreTransformer indexMetadataRestoreTransformer,
         FeatureService featureService,
         RestoreProjectCustomUpdater restoreProjectCustomUpdater,
-        RestoreMetrics restoreMetrics
+        RestoreMetrics restoreMetrics,
+        SnapshotGlobalStateTransformer snapshotGlobalStateTransformer
     ) {
         this.clusterService = clusterService;
         this.repositoriesService = repositoriesService;
@@ -270,6 +276,7 @@ public final class RestoreService implements ClusterStateApplier {
         this.indexMetadataRestoreTransformer = indexMetadataRestoreTransformer;
         this.featureService = featureService;
         this.customUpdater = Objects.requireNonNull(restoreProjectCustomUpdater);
+        this.snapshotGlobalStateTransformer = Objects.requireNonNull(snapshotGlobalStateTransformer);
     }
 
     /**
@@ -453,6 +460,79 @@ public final class RestoreService implements ClusterStateApplier {
     }
 
     /**
+     * Decrypts the snapshot's encrypted data with the password from {@code encryptedData} and re-encrypts it under this cluster's
+     * project encryption key, or drops it for type {@value SnapshotEncryptedData#TYPE_NONE}. The returned validator has to be run in
+     * the cluster state update that applies the metadata.
+     */
+    static SnapshotGlobalStateTransformer.RestoreTransformation restoreEncryptedData(
+        SnapshotGlobalStateTransformer transformer,
+        ProjectId projectId,
+        SnapshotInfo snapshotInfo,
+        @Nullable SnapshotEncryptedData encryptedData,
+        Metadata metadata
+    ) {
+        if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled() == false) {
+            return SnapshotGlobalStateTransformer.RestoreTransformation.unchanged(metadata);
+        }
+        if (snapshotInfo.hasEncryptedData() == false) {
+            if (encryptedData != null && SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedData.type())) {
+                HeaderWarning.addWarning("snapshot [{}] contains no encrypted data, ignoring [encrypted_data]", snapshotInfo.snapshot());
+            }
+            return SnapshotGlobalStateTransformer.RestoreTransformation.unchanged(metadata);
+        }
+        final String passwordIdHint = snapshotInfo.encryptedDataPasswordId() == null
+            ? ""
+            : " under password_id [" + snapshotInfo.encryptedDataPasswordId() + "]";
+        if (encryptedData == null) {
+            throw new IllegalArgumentException(
+                "snapshot ["
+                    + snapshotInfo.snapshot()
+                    + "] contains encrypted data"
+                    + passwordIdHint
+                    + "; provide [encrypted_data.password], or [encrypted_data.type] [none] to skip it"
+            );
+        }
+        if (SnapshotEncryptedData.TYPE_NONE.equals(encryptedData.type())) {
+            return transformer.transformForRestore(projectId, metadata, null);
+        }
+        try {
+            final var transformation = transformer.transformForRestore(projectId, metadata, encryptedData.password());
+            return new SnapshotGlobalStateTransformer.RestoreTransformation(transformation.metadata(), currentState -> {
+                try {
+                    transformation.validator().accept(currentState);
+                } catch (ElasticsearchException e) {
+                    throw new ElasticsearchStatusException(
+                        "cannot restore the encrypted data in snapshot [{}]: {}",
+                        e.status(),
+                        e,
+                        snapshotInfo.snapshot(),
+                        e.getMessage()
+                    );
+                }
+            });
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                "cannot restore the encrypted data in snapshot ["
+                    + snapshotInfo.snapshot()
+                    + "]"
+                    + passwordIdHint
+                    + ": "
+                    + e.getMessage()
+                    + " (use [encrypted_data.type] [none] to skip it)",
+                e
+            );
+        } catch (ElasticsearchException e) {
+            throw new ElasticsearchStatusException(
+                "cannot restore the encrypted data in snapshot [{}] (use [encrypted_data.type] [none] to skip it): {}",
+                e.status(),
+                e,
+                snapshotInfo.snapshot(),
+                e.getMessage()
+            );
+        }
+    }
+
+    /**
      * Start the snapshot restore process. First validate that the snapshot can be restored based on the contents of the repository and
      * the restore request. If it can be restored, compute the metadata to be restored for the current restore request and submit the
      * cluster state update request to start the restore.
@@ -492,10 +572,20 @@ public final class RestoreService implements ClusterStateApplier {
         // Get the global state if necessary
         Metadata globalMetadata = null;
         final Metadata.Builder metadataBuilder;
+        final Consumer<ClusterState> globalMetadataValidator;
         if (request.includeGlobalState()) {
-            globalMetadata = repository.getSnapshotGlobalMetadata(snapshotId, deserializeProjectMetadata);
+            final var transformation = restoreEncryptedData(
+                snapshotGlobalStateTransformer,
+                projectId,
+                snapshotInfo,
+                request.encryptedData(),
+                repository.getSnapshotGlobalMetadata(snapshotId, deserializeProjectMetadata)
+            );
+            globalMetadata = transformation.metadata();
+            globalMetadataValidator = transformation.validator();
             metadataBuilder = Metadata.builder(globalMetadata);
         } else {
+            globalMetadataValidator = state -> {};
             metadataBuilder = Metadata.builder();
         }
 
@@ -738,7 +828,8 @@ public final class RestoreService implements ClusterStateApplier {
                 reportShardRestoring,
                 requireDataStreamTemplates,
                 existingDataStreamTargets,
-                openIndexTargets
+                openIndexTargets,
+                globalMetadataValidator
             )
         );
     }
@@ -870,7 +961,8 @@ public final class RestoreService implements ClusterStateApplier {
                 reportShardRestoring,
                 /* requireDataStreamTemplates = */ false,
                 List.of(),
-                openIndexTargets
+                openIndexTargets,
+                state -> {}
             )
         );
     }
@@ -1054,7 +1146,8 @@ public final class RestoreService implements ClusterStateApplier {
                 // validateAndDeleteExistingDataStreams
                 /* requireDataStreamTemplates = */ false,
                 List.copyOf(targets),
-                Map.of()
+                Map.of(),
+                state -> {}
             )
         );
     }
@@ -2389,6 +2482,11 @@ public final class RestoreService implements ClusterStateApplier {
 
         private final BiConsumer<ClusterState, ProjectMetadata.Builder> updater;
 
+        /**
+         * Checks that {@link #metadata}, computed before this task was submitted, can still be applied to the current state.
+         */
+        private final Consumer<ClusterState> metadataValidator;
+
         private final AllocationActionListener<RestoreCompletionResponse> listener;
         private final Settings settings;
 
@@ -2410,9 +2508,11 @@ public final class RestoreService implements ClusterStateApplier {
             boolean reportShardRestoring,
             boolean requireDataStreamTemplates,
             Collection<DataStreamRestoreTarget> existingDataStreamTargets,
-            Map<String, Index> openIndexTargets
+            Map<String, Index> openIndexTargets,
+            Consumer<ClusterState> metadataValidator
         ) {
             super(request.masterNodeTimeout());
+            this.metadataValidator = metadataValidator;
             this.request = request;
             this.snapshot = snapshot;
             this.featureStatesToRestore = featureStatesToRestore;
@@ -2455,6 +2555,8 @@ public final class RestoreService implements ClusterStateApplier {
 
             // Check if the snapshot to restore is currently being deleted
             ensureSnapshotNotDeleted(currentState);
+
+            metadataValidator.accept(currentState);
 
             // With the global state the templates of the snapshot replace the current state's,
             // and were checked before this task was submitted

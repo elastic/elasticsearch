@@ -11,9 +11,12 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.elasticsearch.action.admin.cluster.snapshots.create.TransportCreateSnapshotAction;
+import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequestBuilder;
+import org.elasticsearch.action.admin.cluster.snapshots.restore.TransportRestoreSnapshotAction;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateAction;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateRequest;
 import org.elasticsearch.action.admin.cluster.state.ClusterStateResponse;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.AbstractNamedDiffable;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
@@ -29,6 +32,7 @@ import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.snapshots.AbstractSnapshotIntegTestCase;
@@ -60,15 +64,18 @@ import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Verifies that PEK-encrypted project data supplied with a snapshot password ends up in the snapshot re-wrapped under that password,
- * across master failover, concurrent snapshots and clones, that it is excluded without a password, and that the password never leaves
- * the cluster in a cluster state response.
+ * across master failover, concurrent snapshots and clones, that it is excluded without a password, that restore re-encrypts it under the
+ * project encryption key, and that the password never leaves the cluster in a cluster state response.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class SnapshotEncryptedDataIT extends AbstractSnapshotIntegTestCase {
@@ -319,6 +326,142 @@ public class SnapshotEncryptedDataIT extends AbstractSnapshotIntegTestCase {
         assertThat(SnapshotsInProgressEncryptedData.get(masterState), equalTo(SnapshotsInProgressEncryptedData.EMPTY));
 
         assertThat(createFullSnapshot(REPO, "snap-without-password").state(), equalTo(SnapshotState.SUCCESS));
+    }
+
+    public void testRestoreReEncryptsUnderPek() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNode();
+        final byte[] secret = randomByteArrayOfLength(32);
+        seedEncryptedBlob(secret);
+        createRepository(REPO, "fs");
+        createIndexWithContent("index");
+        createEncryptedSnapshot("pw-1");
+        final String snapshotKeyId = activeKeyId();
+        assertAcked(
+            client().execute(
+                TransportEncryptionResetAction.TYPE,
+                new EncryptionResetRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, true)
+            )
+        );
+        assertBusy(() -> assertThat(activeKeyId(), allOf(notNullValue(), not(equalTo(snapshotKeyId)))));
+        seedEncryptedBlob(randomArrayOtherThan(secret, () -> randomByteArrayOfLength(32)));
+
+        final RestoreSnapshotRequestBuilder restore = restoreGlobalState(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, new SecureString(SNAPSHOT_PASSWORD.toCharArray()), null)
+        );
+        assertThat(restore.get().getRestoreInfo().failedShards(), equalTo(0));
+
+        final TestBlob restored = blobInClusterState();
+        assertThat(restored, notNullValue());
+        assertThat(restored.blob.keyId(), equalTo(activeKeyId()));
+        assertArrayEquals(secret, internalCluster().getCurrentMasterNodeInstance(EncryptionService.class).decrypt(restored.blob));
+    }
+
+    @Nullable
+    private static String activeKeyId() {
+        final ProjectEncryptionKeyMetadata keys = internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+            .state()
+            .metadata()
+            .getSingleProjectCustom(ProjectEncryptionKeyMetadata.TYPE);
+        return keys == null ? null : keys.getActiveKeyId();
+    }
+
+    public void testRestoreWithoutCorrectPasswordIsRejected() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNode();
+        seedEncryptedBlob(randomByteArrayOfLength(32));
+        createRepository(REPO, "fs");
+        createIndexWithContent("index");
+        createEncryptedSnapshot("pw-1");
+
+        final IllegalArgumentException missing = expectThrows(IllegalArgumentException.class, restoreGlobalState(null));
+        assertThat(missing.getMessage(), containsString("contains encrypted data under password_id [pw-1]"));
+
+        final IllegalArgumentException wrong = expectThrows(
+            IllegalArgumentException.class,
+            restoreGlobalState(
+                new SnapshotEncryptedData(
+                    SnapshotEncryptedData.TYPE_PASSWORD,
+                    new SecureString("not-the-snapshot-password".toCharArray()),
+                    null
+                )
+            )
+        );
+        assertThat(wrong.getMessage(), containsString("the encrypted_data password is incorrect"));
+        assertThat(wrong.getMessage(), containsString("under password_id [pw-1]"));
+    }
+
+    public void testRestoreSkippingEncryptedData() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNode();
+        seedEncryptedBlob(randomByteArrayOfLength(32));
+        createRepository(REPO, "fs");
+        createIndexWithContent("index");
+        createEncryptedSnapshot("pw-1");
+
+        restoreGlobalState(new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null)).get();
+        assertNull(blobInClusterState());
+
+        final RestoreSnapshotRequestBuilder indexOnly = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, REPO, "snap")
+            .setIndices("index")
+            .setRenamePattern("index")
+            .setRenameReplacement("restored")
+            .setWaitForCompletion(true);
+        assertThat(indexOnly.get().getRestoreInfo().failedShards(), equalTo(0));
+    }
+
+    public void testRestorePasswordIgnoredWithoutEncryptedData() throws Exception {
+        internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNode();
+        createRepository(REPO, "fs");
+        createIndexWithContent("index");
+        createFullSnapshot(REPO, "snap");
+
+        final RestoreSnapshotRequestBuilder restore = restoreGlobalState(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, new SecureString(SNAPSHOT_PASSWORD.toCharArray()), null)
+        );
+        final Client client = client();
+        final List<String> warnings = safeAwait(
+            listener -> client.execute(
+                TransportRestoreSnapshotAction.TYPE,
+                restore.request(),
+                listener.delegateFailureAndWrap(
+                    (l, response) -> l.onResponse(client.threadPool().getThreadContext().getResponseHeaders().get("Warning"))
+                )
+            )
+        );
+        assertThat(warnings, hasItem(containsString("contains no encrypted data, ignoring [encrypted_data]")));
+    }
+
+    private void createEncryptedSnapshot(String passwordId) {
+        final CreateSnapshotRequest request = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, REPO, "snap").includeGlobalState(true)
+            .waitForCompletion(true)
+            .encryptedData(
+                new SnapshotEncryptedData(
+                    SnapshotEncryptedData.TYPE_PASSWORD,
+                    new SecureString(SNAPSHOT_PASSWORD.toCharArray()),
+                    passwordId
+                )
+            );
+        assertTrue(safeGet(client().execute(TransportCreateSnapshotAction.TYPE, request)).getSnapshotInfo().hasEncryptedData());
+    }
+
+    /** Restores only the global state of {@code snap}, so the existing index doesn't conflict. */
+    private RestoreSnapshotRequestBuilder restoreGlobalState(@Nullable SnapshotEncryptedData encryptedData) {
+        final RestoreSnapshotRequestBuilder builder = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, REPO, "snap")
+            .setRestoreGlobalState(true)
+            .setIndices("-*")
+            .setWaitForCompletion(true);
+        builder.request().encryptedData(encryptedData);
+        return builder;
+    }
+
+    private TestBlob blobInClusterState() {
+        return internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+            .state()
+            .metadata()
+            .getProject(ProjectId.DEFAULT)
+            .custom(TestBlob.TYPE);
     }
 
     private TestBlob blobInSnapshot(SnapshotInfo snapshotInfo) {

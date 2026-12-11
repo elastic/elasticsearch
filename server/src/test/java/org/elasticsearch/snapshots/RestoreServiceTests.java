@@ -11,6 +11,7 @@ package org.elasticsearch.snapshots;
 
 import org.apache.lucene.index.CorruptIndexException;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
@@ -44,6 +45,7 @@ import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDe
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -68,6 +70,7 @@ import org.elasticsearch.repositories.Repository;
 import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
 import org.elasticsearch.reservedstate.service.FileSettingsService;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
@@ -95,9 +98,11 @@ import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -1392,7 +1397,8 @@ public class RestoreServiceTests extends ESTestCase {
             IndexMetadataRestoreTransformer.NoOpRestoreTransformer.getInstance(),
             mock(FeatureService.class),
             customUpdater,
-            restoreMetrics
+            restoreMetrics,
+            SnapshotGlobalStateTransformer.NOOP
         );
     }
 
@@ -2457,7 +2463,8 @@ public class RestoreServiceTests extends ESTestCase {
                 IndexMetadataRestoreTransformer.NoOpRestoreTransformer.getInstance(),
                 featureService,
                 RestoreProjectCustomUpdater.NOOP,
-                restoreMetrics
+                restoreMetrics,
+                SnapshotGlobalStateTransformer.NOOP
             );
 
             final Snapshot snapshot = new Snapshot(ProjectId.DEFAULT, "test-repo", new SnapshotId("test-snap", randomUUID()));
@@ -2491,5 +2498,168 @@ public class RestoreServiceTests extends ESTestCase {
 
         // Does not throw, even though the index is actively being resharded.
         RestoreService.validateExistingOpenIndexForRestore(snapshot, state, ProjectId.DEFAULT, currentIndexMetadata, index, false);
+    }
+
+    public void testRestoreEncryptedDataWithoutEncryptedDataInSnapshot() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final Metadata metadata = Metadata.builder().build();
+        final SnapshotInfo snapshotInfo = snapshotInfoWithEncryptedData(randomBoolean() ? SnapshotEncryptedData.TYPE_NONE : null);
+        final SnapshotEncryptedData encryptedData = randomBoolean()
+            ? new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null)
+            : null;
+
+        assertThat(
+            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, encryptedData, metadata).metadata(),
+            sameInstance(metadata)
+        );
+
+        assertThat(
+            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, passwordEncryptedData(), metadata)
+                .metadata(),
+            sameInstance(metadata)
+        );
+        assertWarnings("snapshot [" + snapshotInfo.snapshot() + "] contains no encrypted data, ignoring [encrypted_data]");
+    }
+
+    public void testRestoreEncryptedDataRequiresEncryptedData() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestoreService.restoreEncryptedData(
+                failingTransformer(),
+                ProjectId.DEFAULT,
+                snapshotInfoWithEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD),
+                null,
+                Metadata.builder().build()
+            )
+        );
+        assertThat(e.getMessage(), containsString("contains encrypted data under password_id [pw-1]"));
+    }
+
+    public void testRestoreEncryptedDataEncryptionFailureNamesSnapshot() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final ElasticsearchStatusException cause = new ElasticsearchStatusException(
+            "encryption unavailable",
+            randomFrom(RestStatus.SERVICE_UNAVAILABLE, RestStatus.BAD_REQUEST, RestStatus.INTERNAL_SERVER_ERROR)
+        );
+        final ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> RestoreService.restoreEncryptedData(
+                throwingTransformer(cause),
+                ProjectId.DEFAULT,
+                snapshotInfoWithEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD),
+                passwordEncryptedData(),
+                Metadata.builder().build()
+            )
+        );
+        assertThat(e.status(), equalTo(cause.status()));
+        assertThat(e.getMessage(), containsString("cannot restore the encrypted data in snapshot ["));
+        assertThat(e.getMessage(), containsString(":repo:snap/"));
+        assertThat(e.getMessage(), endsWith("(use [encrypted_data.type] [none] to skip it): encryption unavailable"));
+        assertThat(e.getCause(), sameInstance(cause));
+    }
+
+    public void testRestoreEncryptedDataInvalidArgumentNamesSnapshot() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final IllegalArgumentException cause = new IllegalArgumentException(
+            randomFrom("the encrypted_data password is incorrect", "unsupported serialization version [255]")
+        );
+        final SnapshotInfo snapshotInfo = snapshotInfoWithEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD);
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestoreService.restoreEncryptedData(
+                throwingTransformer(cause),
+                ProjectId.DEFAULT,
+                snapshotInfo,
+                passwordEncryptedData(),
+                Metadata.builder().build()
+            )
+        );
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "cannot restore the encrypted data in snapshot ["
+                    + snapshotInfo.snapshot()
+                    + "] under password_id [pw-1]: "
+                    + cause.getMessage()
+                    + " (use [encrypted_data.type] [none] to skip it)"
+            )
+        );
+        assertThat(e.getCause(), sameInstance(cause));
+    }
+
+    public void testRestoreEncryptedDataValidatorFailureNamesSnapshot() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final ElasticsearchStatusException cause = new ElasticsearchStatusException("key was rotated", RestStatus.SERVICE_UNAVAILABLE);
+        final Metadata metadata = Metadata.builder().build();
+        final SnapshotGlobalStateTransformer transformer = new SnapshotGlobalStateTransformer() {
+            @Override
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+                return new RestoreTransformation(metadata, state -> { throw cause; });
+            }
+        };
+        final SnapshotGlobalStateTransformer.RestoreTransformation transformation = RestoreService.restoreEncryptedData(
+            transformer,
+            ProjectId.DEFAULT,
+            snapshotInfoWithEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD),
+            passwordEncryptedData(),
+            metadata
+        );
+        assertThat(transformation.metadata(), sameInstance(metadata));
+
+        final ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> transformation.validator().accept(ClusterState.EMPTY_STATE)
+        );
+        assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        assertThat(e.getMessage(), containsString("cannot restore the encrypted data in snapshot ["));
+        assertThat(e.getMessage(), containsString(":repo:snap/"));
+        assertThat(e.getMessage(), endsWith("]: key was rotated"));
+        assertThat(e.getCause(), sameInstance(cause));
+    }
+
+    private static SnapshotInfo snapshotInfoWithEncryptedData(String encryptedDataType) {
+        return new SnapshotInfo(
+            new Snapshot(ProjectId.DEFAULT, "repo", new SnapshotId("snap", UUIDs.randomBase64UUID())),
+            List.of(),
+            List.of(),
+            List.of(),
+            null,
+            1L,
+            0,
+            List.of(),
+            true,
+            Map.of(),
+            0L,
+            Map.of(),
+            encryptedDataType,
+            SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedDataType) ? "pw-1" : null
+        );
+    }
+
+    private static SnapshotEncryptedData passwordEncryptedData() {
+        return new SnapshotEncryptedData(
+            SnapshotEncryptedData.TYPE_PASSWORD,
+            new SecureString("correct-horse-battery".toCharArray()),
+            null
+        );
+    }
+
+    private static SnapshotGlobalStateTransformer failingTransformer() {
+        return new SnapshotGlobalStateTransformer() {
+            @Override
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+                throw new AssertionError("must not be called");
+            }
+        };
+    }
+
+    private static SnapshotGlobalStateTransformer throwingTransformer(RuntimeException e) {
+        return new SnapshotGlobalStateTransformer() {
+            @Override
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+                throw e;
+            }
+        };
     }
 }

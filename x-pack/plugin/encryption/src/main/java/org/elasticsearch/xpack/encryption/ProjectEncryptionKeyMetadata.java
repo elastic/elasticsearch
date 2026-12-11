@@ -340,6 +340,23 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
         return retireable;
     }
 
+    /**
+     * Returns whether a value encrypted under {@code keyId} can still be written: the key is the active one, or the most recently
+     * deactivated one, which {@link #findRetireableKeyIds} keeps until the next rotation has re-encrypted such late writes. A value under
+     * any older key would never be re-encrypted and becomes unreadable once that key is retired.
+     */
+    boolean acceptsLateWrite(String keyId) {
+        if (keyId.equals(activeKeyId)) {
+            return true;
+        }
+        return keys.entrySet()
+            .stream()
+            .filter(e -> e.getKey().equals(activeKeyId) == false)
+            .max(Comparator.comparingLong(e -> e.getValue().generatedAt()))
+            .map(e -> e.getKey().equals(keyId))
+            .orElse(false);
+    }
+
     @Override
     public EnumSet<Metadata.XContentContext> context() {
         return EnumSet.of(Metadata.XContentContext.GATEWAY, Metadata.XContentContext.API);

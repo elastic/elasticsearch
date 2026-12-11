@@ -1294,6 +1294,10 @@ class NodeConstruction {
         );
         final HttpServerTransport httpServerTransport = serviceProvider.newHttpTransport(pluginsService, networkModule);
 
+        final SnapshotGlobalStateTransformer snapshotGlobalStateTransformer = pluginsService.loadSingletonServiceProvider(
+            SnapshotGlobalStateTransformer.class,
+            () -> SnapshotGlobalStateTransformer.NOOP
+        );
         SnapshotsService snapshotsService = new SnapshotsService(
             settings,
             clusterService,
@@ -1303,11 +1307,8 @@ class NodeConstruction {
             transportService,
             systemIndices,
             projectResolver.supportsMultipleProjects(),
-            snapshotMetrics
-        );
-
-        snapshotsService.setSnapshotGlobalStateTransformer(
-            pluginsService.loadSingletonServiceProvider(SnapshotGlobalStateTransformer.class, () -> SnapshotGlobalStateTransformer.NOOP)
+            snapshotMetrics,
+            snapshotGlobalStateTransformer
         );
 
         SnapshotShardsService snapshotShardsService = new SnapshotShardsService(
@@ -1346,7 +1347,8 @@ class NodeConstruction {
             pluginsService.loadSingletonServiceProvider(IndexMetadataRestoreTransformer.class, NoOpRestoreTransformer::getInstance),
             featureService,
             pluginsService.loadSingletonServiceProvider(RestoreProjectCustomUpdater.class, () -> RestoreProjectCustomUpdater.NOOP),
-            restoreMetrics
+            restoreMetrics,
+            snapshotGlobalStateTransformer
         );
 
         DiscoveryModule discoveryModule = createDiscoveryModule(

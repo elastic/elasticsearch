@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.encryption;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.AbstractNamedDiffable;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.NamedDiff;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -18,14 +20,15 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.snapshots.SnapshotEncryptedData;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xpack.encryption.spi.AesGcm;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 import org.elasticsearch.xpack.encryption.spi.EncryptedDataHandler;
 import org.elasticsearch.xpack.encryption.spi.EncryptionKeyNotYetAvailableException;
 import org.elasticsearch.xpack.encryption.spi.EncryptionServiceRegistry;
 import org.elasticsearch.xpack.encryption.spi.EncryptionServiceState;
+import org.elasticsearch.xpack.encryption.spi.EncryptionServiceUnavailableException;
 import org.junit.After;
 
 import java.io.IOException;
@@ -33,9 +36,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 import javax.crypto.SecretKey;
@@ -137,12 +142,8 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         return new AesGcmEncryptionService(kp, () -> EncryptionServiceState.READY, () -> true);
     }
 
-    private static SnapshotEncryptedData password() {
-        return new SnapshotEncryptedData(
-            SnapshotEncryptedData.TYPE_PASSWORD,
-            new SecureString(Arrays.copyOf(GOOD_PASSWORD, GOOD_PASSWORD.length)),
-            null
-        );
+    private static SecureString password() {
+        return new SecureString(Arrays.copyOf(GOOD_PASSWORD, GOOD_PASSWORD.length));
     }
 
     /** Sets up registry + service + metadata with one SNAPSHOT-context custom. */
@@ -186,14 +187,6 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         assertNull(result.getProject(PROJECT_ID).custom(TestBlob.TYPE));
     }
 
-    public void testUnsupportedTypeRejected() {
-        Setup s = buildSetup();
-        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
-        SnapshotEncryptedData secureSetting = new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_SECURE_SETTING, null, "id");
-
-        expectThrows(IllegalStateException.class, () -> t.transformForSnapshot(PROJECT_ID, s.metadata(), secureSetting));
-    }
-
     public void testCustomNotIncludedInSnapshotsIsLeftAlone() {
         Setup s = buildSetup();
         EncryptedDataHandlerRegistry.setInstance(new EncryptedDataHandlerRegistry(List.of(new EncryptedDataHandler<TestBlob>() {
@@ -218,6 +211,193 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         assertThat(t.transformForSnapshot(PROJECT_ID, s.metadata(), randomBoolean() ? null : password()), sameInstance(s.metadata()));
     }
 
+    public void testRestoreReEncryptsUnderPek() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+
+        Metadata restored = t.transformForRestore(PROJECT_ID, snapshotted, password()).metadata();
+
+        TestBlob blob = (TestBlob) restored.getProject(PROJECT_ID).custom(TestBlob.TYPE);
+        assertThat(blob.blob.keyId(), equalTo("k1"));
+        assertThat(s.svc().decrypt(blob.blob), equalTo(s.svc().decrypt(s.originalBlob())));
+    }
+
+    public void testRestoreWithWrongPasswordThrows() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> t.transformForRestore(PROJECT_ID, snapshotted, new SecureString("wrong-password-for-restore".toCharArray()))
+        );
+        assertThat(e.getMessage(), equalTo("the encrypted_data password is incorrect"));
+    }
+
+    public void testRestoreWithoutPasswordDropsEncryptedCustom() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+
+        assertNull(t.transformForRestore(PROJECT_ID, snapshotted, null).metadata().getProject(PROJECT_ID).custom(TestBlob.TYPE));
+    }
+
+    public void testRestoreOfUnsupportedFormatIsNotReportedAsWrongPassword() {
+        buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        byte[] payload = randomByteArrayOfLength(between(0, 64));
+        if (payload.length > 0) {
+            payload[0] = (byte) 0xFF;
+        }
+        Metadata snapshotted = Metadata.builder()
+            .put(
+                ProjectMetadata.builder(PROJECT_ID)
+                    .putCustom(
+                        TestBlob.TYPE,
+                        new TestBlob(new EncryptedData(EncryptingSnapshotGlobalStateTransformer.SNAPSHOT_PASSWORD_KEY_ID, payload))
+                    )
+            )
+            .build();
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> t.transformForRestore(PROJECT_ID, snapshotted, password())
+        );
+        assertThat(
+            e.getMessage(),
+            payload.length < 1 + PasswordBasedEncryption.SALT_LENGTH_BYTES + AesGcm.OVERHEAD_BYTES
+                ? equalTo("wrapped payload is too short")
+                : equalTo("unsupported KDF version [255]")
+        );
+    }
+
+    public void testRestoreWithPasswordTooShortForFips() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> t.transformForRestore(PROJECT_ID, snapshotted, new SecureString(randomAlphaOfLengthBetween(1, 13).toCharArray()))
+        );
+        if (inFipsJvm()) {
+            assertThat(e.getMessage(), containsString("Wrapping key derivation failed"));
+        } else {
+            assertThat(e.getMessage(), equalTo("the encrypted_data password is incorrect"));
+        }
+    }
+
+    public void testRestoreOfUnsupportedInnerFormatIsNotReportedAsWrongPassword() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+        EncryptedData wrapped = ((TestBlob) snapshotted.getProject(PROJECT_ID).custom(TestBlob.TYPE)).blob;
+        byte[] payload = wrapped.payload().clone();
+        payload[PasswordBasedEncryption.SALT_OFFSET + PasswordBasedEncryption.SALT_LENGTH_BYTES] = (byte) 0xFF;
+        Metadata corrupted = Metadata.builder()
+            .put(ProjectMetadata.builder(PROJECT_ID).putCustom(TestBlob.TYPE, new TestBlob(new EncryptedData(wrapped.keyId(), payload))))
+            .build();
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> t.transformForRestore(PROJECT_ID, corrupted, password())
+        );
+        assertThat(e.getMessage(), containsString("unsupported serialization version"));
+    }
+
+    public void testRestoreOfValueNotUnderSnapshotPassword() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> t.transformForRestore(PROJECT_ID, s.metadata(), password())
+        );
+        assertThat(e.getMessage(), containsString("unexpected key id [k1]"));
+
+        assertNull(t.transformForRestore(PROJECT_ID, s.metadata(), null).metadata().getProject(PROJECT_ID).custom(TestBlob.TYPE));
+    }
+
+    public void testRestoreWithoutUsableKeyIsNotReportedAsWrongPassword() {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+        EncryptionServiceState state = randomFrom(EncryptionServiceState.DISABLED, EncryptionServiceState.UNAVAILABLE_DECRYPTION_FAILED);
+        EncryptionServiceRegistry.setEncryptionService(new AesGcmEncryptionService(new AesGcmEncryptionService.KeyProvider() {
+            @Override
+            public AesGcmEncryptionService.ActiveKey getActiveKey() {
+                return null;
+            }
+
+            @Override
+            public SecretKey getKey(String keyId) {
+                return null;
+            }
+        }, () -> state, () -> true));
+
+        EncryptionServiceUnavailableException e = expectThrows(
+            EncryptionServiceUnavailableException.class,
+            () -> t.transformForRestore(PROJECT_ID, snapshotted, password())
+        );
+        assertThat(
+            e.status(),
+            equalTo(state == EncryptionServiceState.DISABLED ? RestStatus.BAD_REQUEST : RestStatus.INTERNAL_SERVER_ERROR)
+        );
+    }
+
+    public void testRestoreValidatorAcceptsActiveAndPreviousKey() {
+        Consumer<ClusterState> validator = restoreValidator(password());
+
+        validator.accept(stateWithKeys(Map.of("k1", 100L), "k1"));
+        validator.accept(stateWithKeys(Map.of("k1", 100L, "k2", 200L), "k2"));
+    }
+
+    /**
+     * The restored value is under k1. With two newer keys nothing re-encrypts it before k1 is retired, and after a retirement or a reset
+     * k1 is gone.
+     */
+    public void testRestoreValidatorRejectsKeyRotatedTwiceOrReset() {
+        Consumer<ClusterState> validator = restoreValidator(password());
+        ClusterState state = randomFrom(
+            stateWithKeys(Map.of("k1", 100L, "k2", 200L, "k3", 300L), "k3"),
+            stateWithKeys(Map.of("k2", 200L, "k3", 300L), "k3"),
+            stateWithKeys(Map.of("k4", 400L), "k4"),
+            stateWithKeys(Map.of(), null)
+        );
+
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> validator.accept(state));
+        assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        assertThat(e.getMessage(), containsString("project encryption key [k1] was rotated or reset while the restore was in progress"));
+        assertThat(e.getMessage(), containsString("nothing was restored and the restore can be retried"));
+    }
+
+    public void testRestoreValidatorIgnoresKeysWhenEncryptedDataIsDropped() {
+        restoreValidator(null).accept(stateWithKeys(Map.of(), null));
+    }
+
+    private Consumer<ClusterState> restoreValidator(SecureString restorePassword) {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+        return t.transformForRestore(PROJECT_ID, snapshotted, restorePassword).validator();
+    }
+
+    private static ClusterState stateWithKeys(Map<String, Long> generatedAtByKeyId, String activeKeyId) {
+        ProjectMetadata.Builder project = ProjectMetadata.builder(PROJECT_ID);
+        if (activeKeyId != null) {
+            Map<String, ProjectEncryptionKeyMetadata.KeyEntry> keys = new HashMap<>();
+            generatedAtByKeyId.forEach(
+                (id, generatedAt) -> keys.put(id, new ProjectEncryptionKeyMetadata.KeyEntry(randomByteArrayOfLength(32), generatedAt))
+            );
+            project.putCustom(
+                ProjectEncryptionKeyMetadata.TYPE,
+                new ProjectEncryptionKeyMetadata(keys, activeKeyId, "password-id", Map.of(), TestPekEncryption.NO_OP)
+            );
+        }
+        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(project)).build();
+    }
+
     public void testNoHandlersIsNoOp() {
         Setup s = buildSetup();
         EncryptedDataHandlerRegistry.setInstance(randomBoolean() ? null : new EncryptedDataHandlerRegistry(List.of()));
@@ -225,6 +405,7 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
 
         assertThat(t.transformForSnapshot(PROJECT_ID, s.metadata(), password()), sameInstance(s.metadata()));
         assertThat(t.transformForSnapshot(PROJECT_ID, s.metadata(), null), sameInstance(s.metadata()));
+        assertThat(t.transformForRestore(PROJECT_ID, s.metadata(), password()).metadata(), sameInstance(s.metadata()));
         assertFalse(t.containsEncryptedData(PROJECT_ID, s.metadata()));
     }
 

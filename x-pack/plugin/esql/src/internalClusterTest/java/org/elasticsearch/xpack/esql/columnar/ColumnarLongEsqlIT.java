@@ -152,11 +152,6 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | LIMIT 100""");
     }
 
-    /**
-     * The descending index sort puts documents without a {@code @timestamp} last, with the key {@code Long.MIN_VALUE}. A document
-     * with the real value {@code Long.MIN_VALUE} ties with them and can be the last document, after the documents without a value.
-     * Then the end of the segment does not hold the smallest values.
-     */
     public void testAscSortOnDescIndexSortWithMinValue() {
         assertAcked(
             prepareCreate(WITH_CODEC).setSettings(

@@ -672,12 +672,6 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
     }
 
-    /**
-     * {@code FROM idx | SORT @timestamp ASC | LIMIT n} on an index sorted by descending {@code @timestamp} reads only the end of the
-     * segment. That needs the query that ES|QL builds to match all documents, the shard context to mark the sort, and the
-     * comparator to read the tail. Without the tail every document is read: each one is smaller than the ones before, so each one
-     * is competitive.
-     */
     public void testAscTimestampSortReadsOnlySegmentTail() throws IOException {
         MapperService mapperService = createMapperService(
             Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
@@ -703,10 +697,6 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         });
     }
 
-    /**
-     * The same query on a segment that {@link DataPartitioning#DOC} splits into doc ranges, each read by its own collector. Only the
-     * range that holds the tail has anything to collect, and the rows are the oldest documents, which are at the end of the segment.
-     */
     public void testAscTimestampSortReadsOnlySegmentTailOfSplitSegment() throws IOException {
         MapperService mapperService = createMapperService(
             Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
@@ -744,7 +734,6 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
     private record TopNResult(int rows, List<Integer> docs, int totalSlices) {}
 
-    /** Runs the source that ES|QL plans for {@code SORT @timestamp ASC | LIMIT limit} with no filter, to the end. */
     private TopNResult runAscTimestampTopN(
         MapperService mapperService,
         IndexSearcher searcher,

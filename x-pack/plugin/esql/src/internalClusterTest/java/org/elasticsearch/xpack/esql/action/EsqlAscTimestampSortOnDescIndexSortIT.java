@@ -40,7 +40,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
-    /** A descending sort needs the start of each segment, where the newest documents are, so it cannot read the end. */
     public void testDescSort() throws IOException {
         List<Doc> docs = populate(false);
         int limit = randomIntBetween(1, 20);
@@ -48,14 +47,12 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp DESC | LIMIT " + limit), equalTo(expected));
     }
 
-    /** Documents without a timestamp are at the end of a segment, but the top n are the documents that have one. */
     public void testAscSortWithManyMissingTimestamps() throws IOException {
         List<Doc> docs = populate(0.5);
         int limit = randomIntBetween(1, 5);
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
-    /** Documents without a timestamp come first, then the smallest timestamps. */
     public void testAscSortNullsFirst() throws IOException {
         List<Doc> docs = populate(true);
         long nulls = docs.stream().filter(d -> d.timestamp() == null).count();
@@ -69,10 +66,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC NULLS FIRST | LIMIT " + limit), equalTo(expected));
     }
 
-    /**
-     * Documents with the same timestamp are in the order they were indexed, so the ones with the smallest ids are before the end
-     * of the segment. The tail holds only the last ones, so with a second key the top n are not in it.
-     */
     public void testAscSortWithSecondKey() throws IOException {
         createSingleShardIndex();
         BulkRequestBuilder bulk = client().prepareBulk();
@@ -93,10 +86,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         }
     }
 
-    /**
-     * The index sort orders a multi-valued document by its largest value, but the ascending sort uses its smallest value.
-     * So the first row can be at the start of the segment, not at the end.
-     */
     public void testAscSortWithMultiValuedTimestamp() {
         createSingleShardIndex();
         BulkRequestBuilder bulk = client().prepareBulk();
@@ -119,7 +108,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         }
     }
 
-    /** A filter means the query does not match all documents, so the top n can be anywhere in the segment. */
     public void testAscSortWithFilter() throws IOException {
         // Without missing timestamps, so the end of each segment is never skipped for another reason
         List<Doc> docs = populate(false);
@@ -134,7 +122,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         );
     }
 
-    /** Only the index that is sorted by descending {@code @timestamp} can read the end of its segments. */
     public void testAscSortWithIndexWithOtherSort() throws IOException {
         String otherIndex = "asc_sort_on_other_index";
         List<Doc> docs = new ArrayList<>(populate(INDEX, "desc", 0.1));
@@ -143,7 +130,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps(INDEX + "," + otherIndex, "SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
-    /** Creates {@code INDEX} with one shard, sorted by descending {@code @timestamp}. */
     private void createSingleShardIndex() {
         assertAcked(
             client().admin()
@@ -184,9 +170,6 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         return populate(INDEX, "desc", missingFraction);
     }
 
-    /**
-     * Creates {@code index} sorted by {@code @timestamp} in {@code sortOrder}, or without an index sort if {@code sortOrder} is null.
-     */
     private List<Doc> populate(String index, @Nullable String sortOrder, double missingFraction) throws IOException {
         Settings.Builder settings = Settings.builder()
             .put("index.number_of_shards", randomIntBetween(1, 3))

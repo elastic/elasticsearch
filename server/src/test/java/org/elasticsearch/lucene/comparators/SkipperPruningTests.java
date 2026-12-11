@@ -238,12 +238,6 @@ public class SkipperPruningTests extends ESTestCase {
         }
     }
 
-    /**
-     * The index is sorted by a numeric {@code host.name} and then by descending {@code @timestamp}, so the segment holds one group
-     * of documents per host. The smallest timestamps are at the end of the first group, not at the end of the segment. Only a
-     * {@code host.name} with one value in the whole segment keeps them at the end, and a numeric one is not a type that the check
-     * can read.
-     */
     public void testNumericHostNameBeforeTimestamp() throws IOException {
         int numHits = between(1, 5);
         int perHost = numHits + between(2, 10);

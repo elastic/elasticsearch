@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.stateless.objectstore;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.cloud.storage.Storage;
@@ -58,7 +59,7 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
 
     @Override
     protected Map<String, HttpHandler> createHttpHandlers() {
-        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket"), "/token", new FakeOAuth2HttpHandler());
+        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED), "/token", new FakeOAuth2HttpHandler());
     }
 
     @Override

@@ -30,6 +30,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -331,6 +332,7 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
         assertSortedSearch(target, firstDoc, lastDoc);
         assertTextSearch(target, firstDoc, lastDoc);
         assertEsql(target, firstDoc, lastDoc);
+        assertIds(target, firstDoc);
         assertNullElements(target, firstDoc, dropsNulls);
     }
 
@@ -445,6 +447,41 @@ public class ColumnarIndexModesFullClusterRestartIT extends ParameterizedFullClu
     private static String hostName(Map<String, Object> source) throws IOException {
         Object flat = source.get("host.name");
         return flat != null ? (String) flat : ObjectPath.evaluate(source, "host.name");
+    }
+
+    /**
+     * Reads {@code _id} back through search, the ids query, get and ES|QL. A backing index created before {@code _id} moved to the
+     * ColumNAR codec keeps the layout it was written in, so this has to hold for both layouts.
+     */
+    private static void assertIds(String target, int firstDoc) throws IOException {
+        int size = 10;
+        Map<String, Object> response = search(target, "{\"size\": " + size + ", \"sort\": [ { \"@timestamp\": \"asc\" } ]}");
+        List<Object> hits = ObjectPath.evaluate(response, "hits.hits");
+        assertThat(hits, hasSize(size));
+        List<String> ids = new ArrayList<>();
+        for (Object hit : hits) {
+            String id = ObjectPath.evaluate(hit, "_id");
+            ids.add(id);
+            Map<String, Object> get = entityAsMap(
+                client().performRequest(new Request("GET", "/" + ObjectPath.evaluate(hit, "_index") + "/_doc/" + id))
+            );
+            assertThat(get.toString(), ObjectPath.evaluate(get, "found"), is(true));
+            assertThat(ObjectPath.evaluate(get, "_id"), equalTo(id));
+        }
+        assertThat(ids, hasSize(size));
+
+        // generated ids are url-safe base64, so they need no escaping
+        String quotedIds = ids.stream().map(id -> "\"" + id + "\"").collect(Collectors.joining(","));
+        Map<String, Object> byIds = search(target, Strings.format("""
+            { "size": %d, "query": { "ids": { "values": [ %s ] } } }""", size, quotedIds));
+        assertThat(ObjectPath.evaluate(byIds, "hits.total.value"), equalTo(size));
+
+        Map<String, Object> esql = esql("FROM " + target + " METADATA _id | SORT @timestamp | KEEP _id | LIMIT " + size);
+        List<String> esqlIds = new ArrayList<>();
+        for (Object row : ObjectPath.<List<Object>>evaluate(esql, "values")) {
+            esqlIds.add(ObjectPath.evaluate(row, "0"));
+        }
+        assertThat("first doc " + firstDoc, esqlIds, equalTo(ids));
     }
 
     private static void assertEsql(String target, int firstDoc, int lastDoc) throws IOException {

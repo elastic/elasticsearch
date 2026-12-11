@@ -110,7 +110,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -726,21 +725,6 @@ public class LocalStateCompositeXPackPlugin extends XPackPlugin
             })
         );
         systemPlugins.forEach(plugin -> plugin.cleanUpFeature(clusterService, projectResolver, client, masterNodeTimeout, allListeners));
-    }
-
-    @Override
-    public void authorizeFeatureStateRestore(ActionListener<Void> listener) {
-        authorizeFeatureStateRestore(filterPlugins(SystemIndexPlugin.class).iterator(), listener);
-    }
-
-    // Sequential, so that response headers added by a plugin are kept in the context the next step runs in
-    private static void authorizeFeatureStateRestore(Iterator<SystemIndexPlugin> plugins, ActionListener<Void> listener) {
-        if (plugins.hasNext() == false) {
-            listener.onResponse(null);
-            return;
-        }
-        final SystemIndexPlugin plugin = plugins.next();
-        plugin.authorizeFeatureStateRestore(listener.delegateFailureAndWrap((l, ignored) -> authorizeFeatureStateRestore(plugins, l)));
     }
 
     @Override

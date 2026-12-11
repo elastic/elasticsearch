@@ -14,9 +14,11 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSourceField;
+import org.elasticsearch.xpack.core.security.action.role.DeleteRoleRequestBuilder;
+import org.elasticsearch.xpack.core.security.action.role.GetRolesRequestBuilder;
 import org.elasticsearch.xpack.core.security.action.role.PutRoleRequestBuilder;
 import org.elasticsearch.xpack.core.security.authc.support.Hasher;
-import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
+import org.elasticsearch.xpack.security.authz.interceptor.RestoreSnapshotRequestInterceptor;
 
 import java.util.Map;
 
@@ -41,7 +43,7 @@ public class RestoreSecurityFeatureStateMultiNodeIntegTests extends SecurityInte
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
         return Settings.builder()
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
-            .put(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
+            .put(RestoreSnapshotRequestInterceptor.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
             .build();
     }
 
@@ -95,6 +97,7 @@ public class RestoreSecurityFeatureStateMultiNodeIntegTests extends SecurityInte
             .setFeatureStates(FEATURE)
             .setWaitForCompletion(true)
             .get();
+        new DeleteRoleRequestBuilder(client()).name("native_role").get();
 
         final var denied = expectThrows(
             ElasticsearchSecurityException.class,
@@ -107,9 +110,11 @@ public class RestoreSecurityFeatureStateMultiNodeIntegTests extends SecurityInte
                 "user [manage_user] does not have the [manage_security] cluster privilege required to restore the security feature state"
             )
         );
+        assertFalse(new GetRolesRequestBuilder(client()).names("native_role").get().hasRoles());
 
         final RestoreSnapshotResponse allowed = restoreFeatureState(clientAs(coordinatingNode, "manage_security_user"), "b_$1");
         assertThat(allowed.getRestoreInfo().failedShards(), equalTo(0));
+        assertTrue(new GetRolesRequestBuilder(client()).names("native_role").get().hasRoles());
     }
 
     private static RestoreSnapshotResponse restoreFeatureState(Client client, String renameReplacement) {

@@ -808,7 +808,6 @@ public class SystemIndices {
         private final CleanupFunction cleanUpFunction;
         private final MigrationPreparationHandler preMigrationFunction;
         private final MigrationCompletionHandler postMigrationFunction;
-        private final RestoreAuthorizationHandler restoreAuthorizationHandler;
 
         /**
          * Construct a Feature with a custom cleanup function
@@ -831,34 +830,6 @@ public class SystemIndices {
             MigrationPreparationHandler preMigrationFunction,
             MigrationCompletionHandler postMigrationFunction
         ) {
-            this(
-                name,
-                description,
-                indexDescriptors,
-                dataStreamDescriptors,
-                associatedIndexDescriptors,
-                cleanUpFunction,
-                preMigrationFunction,
-                postMigrationFunction,
-                Feature::noopRestoreAuthorizationHandler
-            );
-        }
-
-        /**
-         * Construct a Feature with custom cleanup, migration and restore authorization functions
-         * @param restoreAuthorizationHandler A function that can reject a restore of this feature's state from a snapshot
-         */
-        public Feature(
-            String name,
-            String description,
-            Collection<SystemIndexDescriptor> indexDescriptors,
-            Collection<SystemDataStreamDescriptor> dataStreamDescriptors,
-            Collection<AssociatedIndexDescriptor> associatedIndexDescriptors,
-            CleanupFunction cleanUpFunction,
-            MigrationPreparationHandler preMigrationFunction,
-            MigrationCompletionHandler postMigrationFunction,
-            RestoreAuthorizationHandler restoreAuthorizationHandler
-        ) {
             this.name = name;
             this.description = description;
             this.indexDescriptors = indexDescriptors;
@@ -867,7 +838,6 @@ public class SystemIndices {
             this.cleanUpFunction = cleanUpFunction;
             this.preMigrationFunction = preMigrationFunction;
             this.postMigrationFunction = postMigrationFunction;
-            this.restoreAuthorizationHandler = restoreAuthorizationHandler;
         }
 
         /**
@@ -947,8 +917,7 @@ public class SystemIndices {
                 plugin.getAssociatedIndexDescriptors(),
                 plugin::cleanUpFeature,
                 plugin::prepareForIndicesMigration,
-                plugin::indicesMigrationComplete,
-                plugin::authorizeFeatureStateRestore
+                plugin::indicesMigrationComplete
             );
         }
 
@@ -990,10 +959,6 @@ public class SystemIndices {
 
         public MigrationCompletionHandler getPostMigrationFunction() {
             return postMigrationFunction;
-        }
-
-        public RestoreAuthorizationHandler getRestoreAuthorizationHandler() {
-            return restoreAuthorizationHandler;
         }
 
         private static void cleanUpFeatureForIndices(
@@ -1099,11 +1064,6 @@ public class SystemIndices {
             listener.onResponse(Collections.emptyMap());
         }
 
-        // No-op restore authorization handler to be used as the default in case none are provided.
-        private static void noopRestoreAuthorizationHandler(ActionListener<Void> listener) {
-            listener.onResponse(null);
-        }
-
         // No-op pre-migration function to be used as the default in case none are provided.
         private static void noopPostMigrationFunction(
             Map<String, Object> preUpgradeMetadata,
@@ -1129,15 +1089,6 @@ public class SystemIndices {
         @FunctionalInterface
         public interface MigrationCompletionHandler {
             void indicesMigrationComplete(Map<String, Object> preUpgradeMetadata, Client client, ActionListener<Boolean> listener);
-        }
-
-        /**
-         * Type for the handler that's invoked before a feature's state is restored from a snapshot.
-         * See {@link SystemIndexPlugin#authorizeFeatureStateRestore(ActionListener)}.
-         */
-        @FunctionalInterface
-        public interface RestoreAuthorizationHandler {
-            void authorizeFeatureStateRestore(ActionListener<Void> listener);
         }
 
         public interface CleanupFunction {

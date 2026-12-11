@@ -68,6 +68,11 @@ public class RestoreSecurityFeatureStateDeprecationIntegTests extends AbstractPr
               indices:
                 - names: '*'
                   privileges: [ all ]
+            manage_security_role:
+              cluster: [ manage, manage_security ]
+              indices:
+                - names: '*'
+                  privileges: [ all ]
             """;
     }
 
@@ -75,12 +80,12 @@ public class RestoreSecurityFeatureStateDeprecationIntegTests extends AbstractPr
     protected String configUsers() {
         final Hasher hasher = getFastStoredHashAlgoForTests();
         final String hash = new String(hasher.hash(SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING));
-        return super.configUsers() + "manage_user:" + hash + "\n";
+        return super.configUsers() + "manage_user:" + hash + "\n" + "manage_security_user:" + hash + "\n";
     }
 
     @Override
     protected String configUsersRoles() {
-        return super.configUsersRoles() + "manage_role:manage_user\n";
+        return super.configUsersRoles() + "manage_role:manage_user\n" + "manage_security_role:manage_security_user\n";
     }
 
     public void testRestoreWithoutManageSecurityIsDeprecated() throws Exception {
@@ -97,16 +102,25 @@ public class RestoreSecurityFeatureStateDeprecationIntegTests extends AbstractPr
             .get();
 
         final String rename = "\"indices\":\"test_index\",\"rename_pattern\":\"(.+)\",\"rename_replacement\":";
-        final Response withSecurityState = restoreAsManageUser("{\"feature_states\":[\"" + FEATURE + "\"]," + rename + "\"a_$1\"}");
+        final String featureState = "{\"feature_states\":[\"" + FEATURE + "\"]," + rename;
+        final Response withSecurityState = restore("manage_user", featureState + "\"a_$1\"}");
         assertThat(withSecurityState.getStatusLine().getStatusCode(), equalTo(200));
         assertThat(withSecurityState.getWarnings(), contains(WARNING));
 
-        final Response withoutSecurityState = restoreAsManageUser("{\"feature_states\":[\"none\"]," + rename + "\"b_$1\"}");
+        final Response withGlobalState = restore("manage_user", "{\"include_global_state\":true," + rename + "\"b_$1\"}");
+        assertThat(withGlobalState.getStatusLine().getStatusCode(), equalTo(200));
+        assertThat(withGlobalState.getWarnings(), contains(WARNING));
+
+        final Response withoutSecurityState = restore("manage_user", "{\"feature_states\":[\"none\"]," + rename + "\"c_$1\"}");
         assertThat(withoutSecurityState.getStatusLine().getStatusCode(), equalTo(200));
         assertThat(withoutSecurityState.getWarnings(), empty());
+
+        final Response withManageSecurity = restore("manage_security_user", featureState + "\"d_$1\"}");
+        assertThat(withManageSecurity.getStatusLine().getStatusCode(), equalTo(200));
+        assertThat(withManageSecurity.getWarnings(), empty());
     }
 
-    private Response restoreAsManageUser(String body) throws Exception {
+    private Response restore(String user, String body) throws Exception {
         final Request request = new Request("POST", "/_snapshot/" + REPO + "/" + SNAPSHOT + "/_restore");
         request.addParameter("wait_for_completion", "true");
         request.setJsonEntity(body);
@@ -115,7 +129,7 @@ public class RestoreSecurityFeatureStateDeprecationIntegTests extends AbstractPr
                 .setWarningsHandler(WarningsHandler.PERMISSIVE)
                 .addHeader(
                     "Authorization",
-                    UsernamePasswordToken.basicAuthHeaderValue("manage_user", SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING)
+                    UsernamePasswordToken.basicAuthHeaderValue(user, SecuritySettingsSourceField.TEST_PASSWORD_SECURE_STRING)
                 )
         );
         return getRestClient().performRequest(request);

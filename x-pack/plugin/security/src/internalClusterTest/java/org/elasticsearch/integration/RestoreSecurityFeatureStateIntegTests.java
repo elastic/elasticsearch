@@ -10,9 +10,11 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.SecuritySettingsSourceField;
+import org.elasticsearch.xpack.core.security.action.role.DeleteRoleRequestBuilder;
+import org.elasticsearch.xpack.core.security.action.role.GetRolesRequestBuilder;
 import org.elasticsearch.xpack.core.security.authc.support.Hasher;
 import org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken;
-import org.elasticsearch.xpack.security.authz.RestoreSecurityFeatureStateAuthorizer;
+import org.elasticsearch.xpack.security.authz.interceptor.RestoreSnapshotRequestInterceptor;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -68,7 +70,7 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
         return Settings.builder()
             .put(super.nodeSettings())
             .put("path.repo", repositoryLocation)
-            .put(RestoreSecurityFeatureStateAuthorizer.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
+            .put(RestoreSnapshotRequestInterceptor.REQUIRE_MANAGE_SECURITY_SETTING.getKey(), true)
             .build();
     }
 
@@ -102,6 +104,7 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
             .setFeatureStates(FEATURE)
             .setWaitForCompletion(true)
             .get();
+        new DeleteRoleRequestBuilder(client()).name("native_role").get();
 
         final String restore = "/_snapshot/" + REPO + "/" + SNAPSHOT + "/_restore?wait_for_completion=true";
         final String renameIndex = "\"indices\":\"test_index\",\"rename_pattern\":\"(.+)\",\"rename_replacement\":\"restored_$1\"";
@@ -125,6 +128,7 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
             )
         );
         assertAccessIsDenied("manage_user", "POST", restore, "{\"include_global_state\":true," + renameIndex + "}");
+        assertFalse(new GetRolesRequestBuilder(client()).names("native_role").get().hasRoles());
 
         assertAccessIsAllowed("manage_user", "POST", restore, "{\"feature_states\":[\"none\"]," + renameIndex.replace("$1", "a_$1") + "}");
         assertAccessIsAllowed("manage_user", "POST", restore, "{" + renameIndex.replace("$1", "b_$1") + "}");
@@ -135,5 +139,6 @@ public class RestoreSecurityFeatureStateIntegTests extends AbstractPrivilegeTest
             restore,
             "{\"feature_states\":[\"" + FEATURE + "\"]," + renameIndex.replace("$1", "c_$1") + "}"
         );
+        assertTrue(new GetRolesRequestBuilder(client()).names("native_role").get().hasRoles());
     }
 }

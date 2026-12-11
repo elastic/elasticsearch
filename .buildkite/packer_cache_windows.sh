@@ -13,7 +13,7 @@
 # Gradle uses the JDK in JAVA_HOME for tasks that need that Java version instead of downloading one,
 # so each branch runs Gradle the way each kind of Windows CI job does:
 # - .buildkite/scripts/windows-run-gradle.sh sets JAVA_HOME to ES_BUILD_JAVA and runs parts of
-#   check (checkPart1 to checkPart6 and checkRestCompat), so check covers them all
+#   check (checkPart1 to checkPart10 and checkRestCompat), so check covers them all
 # - .ci/scripts/packaging-test.ps1 unsets JAVA_HOME, puts ES_BUILD_JAVA on the PATH and runs
 #   destructiveDistroTest
 #

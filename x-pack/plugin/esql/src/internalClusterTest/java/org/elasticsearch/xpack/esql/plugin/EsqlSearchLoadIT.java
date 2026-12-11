@@ -138,11 +138,6 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * Like {@link #testDataNodeTasksChargeTheShardsTheyRead}, with the fetch phase: the drivers that load the fetched
-     * columns on the data node, and the fetch request that opens the shards for them on the search pool, charge the
-     * shards they read too.
-     */
-    /**
      * The peak memory of a query is the highest peak of its nodes, not their sum.
      */
     public void testPeakMemoryIsTheHighestOfItsNodes() {
@@ -178,6 +173,11 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /**
+     * Like {@link #testDataNodeTasksChargeTheShardsTheyRead}, with the fetch phase: the drivers that load the fetched
+     * columns on the data node, and the fetch request that opens the shards for them on the search pool, charge the
+     * shards they read too.
+     */
     public void testFetchTasksChargeTheShardsTheyRead() throws Exception {
         assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         QueryPragmas fetchPhase = new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());

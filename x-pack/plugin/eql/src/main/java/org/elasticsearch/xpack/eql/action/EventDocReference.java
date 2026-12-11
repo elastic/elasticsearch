@@ -16,6 +16,10 @@ import org.elasticsearch.search.sort.ShardDocSortField;
 
 import java.io.IOException;
 
+/**
+ * A matched document, as its shard and the Lucene doc id decoded from its {@code _shard_doc}: it identifies the document only within the
+ * point in time whose search produced it.
+ */
 public record EventDocReference(ShardId shardId, int doc) implements Writeable {
 
     public EventDocReference {

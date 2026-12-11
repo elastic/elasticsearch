@@ -1,5 +1,0 @@
-pr: 169748
-summary: Refactor SageMaker service settings to use `ObjectParser`
-area: Inference
-type: enhancement
-issues: []

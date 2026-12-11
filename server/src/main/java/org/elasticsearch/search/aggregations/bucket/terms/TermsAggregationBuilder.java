@@ -173,7 +173,7 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
         return cardinality != -1 && cardinality < parallelCollectionCardinalityLimit(order, bucketCountThresholds);
     }
 
-    /** The cardinality a field must stay below for {@link #supportsParallelCollection(long, BucketOrder, BucketCountThresholds)}. */
+    /** A field needs fewer distinct values than this to collect in parallel. */
     public static long parallelCollectionCardinalityLimit(BucketOrder order, BucketCountThresholds bucketCountThresholds) {
         if (InternalOrder.isKeyOrder(order)) {
             return KEY_ORDER_CONCURRENCY_THRESHOLD + 1;

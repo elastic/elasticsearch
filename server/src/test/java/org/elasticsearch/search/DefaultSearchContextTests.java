@@ -971,9 +971,9 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
                 }
                 assertEquals(lowValueCount, DefaultSearchContext.getFieldCardinality(low, reader));
                 assertThat(lowValueCount, greaterThanOrEqualTo(3L));
-                // every segment is below the limit but the sum may not be: exact count
+                // each segment is below the limit: exact count
                 assertEquals(3, DefaultSearchContext.getFieldCardinality(low, reader, 4));
-                // the largest segment alone reaches the limit: the sum is enough
+                // one segment reaches the limit: the sum
                 assertEquals(numDocs, DefaultSearchContext.getFieldCardinality(high, reader, 2));
             }
         }

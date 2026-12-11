@@ -12,18 +12,15 @@ package org.elasticsearch.search.aggregations.support;
 import java.util.function.ToLongFunction;
 
 /**
- * Distinct-value counts of fields, used to decide whether to collect in parallel. {@link #applyAsLong} is an upper
- * bound, or {@code -1} if unknown.
+ * Counts the distinct values of fields to decide on parallel collection.
+ * {@link #applyAsLong} returns an upper bound, or {@code -1} if unknown.
  */
 public interface FieldCardinalityResolver extends ToLongFunction<String> {
 
-    /**
-     * Like {@link #applyAsLong}, but exact when the bound alone can't tell whether the field has fewer than
-     * {@code limit} distinct values.
-     */
+    /** Like {@link #applyAsLong}, but exact when needed to compare with {@code limit}. */
     long cardinality(String field, long limit);
 
-    /** {@link #cardinality} if {@code resolver} supports it, else its upper bound. */
+    /** Calls {@link #cardinality} if supported, else {@link #applyAsLong}. */
     static long cardinality(ToLongFunction<String> resolver, String field, long limit) {
         return resolver instanceof FieldCardinalityResolver r ? r.cardinality(field, limit) : resolver.applyAsLong(field);
     }

@@ -353,8 +353,8 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     /**
-     * Upper bound of the field's distinct values, or {@code -1} if unknown. Uses per-segment counts, and global ordinals
-     * only when every segment has fewer than {@code limit} values but their sum does not.
+     * Upper bound of the field's distinct values, or {@code -1} if unknown.
+     * Exact when needed to compare with {@code limit}.
      */
     static long getFieldCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader, long limit) {
         if (indexFieldData instanceof IndexOrdinalsFieldData indexOrdinalsFieldData) {

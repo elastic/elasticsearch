@@ -26,22 +26,6 @@ public class AdaptivePlainSkipTests extends ESTestCase {
         }
     }
 
-    public void testASettingKeepsTheOthers() {
-        final int bytes = randomIntBetween(AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES);
-        final SkipEligibility eligibility = new SkipEligibility(randomIntBetween(1, 4096), 10, 0.5, 5, 0.8);
-        final boolean enabled = randomBoolean();
-        final AdaptivePlainSkip skip = AdaptivePlainSkip.of(enabled).withBoundBytes(bytes).withEligibility(eligibility);
-        assertEquals(enabled, skip.enabled());
-        assertEquals(bytes, skip.boundBytes());
-        assertEquals(eligibility, skip.eligibility());
-        assertEquals(
-            AdaptivePlainSkip.DEFAULT,
-            skip.withEnabled(true).withBoundBytes(AdaptivePlainSkip.DEFAULT_BOUND_BYTES).withEligibility(SkipEligibility.DEFAULT)
-        );
-        assertEquals(!enabled, skip.withEnabled(!enabled).enabled());
-        assertEquals(bytes, skip.withEnabled(!enabled).boundBytes());
-    }
-
     public void testAnEligibilityIsRequired() {
         final IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,

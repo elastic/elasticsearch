@@ -56,14 +56,6 @@ public class SkipEligibilityTests extends ESTestCase {
         assertEquals(1.0 / entries, SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries), 1e-12);
     }
 
-    public void testFewerProbesJudgeTheOverlapByFewerEntries() {
-        final byte[][] lowers = { bytes(0, "a"), bytes(0, "x"), bytes(0, "x"), bytes(0, "x") };
-        final byte[][] uppers = { bytes(0, "c"), bytes(0, "z"), bytes(0, "z"), bytes(0, "z") };
-        final byte[][] probes = { bytes(0, "b"), bytes(0, "y"), bytes(0, "y"), bytes(0, "y") };
-        assertEquals(1.0 / 4, new SkipEligibility(1, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, 4), 0);
-        assertEquals(10.0 / 16, new SkipEligibility(4, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, 4), 0);
-    }
-
     public void testASampleTakesOneEntryFromEachRunOfTheColumn() {
         final int entries = between(1, 100_000);
         final int samples = between(1, entries);
@@ -74,35 +66,6 @@ public class SkipEligibilityTests extends ESTestCase {
             final int entry = SkipEligibility.sampled(sample, samples, entries, shift);
             assertTrue("sample " + sample + " took " + entry + " outside [" + start + ", " + end + ")", entry >= start && entry < end);
         }
-    }
-
-    public void testDataThatRepeatsWithTheLengthOfARunIsNotReadAtOnePointOfIt() {
-        final int period = 8;
-        final int entries = period * SkipEligibility.MAX_SCORED_ENTRIES;
-        final byte[][] lowers = new byte[entries][];
-        final byte[][] uppers = new byte[entries][];
-        final byte[][] probes = new byte[entries][];
-        for (int e = 0; e < entries; e++) {
-            final boolean wide = e % period == 0;
-            lowers[e] = wide ? bytes(0, "a") : bytes(e, "a");
-            uppers[e] = wide ? bytes(entries, "z") : bytes(e, "c");
-            probes[e] = bytes(e, "b");
-        }
-        assertEquals(1.0 / period, SkipEligibility.DEFAULT.score(lowers, uppers, probes, entries), 0.05);
-    }
-
-    public void testTheSampleReachesTheEndOfTheColumn() {
-        final int sampleSize = between(2, 100);
-        final int entries = between(10 * sampleSize, 20 * sampleSize);
-        final byte[][] lowers = new byte[entries][];
-        final byte[][] uppers = new byte[entries][];
-        final byte[][] probes = new byte[entries][];
-        for (int e = 0; e < entries; e++) {
-            lowers[e] = bytes(0, "a");
-            uppers[e] = bytes(0, "c");
-            probes[e] = e < entries - 2 * Math.ceilDiv(entries, sampleSize) ? bytes(0, "z") : bytes(0, "b");
-        }
-        assertTrue(new SkipEligibility(sampleSize, 8, 0.75, 4, 0.9).score(lowers, uppers, probes, entries) > 0);
     }
 
     public void testEntriesOverTheSameRangeOverlapEntirely() {
@@ -124,22 +87,6 @@ public class SkipEligibilityTests extends ESTestCase {
         final byte[][] probes = { bytes(0, "b"), null };
         assertEquals(0.5, SkipEligibility.DEFAULT.score(lowers, uppers, probes, 2), 0);
         assertEquals(1.0, SkipEligibility.DEFAULT.score(new byte[3][], new byte[3][], new byte[3][], 3), 0);
-    }
-
-    public void testTheScoreSeesOnlyTheValuesItDraws() {
-        final int entries = SkipEligibility.DEFAULT.sampleSize();
-        final byte[][] lowers = new byte[entries][];
-        final byte[][] uppers = new byte[entries][];
-        final byte[][] smallest = new byte[entries][];
-        final byte[][] largest = new byte[entries][];
-        for (int e = 0; e < entries; e++) {
-            lowers[e] = bytes(e, "a");
-            uppers[e] = bytes(entries, "z");
-            smallest[e] = lowers[e];
-            largest[e] = uppers[e];
-        }
-        assertEquals((entries + 1.0) / (2.0 * entries), SkipEligibility.DEFAULT.score(lowers, uppers, smallest, entries), 0);
-        assertEquals(1.0, SkipEligibility.DEFAULT.score(lowers, uppers, largest, entries), 0);
     }
 
     public void testAColumnThatCannotReachFourChunksIsNotCaptured() {

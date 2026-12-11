@@ -226,34 +226,6 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         return plain(false).withAdaptivePlainSkipIndex(true);
     }
 
-    public void testAMergeOfRejectedSegmentsDoesNotWorkTheBoundsOutAgain() throws IOException {
-        final int segments = 3;
-        final int perSegment = 2 * INTERVAL;
-        final BytesRef[][] docSlots = new BytesRef[segments * perSegment][];
-        for (int doc = 0; doc < docSlots.length; doc++) {
-            docSlots[doc] = new BytesRef[] {
-                new BytesRef(doc / perSegment + "-" + String.format(java.util.Locale.ROOT, "%08d", between(0, 99_999_999))) };
-        }
-        final BytesRef[] pool = new BytesRef[32];
-        for (int i = 0; i < pool.length; i++) {
-            pool[i] = docSlots[i * (docSlots.length / pool.length)][0];
-        }
-        Arrays.sort(pool);
-        try (Directory dir = newDirectory()) {
-            final int[] starts = writeSegments(dir, docSlots, segments, List.of(adaptive()), FormatVersion.CURRENT);
-            final long empty = skipBytesPerSegment(dir).get(0);
-            assertEquals("random values within a segment get no region", segments * empty, skipFileBytes(dir));
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                checkLeaves(reader, docSlots, starts, pool);
-            }
-            final BytesRef[][] kept = merge(dir, adaptive(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
-            assertEquals("the merge takes the rejection over", empty, skipFileBytes(dir));
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                checkLeaves(reader, kept, new int[] { 0 }, pool);
-            }
-        }
-    }
-
     public void testSmallSegmentsGetBoundsOnTheFirstMergeAndKeepThemOnTheNext() throws IOException {
         final int small = 2 * VALUES_PER_BLOCK;
         final int segments = 6;

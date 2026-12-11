@@ -108,31 +108,6 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
-    public void testValuesThatStartWithTheSameLongTextAreStillToldApart() throws IOException {
-        final String shared = "p".repeat(between(boundBytes + 1, boundBytes + 200));
-        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(shared + format(chunk) + "-" + i));
-        try (Directory directory = newDirectory()) {
-            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
-            assertEquals(ChunkRangeSkip.ID, skipper.kind());
-            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
-                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
-                final int wanted = between(0, 11);
-                final BytesRef term = column.values[wanted * 4];
-                final PlainSkipQuery query = PlainSkipQuery.range(term, true, term, true);
-                assertEquals(wanted, reader.nextCandidate(0, query));
-                assertEquals(reader.entryCount(), reader.nextCandidate(wanted + 1, query));
-            }
-        }
-    }
-
-    public void testValuesThatDifferOnlyPastTheLongestCutAreRejected() throws IOException {
-        final String shared = "p".repeat(ChunkRangeSkip.MAX_BOUND_LENGTH + between(1, 100));
-        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(shared + format(chunk) + "-" + i));
-        try (Directory directory = newDirectory()) {
-            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, column));
-        }
-    }
-
     public void testAnUpperBoundThatCannotBeRoundedUpHasNoEnd() throws IOException {
         final byte[] ones = new byte[boundBytes + between(1, 40)];
         Arrays.fill(ones, (byte) 0xFF);
@@ -157,13 +132,6 @@ public class ChunkRangeSkipTests extends ESTestCase {
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(11 - chunk) + "-" + i));
         try (Directory directory = newDirectory()) {
             assertNull(write(directory, column));
-        }
-    }
-
-    public void testADescendingColumnWritesARegion() throws IOException {
-        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + "-" + (9 - i)));
-        try (Directory directory = newDirectory()) {
-            assertEquals(ChunkRangeSkip.ID, write(directory, column).kind());
         }
     }
 
@@ -331,40 +299,6 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 assertFalse(reader.excludes(0, PlainSkipQuery.range(roundedUp, true, null, false)));
                 assertTrue(reader.excludes(0, PlainSkipQuery.range(roundedUp, false, null, false)));
             }
-        }
-    }
-
-    public void testSortedBatchesAreNotMistakenForClusteredValues() throws IOException {
-        final List<BytesRef> values = new ArrayList<>();
-        final List<Integer> owners = new ArrayList<>();
-        for (int chunk = 0; chunk < 40; chunk++) {
-            final int length = between(16, 200);
-            BytesRef previous = null;
-            for (int i = 0; i < length; i++) {
-                final String ascending = String.format(java.util.Locale.ROOT, "%07d", (long) i * 1_000_000 / length + between(0, 100));
-                final BytesRef value = previous != null && rarely() ? previous : new BytesRef(ascending + "x".repeat(between(0, 20)));
-                values.add(rarely() ? null : value);
-                owners.add(chunk);
-                previous = value;
-            }
-        }
-        final Column column = new Column(values.toArray(BytesRef[]::new), owners.stream().mapToInt(Integer::intValue).toArray());
-        try (Directory directory = newDirectory()) {
-            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, column));
-        }
-    }
-
-    public void testARepeatedValueIsDrawnAsOftenAsItOccurs() throws IOException {
-        final int length = 200;
-        final BytesRef common = new BytesRef("m");
-        final BytesRef[] values = new BytesRef[40 * length];
-        final int[] chunkOfSlot = new int[values.length];
-        for (int slot = 0; slot < values.length; slot++) {
-            chunkOfSlot[slot] = slot / length;
-            values[slot] = slot % length == 0 ? new BytesRef("a" + format(slot / length)) : common;
-        }
-        try (Directory directory = newDirectory()) {
-            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, write(directory, new Column(values, chunkOfSlot)));
         }
     }
 

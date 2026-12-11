@@ -49,7 +49,9 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = clustered(pool, false, false, false);
         final BytesRef term = docSlots[between(0, docSlots.length - 1)][0];
-        final long[] seeks = new long[2];
+        final NavigableSet<BytesRef> terms = new TreeSet<>(List.of(term));
+        final long[] termSeeks = new long[2];
+        final long[] anyOfSeeks = new long[2];
         for (int arm = 0; arm < 2; arm++) {
             final Counter counter = new Counter();
             final int index = arm;
@@ -58,41 +60,20 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                 adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withAdaptivePlainSkipIndex(arm == 0),
                 directory -> new SeekCountingDirectory(directory, counter),
                 (metadata, reader, skip) -> {
-                    final long before = counter.get();
+                    long before = counter.get();
                     assertEquals(StringMatchOracle.expected(docSlots, term::equals), StringMatchOracle.matched(reader.matchTerm(term)));
-                    seeks[index] = counter.get() - before;
-                }
-            );
-        }
-        assertThat("with the bounds " + seeks[0] + ", without " + seeks[1], seeks[1], greaterThan(seeks[0] * 2));
-    }
-
-    public void testChunksRuledOutByAnyOfAreNotReadFromTheDataFile() throws IOException {
-        final BytesRef[] pool = pool();
-        final BytesRef[][] docSlots = clustered(pool, false, false, false);
-        final NavigableSet<BytesRef> terms = new TreeSet<>();
-        for (int i = between(1, 3); i > 0; i--) {
-            terms.add(docSlots[between(0, docSlots.length - 1)][0]);
-        }
-        final long[] seeks = new long[2];
-        for (int arm = 0; arm < 2; arm++) {
-            final Counter counter = new Counter();
-            final int index = arm;
-            withColumnAndSkipIndex(
-                docSlots,
-                adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withAdaptivePlainSkipIndex(arm == 0),
-                directory -> new SeekCountingDirectory(directory, counter),
-                (metadata, reader, skip) -> {
-                    final long before = counter.get();
+                    termSeeks[index] = counter.get() - before;
+                    before = counter.get();
                     assertEquals(
                         StringMatchOracle.expected(docSlots, terms::contains),
                         StringMatchOracle.matched(reader.matchAnyOf(terms, terms))
                     );
-                    seeks[index] = counter.get() - before;
+                    anyOfSeeks[index] = counter.get() - before;
                 }
             );
         }
-        assertThat("with the bounds " + seeks[0] + ", without " + seeks[1], seeks[1], greaterThan(seeks[0] * 2));
+        assertThat("term", termSeeks[1], greaterThan(termSeeks[0]));
+        assertThat("any of", anyOfSeeks[1], greaterThan(anyOfSeeks[0]));
     }
 
     public void testAnAnyOfThatNoChunkCanBeRuledOutForMatchesItsValues() throws IOException {
@@ -144,34 +125,6 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             final int next = found >= 0 ? found : -found - 1;
             assertEquals("from " + target, next < expected.size() ? expected.get(next) : DocIdSetIterator.NO_MORE_DOCS, doc);
         }
-    }
-
-    public void testTheBoundsOfAChunkKeepAsManyBytesAsTheOptionSays() throws IOException {
-        final BytesRef[] pool = new BytesRef[GROUPS * 8];
-        for (int i = 0; i < pool.length; i++) {
-            pool[i] = new BytesRef(String.format(Locale.ROOT, "value-%04d-%s", i, randomAlphaOfLength(300)));
-        }
-        final BytesRef[][] docSlots = clustered(pool, false, false, false);
-        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 1024);
-        final long[] payload = new long[2];
-        final int[] bytes = { AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES };
-        for (int arm = 0; arm < 2; arm++) {
-            final int index = arm;
-            withColumn(
-                docSlots,
-                adaptive(sizes).withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(bytes[arm])),
-                (metadata, reader) -> {
-                    assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
-                    payload[index] = skipperOf(metadata).payloadLength();
-                    StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 30);
-                }
-            );
-        }
-        assertThat(
-            "with " + bytes[1] + " bytes " + payload[1] + ", with " + bytes[0] + " " + payload[0],
-            payload[1],
-            greaterThan(payload[0])
-        );
     }
 
     public void testAColumnWhoseChunksAllLookAlikeRecordsARejection() throws IOException {

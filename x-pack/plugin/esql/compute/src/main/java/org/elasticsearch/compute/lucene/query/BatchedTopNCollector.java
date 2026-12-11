@@ -435,7 +435,7 @@ final class BatchedTopNCollector implements TopNCollector {
             return RANGE;
         }
         long bound = value(effectiveBoundKey());
-        if (blockSkipper == null) {
+        if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
         return blockSkipper.skip(ascending ? Long.MIN_VALUE : bound, ascending ? bound : Long.MAX_VALUE, RANGE);
@@ -530,6 +530,10 @@ final class BatchedTopNCollector implements TopNCollector {
      * Whether no document of the segment can beat the bound.
      */
     private boolean cannotBeatBound(LeafReader reader) throws IOException {
+        if (reader.getFieldInfos().fieldInfo(field) == null) {
+            // No document has a value
+            return missingFirst == false;
+        }
         long min;
         long max;
         DocValuesSkipper skipper = reader.getDocValuesSkipper(field);

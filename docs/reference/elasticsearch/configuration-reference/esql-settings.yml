@@ -6,9 +6,8 @@ collection: ES|QL settings
 id: esql-settings
 page_description: |
   These settings control {{esql}} queries on the cluster. To update a dynamic cluster setting, refer to [Elastic Stack settings](docs-content://deploy-manage/stack-settings.md). For how a query without `LIMIT` is capped, refer to [Result set size limit](/reference/query-languages/esql/limitations.md#esql-max-rows).
-
 groups:
-  - group: Result size
+  - group: Query settings
     id: esql-result-size-settings
     example: |
       ```console
@@ -20,6 +19,66 @@ groups:
       }
       ```
     settings:
+      - setting: esql.query.max_branch_count
+        id: esql-query-max-branch-count
+        description: |
+          Sets how many leaf branches an independently executed query may use. [View compaction](/reference/query-languages/esql/esql-views.md#query-compaction) also uses this value as the flatten budget for nested view unions. This is a dynamic cluster setting. Allowed values are `1` or greater.
+        datatype: integer
+        type: dynamic
+        default: 20
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_branch_count_per_merge
+        id: esql-query-max-branch-count-per-merge
+        description: |
+          Sets how many direct children one merge may have. This includes a [`FORK`](/reference/query-languages/esql/commands/fork.md), a dataset rewrite, and a top-level {{promql}} `or` chain. This is a dynamic cluster setting. Allowed values are `1` to `20`.
+        datatype: integer
+        type: dynamic
+        default: 8
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_branch_level
+        id: esql-query-max-branch-level
+        description: |
+          Sets how deeply branch points may nest in an independently executed query. This includes nested branch points created by views, `FROM` subqueries, and `FORK`. This is a dynamic cluster setting. Allowed values are `1` or greater.
+        datatype: integer
+        type: dynamic
+        default: 5
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_command_count
+        id: esql-query-max-command-count
+        description: |
+          Sets how many commands a statement may have, counting the main query together with the views and subqueries it inlines. Raising this setting above `500` only lets those extra bodies use the extra budget. A main pipeline with more than `500` commands is still rejected. This is a dynamic cluster setting. Allowed values are `500` or greater.
+        datatype: integer
+        type: dynamic
+        default: 500
+        applies_to:
+          stack: ga 9.6
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.result_truncation_default_size
         id: esql-query-result-truncation-default-size
         description: |
@@ -86,66 +145,4 @@ groups:
           eck: ga
           self: ga
           serverless: unavailable
-
-  - group: Branch and command limits
-    id: esql-branch-command-limit-settings
-    settings:
-      - setting: esql.query.max_branch_count_per_merge
-        id: esql-query-max-branch-count-per-merge
-        description: |
-          Sets how many direct children one merge may have. This includes a [`FORK`](/reference/query-languages/esql/commands/fork.md), a dataset rewrite, and a top-level {{promql}} `or` chain. This is a dynamic cluster setting. Allowed values are `1` to `20`.
-        datatype: integer
-        type: dynamic
-        default: 8
-        applies_to:
-          stack: ga 9.6
-          ech: ga
-          ece: ga
-          eck: ga
-          self: ga
-          serverless: unavailable
-
-      - setting: esql.query.max_branch_count
-        id: esql-query-max-branch-count
-        description: |
-          Sets how many leaf branches an independently executed query may use. [View compaction](/reference/query-languages/esql/esql-views.md#query-compaction) also uses this value as the flatten budget for nested view unions. This is a dynamic cluster setting. Allowed values are `1` or greater.
-        datatype: integer
-        type: dynamic
-        default: 20
-        applies_to:
-          stack: ga 9.6
-          ech: ga
-          ece: ga
-          eck: ga
-          self: ga
-          serverless: unavailable
-
-      - setting: esql.query.max_branch_level
-        id: esql-query-max-branch-level
-        description: |
-          Sets how deeply branch points may nest in an independently executed query. This includes nested branch points created by views, `FROM` subqueries, and `FORK`. This is a dynamic cluster setting. Allowed values are `1` or greater.
-        datatype: integer
-        type: dynamic
-        default: 5
-        applies_to:
-          stack: ga 9.6
-          ech: ga
-          ece: ga
-          eck: ga
-          self: ga
-          serverless: unavailable
-
-      - setting: esql.query.max_command_count
-        id: esql-query-max-command-count
-        description: |
-          Sets how many commands a statement may have, counting the main query together with the views and subqueries it inlines. Raising this setting above `500` only lets those extra bodies use the extra budget. A main pipeline with more than `500` commands is still rejected. This is a dynamic cluster setting. Allowed values are `500` or greater.
-        datatype: integer
-        type: dynamic
-        default: 500
-        applies_to:
-          stack: ga 9.6
-          ech: ga
-          ece: ga
-          eck: ga
-          self: ga
-          serverless: unavailable
+    

@@ -3089,53 +3089,20 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a failure frees the bytes already reserved for the bulk being built. A script that grows a doc past the memory accounting
-     * threshold makes a reservation before the bulk is complete, and the failure comes after it.
+     * Assert a script failure in a later bulk of a split page frees the bytes already reserved for that bulk. A script grows the first
+     * doc of the second bulk past the memory accounting threshold, which reserves bytes before the bulk is complete, and the next hit's
+     * script throws.
      */
-    public void testFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk() {
-        useBulkSettings(
-            Settings.builder()
-                .put(bulkSizeSettings(THREE_DOC_BUDGET))
-                .put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), ByteSizeValue.ofKb(1))
-                .build(),
-            ByteSizeValue.ofGb(1),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        );
-        final boolean breakerTrips = randomBoolean();
-        final var reservations = new AtomicInteger();
-        final var breaker = new TrackingCircuitBreaker() {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                // The first reservation is for the grown doc, the second for the rest of the bulk
-                if (breakerTrips && reservations.incrementAndGet() == 2) {
-                    throw new CircuitBreakingException("test trip", bytes, 0, Durability.TRANSIENT);
-                }
-                super.addEstimateBytesAndMaybeBreak(bytes, label);
-            }
-        };
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+    public void testScriptFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk() {
+        assertFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk(false);
+    }
 
-        runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
-            if (hit.getId().equals("id-0")) {
-                return AbstractAsyncBulkByPaginatedSearchAction.wrap(
-                    new IndexRequest("test").id(hit.getId())
-                        .source(new BytesArray(new byte[ByteSizeValue.ofKb(2).bytesAsInt()]), XContentType.JSON)
-                );
-            }
-            // id-5 is past the first bulk, which the grown id-0 fills on its own
-            if (breakerTrips == false && hit.getId().equals("id-5")) {
-                throw new IllegalStateException("failed on id-5");
-            }
-            return request;
-        }, false), page);
-
-        final Exception failure = awaitFailure();
-        if (breakerTrips) {
-            assertThat(ExceptionsHelper.unwrap(failure, CircuitBreakingException.class), notNullValue());
-        } else {
-            assertThat(failure.getCause().getMessage(), equalTo("failed on id-5"));
-        }
-        assertEverythingFreed(page, breaker);
+    /**
+     * Assert a breaker trip in a later bulk of a split page frees the bytes already reserved for that bulk. The grown doc reserves bytes
+     * as in the script failure test, and the breaker trips on the reservation for the rest of the bulk.
+     */
+    public void testBreakerTripAfterAScriptGrewADocFreesTheBytesReservedForTheBulk() {
+        assertFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk(true);
     }
 
     /**
@@ -3382,6 +3349,59 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             sizes.add(Math.min(docsPerBulk, left));
         }
         return sizes;
+    }
+
+    private void assertFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk(boolean breakerTrips) {
+        useBulkSettings(
+            Settings.builder()
+                .put(bulkSizeSettings(THREE_DOC_BUDGET))
+                .put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), ByteSizeValue.ofKb(1))
+                .build(),
+            ByteSizeValue.ofGb(1),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY
+        );
+        final var reservationsAfterTheFirstBulk = new AtomicInteger();
+        final var usedBeforeGrowth = new AtomicLong();
+        final var usedAtFailure = new AtomicLong();
+        final var breaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                // The first reservation in the second bulk is for the grown doc, the second for the rest of the bulk
+                if (breakerTrips && client.bulks.isEmpty() == false && reservationsAfterTheFirstBulk.incrementAndGet() == 2) {
+                    usedAtFailure.set(getUsed());
+                    throw new CircuitBreakingException("test trip", bytes, 0, Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        final var grown = new AtomicBoolean();
+
+        runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
+            if (client.bulks.isEmpty()) {
+                return request;
+            }
+            if (grown.compareAndSet(false, true)) {
+                usedBeforeGrowth.set(breaker.getUsed());
+                return AbstractAsyncBulkByPaginatedSearchAction.wrap(
+                    new IndexRequest("test").id(hit.getId()).source(new BytesArray(new byte[1200]), XContentType.JSON)
+                );
+            }
+            if (breakerTrips == false) {
+                usedAtFailure.set(breaker.getUsed());
+                throw new IllegalStateException("failed after growing a doc");
+            }
+            return request;
+        }, false), page);
+
+        final Exception failure = awaitFailure();
+        if (breakerTrips) {
+            assertThat(ExceptionsHelper.unwrap(failure, CircuitBreakingException.class), notNullValue());
+        } else {
+            assertThat(failure.getCause().getMessage(), equalTo("failed after growing a doc"));
+        }
+        assertThat("the failing bulk held its reservation", usedAtFailure.get(), greaterThan(usedBeforeGrowth.get()));
+        assertEverythingFreed(page, breaker);
     }
 
     private void useBulkBudget(long budgetInBytes) {

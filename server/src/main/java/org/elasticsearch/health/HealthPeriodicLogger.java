@@ -286,6 +286,7 @@ public class HealthPeriodicLogger extends AbstractLifecycleComponent implements 
                 logger.debug("Periodic health logger's last run has successfully finished.");
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             logger.warn("Error while waiting for the last run of the periodic health logger to finish.", e);
         } finally {
             SchedulerEngine engine = scheduler.get();
@@ -322,6 +323,7 @@ public class HealthPeriodicLogger extends AbstractLifecycleComponent implements 
                 logger.debug("Skipping this run because it's already in progress.");
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             logger.debug("Periodic health logger run was interrupted.", e);
         }
         return false;

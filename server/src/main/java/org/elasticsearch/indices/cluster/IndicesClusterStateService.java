@@ -796,6 +796,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                                 exc
                             );
                         } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
                             logger.warn("[{}] failed to lock all shards for index - interrupted", index);
                         }
                     }

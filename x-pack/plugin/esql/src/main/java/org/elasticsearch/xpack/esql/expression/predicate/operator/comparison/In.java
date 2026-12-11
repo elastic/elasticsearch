@@ -497,8 +497,7 @@ public class In extends EsqlScalarFunction implements TranslationAware.SingleVal
             if ((nulls != null && nulls.get(i)) || (mvs != null && mvs.get(i))) {
                 continue;
             }
-            Boolean compResult = Comparisons.eq(lhs, rhs[i]);
-            if (compResult == Boolean.TRUE) {
+            if (lhs.bytesEquals(rhs[i])) {
                 return true;
             }
         }

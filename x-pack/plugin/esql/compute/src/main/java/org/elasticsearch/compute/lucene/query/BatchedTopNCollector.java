@@ -15,6 +15,7 @@ import org.apache.lucene.index.PointValues;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSet;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.DocIdStream;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.Sort;
@@ -108,6 +109,11 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private int[] batch;
     private int batchSize;
+    /**
+     * Receives the documents of a {@link DocIdStream} before they are appended to {@link #batch}.
+     */
+    @Nullable
+    private int[] streamDocs;
     private final BatchDocs batchDocs = new BatchDocs();
     private final LeafCollector leafCollector = new LeafCollector() {
         @Override
@@ -122,6 +128,30 @@ final class BatchedTopNCollector implements TopNCollector {
             if (leafSortedOnKey && scorerMatches + batchSize >= limit) {
                 // The rest of the slice sorts after the first N documents it matched
                 throw new CollectionTerminatedException();
+            }
+        }
+
+        @Override
+        public void collect(DocIdStream stream) throws IOException {
+            if (streamDocs == null) {
+                charge(intsBytes(RANGE));
+                streamDocs = new int[RANGE];
+            }
+            while (stream.mayHaveRemaining()) {
+                int count = stream.intoArray(streamDocs);
+                if (count == 0) {
+                    break;
+                }
+                if (batchSize + count > batch.length) {
+                    batch = grow(batch, batchSize + count);
+                }
+                System.arraycopy(streamDocs, 0, batch, batchSize, count);
+                batchSize += count;
+                if (leafSortedOnKey && scorerMatches + batchSize >= limit) {
+                    // The rest of the slice sorts after the first N documents it matched
+                    batchSize = (int) (limit - scorerMatches);
+                    throw new CollectionTerminatedException();
+                }
             }
         }
 

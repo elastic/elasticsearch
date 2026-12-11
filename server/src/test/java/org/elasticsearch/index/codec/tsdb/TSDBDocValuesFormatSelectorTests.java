@@ -62,6 +62,10 @@ public class TSDBDocValuesFormatSelectorTests extends ESTestCase {
 
     public void testES819SelectedAcrossModesWhenSettingDisabled() {
         for (IndexMode mode : indexModesUnderTest()) {
+            if (mode.isStrictColumnar()) {
+                // strict columnar indices reject this setting: they always use the columnar doc values format
+                continue;
+            }
             final DocValuesFormat format = TSDBDocValuesFormatSelector.select(indexSettings(mode, IndexVersion.current(), false), null);
             assertThat("mode=" + mode, format.getName(), startsWith("ES819"));
         }

@@ -698,7 +698,8 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         if (syntheticId != null) {
             settings.put(IndexSettings.SYNTHETIC_ID.getKey(), syntheticId);
         }
-        if (enableES87TSDBCodec != null) {
+        // Strict columnar indices reject this setting and always use the columnar doc values format, so it is not applicable to them.
+        if (enableES87TSDBCodec != null && mode.isStrictColumnar() == false) {
             settings.put(IndexSettings.TIME_SERIES_ES87TSDB_CODEC_ENABLED_SETTING.getKey(), enableES87TSDBCodec);
         }
         if (useTimeSeriesDocValuesFormatSetting != null) {

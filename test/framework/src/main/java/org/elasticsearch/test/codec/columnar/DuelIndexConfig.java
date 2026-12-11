@@ -71,7 +71,7 @@ public final class DuelIndexConfig {
         return new DuelIndexConfig(
             indexName,
             "columnar/" + mode.getName(),
-            baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true).build(),
+            baseSettings(mode).build(),
             "ColumNAR",
             true
         );

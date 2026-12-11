@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169660
+pr: 169655
+summary: Use larger source pages when a query fetches many fields
+type: enhancement

@@ -515,6 +515,7 @@ public class LocalExecutionPlanner {
         final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
             p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
         );
+        final Map<EsQueryExec, Integer> fetchedFieldCounts = fetchedFieldCounts(localPhysicalPlan);
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -532,7 +533,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             singleNodeOptimizations,
             sortBound,
-            reducingExternalScan
+            reducingExternalScan,
+            fetchedFieldCounts
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -4011,7 +4013,8 @@ public class LocalExecutionPlanner {
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
-        boolean reducingExternalScan
+        boolean reducingExternalScan,
+        Map<EsQueryExec, Integer> fetchedFieldCounts
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -4038,9 +4041,56 @@ public class LocalExecutionPlanner {
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
             } else {
-                return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+                int pageSize = Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+                if (node instanceof EsQueryExec) {
+                    pageSize = wideFetchPageSize(pageSize, fetchedFieldCounts.getOrDefault(node, 0), estimatedRowSize);
+                }
+                return pageSize;
             }
         }
+    }
+
+    /**
+     * The number of fields that are fetched from the pages of each source. A source counts the fields of every {@link FieldExtractExec}
+     * above it, and the largest of them is used. A source that no extract reads from has no entry.
+     */
+    static Map<EsQueryExec, Integer> fetchedFieldCounts(PhysicalPlan plan) {
+        Map<EsQueryExec, Integer> counts = new HashMap<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            int fields = extract.attributesToExtract().size();
+            extract.forEachDown(EsQueryExec.class, source -> counts.merge(source, fields, Math::max));
+        });
+        return counts;
+    }
+
+    /**
+     * The most rows that {@link #wideFetchPageSize} raises a page to.
+     */
+    static final int MAX_WIDE_FETCH_PAGE_ROWS = 512;
+
+    /**
+     * The most estimated bytes that {@link #wideFetchPageSize} raises a page to. The estimate is the plan's {@code estimatedRowSize}
+     * times the number of rows, so it keeps a few very large rows from growing a page.
+     */
+    static final int MAX_WIDE_FETCH_PAGE_BYTES = 32 * 1024 * 1024;
+
+    /**
+     * Raises the page size of a source that feeds a fetch of many fields.
+     * <p>
+     *     The fetch builds a reader for each field on every page, and decodes the compressed block that holds the rows again. That cost
+     *     does not depend on how many rows are in the page. {@code max(MIN_TARGET_PAGE_SIZE, TARGET_PAGE_SIZE / estimatedRowSize)} gives
+     *     the minimum of 32 rows for a few hundred fields, so most of the time goes into rebuilding readers. A page with at least one
+     *     row for each fetched field keeps that cost small compared with the work on the values.
+     * </p>
+     * <p>
+     *     The size never goes below {@code pageSize}. It is capped at {@link #MAX_WIDE_FETCH_PAGE_ROWS} rows, and at
+     *     {@link #MAX_WIDE_FETCH_PAGE_BYTES} estimated bytes.
+     * </p>
+     */
+    static int wideFetchPageSize(int pageSize, int fetchedFields, int estimatedRowSize) {
+        int byBytes = MAX_WIDE_FETCH_PAGE_BYTES / estimatedRowSize;
+        int wide = Math.min(Math.min(fetchedFields, MAX_WIDE_FETCH_PAGE_ROWS), byBytes);
+        return Math.max(pageSize, wide);
     }
 
     record DriverSupplier(

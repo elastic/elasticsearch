@@ -19,6 +19,7 @@ import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.ClosePointInTimeResponse;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
+import org.elasticsearch.action.search.SearchContextMissingNodesException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -92,6 +93,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -968,6 +970,23 @@ public class ClientTransformIndexerTests extends ESTestCase {
         }
     }
 
+    public void testHandlePitMissingNodes() throws InterruptedException {
+        // simulate a pit that references nodes that have left the cluster, e.g. during a rolling restart
+        try (var threadPool = createThreadPool()) {
+            final var client = new PitMockClient(threadPool, true);
+            ClientTransformIndexer indexer = createTestIndexer(new ParentTaskAssigningClient(client, new TaskId("dummy-node:123456")));
+            SearchRequest searchRequest = new SearchRequest("source-index").source(
+                new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(new BytesArray("the_pit_id_missing_nodes")))
+            );
+            Tuple<String, SearchRequest> namedSearchRequest = new Tuple<>("test-handle-pit-missing-nodes", searchRequest);
+            this.<SearchResponse>assertAsync(listener -> indexer.doSearch(namedSearchRequest, listener), response -> {
+                // the search succeeded without a pit, we know it retried
+                assertNull(response.pointInTimeId());
+            });
+            assertNull(searchRequest.pointInTimeBuilder());
+        }
+    }
+
     public void testHandlePitSecurityException() throws InterruptedException {
         // simulate a pit holding a backing index that ILM swapped out of the data stream, which is no longer authorized
         try (var threadPool = createThreadPool()) {
@@ -1340,6 +1359,14 @@ public class ClientTransformIndexerTests extends ESTestCase {
                     && searchRequest.pointInTimeBuilder().getEncodedId().equals(new BytesArray("the_pit_id_essential-deleted-index")))
                     || (searchRequest.indices().length > 0 && searchRequest.indices()[0].equals("essential-deleted-index"))) {
                     listener.onFailure(new IndexNotFoundException("essential-deleted-index"));
+                    return;
+                }
+
+                if (searchRequest.pointInTimeBuilder() != null
+                    && searchRequest.pointInTimeBuilder().getEncodedId().equals(new BytesArray("the_pit_id_missing_nodes"))) {
+                    listener.onFailure(
+                        new SearchContextMissingNodesException(SearchContextMissingNodesException.ContextType.PIT, Set.of("node-1"))
+                    );
                     return;
                 }
 

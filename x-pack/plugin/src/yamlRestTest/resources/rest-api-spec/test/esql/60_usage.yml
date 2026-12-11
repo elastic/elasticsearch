@@ -69,7 +69,6 @@ setup:
             - dedup_command
             - highlight_v6
             - dense_vector_command
-            - fillnull
             - join_on_subquery
       reason: "Test that should only be executed on snapshot versions"
 
@@ -307,7 +306,7 @@ setup:
         - method: POST
           path: /_query
           parameters: [ ]
-          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command ]
+          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command, fillnull ]
       reason: "Test that should only be executed on release versions"
 
   - do: { xpack.usage: { } }
@@ -506,6 +505,19 @@ setup:
   - do: { xpack.usage: { } }
   - gt: { esql.features.dedup: $dedup_counter }
 
+  - set: { esql.features.fillnull: fillnull_counter }
+
+  - do:
+      esql.query:
+        body:
+          query: 'from test
+            | keep message
+            | fillnull "n/a" ON *
+            | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.features.fillnull: $fillnull_counter }
+
 ---
 took:
   - requires:
@@ -610,15 +622,29 @@ took:
   # count histogram buckets (files scanned)
   - exists: esql.datasources.discovery.files_scanned.lt_1
   - exists: esql.datasources.discovery.files_scanned.gt_100M
-  # bytes histogram buckets (bytes scanned — uses the same count ladder as files_scanned)
-  - exists: esql.datasources.discovery.bytes_scanned.lt_1
-  - exists: esql.datasources.discovery.bytes_scanned.gt_100M
   # splits scanned histogram
   - exists: esql.datasources.parse.splits_scanned.lt_1
   # cluster-state inventory counters — no datasource registered in this test, so counts are 0
   # and by_type keys are absent (they only appear when at least one datasource is registered).
   - match: { esql.datasources.config.datasources.count: 0 }
   - match: { esql.datasources.config.datasets.count: 0 }
+
+---
+"Datasource discovery bytes listed telemetry":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_datasources_discovery_bytes_listed ]
+      reason: "Listed bytes are reported as discovery.bytes_listed, no longer as discovery.bytes_scanned"
+
+  - do: { xpack.usage: { } }
+  # size of the files found by listing, not bytes read — uses the same count ladder as files_scanned
+  - exists: esql.datasources.discovery.bytes_listed.lt_1
+  - exists: esql.datasources.discovery.bytes_listed.gt_100M
+  - is_false: esql.datasources.discovery.bytes_scanned
 
 ---
 "Datasource query CPU telemetry":

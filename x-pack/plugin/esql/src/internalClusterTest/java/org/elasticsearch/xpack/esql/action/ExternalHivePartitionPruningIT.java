@@ -36,6 +36,7 @@ import static org.elasticsearch.common.xcontent.ChunkedToXContent.wrapAsToXConte
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1075,8 +1076,9 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
      * </ul>
      *
      * <p>Both are asserted on <b>both plan shapes</b>: the projection path ({@code KEEP id | SORT id}) and the aggregate
-     * path ({@code STATS COUNT(*)}), which lower differently and — for aggregates — can short-circuit the scan entirely.
-     * A filter that pruned correctly under one and wrongly under the other would otherwise slip through.
+     * path ({@code STATS COUNT(*)}), which lower differently. A covering data-column MATCH lets COUNT fold from
+     * footer stats ({@code files_scanned == 0}); the projection path still opens the surviving files. A filter that
+     * pruned correctly under one and wrongly under the other would otherwise slip through.
      */
     private void assertPrune(String dataset, String filterClause, int totalFiles, int expectedFilesScanned, List<Long> expectedIds) {
         internalCluster().ensureAtLeastNumDataNodes(2);
@@ -1134,24 +1136,32 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
             request.filter(requestFilter);
         }
         try (var response = run(request)) {
+            var profile = response.getExecutionInfo().queryProfile();
+            int scanNodes = externalScanNodeNames(response).size();
+            // COUNT(*) over a covering MATCH folds from footer stats: no data-node scan.
+            // files_scanned may still report the pruned listing count. Projection still scans.
+            boolean statsFold = tail.contains("STATS") && scanNodes == 0;
             // The node set cannot be required to be >= 2: once pruning succeeds the surviving split set may fit one
             // node. A non-empty scan-node set proves the external scan ran on a data node (distributed fragment
-            // operator), not a coordinator-local warm-fold. A fully-pruned query scans nowhere at all, so there is
-            // no node to assert on.
-            if (expectedFilesScanned > 0) {
-                assertThat(
-                    "external scan must run on a data node via the distributed fragment path",
-                    externalScanNodeNames(response).size(),
-                    greaterThanOrEqualTo(1)
-                );
+            // operator), not a coordinator-local warm-fold. A fully-pruned query, and a MATCH-folded COUNT,
+            // scan nowhere at all, so there is no node to assert on.
+            if (expectedFilesScanned > 0 && statsFold == false) {
+                assertThat("external scan must run on a data node via the distributed fragment path", scanNodes, greaterThanOrEqualTo(1));
             }
 
-            var profile = response.getExecutionInfo().queryProfile();
-            assertThat(
-                "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
-                profile.filesScanned(),
-                equalTo(expectedFilesScanned)
-            );
+            if (statsFold) {
+                assertThat(
+                    "[" + tail + "] COUNT(*) must fold (0) or prune to " + expectedFilesScanned + " of " + totalFiles,
+                    profile.filesScanned(),
+                    either(equalTo(0)).or(equalTo(expectedFilesScanned))
+                );
+            } else {
+                assertThat(
+                    "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
+                    profile.filesScanned(),
+                    equalTo(expectedFilesScanned)
+                );
+            }
             return getValuesList(response);
         }
     }

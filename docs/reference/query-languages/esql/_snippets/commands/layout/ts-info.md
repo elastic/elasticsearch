@@ -73,6 +73,11 @@ The output contains the following columns, all of type `keyword`:
 :   A JSON-encoded object containing the dimension key/value pairs that identify the time series (single-valued).
     For example: `{"job":"elasticsearch","instance":"instance_1"}`.
 
+### Time range [esql-ts-info-time-range]
+
+:::{include} ../../common/info-commands-time-range.md
+:::
+
 ### Restrictions
 
 - `TS_INFO` can only be used after a [`TS`](/reference/query-languages/esql/commands/ts.md) source command.
@@ -86,10 +91,12 @@ The output contains the following columns, all of type `keyword`:
 
 ## Examples
 
-### List all metric–time-series combinations
+### List all metric–time-series combinations in the selected time range
 
-Return every (metric, time series) pair in the targeted data stream, sorted by metric name and
-dimension values:
+Return every (metric, time series) pair that has data in the selected time range of the targeted data
+stream, sorted by metric name and dimension values. The time picker in {{kib}} can supply the time range.
+With no time range selected, the command looks back one day by default. For details, refer to
+[Time range](/reference/query-languages/esql/commands/ts-info.md#esql-ts-info-time-range):
 
 :::{include} ../examples/ts-info.csv-spec/tsInfoBasic.md
 :::

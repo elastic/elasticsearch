@@ -640,13 +640,10 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
         TransportVersion transportVersion = out.getTransportVersion();
         if (transportVersion.supports(ESQL_BUCKET_INCLUDE_EMPTY)) {
             out.writeOptionalNamedWriteable(options);
-        } else if (options != null) {
-            throw new EsqlIllegalArgumentException(
-                "bucket with options is not supported in peer node's version [{}]. Upgrade to version [{}] or newer.",
-                transportVersion,
-                ESQL_BUCKET_INCLUDE_EMPTY
-            );
         }
+        // Older peers don't know about options. The only option is `include_empty_buckets`, which is
+        // read only on the coordinator (data nodes produce the same bucket keys without it), so it's safe
+        // to drop. A new option needs its own transport version check here.
         if (transportVersion.supports(ESQL_BUCKET_OFFSET)) {
             out.writeZLong(offset);
         } else if (offset != 0L) {

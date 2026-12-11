@@ -302,6 +302,98 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(ObjectPath.<Number>evaluate(source, "metrics.gauge").doubleValue(), equalTo(42.0));
     }
 
+    /**
+     * A single export whose data points are routed to several data streams, by a data-point attribute and by a scope attribute,
+     * writes every data point to its own data stream along with the resource and scope fields of its groups. The data streams are
+     * created upfront because batch indexing only applies to exports into existing data streams.
+     */
+    public void testDataPointsRoutedToSeveralDataStreams() throws Exception {
+        for (String dataStream : List.of("metrics-generic.otel-default", "metrics-foo.otel-default", "metrics-bar.otel-default")) {
+            assertOK(client().performRequest(new Request("PUT", "_data_stream/" + dataStream)));
+        }
+        long now = Clock.getDefault().now();
+        InstrumentationScopeInfo barScope = InstrumentationScopeInfo.builder("bar-scope")
+            .setAttributes(Attributes.of(stringKey("data_stream.dataset"), "bar"))
+            .build();
+        export(
+            List.of(
+                createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "generic_gauge", 1.0, "By", now),
+                createDoubleGauge(TEST_RESOURCE, Attributes.of(stringKey("data_stream.dataset"), "foo"), "foo_gauge", 2.0, "By", now),
+                ImmutableMetricData.createDoubleGauge(
+                    TEST_RESOURCE,
+                    barScope,
+                    "bar_gauge",
+                    "",
+                    "By",
+                    ImmutableGaugeData.create(List.of(ImmutableDoublePointData.create(now, now, Attributes.empty(), 3.0)))
+                )
+            )
+        );
+
+        assertSingleMetricDocument("metrics-generic.otel-default", "generic.otel", TEST_SCOPE.getName(), "generic_gauge", 1.0);
+        assertSingleMetricDocument("metrics-foo.otel-default", "foo.otel", TEST_SCOPE.getName(), "foo_gauge", 2.0);
+        assertSingleMetricDocument("metrics-bar.otel-default", "bar.otel", "bar-scope", "bar_gauge", 3.0);
+    }
+
+    /**
+     * OTLP requests require their target to be a data stream, so of an export routed both to a data stream and to an alias of
+     * that data stream only the data point routed to the alias is rejected.
+     */
+    public void testDataPointsRoutedToDataStreamAndItsAlias() throws Exception {
+        assertOK(client().performRequest(new Request("PUT", "_data_stream/metrics-generic.otel-default")));
+        Request alias = new Request("POST", "_aliases");
+        alias.setJsonEntity("""
+            {
+              "actions": [{ "add": { "index": "metrics-generic.otel-default", "alias": "metrics-generic-alias" } }]
+            }""");
+        assertOK(client().performRequest(alias));
+
+        long now = Clock.getDefault().now();
+        Request request = new Request("POST", otlpEndpointPath());
+        request.setEntity(
+            new ByteArrayEntity(
+                marshalMetrics(
+                    List.of(
+                        createDoubleGauge(TEST_RESOURCE, Attributes.empty(), "direct_gauge", 1.0, "By", now),
+                        createDoubleGauge(
+                            TEST_RESOURCE,
+                            Attributes.of(stringKey("elasticsearch.index"), "metrics-generic-alias"),
+                            "alias_gauge",
+                            2.0,
+                            "By",
+                            now
+                        )
+                    )
+                ),
+                ContentType.create("application/x-protobuf")
+            )
+        );
+        var response = client().performRequest(request);
+        assertOK(response);
+        ExportMetricsServiceResponse otlpResponse = ExportMetricsServiceResponse.parseFrom(responseAsBytes(response).array());
+        assertThat(otlpResponse.toString(), otlpResponse.getPartialSuccess().getRejectedDataPoints(), equalTo(1L));
+        assertThat(
+            otlpResponse.getPartialSuccess().getErrorMessage(),
+            containsString("[require_data_stream] request flag is [true] and [metrics-generic-alias] is not a data stream")
+        );
+
+        refreshMetricsIndices();
+        ObjectPath search = search("metrics-generic.otel-default");
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        assertThat(ObjectPath.<Number>evaluate(search.evaluate("hits.hits.0._source"), "metrics.direct_gauge").doubleValue(), equalTo(1.0));
+    }
+
+    private void assertSingleMetricDocument(String dataStream, String dataset, String scopeName, String metricName, double value)
+        throws IOException {
+        ObjectPath search = search(dataStream);
+        assertThat(search.toString(), search.evaluate("hits.total.value"), equalTo(1));
+        var source = search.evaluate("hits.hits.0._source");
+        assertThat(evaluate(source, "data_stream.dataset"), equalTo(dataset));
+        assertThat(evaluate(source, "resource.attributes.service\\.name"), equalTo("elasticsearch"));
+        assertThat(evaluate(source, "scope.name"), equalTo(scopeName));
+        assertThat(ObjectPath.<Number>evaluate(source, "metrics." + metricName).doubleValue(), equalTo(value));
+    }
+
     public void testGauge() throws Exception {
         long now = Clock.getDefault().now();
         export(
@@ -494,11 +586,13 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "delta_counter.type"), equalTo("long"));
         assertThat(evaluate(metrics, "delta_counter.time_series_metric"), equalTo("counter"));
 
-        // Verify temporality is stored as a TSID dimension
+        // Verify temporality is stored as a TSID dimension. TS_INFO warns if the request has no time range, as it then only reads
+        // the most recent day.
         Request tsInfoRequest = new Request("POST", "/_query");
         tsInfoRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath tsInfoResponse = ObjectPath.createFromResponse(client().performRequest(tsInfoRequest));
@@ -541,10 +635,12 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "up_down_counter_delta.type"), equalTo("long"));
         assertThat(evaluate(metrics, "up_down_counter_delta.time_series_metric"), equalTo("gauge"));
 
+        // TS_INFO warns if the request has no time range, as it then only reads the most recent day
         Request esqlRequest = new Request("POST", "/_query");
         esqlRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath esqlResponse = ObjectPath.createFromResponse(client().performRequest(esqlRequest));

@@ -740,12 +740,15 @@ public final class StreamingParallelParsingCoordinator {
         private final AtomicReference<Throwable> firstError = new AtomicReference<>();
         /**
          * Total outstanding tasks for this iterator: the segmentator (1, started at construction) plus
-         * one per parser that has started ({@link #consumeChunk}, including inline parse). Increment
-         * happens at the start of parse work, not at submit, so a rejected {@code execute} never leaves a
-         * stuck count. EOF reads this counter first: a 0 means the segmentator has exited, so a later
-         * {@code chunksDispatched} read is final. The reverse order can pair a stale dispatch count
-         * with a later zero and report EOF while chunks are still unconsumed. A queued unparsed chunk
-         * is not EOF: the consumer still sits behind {@code chunksDispatched}.
+         * one per parser that has started {@link #consumeChunk} with a real chunk (including inline
+         * parse). Increment happens at the start of parse work, not at submit, so a rejected
+         * {@code execute} never leaves a stuck count. A leftover empty-poll after an inline steal is
+         * not counted: it cannot produce pages, and counting it flipped {@code isExhausted()} false
+         * after drain already had every row (#164484). EOF reads this counter first: a 0 means the
+         * segmentator has exited, so a later {@code chunksDispatched} read is final. The reverse order
+         * can pair a stale dispatch count with a later zero and report EOF while chunks are still
+         * unconsumed. A queued unparsed chunk is not EOF: the consumer still sits behind
+         * {@code chunksDispatched}.
          */
         private final AtomicInteger tasksOutstanding;
         /** Executor used to spawn one parser task per dispatched chunk. */
@@ -757,10 +760,10 @@ public final class StreamingParallelParsingCoordinator {
          */
         volatile IntConsumer afterOfferBeforeDispatchCount;
         /**
-         * Test-only. Invoked on the parser thread after {@link #tasksOutstanding} is incremented in
-         * {@link #consumeChunk}. Null in production.
+         * Test-only. Invoked on the parser thread when {@link #consumeChunk} sees a leftover empty-poll.
+         * Null in production.
          */
-        volatile Runnable afterConsumeChunkCount;
+        volatile Runnable afterEmptyPoll;
         /**
          * Bounds how far ahead of the consumer the segmentator may dispatch. {@link #pageQueues} is
          * indexed by {@code chunk.index % pageQueueRingSize}; without this semaphore a fast parser
@@ -1675,29 +1678,31 @@ public final class StreamingParallelParsingCoordinator {
         }
 
         /**
-         * Parses {@code chunk} if non-null. Always increments {@link #tasksOutstanding} at the start
-         * of this method (including an orphan empty-poll) so a submitted task is counted only once it
-         * runs. A null chunk is the orphan empty-poll: net zero, no POISON.
+         * Parses {@code chunk} if non-null. Increments {@link #tasksOutstanding} only for a real chunk
+         * so a submitted leftover that empty-polls after {@link #runOneQueuedInline} stole the FIFO
+         * head cannot flip {@link StreamingParallelIterator#isExhausted()} after drain (#164484).
+         * A null chunk is that orphan empty-poll: no page, no POISON, no counter.
          */
         private void consumeChunk(@Nullable Chunk chunk) {
-            tasksOutstanding.incrementAndGet();
-            ArrayBlockingQueue<Page> queue = chunk == null ? null : pageQueues[chunk.index % pageQueueRingSize];
-            try {
-                Runnable afterCount = afterConsumeChunkCount;
-                if (afterCount != null) {
-                    afterCount.run();
+            if (chunk == null) {
+                Runnable afterPoll = afterEmptyPoll;
+                if (afterPoll != null) {
+                    afterPoll.run();
                 }
-                if (chunk == null || closed.get() || firstError.get() != null) {
+                return;
+            }
+            tasksOutstanding.incrementAndGet();
+            ArrayBlockingQueue<Page> queue = pageQueues[chunk.index % pageQueueRingSize];
+            try {
+                if (closed.get() || firstError.get() != null) {
                     return;
                 }
                 parseChunk(chunk, queue);
             } catch (Exception e) {
                 recordFirstError(e);
             } finally {
-                if (chunk != null) {
-                    chunk.buffer.release();
-                    putPoisonAndSignal(queue);
-                }
+                chunk.buffer.release();
+                putPoisonAndSignal(queue);
                 if (tasksOutstanding.decrementAndGet() == 0) {
                     signalReady();
                 }

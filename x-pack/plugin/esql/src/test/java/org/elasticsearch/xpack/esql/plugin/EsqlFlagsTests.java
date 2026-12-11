@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
 
@@ -97,6 +98,25 @@ public class EsqlFlagsTests extends ESTestCase {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> entry.get(invalid));
             assertThat(e.getMessage(), containsString(entry.getKey()));
         }
+    }
+
+    /**
+     * {@code METRICS_INFO} and {@code TS_INFO} read every time series of their time range, so they are capped unless the
+     * setting says otherwise.
+     */
+    public void testMetricsInfoMaxTimeRange() {
+        TimeValue byDefault = TimeValue.timeValueDays(1);
+        assertThat(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getDefault(Settings.EMPTY), equalTo(byDefault));
+        assertThat(EsqlFlags.DEFAULTS.metricsInfoMaxTimeRange(), equalTo(byDefault));
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, new HashSet<>(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS));
+        assertThat(new EsqlFlags(clusterSettings).metricsInfoMaxTimeRange(), equalTo(byDefault));
+
+        // -1 removes the cap
+        clusterSettings.applySettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "-1").build());
+        assertThat(new EsqlFlags(clusterSettings).metricsInfoMaxTimeRange(), equalTo(TimeValue.MINUS_ONE));
+
+        clusterSettings.applySettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "7d").build());
+        assertThat(new EsqlFlags(clusterSettings).metricsInfoMaxTimeRange(), equalTo(TimeValue.timeValueDays(7)));
     }
 
     private static Settings settingWithValue(Setting<?> setting, int value) {

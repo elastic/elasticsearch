@@ -38,7 +38,7 @@ import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.SampleProbability;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -66,6 +66,9 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -904,7 +907,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // by literal sample probabilities. This is required for physical plan
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
-                logicallyOptimized = ApproximationPlan.substituteSampleProbability(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = SampleProbability.substitute(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
                     new Mapper().map(new Versioned<>(logicallyOptimized, transportVersion))
@@ -1121,6 +1125,22 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * Replaces the build side of each {@link HashJoin} with an empty result, as {@code EsqlSession} replaces it with the result of
+     * running it as a sub-plan, which golden tests don't do. The physical planner only maps a {@link HashJoin} whose build side is
+     * a result.
+     */
+    private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
+        LogicalPlan substituted = plan.transformUp(
+            HashJoin.class,
+            join -> join.right() instanceof LocalRelation
+                ? join
+                : join.withSubPlanResult(new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY), null)
+        );
+        substituted.setOptimized();
+        return substituted;
+    }
+
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
         if (output.getFileName().toString().contains("extra")) {
             throw new IllegalStateException("Extra output files should not be created automatically:" + output);
@@ -1164,11 +1184,13 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Rewrites seeds of random sampling queries to a fixed seed of 42.
+     * Rewrites seeds of random sampling queries, sampled time-series aggregates, and time series sampling to a fixed seed of 42.
      * The seed generated during plan building can vary between runs, so this is needed to keep golden output deterministic.
      */
     private static String normalizeRandomSeeds(String line) {
-        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142");
+        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+((?:,true)?])$", "$142$2");
     }
 
     /**

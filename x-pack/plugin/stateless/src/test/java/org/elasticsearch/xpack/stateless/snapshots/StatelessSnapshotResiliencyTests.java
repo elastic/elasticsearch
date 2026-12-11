@@ -127,13 +127,13 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessPersisted
 import org.elasticsearch.xpack.stateless.commits.BCCHeaderReadExecutor;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.commits.GetVirtualBatchedCompoundCommitChunksPressure;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowShardsMetrics;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngineDynamicSettings;
@@ -336,7 +336,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             .build();
     }
 
-    static class StatelessNodes extends TestClusterNodes {
+    class StatelessNodes extends TestClusterNodes {
 
         StatelessNodes(
             int masterNodes,
@@ -413,9 +413,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING);
             res.add(SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING);
             res.add(SearchCommitPrefetcher.FORCE_PREFETCH_SETTING);
+            res.add(SearchCommitPrefetcherDynamicSettings.FORCE_PREFETCH_MERGE_BLOBS_SETTING);
             res.add(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP);
-            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING);
-            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.UPLOAD_PREWARM_MAX_SIZE_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING);
@@ -434,6 +433,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING);
+            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING);
             res.add(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING);
@@ -510,13 +510,9 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             @Override
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
-                // Inline execution for search node fetching data from index node
-                if (runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]")) {
-                    runnable.run();
-                    return true;
-                }
-                return false;
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
+                // Search→index VBCC chunk fetch can sit under a blocking wait; schedule on the DTQ would deadlock.
+                return runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]");
             }
 
             @Override
@@ -899,7 +895,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
+                public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
                     listener.onResponse(null);
                 }
 
@@ -917,14 +913,24 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 }
 
                 @Override
-                protected void warmCache(
+                protected void warmCacheForShardOpen(
                     Type type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    boolean preWarmForIdLookup,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-                    boolean preWarmForIdLookup,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

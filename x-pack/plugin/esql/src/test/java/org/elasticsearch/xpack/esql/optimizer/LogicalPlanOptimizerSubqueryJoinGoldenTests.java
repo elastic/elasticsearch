@@ -24,11 +24,25 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 /**
  * Captures the analyzed and logically optimized plans of {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery. The optimized
- * plan has the {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with.
+ * plan has the {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with. The tests about
+ * where the {@link HashJoin} runs, on the coordinator or on the data nodes, capture the physical plans too.
  */
 public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase {
 
     private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.ANALYSIS, Stage.LOGICAL_OPTIMIZATION);
+
+    private static final EnumSet<Stage> PHYSICAL_STAGES = EnumSet.of(
+        Stage.ANALYSIS,
+        Stage.LOGICAL_OPTIMIZATION,
+        Stage.PHYSICAL_OPTIMIZATION,
+        Stage.LOCAL_PHYSICAL_OPTIMIZATION
+    );
+
+    /**
+     * The first version where a data node can run a {@link HashJoin}. The tests cover the versions from here on, and
+     * {@link #testJoinBelowStatsRunsOnDataNodes} also covers the coordinator placement before it.
+     */
+    private static final String HASH_JOIN_ON_DATA_NODES = "esql_hash_join_on_data_nodes";
 
     private static final String JOIN_LANGUAGES = """
         FROM employees
@@ -43,6 +57,15 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
 
     public LogicalPlanOptimizerSubqueryJoinGoldenTests(@Name("mode") String mode) {
         super(mode);
+    }
+
+    /**
+     * The optimized {@link HashJoin} shows where it may run, which depends on whether every node supports
+     * {@link #HASH_JOIN_ON_DATA_NODES}, so the tests only cover the versions from there on.
+     */
+    @Override
+    protected void runGoldenTest(String esqlQuery, EnumSet<Stage> stages, String... nestedPath) {
+        builder(esqlQuery).stages(stages).nestedPath(nestedPath).since(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     @Before
@@ -168,7 +191,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | LEFT OUTER JOIN (FROM languages | EVAL flag = true) ON language_code
             | SORT flag
             | LIMIT 10
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -187,7 +210,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * A {@code LIMIT} after the join is copied to the left side only: limiting the subquery would drop matches.
      */
     public void testLimitIsNotPushedIntoSubquery() {
-        runGoldenTest(JOIN_LANGUAGES + "| LIMIT 10", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| LIMIT 10", PHYSICAL_STAGES);
     }
 
     /**
@@ -310,17 +333,17 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * The join runs on the coordinator, so its left side only sends the columns that are read after it, and the keys.
+     * The join's left side only produces the columns that are read after it, and the keys.
      */
     public void testLeftSideSendsOnlyColumnsReadAfterJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| KEEP emp_no, language_name", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| KEEP emp_no, language_name", PHYSICAL_STAGES);
     }
 
     /**
      * When nothing reads a column after the join, it keeps one, so that its pages still count their rows.
      */
     public void testJoinKeepsOneColumnWhenNoneIsRead() {
-        runGoldenTest(JOIN_LANGUAGES + "| STATS c = COUNT(*)", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| STATS c = COUNT(*)", PHYSICAL_STAGES);
     }
 
     /**
@@ -332,14 +355,14 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL language_code = TO_LONG(language_code)) ON language_code
             | STATS c = COUNT(*)
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
      * A full-text function on a left column is pushed below the join, to the data nodes.
      */
     public void testFullTextFunctionOnLeftColumnIsPushedBelowJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", STAGES);
+        runGoldenTest(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", PHYSICAL_STAGES);
     }
 
     /**
@@ -358,7 +381,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
                 | KEEP emp_no, language_name
               )
             | KEEP emp_no
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -367,6 +390,18 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      */
     public void testJoinBelowInlineStatsSendsOnlyColumnsReadAfterIt() {
         runGoldenTest(JOIN_LANGUAGES + "| INLINE STATS c = COUNT(*) BY language_name | KEEP emp_no, c", STAGES);
+    }
+
+    // -- physical planning --
+
+    /**
+     * With no limit below the join, the left side stays on the data nodes and the join runs there, before the aggregation. Before
+     * {@link #HASH_JOIN_ON_DATA_NODES} the join runs on the coordinator, over the left side's rows brought there by an exchange.
+     */
+    public void testJoinBelowStatsRunsOnDataNodes() {
+        builder(JOIN_LANGUAGES + "| STATS c = COUNT(*) BY language_name").stages(PHYSICAL_STAGES)
+            .expectationChangesAt(HASH_JOIN_ON_DATA_NODES)
+            .run();
     }
 
     // -- INNER JOIN --
@@ -402,7 +437,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | EVAL language_code = languages
             | INNER JOIN (FROM languages) ON language_code
             | WHERE MATCH(first_name, "Anna")
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -444,6 +479,91 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | INNER JOIN (FROM languages) ON language_code
             | KEEP emp_no, language_name
             | LIMIT 10
+            """, STAGES);
+    }
+
+    // -- full-text functions on subquery columns --
+
+    /**
+     * A conversion that changes how the values match searches the converted values, row by row, as it does for a field of a
+     * {@code LOOKUP JOIN}. The search stays in a filter above the join instead of being pushed down to Lucene.
+     */
+    public void testFullTextFunctionOnConvertedSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(TO_TEXT(language_name), "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * A column that {@code FILLNULL} fills holds computed values, which are searched row by row as well.
+     */
+    public void testFullTextFunctionOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | WHERE MATCH(language_name, "French")
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * {@code HIGHLIGHT} only analyzes the values of each row, so it accepts a subquery column, as it accepts a field of a
+     * {@code LOOKUP JOIN}.
+     */
+    public void testHighlightOnSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | HIGHLIGHT MATCH(language_name, "French") ON language_name
+            """, STAGES);
+    }
+
+    /**
+     * After a {@code UNION ALL}, the column of the last branch decides, as for a field of a {@code LOOKUP JOIN}. Here it is a field
+     * of {@code languages}, so the search is of that field. The {@code LIMIT} keeps the search above the merge.
+     */
+    public void testFullTextFunctionAfterUnionAllOnFieldOfLastBranch() {
+        runGoldenTest("""
+            FROM
+              (FROM employees | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs a copy of the subquery column, which is searched row by row, as a copy of a field of a
+     * {@code LOOKUP JOIN} is.
+     */
+    public void testFullTextFunctionAfterForkOnEvalCopyOfSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, STAGES);
+    }
+
+    /**
+     * Each branch of the {@code FORK} outputs the subquery column as {@code FILLNULL} filled it, which is searched row by row.
+     */
+    public void testFullTextFunctionAfterForkOnFilledSubqueryColumn() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
             """, STAGES);
     }
 }

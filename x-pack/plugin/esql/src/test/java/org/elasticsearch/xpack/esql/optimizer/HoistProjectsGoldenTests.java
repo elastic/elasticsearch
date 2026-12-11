@@ -10,8 +10,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-
 import java.util.EnumSet;
 
 public class HoistProjectsGoldenTests extends GoldenTestCase {
@@ -224,7 +222,6 @@ public class HoistProjectsGoldenTests extends GoldenTestCase {
      * also outputs the original {@code salary}, so the expanded attribute gets a temporary name.
      */
     public void testMvExpandOfAUnionTypedColumnFromASubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runGoldenTest("""
             FROM employees, (FROM employees | KEEP salary)
             | EVAL salary = salary::keyword
@@ -238,7 +235,6 @@ public class HoistProjectsGoldenTests extends GoldenTestCase {
      * column, so it reads a copy of it; the expanded attribute still gets a temporary name.
      */
     public void testMvExpandOfAUnionTypedColumnFromASubqueryStillNeededUnexpanded() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runGoldenTest("""
             FROM employees, (FROM employees | KEEP salary)
             | EVAL salary = salary::keyword
@@ -253,7 +249,6 @@ public class HoistProjectsGoldenTests extends GoldenTestCase {
      * {@code salary} reads the copy, and {@code tmp} doesn't clash with anything below the Project, so it keeps its name.
      */
     public void testMvExpandOfAnAliasOfAUnionTypedColumnFromASubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runGoldenTest("""
             FROM employees, (FROM employees | KEEP salary)
             | EVAL salary = salary::keyword

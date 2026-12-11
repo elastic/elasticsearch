@@ -34,6 +34,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -119,6 +120,11 @@ public class BlobUploadTests extends ESTestCase {
         @Override
         public InputStream openRangedStream(long offset, long length) {
             throw new UnsupportedOperationException("ranged streams are not supported");
+        }
+
+        @Override
+        public void getBytesByRange(long offset, long length, OutputStream output) throws IOException {
+            output.write(bytes, Math.toIntExact(offset), Math.toIntExact(length));
         }
     }
 

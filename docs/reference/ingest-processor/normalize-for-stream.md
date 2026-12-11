@@ -2,6 +2,7 @@
 navigation_title: "Normalize for Stream"
 applies_to:
   stack: preview 9.1
+  serverless: preview
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/normalize-for-stream-processor.html
 ---
@@ -13,10 +14,6 @@ Detects whether a document is OpenTelemetry-compliant and if not -
 normalizes it as described below. If used in combination with the OTel-related
 mappings such as the ones defined in `logs-otel@template`, the resulting
 document can be queried seamlessly by clients that expect either [ECS](https://www.elastic.co/guide/en/ecs/current/index.html) or OpenTelemetry-[Semantic-Conventions](https://github.com/open-telemetry/semantic-conventions) formats.
-
-::::{note}
-This processor is in tech preview and is not available in our serverless offering.
-::::
 
 ## Detecting OpenTelemetry compliance
 

@@ -91,6 +91,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -105,7 +106,9 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.isGenerationalFile;
 
 /**
  * {@link Engine} implementation for index shards
@@ -216,39 +219,53 @@ public class IndexEngine extends InternalEngine {
     ) {
         super(engineConfig);
         assert engineConfig.isPromotableToPrimary();
-        this.translogReplicator = translogReplicator;
-        this.translogBlobContainer = translogBlobContainer;
-        this.statelessCommitService = statelessCommitService;
-        this.hollowShardsService = hollowShardsService;
-        this.cacheWarmingService = cacheWarmingService;
-        this.refreshManager = refreshManagerService.createRefreshManager(engineConfig.getIndexSettings(), this::doExternalRefresh);
-        this.reshardIndexService = reshardIndexService;
-        this.indexEngineDynamicSettings = indexEngineDynamicSettings;
-        this.commitBCCResolver = commitBCCResolver;
-        this.documentParsingProvider = documentParsingProvider;
-        this.documentSizeAccumulator = documentParsingProvider.createDocumentSizeAccumulator();
-        this.documentParsingReporter = documentParsingProvider.newDocumentSizeReporter(
-            shardId.getIndex(),
-            engineConfig.getMapperService(),
-            documentSizeAccumulator
-        );
-        this.shouldSkipMerges = shouldSkipMerges;
-        this.localReadersTracker = shardLocalReadersTracker;
-        // We have to track the initial BCC references held by local readers at this point instead of doing it in
-        // #createInternalReaderManager because that method is called from the super constructor and at that point,
-        // commitBCCResolver field is not set yet.
-        var referenceManager = getReferenceManager(SearcherScope.INTERNAL);
+        boolean success = false;
         try {
-            ElasticsearchDirectoryReader directoryReader = referenceManager.acquire();
+            this.translogReplicator = translogReplicator;
+            this.translogBlobContainer = translogBlobContainer;
+            this.statelessCommitService = statelessCommitService;
+            this.hollowShardsService = hollowShardsService;
+            this.cacheWarmingService = cacheWarmingService;
+            this.reshardIndexService = reshardIndexService;
+            this.indexEngineDynamicSettings = indexEngineDynamicSettings;
+            this.commitBCCResolver = commitBCCResolver;
+            this.documentParsingProvider = documentParsingProvider;
+            this.shouldSkipMerges = shouldSkipMerges;
+            this.localReadersTracker = shardLocalReadersTracker;
+            this.translogRecoveryMetrics = metrics.translogRecoveryMetrics();
+            // The merge scheduler is already running (it was created by the InternalEngine constructor) and close() on a
+            // failure below aborts merges through it. Assign every field those callbacks read before the first call that can throw.
+            this.documentSizeAccumulator = documentParsingProvider.createDocumentSizeAccumulator();
+            this.documentParsingReporter = documentParsingProvider.newDocumentSizeReporter(
+                shardId.getIndex(),
+                engineConfig.getMapperService(),
+                documentSizeAccumulator
+            );
+            this.refreshManager = refreshManagerService.createRefreshManager(engineConfig.getIndexSettings(), this::doExternalRefresh);
+            // We have to track the initial BCC references held by local readers at this point instead of doing it in
+            // #createInternalReaderManager because that method is called from the super constructor and at that point,
+            // commitBCCResolver field is not set yet.
+            var referenceManager = getReferenceManager(SearcherScope.INTERNAL);
             try {
-                trackOpenLocalReader(directoryReader);
-            } finally {
-                referenceManager.release(directoryReader);
+                ElasticsearchDirectoryReader directoryReader = referenceManager.acquire();
+                try {
+                    trackOpenLocalReader(directoryReader);
+                } finally {
+                    referenceManager.release(directoryReader);
+                }
+            } catch (IOException e) {
+                throw new EngineCreationFailureException(engineConfig.getShardId(), "Failed to create an index engine", e);
             }
-        } catch (IOException e) {
-            throw new EngineCreationFailureException(engineConfig.getShardId(), "Failed to create an index engine", e);
+            success = true;
+        } finally {
+            if (success == false) {
+                // The InternalEngine constructor completed, so this engine holds a store reference, the index writer (and its lock),
+                // the translog and the reader managers. The caller never gets hold of this engine to close it, so release them here.
+                // close() rather than closeNoLock(): closeNoLock requires the engine to already be draining or failing, and it must
+                // count down this engine's latch.
+                IOUtils.closeWhileHandlingException(this);
+            }
         }
-        this.translogRecoveryMetrics = metrics.translogRecoveryMetrics();
     }
 
     /**
@@ -283,24 +300,48 @@ public class IndexEngine extends InternalEngine {
     }
 
     /**
-     * Reads the value range for the field with the date mapping type {@param timestampFieldMappedType} from the underlying
-     * lucene directory {@code indexCommit#getDirectory}.
+     * Reads, from the underlying lucene directory {@code indexCommit#getDirectory}, the value range for the field with the date mapping
+     * type {@param timestampFieldMappedType} and the sizes, keyed by segment name, of the segments that were created by a merge.
      * It only considers a subset of the segments (i.e. {@param subsetSegmentNames}) among those reachable from the
      * {@code indexCommit#getSegmentsFileName} commit file.
      * Note that soft deletes, which are persisted in generational files, are not considered (unless all docs in a particular
      * segment are deleted, which un-references the segment internally).
+     * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}.
+     *
+     * The merged segments are only collected when the {@code merge_blobs} feature flag is enabled; otherwise no merged segment is
+     * reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp field and the feature
+     * flag disabled), no file IO is performed.
      */
-    public static @Nullable TimestampFieldValueRange readTimestampFieldValueRangeAcrossSegments(
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        if (timestampFieldMappedType == null || subsetSegmentNames.isEmpty()) {
-            return null;
+        return readLuceneSegmentsMetadata(indexCommit, subsetSegmentNames, timestampFieldMappedType, MERGE_BLOBS_ENABLED);
+    }
+
+    /**
+     * Variant of {@link #readLuceneSegmentsMetadata(IndexCommit, Set, DateFieldMapper.DateFieldType)} that takes whether to collect the
+     * merged segments as an explicit {@param collectMergedSegments} parameter instead of reading the {@code merge_blobs} feature flag.
+     * Visible for testing so that both the enabled and disabled collection paths can be exercised regardless of the ambient feature flag
+     * value.
+     */
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
+        IndexCommit indexCommit,
+        Set<String> subsetSegmentNames,
+        @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType,
+        boolean collectMergedSegments
+    ) throws IOException {
+        if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && collectMergedSegments == false)) {
+            return LuceneSegmentsMetadata.EMPTY;
         }
+
         long minTimestampValue = Long.MAX_VALUE;
         long maxTimestampValue = Long.MIN_VALUE;
-        boolean found = false;
+        boolean timestampExists = false;
+
+        final Map<String, Long> mergedSegmentSizesInBytes = collectMergedSegments ? new HashMap<>() : Map.of();
+
         final var segmentInfos = Lucene.readSegmentInfos(indexCommit);
         if (Assertions.ENABLED) {
             Set<String> allSegmentNames = StreamSupport.stream(segmentInfos.spliterator(), false)
@@ -325,23 +366,38 @@ public class IndexEngine extends InternalEngine {
             if (subsetSegmentNames.contains(segmentCommitInfo.info.name) == false) {
                 continue;
             }
+            if (collectMergedSegments) {
+                var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
+                if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
+                    // only the files of the segment itself, not the generational files (e.g. doc values updates, deletes)
+                    long segmentSizeInBytes = 0L;
+                    for (var file : segmentCommitInfo.info.files()) {
+                        if (isGenerationalFile(file) == false) {
+                            segmentSizeInBytes += segmentCommitInfo.info.dir.fileLength(file);
+                        }
+                    }
+                    mergedSegmentSizesInBytes.put(segmentCommitInfo.info.name, segmentSizeInBytes);
+                }
+            }
+            if (timestampFieldMappedType == null) {
+                continue;
+            }
             final var segmentValues = readTimestampFieldValuesOfSegment(
                 indexCommit.getDirectory(),
                 segmentCommitInfo,
                 timestampFieldMappedType
             );
             if (segmentValues != null) {
-                found = true;
+                timestampExists = true;
                 minTimestampValue = Math.min(minTimestampValue, segmentValues.minValue());
                 maxTimestampValue = Math.max(maxTimestampValue, segmentValues.maxValue());
             }
         }
         // found already means min <= max today. The extra check keeps a future bug from failing the commit.
-        if (found && minTimestampValue <= maxTimestampValue) {
-            return toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType);
-        } else {
-            return null;
-        }
+        final TimestampFieldValueRange timestampFieldValueRange = timestampExists && minTimestampValue <= maxTimestampValue
+            ? toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType)
+            : null;
+        return new LuceneSegmentsMetadata(timestampFieldValueRange, mergedSegmentSizesInBytes);
     }
 
     /**
@@ -1001,6 +1057,10 @@ public class IndexEngine extends InternalEngine {
         // The current Lucene generation may have been produced by a flush-by-refresh, which is never queued for BCC upload.
         long genToWaitFor = Math.min(getCurrentGeneration(), statelessCommitService.getMaxPendingOrUploadedGeneration(shardId));
         waitForCommitDurability(genToWaitFor, listener);
+    }
+
+    public void notifySearchShardsOfUploadedCommit(long generation, ActionListener<Void> listener) {
+        statelessCommitService.notifySearchShardsOfUploadedCommit(shardId, generation, listener);
     }
 
     @Override

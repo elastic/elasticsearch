@@ -288,7 +288,6 @@ public class SubstituteRoundToGoldenTests extends GoldenTestCase {
     }
 
     public void testSubqueryWithCountStarAndDateTrunc() {
-        assumeTrue("requires subqueries in from", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = """
             from all_types, (from all_types | stats cnt = count(*) by x = date_trunc(1 day, date))
             | keep x, cnt, date

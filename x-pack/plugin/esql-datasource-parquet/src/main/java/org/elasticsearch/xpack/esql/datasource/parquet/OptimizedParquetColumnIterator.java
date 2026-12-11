@@ -444,6 +444,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private long twoPhaseRowGroupsFullProjectionFetch;
     /** Diagnostic counter: number of row groups skipped entirely because no row survived the filter. */
     private long twoPhaseRowGroupsAllFiltered;
+    /** Projection columns whose two-phase batch took the bulk decode. Tests pin the arm. */
+    private int bulkDecodedColumns;
 
     /** Reader-level counters shared with the owning {@link ParquetFormatReader}. */
     @Nullable
@@ -566,9 +568,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.fullFooter = fullFooter;
         this.dynamicThreshold = dynamicThreshold;
         this.sortColumnDescriptor = sortColumnDescriptor;
-        this.sortColumnPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
-        this.sortColumnPrimitiveType = sortColumnDescriptor == null ? null : sortColumnDescriptor.getPrimitiveType();
-        ColumnInfo sortInfo = findSortColumnInfo(sortColumnPath, columnInfos);
+        String resolvedSortPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
+        ColumnInfo sortInfo = findSortColumnInfo(resolvedSortPath, columnInfos);
+        // When the sort column has no ColumnInfo (e.g. unreadable due to a divergent physical type
+        // under first_file_wins, so the iterator emits nulls instead of decoding it), its on-disk
+        // statistics do not reflect the emitted values and must not drive threshold pruning.
+        this.sortColumnPath = sortInfo == null ? null : resolvedSortPath;
+        this.sortColumnPrimitiveType = sortInfo == null ? null : sortColumnDescriptor.getPrimitiveType();
         DataType sortType = sortInfo == null ? null : sortInfo.esqlType();
         this.sortColumnIsTemporal = sortType == DataType.DATETIME || sortType == DataType.DATE_NANOS;
         this.sortColumnAnnotationScales = sortColumnPrimitiveType != null
@@ -879,7 +885,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         grantedIo = null;
-        if (closed.get() || ticketAbandoned.get()) {
+        if (closed.get() || ticketAbandoned.get() || exhausted) {
             discardUnusedGrant(granted);
             signalReady();
             return;
@@ -933,6 +939,30 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             failReady(e);
         }
+    }
+
+    /**
+     * Ends the scan once LIMIT is filled or a TopN threshold rules out every remaining group. No further row group can
+     * add rows, so a granted ticket must not start its GET, and a still-pending ticket must be cancelled so its
+     * reservation is released rather than held until {@link #close()}. Marking the ticket abandoned is what the ticket
+     * and prefetch cancellation predicates observe.
+     */
+    // Visible for testing: a pending or granted ticket cannot be staged deterministically through tryAdvance().
+    void endScan() {
+        exhausted = true;
+        ticketAbandoned.set(true);
+        boolean hadPendingTicket = pendingTicket != null;
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (hadPendingTicket && watermark != null) {
+            // Only a queued ticket needs the node-wide wait queue to notice its cancellation; scanning it for
+            // unrelated waiters would be wasted work.
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        setPhase(ReadinessPhase.DONE);
+        releaseHeldIo();
+        signalReady();
     }
 
     private void publishGrantedIo(GrantedIo granted) {
@@ -1122,7 +1152,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean isReadyNow() {
-        if (pendingFailure != null || closed.get() || exhausted) {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
             return true;
         }
         if (hasBufferedRows()) {
@@ -1172,7 +1204,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private void failReady(Exception e) {
         dropGrantedIo();
         closePhase2Pending();
-        if (closed.get()) {
+        if (closed.get() || ticketAbandoned.get()) {
+            // A ticket abandoned by close() or by LIMIT EOF is cancelled on purpose; that is not a read failure.
             signalReady();
             return;
         }
@@ -1247,6 +1280,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         throwIfFailed();
         if (closed.get() || exhausted) {
             consumeGrantedIo();
+            return null;
+        }
+        if (budgetExhausted()) {
+            endScan();
             return null;
         }
         consumeGrantedIo();
@@ -1658,7 +1695,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         for (ColumnInfo info : columnInfos) {
-            if (info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
+            if (info != null && info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
                 return info;
             }
         }
@@ -1856,9 +1893,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return false;
         }
         if (budgetExhausted()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         // Serve rows already materialized for the current row group before consulting the
@@ -1874,9 +1909,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return true;
         }
         if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         try {
@@ -2239,6 +2272,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 throw e;
             }
         }
+    }
+
+    /** Projection columns whose two-phase batches took the bulk decode. */
+    int bulkDecodedColumns() {
+        return bulkDecodedColumns;
     }
 
     private void logIteratorDiagnostics() {
@@ -4047,7 +4085,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                         blocks[col] = fullBlock;
                     }
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    blocks[col] = pageColumnReaders[col].readBatchSparse(sourceRows, blockFactory, survivorPositions, emitCount);
+                    blocks[col] = pageColumnReaders[col].readSurvivors(sourceRows, blockFactory, survivorPositions, emitCount);
+                    if (pageColumnReaders[col].lastReadWasBulk()) {
+                        bulkDecodedColumns++;
+                    }
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);

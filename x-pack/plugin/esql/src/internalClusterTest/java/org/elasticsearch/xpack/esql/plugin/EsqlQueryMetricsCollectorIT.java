@@ -746,7 +746,8 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             lastMetrics.get(QueryMetricsListener.READ_CPU_NANOS),
             greaterThan(0L)
         );
-        assertThat(lastMetrics.get(QueryMetricsListener.DRIVER_NANOS), greaterThan(0L));
+        // a failed driver does not report the time since its last status update, which is all of it when its first run throws
+        assertThat(lastMetrics.get(QueryMetricsListener.DRIVER_NANOS), greaterThanOrEqualTo(0L));
     }
 
     /**

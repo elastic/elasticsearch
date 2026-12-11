@@ -8,7 +8,6 @@
 import org.elasticsearch.gradle.Version
 import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.util.GradleUtils
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-test-artifact'
 apply plugin: 'elasticsearch.internal-java-rest-test'
@@ -66,10 +65,10 @@ def supportedVersion = bwcVersion -> {
 
 // Note: applying 'elasticsearch.internal-java-rest-test' also registers a base (unversioned)
 // 'javaRestTest' task. The bwc-test plugin disables that task and points every versioned
-// StandaloneRestIntegTestTask at the javaRestTest source set, so the task below runs every
+// REST integ test task at the javaRestTest source set, so the task below runs every
 // javaRestTest class unless a version-specific filter excludes it.
 buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseName ->
-  def javaRestTest = tasks.register("v${bwcVersion}#javaRestTest", StandaloneRestIntegTestTask) {
+  def javaRestTest = restTests.register("v${bwcVersion}#javaRestTest") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
     if (bwcVersion.before(dataSourcesBwcVersion)) {
@@ -79,7 +78,7 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     }
   }
 
-  def csvSpecTestCurrentCoordinator = tasks.register("v${bwcVersion}#csvSpecTestsCurrentCoordinator", StandaloneRestIntegTestTask) {
+  def csvSpecTestCurrentCoordinator = restTests.register("v${bwcVersion}#csvSpecTestsCurrentCoordinator") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
     // AbstractMixedClusterEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
@@ -91,7 +90,7 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     include '**/MixedClusterEsqlCurrentCoordinatorSpec*IT.class'
   }
 
-  def csvSpecTestOldCoordinator = tasks.register("v${bwcVersion}#csvSpecTestsOldCoordinator", StandaloneRestIntegTestTask) {
+  def csvSpecTestOldCoordinator = restTests.register("v${bwcVersion}#csvSpecTestsOldCoordinator") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
     // AbstractMixedClusterEsqlOldCoordSpecIT also uses shared(true), incompatible with parallel forks
@@ -102,7 +101,7 @@ buildParams.bwcVersions.withWireCompatible(supportedVersion) { bwcVersion, baseN
     include '**/MixedClusterEsqlOldCoordinatorSpec*IT.class'
   }
 
-  def yamlRestTest = tasks.register("v${bwcVersion}#yamlRestTest", StandaloneRestIntegTestTask) {
+  def yamlRestTest = restTests.register("v${bwcVersion}#yamlRestTest") {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs

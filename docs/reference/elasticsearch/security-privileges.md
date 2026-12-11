@@ -275,6 +275,9 @@ Privileges do not grant a fixed set of operations. Each privilege is defined by 
 `read_security`
 :   All read-only security-related operations, such as getting users, user profiles, {{es}} API keys, {{es}} service accounts, roles and role mappings. Allows [querying]({{es-apis}}operation/operation-security-query-api-keys) and [retrieving information]({{es-apis}}operation/operation-security-get-api-key) on all {{es}} API keys.
 
+`recall_context_engine` {applies_to}`serverless: ga` {applies_to}`stack: ga 9.7`
+:   Privilege to recall from the Context Engine.
+
 `transport_client` {applies_to}`serverless: unavailable`
 :   All privileges necessary for a transport client to connect. Required by the remote cluster to enable [{{ccs}}](docs-content://deploy-manage/remote-clusters/remote-clusters-self-managed.md).
 

@@ -227,6 +227,7 @@ public class ClusterPrivilegeResolver {
     ).collect(Collectors.toSet());
     private static final Set<String> MANAGE_SEARCH_QUERY_RULES_PATTERN = Set.of("cluster:admin/xpack/query_rules/*");
     private static final Set<String> MANAGE_CONTEXT_ENGINE_PATTERN = Set.of("cluster:admin/xpack/context_engine/*");
+    private static final Set<String> RECALL_CONTEXT_ENGINE_PATTERN = Set.of("cluster:admin/xpack/context_engine/recall");
     private static final Set<String> MANAGE_SEARCH_SYNONYMS_PATTERN = Set.of(
         "cluster:admin/synonyms/*",
         "cluster:admin/synonyms_sets/*",
@@ -447,6 +448,10 @@ public class ClusterPrivilegeResolver {
         "manage_context_engine",
         MANAGE_CONTEXT_ENGINE_PATTERN
     );
+    public static final NamedClusterPrivilege RECALL_CONTEXT_ENGINE = new ActionClusterPrivilege(
+        "recall_context_engine",
+        RECALL_CONTEXT_ENGINE_PATTERN
+    );
     public static final NamedClusterPrivilege CROSS_CLUSTER_SEARCH = new ActionClusterPrivilege(
         "cross_cluster_search",
         CROSS_CLUSTER_SEARCH_PATTERN
@@ -548,6 +553,7 @@ public class ClusterPrivilegeResolver {
             POST_BEHAVIORAL_ANALYTICS_EVENT,
             MANAGE_SEARCH_QUERY_RULES,
             MANAGE_CONTEXT_ENGINE,
+            RECALL_CONTEXT_ENGINE,
             CROSS_CLUSTER_SEARCH,
             CROSS_CLUSTER_REPLICATION,
             READ_CONNECTOR_SECRETS,

@@ -1833,6 +1833,24 @@ public class ExternalSourceResolver {
                     }
                 }, listener::onFailure);
                 if (cacheable) {
+                    String boundReadConfig = ReadConfigFingerprint.of(base.schema(), declaredReadSpecOf(declaredMapping));
+                    long anchorEstimatedBytes = -1L;
+                    ExternalSourceMetadata gatherAnchor = anchorMetadata;
+                    if (anchorMetadata instanceof CacheBackedMetadata cachedAnchor) {
+                        SchemaCacheEntry anchorEntry = cachedAnchor.cachedEntry();
+                        anchorEstimatedBytes = anchorEntry.estimatedBytes();
+                        if (schemaRecordAnswersTheRead(anchorEntry, boundReadConfig) == false) {
+                            SchemaCacheKey anchorSchemaKey = SchemaCacheKey.build(
+                                listing.path(0).toString(),
+                                listing.lastModifiedMillis(0),
+                                listing.version(0),
+                                datasetIdentity(listing.path(0).objectName(), storageIdentity, secretIdentity, storageConfig(config)),
+                                false
+                            );
+                            Map<String, Object> boundStats = cachedStatistics(anchorSchemaKey, anchorEntry, boundReadConfig);
+                            gatherAnchor = buildMetadataFromCache(anchorEntry, anchorEntry.toAttributes(), config, boundStats, null);
+                        }
+                    }
                     readAndAggregateAllFileStatsWithCache(
                         listing,
                         storageIdentity,
@@ -1845,8 +1863,10 @@ public class ExternalSourceResolver {
                         // Every file on this rail is read at the anchor's schema, so that is the read whose
                         // statistics each per-file lookup wants. Null leaves every lookup on the schema record
                         // alone, which is the behaviour before this address existed.
-                        ReadConfigFingerprint.of(base.schema(), declaredReadSpecOf(declaredMapping)),
+                        boundReadConfig,
                         everyFileNeededForThePromise,
+                        withSourceType(gatherAnchor, datasetFormat),
+                        anchorEstimatedBytes,
                         statsListener
                     );
                 } else {
@@ -2647,6 +2667,11 @@ public class ExternalSourceResolver {
             }
 
             @Override
+            public SchemaCacheEntry cachedEntry() {
+                return entry;
+            }
+
+            @Override
             public String location() {
                 return entry.location();
             }
@@ -3114,6 +3139,8 @@ public class ExternalSourceResolver {
      */
     private interface CacheBackedMetadata extends ExternalSourceMetadata {
         boolean sharesCachedSourceMetadata();
+
+        SchemaCacheEntry cachedEntry();
     }
 
     private static void closePrivateSchemaLists(@Nullable ExternalPlanningReservation.Run privateLists) {
@@ -3204,6 +3231,8 @@ public class ExternalSourceResolver {
             null,
             GatherPurpose.SCHEMA_RECONCILIATION,
             false,
+            null,
+            -1L,
             ActionListener.wrap(perFile -> {
                 Map<StoragePath, SourceMetadata> result = new LinkedHashMap<>();
                 for (int i = 0; i < fileCount; i++) {
@@ -3311,6 +3340,8 @@ public class ExternalSourceResolver {
             null,
             GatherPurpose.STATS_AGGREGATE,
             everyFileNeededForThePromise,
+            null,
+            -1L,
             listener
         );
     }
@@ -3327,19 +3358,23 @@ public class ExternalSourceResolver {
         @Nullable String boundReadConfig,
         GatherPurpose purpose,
         boolean everyFileNeededForThePromise,
+        @Nullable SourceMetadata anchorMetadata,
+        long anchorEstimatedBytes,
         ActionListener<List<SourceMetadata>> listener
     ) {
         int fileCount = fileList.fileCount();
+        // Keep full sample depth for skip_row stats gathers so late-row type drift in a sibling does not
+        // spuriously classify an anchor column as pinned and strip its row count at commit.
         int schemaSampleShare = purpose.requiresEveryFile() ? schemaSampleShare(fileCount) : 1;
         Map<String, Integer> sharedSampleSizeByFormat = cacheable && schemaSampleShare > 1 ? new ConcurrentHashMap<>() : null;
         ExternalPlanningReservation localReservation = planningReservation;
         final ExternalPlanningReservation.Run resultsRun = localReservation != null ? localReservation.openRun() : null;
         AtomicReferenceArray<SourceMetadata> results = new AtomicReferenceArray<>(fileCount);
         AtomicReference<Exception> failure = new AtomicReference<>();
-        Iterator<Integer> indices = indexIterator(fileCount);
         // Multi-file fan-out only. A listing that cannot fit the schema budget must not admit entries: the
         // first wave would prune other datasets. Single-file resolves cache as before.
         SchemaFanOutAdmission admission = cacheable && fileCount > 1 ? new SchemaFanOutAdmission(fileCount) : null;
+        Iterator<Integer> indices = indexIterator(fileCount);
         ThrottledIterator.run(indices, (releasable, i) -> {
             if (failure.get() != null) {
                 // A previous file already failed (or the query was cancelled) — drain the remaining items
@@ -3371,6 +3406,19 @@ public class ExternalSourceResolver {
                 if (fold != null) {
                     fold.accept(i, meta);
                 }
+                if (i == 0
+                    && anchorMetadata != null
+                    && admission != null
+                    && anchorEstimatedBytes >= 0
+                    && purpose.requiresEveryFile() == false
+                    && everyFileNeededForThePromise == false
+                    && fold != null
+                    && fold.canStillProduceAnAggregate() == false) {
+                    // Only pre-size from the anchor when slot 0 already killed the fold and the promise allows
+                    // stopping. Live footer folds and required skip_row gathers read every file regardless, so
+                    // keeping first-miss sizing avoids letting a wide anchor suppress caching narrower siblings.
+                    admission.tryAdmit(anchorEstimatedBytes);
+                }
                 // Fold and slim the original metadata so its private schema list stays reachable for the
                 // planning charge. The canonical wrapper is applied after and forwards the rest.
                 SourceMetadata stored = fold != null && fileCount > 1 ? RunningFileStatsFold.slim(meta) : meta;
@@ -3399,6 +3447,12 @@ public class ExternalSourceResolver {
             // itemListener.onFailure so runAfter(..., releasable::close) always runs.
             try {
                 throwIfCancelled();
+                if (i == 0 && anchorMetadata != null) {
+                    // ThrottledIterator runs i == 0 synchronously on the calling thread before pulling i == 1,
+                    // so slot 0 still completes before remainingReadsBuyNothing evaluates subsequent files.
+                    itemListener.onResponse(anchorMetadata);
+                    return;
+                }
                 StoragePath filePath = fileList.path(i);
                 // Length + mtime come from the directory listing: thread them through so the factory can build the
                 // storage object without a synchronous existence/HEAD probe on the executor thread before the async
@@ -3698,13 +3752,15 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Whether a multi-file fan-out may retain schema-cache entries. The first miss's weight times the file
-     * count estimates the listing. Over the schema budget, every put in this fan-out is refused. That
-     * decision happens on the first miss, before any put, so a refused listing never occupies a slot.
-     * Later files follow the same decision: one listing shares a schema, and the first harvest is the
-     * size estimate. A narrower first file can still admit a wider listing, and those puts can evict
-     * other datasets. An estimate just under the whole schema budget is still admitted and can flush
-     * other datasets on its own. Single-file resolves do not use this gate.
+     * Whether a multi-file fan-out may retain schema-cache entries. The anchor's (when slot 0 kills a stoppable
+     * fold) or first miss's weight times the file count estimates the listing. Over the schema budget, every put in
+     * this fan-out is refused. Pre-sizing from the anchor happens on slot 0 before slot 1 is pulled so an over-budget
+     * stoppable fan-out cannot emit an initial wave of doomed reads; live footer folds and required {@code skip_row}
+     * gathers fall back to first-miss sizing so a wide anchor does not suppress caching narrower siblings. Later
+     * files follow the same decision: one listing shares a schema, and the first harvest is the size estimate. A
+     * narrower anchor/first file can still admit a wider listing, and those puts can evict other datasets. An
+     * estimate just under the whole schema budget is still admitted and can flush other datasets on its own.
+     * Single-file resolves do not use this gate.
      * <p>
      * <b>The estimate counts schema records only.</b> The reconcile may later file a read-addressed statistics
      * record for a file whose own stamp does not match the harvest, and that put goes through the statistics
@@ -3722,7 +3778,7 @@ public class ExternalSourceResolver {
             this.fileCount = fileCount;
         }
 
-        /** Whether this fan-out is still admitting. True while undecided - it sizes on the first entry offered. */
+        /** Whether this fan-out is still admitting. True while undecided - it sizes on the anchor or first entry. */
         boolean stillAdmitting() {
             synchronized (this) {
                 return refuse == false;
@@ -3730,13 +3786,17 @@ public class ExternalSourceResolver {
         }
 
         boolean tryAdmit(SchemaCacheEntry entry) {
+            return tryAdmit(entry.estimatedBytes());
+        }
+
+        boolean tryAdmit(long estimatedBytes) {
             synchronized (this) {
                 if (refuse) {
                     return false;
                 }
                 if (sized == false) {
                     sized = true;
-                    if ((long) fileCount * entry.estimatedBytes() > cacheService.schemaBudget()) {
+                    if ((long) fileCount * estimatedBytes > cacheService.schemaBudget()) {
                         refuse = true;
                         cacheService.recordSchemaFanOutRefused();
                         // The three numbers behind the verdict; nothing else reports them. The verdict is one
@@ -3744,7 +3804,7 @@ public class ExternalSourceResolver {
                         LOGGER.debug(
                             "schema fan-out refused: [{}] files x [{}] estimated bytes exceeds schema budget [{}]",
                             fileCount,
-                            entry.estimatedBytes(),
+                            estimatedBytes,
                             cacheService.schemaBudget()
                         );
                         return false;
@@ -4353,6 +4413,8 @@ public class ExternalSourceResolver {
         Map<StoragePath, SourceStatistics> slimStatsOut,
         @Nullable String boundReadConfig,
         boolean everyFileNeededForThePromise,
+        @Nullable SourceMetadata anchorMetadata,
+        long anchorEstimatedBytes,
         ActionListener<Map<String, Object>> listener
     ) {
         gatherPerFile(
@@ -4367,6 +4429,8 @@ public class ExternalSourceResolver {
             boundReadConfig,
             GatherPurpose.STATS_AGGREGATE,
             everyFileNeededForThePromise,
+            anchorMetadata,
+            anchorEstimatedBytes,
             ActionListener.wrap(allMeta -> {
                 collectReadConfigs(listing, allMeta, readConfigsOut);
                 collectInferredTypes(listing, allMeta, inferredTypesOut);

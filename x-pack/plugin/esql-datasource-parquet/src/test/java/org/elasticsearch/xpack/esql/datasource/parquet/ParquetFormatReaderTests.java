@@ -115,9 +115,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
@@ -8360,6 +8365,504 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
         }
         return new LongBlockValues(values);
+    }
+
+    /**
+     * Staged late-mat: when a cast predicate ({@code x >= 40}) precedes a non-cast
+     * predicate ({@code keep == 1}), Stage 0 evaluates {@code keep == 1} first and rejects the
+     * bad row before Stage 1 casts {@code x}, so {@code fail_fast} succeeds with zero warnings.
+     */
+    public void testStagedFailFastIgnoresUnparseableCastPredicateOnRejectedRow() throws Exception {
+        byte[] parquetData = declaredLongWithKeepFile(List.of("41", "bad", "43"), List.of(1L, 0L, 1L));
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(pushed);
+        List<Attribute> plannerTypes = List.of(xAttr, keepAttr);
+        List<Long> values = readLongColumnValues(reader, parquetData, List.of("x", "keep"), 10, plannerTypes, ErrorPolicy.STRICT);
+        assertEquals(List.of(41L, 43L), values);
+        assertTrue("no coercion failure, so no warning", drainWarnings().isEmpty());
+    }
+
+    /**
+     * Staged late-mat: under {@code null_field} only surviving rows of Stage 0 are cast
+     * for a Stage-1 cast predicate; rejected {@code "bad"} produces no warning while surviving
+     * {@code "nope"} warns once and is filtered out by {@code x >= 40}.
+     */
+    public void testStagedNullFieldWarnsOnlyForSurvivingCastPredicateRows() throws Exception {
+        byte[] parquetData = declaredLongWithKeepFile(List.of("41", "bad", "nope", "43"), List.of(1L, 0L, 1L, 1L));
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(pushed);
+        List<Attribute> plannerTypes = List.of(xAttr, keepAttr);
+        List<Long> values = readLongColumnValues(reader, parquetData, List.of("x", "keep"), 10, plannerTypes, ErrorPolicy.PERMISSIVE);
+        assertEquals(List.of(41L, 43L), values);
+        List<String> warnings = drainWarnings();
+        assertEquals("Expected summary + 1 detail (surviving bad value only), got: " + warnings, 2, warnings.size());
+        assertTrue("detail names the surviving bad value: " + warnings, warnings.get(1).contains("nope"));
+        assertFalse("filtered-out value never converted: " + warnings, warnings.get(1).contains("bad"));
+    }
+
+    /**
+     * Staged late-mat (single-phase): single row group and single page spanning two
+     * batches, where batch 0 has {@code keep = 1} and batch 1 is all {@code keep = 0} with
+     * {@code x = "bad"}. Stats min/max {@code [0, 1]} cannot prune, so Stage 0 must skip casting
+     * batch 1 entirely under {@code fail_fast}.
+     */
+    public void testStagedStage0AllRejectedBatchSkipsCastDefeatingStatsPruning() throws Exception {
+        byte[] parquetData = declaredLongWithKeepFile(
+            List.of("41", "42", "43", "44", "bad", "bad", "bad", "bad"),
+            List.of(1L, 1L, 1L, 1L, 0L, 0L, 0L, 0L)
+        );
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(pushed);
+        List<Attribute> plannerTypes = List.of(xAttr, keepAttr);
+        List<Long> values = readLongColumnValues(reader, parquetData, List.of("x", "keep"), 4, plannerTypes, ErrorPolicy.STRICT);
+        assertEquals(List.of(41L, 42L, 43L, 44L), values);
+        assertTrue(drainWarnings().isEmpty());
+    }
+
+    /**
+     * Staged late-mat: two cast predicate columns ({@code x} declared {@code long},
+     * {@code y} declared {@code double}) narrow sequentially in separate cast stages so {@code x}
+     * rejects row 1 before {@code y} is cast.
+     */
+    public void testStagedMultipleCastPredicatesNarrowSequentially() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("y")
+            .named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("x", "50");
+            g0.add("y", "2.0");
+            Group g1 = factory.newGroup();
+            g1.add("x", "10");
+            g1.add("y", "not_a_double");
+            return List.of(g0, g1);
+        });
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute yAttr = new ReferenceAttribute(Source.EMPTY, "y", DataType.DOUBLE);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new GreaterThanOrEqual(Source.EMPTY, yAttr, new Literal(Source.EMPTY, 1.5, DataType.DOUBLE), null)
+            )
+        );
+        ParquetFormatReader reader = declaredReader("x", "y").withPushedFilter(pushed);
+        List<Attribute> plannerTypes = List.of(xAttr, yAttr);
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(List.of("x", "y"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+            )
+        ) {
+            Page p = it.next();
+            try {
+                assertEquals(1, p.getPositionCount());
+                assertEquals(50L, ((LongBlock) p.getBlock(0)).getLong(0));
+                assertEquals(2.0, ((DoubleBlock) p.getBlock(1)).getDouble(0), 0.0);
+            } finally {
+                p.releaseBlocks();
+            }
+            assertFalse(it.hasNext());
+        }
+        assertTrue(drainWarnings().isEmpty());
+    }
+
+    /**
+     * Staged late-mat: {@code NOT} and {@code IS NULL} over a cast predicate column run
+     * after Stage 0 rejects rows and evaluate on cast values.
+     */
+    public void testStagedNotAndIsNullOnCastPredicateColumn() throws Exception {
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        List<Attribute> plannerTypes = List.of(xAttr, keepAttr);
+        Expression keepEq1 = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        Expression notEq41 = new Not(Source.EMPTY, new Equals(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 41L, DataType.LONG), null));
+
+        // 1. keep == 1 AND NOT (x == 41): rejected bad row succeeds under fail_fast
+        byte[] okData = declaredLongWithKeepFile(List.of("42", "bad"), List.of(1L, 0L));
+        ParquetPushedExpressions notPushed = new ParquetPushedExpressions(List.of(notEq41, keepEq1));
+        assertEquals(
+            List.of(42L),
+            readLongColumnValues(
+                declaredReader("x").withPushedFilter(notPushed),
+                okData,
+                List.of("x", "keep"),
+                10,
+                plannerTypes,
+                ErrorPolicy.STRICT
+            )
+        );
+        assertTrue(drainWarnings().isEmpty());
+
+        // 2. Surviving bad row still throws fail_fast
+        byte[] badSurvivorData = declaredLongWithKeepFile(List.of("42", "bad"), List.of(1L, 1L));
+        expectThrows(
+            InvalidArgumentException.class,
+            () -> readLongColumnValues(
+                declaredReader("x").withPushedFilter(notPushed),
+                badSurvivorData,
+                List.of("x", "keep"),
+                10,
+                plannerTypes,
+                ErrorPolicy.STRICT
+            )
+        );
+
+        // 3. Under PERMISSIVE, surviving "nope" warns once and NOT(null) drops it; rejected "bad" does not warn
+        byte[] mixedData = declaredLongWithKeepFile(List.of("42", "bad", "nope"), List.of(1L, 0L, 1L));
+        assertEquals(
+            List.of(42L),
+            readLongColumnValues(
+                declaredReader("x").withPushedFilter(notPushed),
+                mixedData,
+                List.of("x", "keep"),
+                10,
+                plannerTypes,
+                ErrorPolicy.PERMISSIVE
+            )
+        );
+        List<String> notWarnings = drainWarnings();
+        assertEquals("Expected summary + 1 detail: " + notWarnings, 2, notWarnings.size());
+        assertTrue(notWarnings.get(1).contains("nope"));
+        assertFalse(notWarnings.get(1).contains("bad"));
+
+        // 4. keep == 1 AND x IS NULL under PERMISSIVE: surviving "nope" casts to null and returns 1 row with 1 warning
+        ParquetPushedExpressions isNullPushed = new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, xAttr), keepEq1));
+        assertEquals(
+            Arrays.asList((Long) null),
+            readLongColumnValues(
+                declaredReader("x").withPushedFilter(isNullPushed),
+                mixedData,
+                List.of("x", "keep"),
+                10,
+                plannerTypes,
+                ErrorPolicy.PERMISSIVE
+            )
+        );
+        List<String> isNullWarnings = drainWarnings();
+        assertEquals("Expected summary + 1 detail: " + isNullWarnings, 2, isNullWarnings.size());
+        assertTrue(isNullWarnings.get(1).contains("nope"));
+        assertFalse(isNullWarnings.get(1).contains("bad"));
+    }
+
+    /**
+     * Staged late-mat (single-phase): fused {@code STRING_PARSE} ({@code BINARY UTF8}
+     * declared {@code datetime}) uses {@code readSurvivors -> readBatchSparse} in Stage 1 so
+     * {@code fail_fast} ignores unparseable values on Stage-0 rejected rows.
+     */
+    public void testStagedFusedStringParseDatetimeSkipsRejectedRowInSinglePhase() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("ts", "2026-01-01T00:00:00Z");
+            g0.add("keep", 1L);
+            Group g1 = factory.newGroup();
+            g1.add("ts", "not-a-date");
+            g1.add("keep", 0L);
+            return List.of(g0, g1);
+        });
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        long thresholdMillis = Instant.parse("2025-01-01T00:00:00Z").toEpochMilli();
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, thresholdMillis, DataType.DATETIME), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        ParquetFormatReader reader = declaredReader("ts").withPushedFilter(pushed);
+        List<Attribute> plannerTypes = List.of(tsAttr, keepAttr);
+        List<Long> values = readLongColumnValues(reader, parquetData, List.of("ts", "keep"), 10, plannerTypes, ErrorPolicy.STRICT);
+        assertEquals(List.of(Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()), values);
+        assertTrue(drainWarnings().isEmpty());
+    }
+
+    /**
+     * Staged late-mat: soundness &amp; LIST guards — a surviving bad value still throws
+     * {@code fail_fast}, a {@code LIST} cast column stays eager in Stage 0, and {@code skip_row}
+     * disables staging cleanly.
+     */
+    public void testStagedSoundnessListEagerAndSkipRowGateGuards() throws Exception {
+        // 1. Surviving bad scalar value still throws fail_fast
+        byte[] badScalar = declaredLongWithKeepFile(List.of("41", "bad"), List.of(1L, 1L));
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions scalarPushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        expectThrows(
+            InvalidArgumentException.class,
+            () -> readLongColumnValues(
+                declaredReader("x").withPushedFilter(scalarPushed),
+                badScalar,
+                List.of("x", "keep"),
+                10,
+                List.of(xAttr, keepAttr),
+                ErrorPolicy.STRICT
+            )
+        );
+
+        // 2. LIST<string> declared LONG stays eager in Stage 0 even when Stage-0 non-cast rejects rows
+        Type listType = Types.optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("vals");
+        MessageType listSchema = new MessageType(
+            "test_schema",
+            listType,
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("keep")
+        );
+        byte[] listData = createParquetFile(listSchema, factory -> {
+            Group g1 = factory.newGroup();
+            g1.addGroup("vals").addGroup("list").append("element", "41");
+            g1.add("keep", 1L);
+            Group g2 = factory.newGroup();
+            g2.addGroup("vals").addGroup("list").append("element", "bad");
+            g2.add("keep", 0L);
+            return List.of(g1, g2);
+        });
+        ReferenceAttribute valsAttr = new ReferenceAttribute(Source.EMPTY, "vals", DataType.LONG);
+        ParquetPushedExpressions listPushed = new ParquetPushedExpressions(
+            List.of(
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
+                new MvContains(Source.EMPTY, valsAttr, new Literal(Source.EMPTY, 41L, DataType.LONG))
+            )
+        );
+        try (
+            CloseableIterator<Page> it = declaredReader("vals").withPushedFilter(listPushed)
+                .readRange(
+                    createStorageObject(listData),
+                    new RangeReadContext(List.of("vals", "keep"), 10, 0, listData.length, List.of(valsAttr, keepAttr), ErrorPolicy.STRICT)
+                )
+        ) {
+            expectThrows(InvalidArgumentException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+
+        // 3. skip_row (rowDropHelper != null) disables staging: eager decode warns on bad row even with keep=0
+        byte[] skipData = declaredLongWithKeepFile(List.of("41", "bad"), List.of(1L, 0L));
+        List<Long> skipValues = readLongColumnValues(
+            declaredReader("x").withPushedFilter(scalarPushed),
+            skipData,
+            List.of("x", "keep"),
+            10,
+            List.of(xAttr, keepAttr),
+            ErrorPolicy.LENIENT
+        );
+        assertEquals(List.of(41L), skipValues);
+        List<String> skipWarnings = drainWarnings();
+        assertEquals("skip_row must stay eager and report the rejected bad row: " + skipWarnings, 2, skipWarnings.size());
+        assertTrue("detail must mention rejected bad value: " + skipWarnings, skipWarnings.get(1).contains("bad"));
+    }
+
+    /**
+     * Staged late-mat (P2): a cast {@code LIST} column referenced only inside a later mixed
+     * {@code OR} conjunct ({@code keep == 1 AND (x >= 40 OR MV_CONTAINS(vals, 41))}) must still
+     * be decoded eagerly in Stage 0 so an all-rejected batch cannot skip its {@code fail_fast}
+     * cast error and a partial batch evaluates accurately across batch boundaries.
+     */
+    public void testStagedMixedOrCastListRemainsEagerAcrossBatchBoundaries() throws IOException {
+        Type listType = Types.optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("vals");
+        MessageType schema = new MessageType(
+            "test_schema",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("keep"),
+            Types.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("x"),
+            listType
+        );
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute valsAttr = new ReferenceAttribute(Source.EMPTY, "vals", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
+                new Or(
+                    Source.EMPTY,
+                    new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                    new MvContains(Source.EMPTY, valsAttr, new Literal(Source.EMPTY, 41L, DataType.LONG))
+                )
+            )
+        );
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("x", "vals")
+        ).withPushedFilter(pushed);
+        List<Attribute> readSchema = List.of(xAttr, keepAttr, valsAttr);
+        List<String> projected = List.of("x", "keep", "vals");
+
+        // 1. All-rejected batch 0 (rows 0..3: keep=0, row 2 has vals=["bad"]) + valid batch 1 on same page
+        byte[] allRejectedBatchData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                Group g = factory.newGroup();
+                g.add("keep", i < 4 ? 0L : 1L);
+                g.add("x", i < 4 ? "10" : "41");
+                g.addGroup("vals").addGroup("list").append("element", i == 2 ? "bad" : "99");
+                groups.add(g);
+            }
+            return groups;
+        });
+        expectThrows(
+            InvalidArgumentException.class,
+            () -> readLongColumnValues(reader, allRejectedBatchData, projected, 4, readSchema, ErrorPolicy.STRICT)
+        );
+
+        // 2. Partial batch (batchSize=8) with bad LIST element on keep=0 row must also fail STRICT
+        byte[] partialBadData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            long[] keeps = { 1L, 0L, 1L, 1L };
+            String[] xs = { "41", "10", "10", "10" };
+            String[] vs = { "99", "bad", "41", "99" };
+            for (int i = 0; i < 4; i++) {
+                Group g = factory.newGroup();
+                g.add("keep", keeps[i]);
+                g.add("x", xs[i]);
+                g.addGroup("vals").addGroup("list").append("element", vs[i]);
+                groups.add(g);
+            }
+            return groups;
+        });
+        expectThrows(
+            InvalidArgumentException.class,
+            () -> readLongColumnValues(reader, partialBadData, projected, 8, readSchema, ErrorPolicy.STRICT)
+        );
+
+        // 3. Valid LIST elements: partial batch evaluates mixed Stage-0 LIST + Stage-1 scalar x accurately
+        byte[] validData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            long[] keeps = { 1L, 0L, 1L, 1L };
+            String[] xs = { "41", "41", "10", "10" };
+            String[] vs = { "99", "41", "41", "99" };
+            for (int i = 0; i < 4; i++) {
+                Group g = factory.newGroup();
+                g.add("keep", keeps[i]);
+                g.add("x", xs[i]);
+                g.addGroup("vals").addGroup("list").append("element", vs[i]);
+                groups.add(g);
+            }
+            return groups;
+        });
+        assertEquals(List.of(41L, 10L), readLongColumnValues(reader, validData, projected, 4, readSchema, ErrorPolicy.STRICT));
+    }
+
+    /**
+     * Staged late-mat: {@code DataType.IP} cast stages are always ordered after non-IP cast
+     * stages, even when the IP conjunct appears earlier in {@code ParquetPushedExpressions}.
+     */
+    public void testStagedIpCastStageRunsLastAfterOtherCastPredicates() throws IOException {
+        MessageType schema = new MessageType(
+            "test_schema",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("keep"),
+            Types.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("x"),
+            Types.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("ip")
+        );
+        byte[] data = createParquetFile(schema, factory -> {
+            Group g0 = factory.newGroup();
+            g0.add("keep", 1L);
+            g0.add("x", "41");
+            g0.add("ip", "10.0.0.1");
+
+            Group g1 = factory.newGroup();
+            g1.add("keep", 1L);
+            g1.add("x", "10");
+            g1.add("ip", "not_an_ip");
+
+            Group g2 = factory.newGroup();
+            g2.add("keep", 0L);
+            g2.add("x", "bad_long");
+            g2.add("ip", "bad_ip");
+            return List.of(g0, g1, g2);
+        });
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "ip", DataType.IP);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new IsNotNull(Source.EMPTY, ipAttr),
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("x", "ip")
+        ).withPushedFilter(pushed);
+        List<Long> values = readLongColumnValues(
+            reader,
+            data,
+            List.of("x", "keep", "ip"),
+            10,
+            List.of(xAttr, keepAttr, ipAttr),
+            ErrorPolicy.STRICT
+        );
+        assertEquals(List.of(41L), values);
+    }
+
+    private List<Long> readLongColumnValues(
+        ParquetFormatReader reader,
+        byte[] parquetData,
+        List<String> projection,
+        int batchSize,
+        List<Attribute> plannerTypes,
+        ErrorPolicy policy
+    ) throws IOException {
+        List<Long> values = new ArrayList<>();
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(projection, batchSize, 0, parquetData.length, plannerTypes, policy)
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    LongBlock xs = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        values.add(xs.isNull(p) ? null : xs.getLong(xs.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return values;
     }
 
     public void testSkipRowBudgetExceededThrows() throws Exception {

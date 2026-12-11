@@ -58,6 +58,30 @@ public final class ColumnarTestUtils {
 
     private ColumnarTestUtils() {}
 
+    /** The last format version with null slots. Readers still decode them, so a test of null slots writes in this version. */
+    public static final FormatVersion LAST_VERSION_WITH_NULL_SLOTS = FormatVersion.VERSION_VALUES_LENGTH;
+
+    /** The current version, or {@link #LAST_VERSION_WITH_NULL_SLOTS} for a column with null slots. */
+    public static FormatVersion writeVersionFor(final boolean holdsNullSlots) {
+        return holdsNullSlots ? LAST_VERSION_WITH_NULL_SLOTS : FormatVersion.CURRENT;
+    }
+
+    /** The default format, written in {@link #writeVersionFor} the given null slots. */
+    public static ColumNARDocValuesFormat formatFor(final ColumnarFieldTypeSelector typeSelector, final boolean holdsNullSlots) {
+        return new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            typeSelector,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            writeVersionFor(holdsNullSlots)
+        );
+    }
+
     /** Returns a random valid block size: a power of 2 in [{@code 128}, {@code 8192}]. */
     public static int randomValidBlockSize() {
         return 128 << randomIntBetween(0, 6);

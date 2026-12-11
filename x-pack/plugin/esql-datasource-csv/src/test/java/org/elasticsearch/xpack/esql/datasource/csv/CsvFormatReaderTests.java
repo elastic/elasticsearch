@@ -4395,8 +4395,8 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * The decoded-byte cap is a transfer bound: a file far larger than a few kilobytes must not be pulled
-     * onto the coordinator past that prefix. CSV stops after complete records, so the BufferedReader may
-     * prefetch about 64 KiB; the rest of the body must still be aborted.
+     * onto the coordinator past that prefix. CSV stops after complete records, so one short follow-up
+     * range may cover the record that crosses the cap. Close drains that prefix.
      */
     public void testMetadataStopsAtSchemaSampleBytes() throws IOException {
         StringBuilder csv = new StringBuilder("id,name,value\n");
@@ -4406,11 +4406,13 @@ public class CsvFormatReaderTests extends ESTestCase {
         byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
-        new CsvFormatReader(blockFactory).withSchemaSampleBytes(4096).metadata(object);
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024).metadata(object);
+        assertEquals("a finished sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue("the ranged body is read to its end", tracking.endOfBodyRead.get());
         assertThat(
             "metadata() must stop near the decoded-byte cap; consumed " + tracking.bytesConsumed.get() + " of " + bytes.length,
             tracking.bytesConsumed.get(),
-            Matchers.lessThan(128_000L)
+            Matchers.lessThan(96L * 1024 + 64 * 1024)
         );
         assertThat(tracking.bytesConsumed.get(), Matchers.lessThan((long) bytes.length / 2));
     }
@@ -7447,12 +7449,19 @@ public class CsvFormatReaderTests extends ESTestCase {
             }
 
             @Override
-            public InputStream newStream(long position, long length) throws IOException {
-                throw new UnsupportedOperationException("Range reads not needed for CSV");
+            public InputStream newStream(long position, long length) {
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
-            public long length() throws IOException {
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
                 return bytes.length;
             }
 
@@ -12203,9 +12212,8 @@ public class CsvFormatReaderTests extends ESTestCase {
 
         new CsvFormatReader(blockFactory).schema(object);
 
-        // Only the header line was needed. The BufferedReader pre-fills up to 64 KB on
-        // the first readLine(), so allow 2x that as a generous upper bound — but the vast
-        // majority of the multi-MB file must not have been touched.
+        // A typed header is one line. The ranged body is aborted, not drained.
+        assertTrue("a typed header must abort the sample range", tracking.aborted.get());
         assertThat(
             "readSchema must not drain the stream after reading a typed header; consumed "
                 + tracking.bytesConsumed.get()
@@ -12217,17 +12225,76 @@ public class CsvFormatReaderTests extends ESTestCase {
         );
     }
 
+    /** A typed header opens {@code bytes=0-(budget-1)} and drops that body through {@code abortStream}. */
+    public void testTypedHeaderOpensTheSampleRangeAndAbortsIt() throws IOException {
+        int budget = 64 * 1024;
+        StringBuilder csv = new StringBuilder("id:long,name:keyword\n");
+        while (csv.length() <= budget) {
+            csv.append("1,name\n");
+        }
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        List<long[]> ranges = new ArrayList<>();
+        int[] wholeOpens = { 0 };
+        int[] aborts = { 0 };
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                wholeOpens[0]++;
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                ranges.add(new long[] { position, length });
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public void abortStream(InputStream stream) throws IOException {
+                aborts[0]++;
+                stream.close();
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://typed.csv");
+            }
+        };
+
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
+        assertEquals(0, wholeOpens[0]);
+        assertEquals(1, ranges.size());
+        assertEquals(0L, ranges.get(0)[0]);
+        assertEquals(budget, ranges.get(0)[1]);
+        assertEquals(1, aborts[0]);
+    }
+
     /**
-     * Regression guard: for plain (untyped) headers, type inference reads a bounded sample
-     * of rows, but the remaining file body must not be drained on close.
-     * <p>
-     * This test uses a mock stream that simulates the drain-on-close behaviour. The test
-     * fails against the unfixed code and passes once the fix aborts the stream after the
-     * sample rows are consumed.
+     * An inferred schema reads a bounded prefix. Close drains that prefix and does not read the rest of the file.
      */
     public void testReadSchemaDoesNotDrainStream_inferredSchema() throws IOException {
-        // Plain headers trigger type inference from a sample (default 40 000 rows).
-        // The file contains 200 000 rows so most of it should remain unread after schema().
         StringBuilder csv = new StringBuilder("id,name,value\n");
         for (int i = 0; i < 200_000; i++) {
             csv.append(i).append(",name_").append(i).append(",").append(i * 1.5).append("\n");
@@ -12238,10 +12305,9 @@ public class CsvFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        new CsvFormatReader(blockFactory).schema(object);
+        new CsvFormatReader(blockFactory).withSchemaSampleBytes(256 * 1024).schema(object);
 
-        // The sample covers at most DEFAULT_SAMPLE_SIZE rows, which is a small fraction
-        // of the 200 000-row file. The remaining body must not be drained.
+        assertFalse("a finished sample drains its range instead of aborting it", tracking.aborted.get());
         assertThat(
             "readSchema must not drain beyond the schema sample; consumed "
                 + tracking.bytesConsumed.get()
@@ -12251,6 +12317,77 @@ public class CsvFormatReaderTests extends ESTestCase {
             tracking.bytesConsumed.get(),
             Matchers.lessThan((long) bytes.length / 2)
         );
+    }
+
+    /**
+     * The record that crosses the byte budget is still part of the sample, so the GET continues with one
+     * short range. The type that row widens to is the same type a sample that covers the row would infer.
+     */
+    public void testInferredSchemaFollowUpCoversTheCrossingRow() throws IOException {
+        // "21474" still parses as an int. The rest of "2147483648" does not, so a truncated range stays INTEGER.
+        StringBuilder csv = new StringBuilder("id\n");
+        while (csv.length() < 12) {
+            csv.append("1\n");
+        }
+        int budget = csv.length() + 5;
+        csv.append("2147483648\n");
+        csv.append("1\n");
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        List<long[]> ranges = new ArrayList<>();
+        int[] wholeOpens = { 0 };
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                wholeOpens[0]++;
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                ranges.add(new long[] { position, length });
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://crossing.csv");
+            }
+        };
+
+        List<Attribute> ranged = new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
+        assertEquals(DataType.LONG, ranged.get(0).dataType());
+        assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
+        assertEquals(0L, ranges.get(0)[0]);
+        assertEquals(budget, ranges.get(0)[1]);
+        assertThat(ranges.size(), Matchers.greaterThanOrEqualTo(2));
+        assertEquals(budget, ranges.get(1)[0]);
+        assertThat(ranges.get(1)[1], Matchers.lessThanOrEqualTo((long) budget));
+
+        List<Attribute> covered = new CsvFormatReader(blockFactory).withSchemaSampleBytes(bytes.length)
+            .schema(createStorageObject(csv.toString()));
+        assertEquals(covered.get(0).dataType(), ranged.get(0).dataType());
     }
 
     // -- Multi-split _rowPosition repeatability --

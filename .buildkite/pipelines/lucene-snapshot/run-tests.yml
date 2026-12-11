@@ -1,3 +1,4 @@
+# This file is auto-generated. See .buildkite/pipelines/lucene-snapshot/run-tests.template.yml
 steps:
   - label: sanity-check
     command: .ci/scripts/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints precommit
@@ -63,11 +64,7 @@ steps:
         timeout_in_minutes: 300
         matrix:
           setup:
-            BWC_VERSION:
-              - 8.19.23
-              - 9.4.8
-              - 9.5.5
-              - 9.6.0
+            BWC_VERSION: ["8.19.27", "9.5.8", "9.6.1", "9.7.0"]
         agents:
           provider: gcp
           image: family/elasticsearch-ubuntu-2404

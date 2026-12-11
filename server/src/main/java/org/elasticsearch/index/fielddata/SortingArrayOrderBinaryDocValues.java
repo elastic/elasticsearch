@@ -31,6 +31,9 @@ import java.io.IOException;
  *   <li>{@code .counts >= 2}, binary present &rarr; {@code [len+1][val]...} slots, where {@code len+1 == 0} marks a (dropped) null</li>
  * </ul>
  * The reader advances on {@code .counts} so an all-null or empty array (counts present, binary absent) is handled correctly.
+ * <p>
+ * The reader keeps its scratch space for its lifetime. The scratch grows with the largest number of non-null values that the reader has
+ * returned for one document, not with the number of stored slots.
  */
 public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValues {
 
@@ -85,10 +88,7 @@ public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValu
             return true;
         }
 
-        // two or more slots: [len+1][val]..., where len+1 == 0 marks a null we drop. Size the scratch to the slot count (an upper bound
-        // on the surviving non-null values) before decoding, then trim the count to the non-null total.
-        count = slotCount;
-        grow();
+        // two or more slots: [len+1][val]..., where len+1 == 0 marks a null we drop.
         in.reset(bytes.bytes, bytes.offset, bytes.length);
         int nonNull = 0;
         for (int i = 0; i < slotCount; i++) {
@@ -98,6 +98,9 @@ public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValu
             }
             int length = encodedLength - 1;
             int offset = in.getPosition();
+            if (nonNull == values.length) {
+                growToFitRemainingSlots(nonNull, offset + length, slotCount - i - 1);
+            }
             values[nonNull].copyBytes(bytes.bytes, offset, length);
             in.setPosition(offset + length);
             nonNull++;
@@ -105,5 +108,33 @@ public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValu
         count = nonNull;
         sort();
         return nonNull > 0;
+    }
+
+    /**
+     * Grows the scratch to hold the {@code retained} values already copied, the value being copied, and the non-null values in the
+     * {@code remainingSlots} slots that follow it. Leaves the stream after those slots, so the caller must set the position again.
+     *
+     * @param nextSlotPosition stream position of the slot that follows the value being copied
+     */
+    private void growToFitRemainingSlots(int retained, int nextSlotPosition, int remainingSlots) throws IOException {
+        in.setPosition(nextSlotPosition);
+        count = retained + 1 + countRemainingNonNull(remainingSlots);
+        grow();
+    }
+
+    /**
+     * Counts the non-null values in the next {@code remainingSlots} slots, starting at the stream position. Leaves the stream after
+     * those slots.
+     */
+    private int countRemainingNonNull(int remainingSlots) throws IOException {
+        int nonNull = 0;
+        for (int i = 0; i < remainingSlots; i++) {
+            int encodedLength = in.readVInt();
+            if (encodedLength != 0) {
+                nonNull++;
+                in.skipBytes(encodedLength - 1);
+            }
+        }
+        return nonNull;
     }
 }

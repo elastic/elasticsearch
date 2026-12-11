@@ -1,5 +1,6 @@
 # WHERE NESTED_ANY(<predicate>) runs in Lucene as a nested query when the predicate translates, so only parents with a matching
-# child leave the index: documents_found counts them. Otherwise the predicate filters in memory and every parent is read.
+# child leave the index: documents_found counts them. When only some of its conjuncts translate, those prune parents and the
+# predicate still filters in memory. When none translate, the predicate filters in memory and every parent is read.
 setup:
   - requires:
       test_runner_features: [capabilities]
@@ -113,6 +114,26 @@ setup:
   - match: { documents_found: 2 }
 
 ---
+"the pushable conjunct of one nested predicate prunes parents and the other is rechecked on the same child":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_partial_pushdown]
+      reason: "a NESTED_ANY with a conjunct Lucene cannot run is only pushed as a superset in newer versions"
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_push | WHERE NESTED_ANY(items.sku IN ("pen", "cup") AND items.price + items.qty >= 21) | KEEP id | SORT id | LIMIT 10'
+  - match:
+      values:
+      - ["d"]
+  - match: { documents_found: 2 }
+
+---
 "a pushed predicate that needs a recheck is pushed once and still filtered":
   - do:
       indices.create:
@@ -157,6 +178,46 @@ setup:
         allow_partial_results: false
         body:
           query: 'FROM na_recheck | WHERE NESTED_ANY(MV_GREATER(items.dbl, 1.5)) AND NESTED_ANY(items.sku == "x") | KEEP id | SORT id | LIMIT 10'
+  - match:
+      values:
+      - ["above"]
+  - match: { documents_found: 2 }
+
+---
+"an approximate conjunct beside an exact one in one nested predicate is pushed and still rechecked":
+  - do:
+      indices.create:
+        index: na_recheck
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            dynamic: strict
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  dbl: { type: double }
+                  sku: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "na_recheck", "_id": "on_bound" } }
+          - { "id": "on_bound", "items": [ { "dbl": 1.0, "sku": "x" }, { "dbl": 1.5, "sku": "x" } ] }
+          - { "index": { "_index": "na_recheck", "_id": "above" } }
+          - { "id": "above", "items": [ { "dbl": 2.0, "sku": "x" } ] }
+          - { "index": { "_index": "na_recheck", "_id": "other_sku" } }
+          - { "id": "other_sku", "items": [ { "dbl": 2.0, "sku": "y" } ] }
+          - { "index": { "_index": "na_recheck", "_id": "below" } }
+          - { "id": "below", "items": [ { "dbl": 1.0, "sku": "x" } ] }
+  - match: { errors: false }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_recheck | WHERE NESTED_ANY(MV_GREATER(items.dbl, 1.5) AND items.sku == "x") | KEEP id | SORT id | LIMIT 10'
   - match:
       values:
       - ["above"]

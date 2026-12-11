@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -616,6 +617,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
 
         Set<Setting<?>> registered = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         registered.add(EsqlPlugin.GROK_WATCHDOG_MAX_EXECUTION_TIME);
+        registered.add(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, registered);
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getSettings()).thenReturn(Settings.EMPTY);
@@ -687,7 +689,8 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             // Holds no node back, so every node of a state is a worker.
             new ExternalWorkerReadiness(clusterService, null, threadPool, false),
             null,
-            null
+            null,
+            new ReplicaSelectionStats(new ResponseCollectorService(clusterService), EsExecutors.DIRECT_EXECUTOR_SERVICE)
         );
     }
 

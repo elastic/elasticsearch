@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 161123
+pr: 168503
+summary: Keep left columns when INLINE STATS folds
+type: bug

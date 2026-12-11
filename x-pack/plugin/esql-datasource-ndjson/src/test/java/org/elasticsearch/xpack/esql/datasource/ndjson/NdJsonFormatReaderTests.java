@@ -257,14 +257,11 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     // --- Stream drain prevention ---
 
     /**
-     * Regression guard: {@code metadata()} must not drain the full stream body after reading the
-     * schema sample. On S3, {@code close()} drains all remaining bytes to reuse the HTTP
-     * connection; for a multi-GB file this would block the search thread for minutes. The fix
-     * calls {@code object.abortStream(stream)} instead of closing directly.
+     * The sample GET is a prefix no larger than the byte budget. Close drains that prefix so the
+     * connection can be reused, and does not read the rest of the object.
      */
     public void testMetadataDoesNotDrainStream() throws IOException {
-        // 200 000 records; the schema sample reads at most DEFAULT_SCHEMA_SAMPLE_SIZE (20 000).
-        // The remaining ~180 000 records must not be consumed on close.
+        // 200 000 records. A 256 KiB budget stops well before the file ends.
         StringBuilder ndjson = new StringBuilder();
         for (int i = 0; i < 200_000; i++) {
             ndjson.append("{\"id\":").append(i).append(",\"name\":\"n_").append(i).append("\",\"v\":").append(i * 1.5).append("}\n");
@@ -275,14 +272,11 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        new NdJsonFormatReader(null, blockFactory).metadata(object);
+        new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(256 * 1024).metadata(object);
 
+        assertFalse("a finished sample drains its range instead of aborting it", tracking.aborted.get());
         assertThat(
-            "metadata() must not drain beyond the schema sample; consumed "
-                + tracking.bytesConsumed.get()
-                + " of "
-                + bytes.length
-                + " bytes",
+            "metadata() must not read past the schema sample; consumed " + tracking.bytesConsumed.get() + " of " + bytes.length + " bytes",
             tracking.bytesConsumed.get(),
             Matchers.lessThan((long) bytes.length / 2)
         );
@@ -328,19 +322,79 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         byte[] bytes = ndjson.toString().getBytes(StandardCharsets.UTF_8);
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
-        new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(4096).metadata(object);
+        new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(96 * 1024).metadata(object);
+        assertEquals("a finished sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue("the ranged body is read to its end", tracking.endOfBodyRead.get());
         assertThat(
             "metadata() must stop at the decoded-byte cap; consumed " + tracking.bytesConsumed.get() + " of " + bytes.length,
             tracking.bytesConsumed.get(),
-            Matchers.lessThan(8_192L)
+            Matchers.lessThanOrEqualTo(96L * 1024)
         );
     }
 
+    /** The sample GET is {@code bytes=0-(budget-1)}. The decoded cap stops inside that range, so there is no follow-up. */
+    public void testMetadataOpensOnlyTheSampleRange() throws IOException {
+        int budget = 64;
+        StringBuilder ndjson = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            ndjson.append("{\"id\":").append(i).append("}\n");
+        }
+        byte[] bytes = ndjson.toString().getBytes(StandardCharsets.UTF_8);
+        assertThat(bytes.length, Matchers.greaterThan(budget));
+        List<long[]> ranges = new ArrayList<>();
+        int[] wholeOpens = { 0 };
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                wholeOpens[0]++;
+                return new ByteArrayInputStream(bytes);
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                ranges.add(new long[] { position, length });
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long length() {
+                return bytes.length;
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://sample.ndjson");
+            }
+        };
+
+        List<Attribute> schema = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(budget).metadata(object).schema();
+        assertEquals(DataType.INTEGER, schema.get(0).dataType());
+        assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
+        assertEquals(1, ranges.size());
+        assertEquals(0L, ranges.get(0)[0]);
+        assertEquals(budget, ranges.get(0)[1]);
+    }
+
     /**
-     * Regression guard: {@code openForSchemaInference} returns a stream whose {@code close()}
-     * calls {@code abortStream} rather than a draining {@code close()}. The callers read only a
-     * schema sample and then close via try-with-resources; without the abort path S3 would drain
-     * the remaining bytes before releasing the HTTP connection.
+     * A small read of a large ranged prefix must not download the rest of that prefix, or the object.
+     * The leftover is past the pool threshold, so close drops it.
      */
     public void testOpenForSchemaInferenceDoesNotDrainStream() throws IOException {
         StringBuilder ndjson = new StringBuilder();
@@ -353,15 +407,16 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        // Simulate the production caller: open, read a small prefix (schema sample), close.
-        try (InputStream stream = NdJsonFormatReader.openForSchemaInference(object, false)) {
+        // Open a bounded prefix, read a little, close. The unused tail is dropped; the object is not read.
+        try (InputStream stream = NdJsonFormatReader.openForSchemaInference(object, false, 256 * 1024)) {
             byte[] sample = new byte[4096];
             // noinspection ResultOfMethodCallIgnored
             stream.read(sample);
         }
 
+        assertTrue("a leftover larger than the pool threshold is dropped", tracking.aborted.get());
         assertThat(
-            "openForSchemaInference close() must not drain the stream; consumed "
+            "openForSchemaInference close() must not read the rest of the object; consumed "
                 + tracking.bytesConsumed.get()
                 + " of "
                 + bytes.length
@@ -372,10 +427,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Regression guard for the {@code skipFirstLine=true} happy path: after the scanner
-     * consumes the partial first record, the returned stream's {@code close()} must abort
-     * the raw stream rather than draining it. Without the abort path, closing after a
-     * schema-sample read on S3 would drain the remaining body of a multi-GB file.
+     * Same bound when the first partial line is skipped: the unused tail of the prefix is dropped.
      */
     public void testOpenForSchemaInferenceWithSkipFirstLineDoesNotDrainStream() throws IOException {
         StringBuilder ndjson = new StringBuilder("incomplete-first-record\n");
@@ -388,14 +440,15 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        try (InputStream stream = NdJsonFormatReader.openForSchemaInference(object, true)) {
+        try (InputStream stream = NdJsonFormatReader.openForSchemaInference(object, true, 256 * 1024)) {
             byte[] sample = new byte[4096];
             // noinspection ResultOfMethodCallIgnored
             stream.read(sample);
         }
 
+        assertTrue("a leftover larger than the pool threshold is dropped", tracking.aborted.get());
         assertThat(
-            "openForSchemaInference(skipFirstLine=true) close() must not drain the stream; consumed "
+            "openForSchemaInference(skipFirstLine=true) close() must not read the rest of the object; consumed "
                 + tracking.bytesConsumed.get()
                 + " of "
                 + bytes.length
@@ -408,20 +461,18 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     /**
      * Regression guard: the {@link InputStream#close()} contract requires {@code close()} to be
      * idempotent (a no-op when the stream is already closed). The wrapper returned by
-     * {@code openForSchemaInference} must honour that and call {@code abortStream} at most once,
+     * {@code openForSchemaInference} must honour that and close the ranged body at most once,
      * even when {@code close()} is invoked twice (a real pattern in defensive cleanup chains).
-     * {@code Abortable.abort()} is not contractually guaranteed to be idempotent, so a double
-     * call could break on future SDK versions or alternate {@code Abortable} implementations.
      */
     public void testOpenForSchemaInferenceCloseIsIdempotent() throws IOException {
-        AtomicLong abortCount = new AtomicLong();
+        AtomicLong closeCount = new AtomicLong();
         StorageObject object = new BytesObject("{\"id\":1}\n".getBytes(StandardCharsets.UTF_8)) {
             @Override
-            public InputStream newStream() {
-                return new FilterInputStream(super.newStream()) {
+            public InputStream newStream(long position, long length) {
+                return new FilterInputStream(super.newStream(position, length)) {
                     @Override
                     public void close() throws IOException {
-                        abortCount.incrementAndGet();
+                        closeCount.incrementAndGet();
                         super.close();
                     }
                 };
@@ -429,11 +480,12 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         };
 
         InputStream stream = NdJsonFormatReader.openForSchemaInference(object, false);
+        assertEquals('{', stream.read());
         stream.close();
         stream.close();
         stream.close();
 
-        assertEquals("close() must call abortStream at most once across repeated invocations", 1, abortCount.get());
+        assertEquals("close() must release the ranged body at most once across repeated invocations", 1, closeCount.get());
     }
 
     /**
@@ -446,9 +498,14 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     public void testOpenForSchemaInferenceAbortsRawOnSkipFirstLineScanFailure() {
         AtomicBoolean aborted = new AtomicBoolean(false);
         IOException scanFailure = new IOException("simulated read failure during skip-first-line scan");
-        StorageObject object = new BytesObject(new byte[0]) {
+        StorageObject object = new BytesObject(new byte[] { 0 }) {
             @Override
-            public InputStream newStream() {
+            public long knownLength() {
+                return 64;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
                 return new InputStream() {
                     @Override
                     public int read() throws IOException {
@@ -471,6 +528,71 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         IOException thrown = expectThrows(IOException.class, () -> NdJsonFormatReader.openForSchemaInference(object, true));
         assertSame("the original scan failure must propagate unchanged", scanFailure, thrown);
         assertTrue("raw stream must be aborted when scanForTerminator fails", aborted.get());
+    }
+
+    /** A read that fails while inferring drops the sample range. It does not keep reading it. */
+    public void testReadTimeInferenceFailureAbortsTheRange() {
+        int[] reads = { 0 };
+        int[] aborts = { 0 };
+        IOException boom = new IOException("boom");
+        StorageObject object = new AbstractTestStorageObject() {
+            @Override
+            public InputStream newStream() {
+                return new ByteArrayInputStream(new byte[] { '{' });
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw boom;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        reads[0]++;
+                        throw boom;
+                    }
+                };
+            }
+
+            @Override
+            public void abortStream(InputStream stream) {
+                aborts[0]++;
+            }
+
+            @Override
+            public long length() {
+                return 1024 * 1024;
+            }
+
+            @Override
+            public long knownLength() {
+                return 1024 * 1024;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://fail.ndjson");
+            }
+        };
+
+        NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory).withSchemaSampleBytes(128 * 1024);
+        IOException thrown = expectThrows(IOException.class, () -> reader.read(object, FormatReadContext.builder().batchSize(16).build()));
+        assertSame(boom, thrown);
+        assertEquals("the failed sample must not be read again while it is dropped", 1, reads[0]);
+        assertEquals(1, aborts[0]);
     }
 
     /**
@@ -727,11 +849,18 @@ public class NdJsonFormatReaderTests extends ESTestCase {
 
         @Override
         public InputStream newStream(long position, long length) {
-            return new ByteArrayInputStream(bytes, (int) position, (int) length);
+            int pos = (int) position;
+            int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+            return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
         }
 
         @Override
         public long length() {
+            return bytes.length;
+        }
+
+        @Override
+        public long knownLength() {
             return bytes.length;
         }
 
@@ -758,8 +887,17 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         }
 
         @Override
+        public InputStream newStream(long position, long length) {
+            return unmarked(super.newStream(position, length));
+        }
+
+        @Override
         public InputStream newStream() {
-            return new FilterInputStream(new ByteArrayInputStream(bytes)) {
+            return unmarked(new ByteArrayInputStream(bytes));
+        }
+
+        private static InputStream unmarked(InputStream in) {
+            return new FilterInputStream(in) {
                 @Override
                 public boolean markSupported() {
                     return false;

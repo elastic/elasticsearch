@@ -236,30 +236,30 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      */
     public void testFlatDottedColumnsFromEmployeesFixtureShape() throws IOException {
         String ndjson = """
-            {
-                "birth_date":"1953-09-02T00:00:00Z",
-                "emp_no":10001,
-                "first_name":"Georgi",
-                "gender":"M",
-                "hire_date":"1986-06-26T00:00:00Z",
-                "languages":2,
-                "languages.long":2,
-                "languages.short":2,
-                "languages.byte":2,
-                "last_name":"Facello",
-                "salary":57305,
-                "height":2.03,
-                "height.float":2.03,
-                "height.scaled_float":2.03,
-                "height.half_float":2.03,
-                "still_hired":true,
-                "avg_worked_seconds":268728049,
-                "job_positions":["Senior Python Developer","Accountant"],
-                "is_rehired":[false,true],
-                "salary_change":[1.19],
-                "salary_change.int":[1],
-                "salary_change.long":[1],
-                "salary_change.keyword":["1.19"]
+            {\
+            "birth_date":"1953-09-02T00:00:00Z",\
+            "emp_no":10001,\
+            "first_name":"Georgi",\
+            "gender":"M",\
+            "hire_date":"1986-06-26T00:00:00Z",\
+            "languages":2,\
+            "languages.long":2,\
+            "languages.short":2,\
+            "languages.byte":2,\
+            "last_name":"Facello",\
+            "salary":57305,\
+            "height":2.03,\
+            "height.float":2.03,\
+            "height.scaled_float":2.03,\
+            "height.half_float":2.03,\
+            "still_hired":true,\
+            "avg_worked_seconds":268728049,\
+            "job_positions":["Senior Python Developer","Accountant"],\
+            "is_rehired":[false,true],\
+            "salary_change":[1.19],\
+            "salary_change.int":[1],\
+            "salary_change.long":[1],\
+            "salary_change.keyword":["1.19"]\
             }""";
         var object = new BytesStorageObject("memory://employees-qa.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
@@ -3183,7 +3183,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3241,7 +3243,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(payload, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, payload.length - pos));
+                return new ByteArrayInputStream(payload, Math.min(pos, payload.length), n);
             }
 
             @Override
@@ -3584,12 +3588,11 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /**
-     * Issue 965 feedback (streaming cap gap, lenient): on the streaming/fallback path a lenient oversized
-     * record has no cheap resumption point, so the read truncates at it (matching the segmentator) rather than
-     * dropping-and-continuing as the buffered byte-array path does. Rows before the oversized record are
-     * emitted; rows after it are not; a partial-results warning is surfaced.
+     * On the streaming/fallback path a lenient oversized record that fits the chunk buffer is whole in memory, so
+     * it is dropped and the read continues, as on the byte-array path. The rows around it are emitted and no
+     * partial-results warning is raised.
      */
-    public void testStreamingFallbackLenientModeTruncatesAtOversizedRecord() throws IOException {
+    public void testStreamingFallbackLenientModeDropsOversizedRecordAndContinues() throws IOException {
         int maxRecordBytes = 16;
         String data = "{\"id\":1}\n" + "{\"id\":2,\"text\":\"" + "x".repeat(maxRecordBytes) + "\"}\n" + "{\"id\":3}\n";
         byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
@@ -3607,13 +3610,13 @@ public class NdJsonPageIteratorTests extends ESTestCase {
                 page.releaseBlocks();
             }
         }
-        assertThat("truncate stops at the oversized record: only the leading row is emitted", total, Matchers.equalTo(1L));
-
+        assertThat("the oversized record is dropped, the rows around it are emitted", total, Matchers.equalTo(2L));
         List<String> warnings = drainWarnings();
-        assertThat("a partial-results warning must be surfaced", warnings, Matchers.not(Matchers.empty()));
-        // The warning names the limit, not the byte offset; NdJsonPageDecoderMaxRecordSizeTests pins the offset
-        // through NdJsonPageDecoder.truncatedAtByte().
-        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"));
+        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; skipped"));
+        assertThat(
+            warnings,
+            Matchers.not(Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"))
+        );
     }
 
     /**
@@ -3666,7 +3669,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3893,7 +3898,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long len) {
-                throw new UnsupportedOperationException();
+                int pos = (int) position;
+                int n = (int) Math.min(len, Math.max(0, data.length - pos));
+                return new ByteArrayInputStream(data, Math.min(pos, data.length), n);
             }
 
             @Override

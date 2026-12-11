@@ -4,6 +4,17 @@ Reports the CPU time of ES|QL queries over external sources (Data Federation) to
 on hosted (ECH) deployments. Serverless has its own collector; this plugin is `STATEFUL_ONLY` and is not loaded when stateless is
 enabled, because two meters would count the same queries twice.
 
+## Never active on Serverless
+
+Serverless has its own collector, and two meters would meter every Data Federation query twice. Two independent protections:
+
+1. **The loader.** The plugin declares `deploymentTarget = 'STATEFUL_ONLY'` in `build.gradle`, so a node with `stateless.enabled`
+   set to `true` does not load it.
+2. **The guard.** If the plugin is loaded anyway, `EsqlUsageReportingPlugin#createComponents` checks `isStateless` first, before any
+   of this plugin's settings decide anything (only the deployment id is read, for the log line): it builds nothing (no accumulator, no sink of any kind, no metric), the listener keeps its
+   no-op accumulator, and one ERROR `usage-reporting inactive: ... reason="stateless"` is logged per node start, whether or not
+   reporting is enabled. The message carries no setting value other than the deployment id.
+
 ## Activation
 
 Disabled by default: with default settings a node behaves exactly as without the plugin. Cloud enables it with
@@ -38,7 +49,7 @@ format is under "Logs").
 | Condition | Log pattern (level) | Metric |
 |---|---|---|
 | Reporting failing | `usage-reporting reporting-failing:` (WARN, once, at the third whole cycle in a row that fails; ends with `reporting-recovered:`, INFO); `refusal-started:` (WARN, the Usage API answers 401 or 403; ends with `refusal-cleared:`); `batch-held:` (WARN, the Usage API answers something that does not say the batch was written, or rejects a whole batch; ends with `batch-held-cleared:`); `cycle-error:` (WARN, a stage of the cycle threw, with `stage` drain or publish) | `errors.total`, `request.duration.histogram`, `cycles.total` with result `failed` |
-| Reporting stalled | the **absence** of `usage-reporting summary:` for a node that is up: one INFO line per hour per enabled node, so no line for more than two hours. Also `summary` with `records_sent="0"` while `records_pending` is not 0; and, as ERROR, `schedule-failed:` (the next cycle could not be scheduled, nothing is reported until the node restarts), `inactive:` (enabled but incomplete, or failed to start: nothing is reported) and `identity-incomplete:` | no increase of `records.sent.total` or of `cycles.total` with result `ok` while records are pending |
+| Reporting stalled | the **absence** of `usage-reporting summary:` for a node that is up: one INFO line per hour per enabled node, so no line for more than two hours. Also `summary` with `records_sent="0"` while `records_pending` is not 0; and, as ERROR, `schedule-failed:` (the next cycle could not be scheduled, nothing is reported until the node restarts), `inactive:` (enabled but incomplete, failed to start, or loaded on a stateless node, where it must never run: nothing is reported) and `identity-incomplete:` | no increase of `records.sent.total` or of `cycles.total` with result `ok` while records are pending |
 | Pending records growing | `summary` fields `records_pending` and `oldest_pending_age_ms` (the age of the start of the window of the oldest pending record, so a healthy record is already one period old when it is built: alert above a few periods) | `records.pending.current`, `records.pending.oldest_age_millis.current` |
 | Records dropped | `usage-reporting records-dropped:` (ERROR, reason `bound`, `conflict` or `invalid`) and `usage-reporting usage-lost:` (ERROR, reason `build_failed`, `store_failure`, `shutdown_pending`, `flush_timeout` or `flush_interrupted`): usage that will never be reported, one line per event with the number of records, their quantity, the window they cover and their ids; also `summary` field `records_dropped` | `records.dropped.total` (it counts records: `usage-lost` with `build_failed` is not in it) |
 | Reconciliation gap | `summary` fields `usage_recorded_ms` (cumulative, since the node started, what the queries recorded) and `usage_sent_ms` (cumulative, what the Usage API accepted): the first is above the second by what is pending, what was lost, the part of a millisecond that each drain drops and what has been recorded since the last drain, so a gap that keeps growing is a gap to explain | `usage.cpu.nanos.total` against `usage.sent.millis.total` |
@@ -78,7 +89,7 @@ and the first ten ids (then `,+N more`), never one line per record. Loss lines h
 | `cycle-error` | WARN | a stage of the cycle threw (the next cycle covers the same records or windows) | `stage`, `detail` |
 | `schedule-failed` | ERROR | the next cycle could not be scheduled, usually a node that is shutting down | `detail` |
 | `identity-incomplete` | ERROR | the identity is missing a part, so nothing can be attributed: the usage of the drain is dropped (every drain is logged) | `missing`, `quantity_ms`, `detail` |
-| `inactive` | ERROR | enabled but the configuration is incomplete or invalid, or the plugin failed to start | `reason`, `detail` |
+| `inactive` | ERROR | enabled but the configuration is incomplete or invalid (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
 | `summary` | INFO | once an hour per enabled node, by the first cycle in a later hour of the wall clock | `node interval_s records_sent records_pending oldest_pending_age_ms records_dropped failed_cycles last_cycle usage_recorded_ms usage_sent_ms` |
 
 The refusal, the held batch and the failing line are logged **once per change**: they last until someone acts, so they are written

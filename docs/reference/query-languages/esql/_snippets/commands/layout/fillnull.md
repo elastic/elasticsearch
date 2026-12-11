@@ -27,7 +27,7 @@ FILLNULL fill_value ON columns
 
 ## Description
 
-The `FILLNULL` processing command replaces null values in the targeted columns with `fill_value`. Non-null values are never changed, and each column keeps its type; only its nulls are replaced.
+The `FILLNULL` processing command replaces null values in the targeted columns with `fill_value`. Non-null values are never changed, and each column keeps its type, so a `text` column stays `text`; only its nulls are replaced. A multivalued value is not null, so it is kept as it is: only a row that has no value in the column is filled.
 
 A literal `fill_value` is applied to every targeted column whose type it fits. A string is coerced where {{esql}} allows it, so a string value can fill `datetime`, `date_nanos`, `ip`, `version`, and `boolean` columns. If the value cannot be applied to a column, for example because its type does not match or it is out of range, that column is left unchanged and a warning lists the skipped columns. A column with no concrete type — for example one produced by `ROW a = null` — is treated as `null`-typed and is left unchanged even with an explicit value; cast it to a concrete type (for example `EVAL a = a::keyword`) before filling it.
 
@@ -36,6 +36,12 @@ A literal `fill_value` is applied to every targeted column whose type it fits. A
 Targeting works the same for named columns, wildcard patterns, and `*`, and listing `*` together with a name or pattern still targets every column. A column that resolves but whose type the value does not fit is skipped with a warning rather than failing the query. A target that does not resolve is different: an unknown column name, or a wildcard pattern that matches no column, fails the query with a verification error, even when `*` is listed alongside it. This assumes the default handling of unmapped fields; if [`SET unmapped_fields`](/reference/query-languages/esql/esql-unmapped-fields.md) is set to `LOAD` or `LOAD_ALL`, a name that is absent from the mapping but loaded at the source resolves as an unmapped column instead of failing, and `FILLNULL` can fill it. That resolution only holds while the column is still in `FILLNULL`'s input: a name that an earlier command dropped — for example a [`STATS`](/reference/query-languages/esql/commands/stats-by.md) that does not output it — still fails as an unknown column.
 
 The columns filled by all the `FILLNULL` commands in a single query share a limit (`esql.query.max_fillnull_fields`, 1,000 by default), and each `FORK` branch and view reference that runs one counts toward that query's total. An `IN` subquery runs as a query of its own with its own budget, so its columns are not added to the outer query's total. A query that would exceed its limit is rejected rather than filling a subset, so with wide data prefer naming the columns you need, or narrow the input with [`KEEP`](/reference/query-languages/esql/commands/keep.md) or [`DROP`](/reference/query-languages/esql/commands/drop.md) before `FILLNULL ... ON *`.
+
+## Performance [esql-fillnull-performance]
+
+A filled column is computed by {{esql}} rather than read from the index. A [`WHERE`](/reference/query-languages/esql/commands/where.md) filter or a [`SORT`](/reference/query-languages/esql/commands/sort.md) on a filled column therefore cannot be pushed down to Lucene, and it can be slower than the same query on the original field.
+
+`FILLNULL ... ON *` does work for every column it targets, up to the `esql.query.max_fillnull_fields` limit. Use [`KEEP`](/reference/query-languages/esql/commands/keep.md) or [`DROP`](/reference/query-languages/esql/commands/drop.md) before it to fill only the columns that you need.
 
 ## Examples
 

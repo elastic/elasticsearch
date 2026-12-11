@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -26,7 +28,8 @@ import java.util.List;
  * with {@code xpack.esql.usage_reporting.enabled}.
  * <p>
  * It is loaded only where stateless is not enabled ({@code STATEFUL_ONLY}): Serverless has its own collector, and two meters would
- * count the same queries twice, the worst error possible here.
+ * count the same queries twice, the worst error possible here. If it is loaded on a stateless node anyway, {@code createComponents}
+ * builds nothing, whatever the settings, and logs one ERROR.
  * <p>
  * Life cycle: the {@link UsageListener} is created by ES|QL's extension loader before anything else and asks this plugin for the
  * {@link #accumulator()}, a no-op until {@link #createComponents} has built the real pieces. That happens only when the plugin
@@ -49,7 +52,26 @@ public class EsqlUsageReportingPlugin extends Plugin {
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
-        UsageReportingSettings settings = UsageReportingSettings.of(services.environment().settings());
+        // Second, independent protection against double metering: Serverless has its own collector, and the loader should never load
+        // this plugin there (STATEFUL_ONLY). Whether to stay inactive depends on no setting of this plugin, so that no configuration can
+        // switch it off.
+        Settings nodeSettings = services.environment().settings();
+        if (DiscoveryNode.isStateless(nodeSettings)) {
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.INACTIVE,
+                    "deployment",
+                    UsageReportingSettings.DEPLOYMENT_ID.get(nodeSettings),
+                    "reason",
+                    "stateless",
+                    "detail",
+                    "usage reporting is loaded on a stateless node, where it must never run, nothing is reported"
+                )
+            );
+            return List.of();
+        }
+        UsageReportingSettings settings = UsageReportingSettings.of(nodeSettings);
         if (settings.enabled() == false) {
             return List.of();
         }

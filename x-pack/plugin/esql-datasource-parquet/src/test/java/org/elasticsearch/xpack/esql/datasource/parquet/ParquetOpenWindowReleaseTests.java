@@ -74,11 +74,11 @@ import static org.hamcrest.Matchers.lessThan;
  * drop the charge before the driver parks on tickets.
  *
  * <p>The fixture is larger than {@code DEFAULT_WINDOW_SIZE} via an unprojected {@code pad}
- * column, so the window is 4 MiB rather than file-clamped. Footer-load and the reader stream
- * each charge one window; the guard requires both. Without the release,
- * {@link #testWindowReleasedAfterFilteredConstruction} fails: {@code WINDOW_BREAKER_LABEL}
- * stays charged. {@link #testOpenReadersHoldNoWindowsBeforeDrain} fails
- * {@code watermark.used() >= one window} while six iterators are open.
+ * column, so the window is 4 MiB rather than file-clamped. Footer loading reads directly without
+ * allocating a sliding window; the reader stream charges one window during the dictionary filter.
+ * Without the release, {@link #testWindowReleasedAfterFilteredConstruction} fails:
+ * {@code WINDOW_BREAKER_LABEL} stays charged. {@link #testOpenReadersHoldNoWindowsBeforeDrain}
+ * fails {@code watermark.used() >= one window} while six iterators are open.
  */
 public class ParquetOpenWindowReleaseTests extends ESTestCase {
 
@@ -123,9 +123,9 @@ public class ParquetOpenWindowReleaseTests extends ESTestCase {
         PooledAsyncStorage storage = new PooledAsyncStorage(parquet, asyncIo);
         try (CloseableIterator<Page> iter = openFiltered(storage, watermark)) {
             assertThat(
-                "footer-load stream plus reader stream must each charge a window",
+                "reader stream must charge a window before releaseIdleWindows",
                 breaker.windowCharged(),
-                greaterThanOrEqualTo(2 * windowCharge)
+                greaterThanOrEqualTo(windowCharge)
             );
             assertEquals("WINDOW_BREAKER_LABEL must be refunded after the row-group filter", 0L, breaker.windowOutstanding());
             assertThat("WINDOW_BREAKER_LABEL charge is gone; leftover is preload / tickets", watermark.used(), lessThan(windowCharge));
@@ -154,9 +154,9 @@ public class ParquetOpenWindowReleaseTests extends ESTestCase {
                 iters.add(openFiltered(storage, watermark));
             }
             assertThat(
-                "footer-load plus reader stream must each charge a window on all six opens",
+                "reader stream must charge a window on all six opens",
                 breaker.windowCharged(),
-                greaterThanOrEqualTo(12 * windowFootprint)
+                greaterThanOrEqualTo(6 * windowFootprint)
             );
             assertEquals("six reader windows must be refunded after the row-group filter", 0L, breaker.windowOutstanding());
             assertEquals("opens must not park on tickets", 0, watermark.waiterCount());

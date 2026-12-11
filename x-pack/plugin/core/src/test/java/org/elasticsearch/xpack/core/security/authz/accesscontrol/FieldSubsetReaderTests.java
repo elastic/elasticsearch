@@ -102,6 +102,7 @@ import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.mapper.flattened.KeyFilteredSlots;
 import org.elasticsearch.index.mapper.flattened.UnmappedSinkFieldMapper;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -1321,10 +1322,14 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
         var filter = new CharacterRunAutomaton(
             FieldPermissions.buildPermittedFieldsAutomaton(new String[] { "*" }, new String[] { "k", "obj.hidden" })
         );
-        List<Map<String, Object>> sources = unmappedFieldsSources(filter);
-        assertThat(sources.get(0), equalTo(Map.of("name", "a", "visible", "v", "obj.shown", "s", "arr", Arrays.asList("1", null, "3"))));
-        assertThat(sources.get(1), equalTo(Map.of("name", "b")));
-        assertThat(sources.get(2), equalTo(Map.of("visible", "w")));
+        for (Map.Entry<IndexVersion, Boolean> dropsNulls : unmappedDropsNullsByVersion().entrySet()) {
+            String version = dropsNulls.getKey().toString();
+            List<Map<String, Object>> sources = unmappedFieldsSources(filter, dropsNulls.getKey());
+            List<String> arr = dropsNulls.getValue() ? List.of("1", "3") : Arrays.asList("1", null, "3");
+            assertThat(version, sources.get(0), equalTo(Map.of("name", "a", "visible", "v", "obj.shown", "s", "arr", arr)));
+            assertThat(version, sources.get(1), equalTo(Map.of("name", "b")));
+            assertThat(version, sources.get(2), equalTo(Map.of("visible", "w")));
+        }
     }
 
     /** A role that grants some fields by name keeps the unmapped fields it grants, and only those. */
@@ -1343,29 +1348,32 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
     public void testUnmappedFieldsIterateOverGrantedDocuments() throws Exception {
         assumeTrue("flattened_unmapped_fields is enabled", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
         var filter = new CharacterRunAutomaton(FieldPermissions.buildPermittedFieldsAutomaton(new String[] { "*" }, new String[] { "k" }));
-        DocumentMapper mapper = unmappedFieldsMapper();
-        try (Directory directory = newDirectory()) {
-            indexUnmappedFields(mapper, directory);
-            try (DirectoryReader reader = wrapUnmappedFields(directory, filter)) {
-                LeafReader leaf = getOnlyLeafReader(reader);
-                String keyed = FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX;
-                BinaryDocValues slots = leaf.getBinaryDocValues(keyed);
-                // the synthetic source loader skips the slots of the other fields as it decodes them
-                assertThat(slots, instanceOf(KeyFilteredSlots.class));
-                assertThat(slots.nextDoc(), equalTo(0));
-                assertThat(slotKeys(slots.binaryValue(), 6), equalTo(List.of("visible", "obj.hidden", "obj.shown", "arr", "arr", "arr")));
-                assertThat(slots.nextDoc(), equalTo(2));
-                assertThat(slotKeys(slots.binaryValue(), 1), equalTo(List.of("visible")));
-                assertThat(slots.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
-                NumericDocValues counts = leaf.getNumericDocValues(
-                    keyed + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX
-                );
-                assertThat(counts.advance(1), equalTo(2));
-                assertThat(counts.longValue(), equalTo(1L));
-                counts = leaf.getNumericDocValues(keyed + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX);
-                assertTrue(counts.advanceExact(0));
-                assertThat(counts.longValue(), equalTo(6L));
-                assertFalse(counts.advanceExact(1));
+        for (Map.Entry<IndexVersion, Boolean> dropsNulls : unmappedDropsNullsByVersion().entrySet()) {
+            DocumentMapper mapper = unmappedFieldsMapper(dropsNulls.getKey());
+            try (Directory directory = newDirectory()) {
+                indexUnmappedFields(mapper, directory);
+                try (DirectoryReader reader = wrapUnmappedFields(directory, filter)) {
+                    LeafReader leaf = getOnlyLeafReader(reader);
+                    String keyed = FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX;
+                    BinaryDocValues slots = leaf.getBinaryDocValues(keyed);
+                    // the synthetic source loader skips the slots of the other fields as it decodes them
+                    assertThat(slots, instanceOf(KeyFilteredSlots.class));
+                    assertThat(slots.nextDoc(), equalTo(0));
+                    List<String> firstDocKeys = firstUnmappedDocGrantedSlotKeys(dropsNulls.getValue());
+                    assertThat(slotKeys(slots.binaryValue(), firstDocKeys.size()), equalTo(firstDocKeys));
+                    assertThat(slots.nextDoc(), equalTo(2));
+                    assertThat(slotKeys(slots.binaryValue(), 1), equalTo(List.of("visible")));
+                    assertThat(slots.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
+                    NumericDocValues counts = leaf.getNumericDocValues(
+                        keyed + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX
+                    );
+                    assertThat(counts.advance(1), equalTo(2));
+                    assertThat(counts.longValue(), equalTo(1L));
+                    counts = leaf.getNumericDocValues(keyed + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX);
+                    assertTrue(counts.advanceExact(0));
+                    assertThat(counts.longValue(), equalTo((long) firstDocKeys.size()));
+                    assertFalse(counts.advanceExact(1));
+                }
             }
         }
     }
@@ -1458,20 +1466,22 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
         var filter = new CharacterRunAutomaton(FieldPermissions.buildPermittedFieldsAutomaton(new String[] { "*" }, new String[] { "k" }));
         String counts = FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX
             + MultiValuedBinaryDocValuesField.SeparateCount.COUNT_FIELD_SUFFIX;
-        DocumentMapper mapper = unmappedFieldsMapper();
-        try (Directory directory = newDirectory()) {
-            indexUnmappedFields(mapper, directory);
-            try (DirectoryReader unfiltered = DirectoryReader.open(directory)) {
-                assertNotNull(getOnlyLeafReader(unfiltered).getDocValuesSkipper(counts));
-            }
-            try (DirectoryReader reader = wrapUnmappedFields(directory, filter)) {
-                LeafReader leaf = getOnlyLeafReader(reader);
-                NumericDocValues granted = leaf.getNumericDocValues(counts);
-                assertThat(granted.nextDoc(), equalTo(0));
-                assertThat(granted.longValue(), equalTo(6L));
-                assertThat(granted.nextDoc(), equalTo(2));
-                assertThat(granted.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
-                assertNull(leaf.getDocValuesSkipper(counts));
+        for (Map.Entry<IndexVersion, Boolean> dropsNulls : unmappedDropsNullsByVersion().entrySet()) {
+            DocumentMapper mapper = unmappedFieldsMapper(dropsNulls.getKey());
+            try (Directory directory = newDirectory()) {
+                indexUnmappedFields(mapper, directory);
+                try (DirectoryReader unfiltered = DirectoryReader.open(directory)) {
+                    assertNotNull(getOnlyLeafReader(unfiltered).getDocValuesSkipper(counts));
+                }
+                try (DirectoryReader reader = wrapUnmappedFields(directory, filter)) {
+                    LeafReader leaf = getOnlyLeafReader(reader);
+                    NumericDocValues granted = leaf.getNumericDocValues(counts);
+                    assertThat(granted.nextDoc(), equalTo(0));
+                    assertThat(granted.longValue(), equalTo((long) firstUnmappedDocGrantedSlotKeys(dropsNulls.getValue()).size()));
+                    assertThat(granted.nextDoc(), equalTo(2));
+                    assertThat(granted.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
+                    assertNull(leaf.getDocValuesSkipper(counts));
+                }
             }
         }
     }
@@ -1531,8 +1541,12 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
     }
 
     private List<Map<String, Object>> unmappedFieldsSources(CharacterRunAutomaton filter) throws IOException {
+        return unmappedFieldsSources(filter, IndexVersion.current());
+    }
+
+    private List<Map<String, Object>> unmappedFieldsSources(CharacterRunAutomaton filter, IndexVersion version) throws IOException {
         assumeTrue("flattened_unmapped_fields is enabled", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
-        DocumentMapper mapper = unmappedFieldsMapper();
+        DocumentMapper mapper = unmappedFieldsMapper(version);
         try (Directory directory = newDirectory()) {
             indexUnmappedFields(mapper, directory);
             try (DirectoryReader reader = wrapUnmappedFields(directory, filter)) {
@@ -1550,8 +1564,12 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
     }
 
     private DocumentMapper unmappedFieldsMapper() throws IOException {
+        return unmappedFieldsMapper(IndexVersion.current());
+    }
+
+    private DocumentMapper unmappedFieldsMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(settings, topMapping(b -> {
+        return createMapperService(version, settings, topMapping(b -> {
             b.field("dynamic", "flattened");
             b.startObject("properties").startObject("name").field("type", "keyword").endObject().endObject();
         })).documentMapper();
@@ -1566,6 +1584,27 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
             keys.add(reader.key());
         }
         return keys;
+    }
+
+    /**
+     * The versions to create the unmapped fields index at, with whether it drops the null of {@code arr}: the newest version before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} keeps a slot for it, which field-level security has to filter, and the current
+     * one drops it.
+     */
+    private static Map<IndexVersion, Boolean> unmappedDropsNullsByVersion() {
+        return Map.of(
+            IndexVersion.current(),
+            true,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            false
+        );
+    }
+
+    /** The keys of the granted slots of the first document of {@link #indexUnmappedFields}, in the order they are stored. */
+    private static List<String> firstUnmappedDocGrantedSlotKeys(boolean dropsNulls) {
+        return dropsNulls
+            ? List.of("visible", "obj.hidden", "obj.shown", "arr", "arr")
+            : List.of("visible", "obj.hidden", "obj.shown", "arr", "arr", "arr");
     }
 
     /** Three documents: unmapped fields of every shape, only the hidden field {@code k}, and only the field {@code visible}. */

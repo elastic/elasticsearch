@@ -204,9 +204,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
     private volatile String streamId;
-    private final AtomicLong pagesSeen = new AtomicLong();
     private final AtomicLong rowsSeen = new AtomicLong();
-    private volatile long currentSeq;
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
     private boolean responseSent = false;
@@ -515,12 +513,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
-    private void storePage(Page page) {
-        if (writer != null && page.getPositionCount() > 0) {
-            writer.appendPage((int) currentSeq, currentOffset, page);
-        }
-    }
-
     private void requestNextPage() {
         Flow.Subscription subscription = subscriber.subscription;
         if (storeFailure != null && limitReached()) {
@@ -546,7 +538,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         } finally {
             Page page = inFlightPage.getAndSet(null);
             if (page != null) {
-                storePage(page);
+                if (writer != null) {
+                    writer.appendPage(currentOffset, page);
+                }
                 page.releaseBlocks();
                 if (writer != null) {
                     requestNextPage();
@@ -682,7 +676,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onNext(Page page) {
             int positions = page.getPositionCount();
             if (positions > 0) {
-                currentSeq = pagesSeen.getAndIncrement();
                 currentOffset = rowsSeen.getAndAdd(positions);
             }
             if (limitReached()) {
@@ -690,7 +683,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 // ends here, incomplete. (If the result had ended instead, onComplete would have run.) The Driver drops empty
                 // pages, but one that got here would prove nothing, so it is skipped and the next signal decides.
                 boolean moreRows = positions > 0;
-                storePage(page);
+                if (writer != null) {
+                    writer.appendPage(currentOffset, page);
+                }
                 page.releaseBlocks();
                 if (moreRows) {
                     finishAtLimit();
@@ -716,7 +711,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 nextBodyPartListener = null;
             }
             if (next == null) {
-                storePage(page);
+                if (writer != null) {
+                    writer.appendPage(currentOffset, page);
+                }
                 page.releaseBlocks();
                 if (writer != null) {
                     requestNextPage();
@@ -732,10 +729,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onError(Throwable throwable) {
             Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
             if (writer != null) {
+                long tookMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                    writer.markCanceled();
+                    writer.markCanceled(tookMillis);
                 } else {
-                    writer.markFailed(isPartial.getAsBoolean(), (nanoTime.getAsLong() - startNanos) / 1_000_000L, e);
+                    writer.markFailed(tookMillis, e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
@@ -762,7 +760,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onComplete() {
             if (writer != null) {
                 PageStreamPublisher.StreamFooter completed = publisher.footer();
-                writer.markComplete(completed.isPartial(), completed.tookMillis(), pagesSeen.get(), rowsSeen.get());
+                writer.markComplete(completed.isPartial(), completed.tookMillis());
             }
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
@@ -910,8 +908,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
                 if (rows.allRowsWritten() || limitInsidePage) {
                     encoded = true;
-                    if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {
-                        storePage(page);
+                    if (writer != null) {
+                        if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {
+                            writer.appendPage(currentOffset, page);
+                        } else {
+                            writer.skipPage(currentOffset, page.getPositionCount());
+                        }
                     }
                 }
                 if (limitInsidePage) {

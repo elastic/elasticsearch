@@ -11110,6 +11110,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
 
         @Override
+        public long knownLength() {
+            // The bytes are in hand, as a listing entry's size is. A closed sample range must not look
+            // longer than the object to the retry layer.
+            return payload.length;
+        }
+
+        @Override
         public Instant lastModified() {
             return Instant.EPOCH;
         }

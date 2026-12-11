@@ -60,8 +60,8 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_HEADER
  * In the second, such as during a rolling upgrade, the request is accepted once all nodes support it.
  * {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON number, which is a count of bytes,
  * or a size string with a unit such as {@code "1mb"}. With {@code store} set to {@code none} the query runs only for as long
- * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes a
- * response that ends at a limit does not cancel the query, which goes on to store the remaining pages.</p>
+ * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes neither
+ * a disconnect nor a response that ends at a limit cancels the query, which goes on to store the remaining pages.</p>
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlStreamQueryAction extends BaseRestHandler {
@@ -262,11 +262,15 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
                 restListener::setPreHeaderFailureFooter
             );
-            new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
-                EsqlStreamQueryAction.INSTANCE,
-                streamRequest,
-                restListener
-            );
+            if (options.store() == StreamOptions.Store.NONE) {
+                new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
+                    EsqlStreamQueryAction.INSTANCE,
+                    streamRequest,
+                    restListener
+                );
+            } else {
+                client.execute(EsqlStreamQueryAction.INSTANCE, streamRequest, restListener);
+            }
         };
     }
 

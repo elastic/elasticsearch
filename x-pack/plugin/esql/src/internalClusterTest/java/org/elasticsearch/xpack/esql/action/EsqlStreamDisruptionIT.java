@@ -789,12 +789,14 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
     }
 
-    public void testClientAbortsMidStreamWithStoreAll() throws Exception {
+    public void testClientAbortsMidStreamDoesNotCancelStoredStream() throws Exception {
         assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
         try {
             int abortAfterLines = between(2, 6);
-            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", "all"));
+            int resultSize = Math.min(1000, streamDocCount);
+            String store = randomFrom("all", "overflow");
+            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", store));
             StreamOutcome outcome = stream(body, (lineIndex, line, control) -> {
                 if (lineIndex == abortAfterLines - 1) {
                     control.abort();
@@ -809,20 +811,22 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             String streamId = (String) ((Map<?, ?>) outcome.lines().getFirst()).get("stream_id");
             assertThat("a stored stream has an id", streamId, notNullValue());
             assertBusy(() -> {
-                Map<?, ?> footer = (Map<?, ?>) getStoredStream(streamId).getLast();
-                assertThat(footer.get("complete"), equalTo(false));
-                assertThat((Integer) footer.get("next_offset"), lessThan(1000));
-                assertThat(footer, hasKey("error"));
-                assertThat(((Map<?, ?>) footer.get("error")).get("type"), equalTo("task_cancelled_exception"));
+                Map<?, ?> footer = (Map<?, ?>) getStoredStream(streamId, resultSize).getLast();
+                assertThat(store, footer.get("complete"), equalTo(true));
+                assertThat(store, footer.get("next_offset"), equalTo(resultSize));
+                assertThat(store, footer.get("is_partial"), equalTo(false));
+                assertThat(store, footer, not(hasKey("error")));
             });
         } finally {
             updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
         }
     }
 
-    private List<Object> getStoredStream(String streamId) throws IOException {
+    private List<Object> getStoredStream(String streamId, int offset) throws IOException {
         try (RestClient client = createRestClient(coordinatingNode)) {
-            return EsqlStreamTestUtils.parseNdjson(client.performRequest(new Request("GET", "/_query/stream/" + streamId)));
+            Request request = new Request("GET", "/_query/stream/" + streamId);
+            request.addParameter("offset", Integer.toString(offset));
+            return EsqlStreamTestUtils.parseNdjson(client.performRequest(request));
         } catch (ResponseException e) {
             throw new AssertionError("the stream is not readable yet", e);
         }

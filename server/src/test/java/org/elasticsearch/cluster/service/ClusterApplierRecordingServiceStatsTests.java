@@ -15,6 +15,7 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 
+import java.util.HashMap;
 import java.util.Map;
 
 public class ClusterApplierRecordingServiceStatsTests extends AbstractWireSerializingTestCase<Stats> {
@@ -36,6 +37,22 @@ public class ClusterApplierRecordingServiceStatsTests extends AbstractWireSerial
 
     @Override
     protected Stats mutateInstance(Stats instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        Map<String, Recording> recordings = new HashMap<>(instance.getRecordings());
+        if (recordings.isEmpty() || randomBoolean()) {
+            String name = randomValueOtherThanMany(recordings::containsKey, () -> randomAlphaOfLength(16));
+            recordings.put(name, new Recording(randomNonNegativeLong(), randomNonNegativeLong()));
+        } else {
+            String name = randomFrom(recordings.keySet());
+            if (randomBoolean()) {
+                recordings.remove(name);
+            } else {
+                Recording recording = recordings.get(name);
+                recordings.put(
+                    name,
+                    randomValueOtherThan(recording, () -> new Recording(randomNonNegativeLong(), randomNonNegativeLong()))
+                );
+            }
+        }
+        return new Stats(recordings);
     }
 }

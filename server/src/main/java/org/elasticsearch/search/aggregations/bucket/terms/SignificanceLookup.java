@@ -44,24 +44,36 @@ import java.io.IOException;
  * Looks up values used for {@link SignificanceHeuristic}s.
  * <p>
  * With a background filter, looking up a term's frequency keeps a bit set of the filter's matches per segment. Those are charged to
- * the request circuit breaker until this is closed, which closing the lookup returned by {@link #bytesLookup} or
- * {@link #longLookup} does.
+ * the request circuit breaker until the lookup returned by {@link #bytesLookup} or {@link #longLookup} drops them with
+ * {@link BackgroundFrequencies#releaseBackgroundFilterMatches} or is closed.
  */
 class SignificanceLookup implements Releasable {
     /** The label that the bit sets of a background filter's matches are charged under. */
     static final String BREAKER_LABEL = "significant-terms-background";
 
     /**
+     * Lookup of the background frequencies of one aggregator's terms.
+     */
+    interface BackgroundFrequencies extends Releasable {
+        /**
+         * Drops the bit sets of the background filter's matches and releases their charge. An aggregator calls this once it has looked
+         * up the frequencies of all of its buckets, so that the bit sets are not held while its sub-aggregations are built, nor until it
+         * is released. Frequencies looked up after this build them again.
+         */
+        void releaseBackgroundFilterMatches();
+    }
+
+    /**
      * Lookup frequencies for {@link BytesRef} terms.
      */
-    interface BackgroundFrequencyForBytes extends Releasable {
+    interface BackgroundFrequencyForBytes extends BackgroundFrequencies {
         long freq(BytesRef term) throws IOException;
     }
 
     /**
      * Lookup frequencies for {@code long} terms.
      */
-    interface BackgroundFrequencyForLong extends Releasable {
+    interface BackgroundFrequencyForLong extends BackgroundFrequencies {
         long freq(long term) throws IOException;
     }
 
@@ -130,6 +142,11 @@ class SignificanceLookup implements Releasable {
                 }
 
                 @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
                 public void close() {
                     SignificanceLookup.this.close();
                 }
@@ -151,6 +168,11 @@ class SignificanceLookup implements Releasable {
                     positionToFreq = bigArrays.grow(positionToFreq, position + 1);
                     positionToFreq.set(position, freq);
                     return freq;
+                }
+
+                @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
                 }
 
                 @Override
@@ -187,6 +209,11 @@ class SignificanceLookup implements Releasable {
                 }
 
                 @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
+                }
+
+                @Override
                 public void close() {
                     SignificanceLookup.this.close();
                 }
@@ -209,6 +236,11 @@ class SignificanceLookup implements Releasable {
                     positionToFreq = bigArrays.grow(positionToFreq, position + 1);
                     positionToFreq.set(position, freq);
                     return freq;
+                }
+
+                @Override
+                public void releaseBackgroundFilterMatches() {
+                    SignificanceLookup.this.close();
                 }
 
                 @Override
@@ -264,7 +296,7 @@ class SignificanceLookup implements Releasable {
     }
 
     private TermsEnum getTermsEnum() throws IOException {
-        // TODO this method helps because of asMultiBucketAggregator. Once we remove it we can move this logic into the aggregators.
+        // TODO move this logic into the aggregators.
         if (termsEnum != null) {
             return termsEnum;
         }
@@ -304,7 +336,10 @@ class SignificanceLookup implements Releasable {
         backgroundFilterBytes += bytes;
     }
 
-    /** Drops the bit sets of the background filter's matches and releases their charge. Can be called more than once. */
+    /**
+     * Drops the bit sets of the background filter's matches and releases their charge. Can be called more than once, and frequencies
+     * looked up after it build the bit sets again.
+     */
     @Override
     public void close() {
         termsEnum = null;

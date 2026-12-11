@@ -32,6 +32,8 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.BinaryFieldMapper;
@@ -51,6 +53,7 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.AggregationBuilder;
@@ -79,6 +82,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.search.aggregations.AggregationBuilders.significantTerms;
 import static org.elasticsearch.search.aggregations.bucket.terms.TermsAggregatorTests.doc;
@@ -674,12 +678,66 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
         });
     }
 
-    /** The aggregator closes its lookup of background frequencies, so the bit set's charge does not outlive it. */
-    public void testBackgroundFilterChargeIsReleasedWithAggregator() throws IOException {
+    /**
+     * Releasing the background filter's matches drops the bit set and its charge, and keeps the lookup usable: a frequency looked up
+     * after it builds the bit set again.
+     */
+    public void testReleasedBackgroundFilterMatchesAreBuiltAgain() throws IOException {
         TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
-        textFieldType.setFielddata(true);
         HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
         CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        withMixedTextReader(reader -> {
+            long bitSetBytes = FixedBitSetCost.bytes(reader.maxDoc());
+            try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                long beforeLookup = breaker.getUsed();
+                try (
+                    BackgroundFrequencyForBytes frequencies = backgroundLookup(context, textFieldType, "odd").bytesLookup(
+                        context.bigArrays(),
+                        CardinalityUpperBound.ONE
+                    )
+                ) {
+                    assertThat(frequencies.freq(new BytesRef("common")), equalTo(5L));
+                    assertThat(breaker.getUsed() - beforeLookup, equalTo(bitSetBytes));
+
+                    frequencies.releaseBackgroundFilterMatches();
+                    assertThat(breaker.getUsed(), equalTo(beforeLookup));
+                    frequencies.releaseBackgroundFilterMatches();
+                    assertThat("releasing again releases nothing more", breaker.getUsed(), equalTo(beforeLookup));
+
+                    assertThat(frequencies.freq(new BytesRef("common")), equalTo(5L));
+                    assertThat(frequencies.freq(new BytesRef("odd")), equalTo(5L));
+                    assertThat(breaker.getUsed() - beforeLookup, equalTo(bitSetBytes));
+                }
+                assertThat(breaker.getUsed(), equalTo(beforeLookup));
+            }
+        });
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The aggregator releases the background filter's matches once it has looked up the frequencies of its buckets, so that their charge
+     * is gone as soon as it is built, ahead of its release.
+     */
+    public void testBackgroundFilterChargeIsReleasedOnceAggregatorIsBuilt() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        textFieldType.setFielddata(true);
+        // Records what is charged for the background filter's matches, so that the test sees the bit set was built at all.
+        AtomicLong chargedForMatches = new AtomicLong();
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(10)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (SignificanceLookup.BREAKER_LABEL.equals(label)) {
+                    chargedForMatches.addAndGet(bytes);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CircuitBreakerService breakerService = new NoneCircuitBreakerService() {
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return CircuitBreaker.REQUEST.equals(name) ? breaker : super.getBreaker(name);
+            }
+        };
         SignificantTermsAggregationBuilder agg = significantTerms("sig_text").field("text")
             .executionHint(randomExecutionHint())
             .backgroundFilter(QueryBuilders.termQuery("text", "odd"));
@@ -690,9 +748,11 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
                 context.searcher()
                     .search(new TermQuery(new Term("text", "even")), singleThreadedCollectorManager(aggregator.asCollector()));
                 aggregator.postCollection();
+                long beforeBuild = breaker.getUsed();
                 SignificantTerms result = (SignificantTerms) aggregator.buildTopLevel();
                 assertFalse(result.getBuckets().isEmpty());
-                assertThat(breaker.getUsed(), greaterThanOrEqualTo(FixedBitSetCost.bytes(reader.maxDoc())));
+                assertThat(chargedForMatches.get(), equalTo(FixedBitSetCost.bytes(reader.maxDoc())));
+                assertThat(breaker.getUsed(), equalTo(beforeBuild));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         });

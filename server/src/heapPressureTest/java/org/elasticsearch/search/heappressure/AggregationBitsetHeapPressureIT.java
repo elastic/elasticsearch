@@ -24,10 +24,11 @@ import java.util.function.IntFunction;
  * Aggregations that keep a bit set as large as the shard, so that a request with many of them can hold more than the heap:
  * <ul>
  * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} keeps a bit set of the filter's matches,
- * {@code maxDoc} bits per segment, from the first background frequency that is looked up until the aggregator is released. It runs the
- * filter on an uncached searcher that shares the request circuit breaker, and the breaker is charged for the bit sets under
- * {@code significant-terms-background}. A numeric field keeps no bit set, since each of its background frequencies is counted with a
- * query of its own;
+ * {@code maxDoc} bits per segment, while the aggregator looks up the background frequencies of its buckets, and the aggregator drops it
+ * before its sub-aggregations are built. Since the aggregations of a request are built one at a time, the request holds one such bit set
+ * at a time. It runs the filter on an uncached searcher that shares the request circuit breaker, and the breaker is charged for the bit
+ * sets under {@code significant-terms-background}. A numeric field keeps no bit set, since each of its background frequencies is counted
+ * with a query of its own;
  * <li>{@code terms} with {@code include}: the accepted global ordinals are a {@code LongBitSet} of one bit per distinct value of the field,
  * kept by the aggregator. They are charged under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL}, so these cases must trip under it.
  * </ul>
@@ -78,15 +79,14 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
     }
 
     /**
-     * The aggregations of {@link #testSignificantTermsBackgroundFilters} under one parent aggregation. At the top level each is released
-     * as soon as it is built, and its bit set with it, so that request holds one bit set at a time. Under a parent they are released
-     * together once all of them are built, so their bit sets add up to more than the heap, and the request circuit breaker, which is
-     * charged for them, must reject the request.
+     * The aggregations of {@link #testSignificantTermsBackgroundFilters} under one parent aggregation, which releases them together once
+     * all of them are built. Each drops its bit sets as soon as it has looked up the frequencies of its buckets, so that they are held one
+     * at a time here as well.
      */
     public void testSignificantTermsBackgroundFiltersUnderOneParent() throws IOException {
-        assertTripsOnlyWhenLarge(n -> search(INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
+        assertOnlyTripsOrSucceeds(n -> search(INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
             {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1,
-              "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))), FEW_AGGS, AGGS, "significant-terms-background");
+              "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))));
     }
 
     /**

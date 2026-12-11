@@ -10,10 +10,12 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -22,15 +24,27 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.StdDev;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampledAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampledTimeSeriesAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 
 import java.util.ArrayList;
@@ -209,6 +223,151 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         assertThat(lookupJoinExec.right(), equalTo(right));
     }
 
+    public void testReplace_timeSeries_samplesTimeSeriesInFragment() {
+        // The aggregate after a sampled time-series aggregate, which runs FINAL on the coordinator and continues in
+        // a fragment on the data nodes. Both parts are sampled time-series aggregates.
+        MetadataAttribute tsid = tsid();
+        EsRelation relation = EsqlTestUtils.relation(IndexMode.TIME_SERIES).withAttributes(List.of(tsid));
+        Expression probability = Literal.fromDouble(Source.EMPTY, 0.25);
+        long seed = randomLong();
+        SampledTimeSeriesAggregate fragmentAggregate = new SampledTimeSeriesAggregate(
+            Source.EMPTY,
+            new Filter(Source.EMPTY, relation, Literal.TRUE),
+            List.of(tsid),
+            List.of(tsid),
+            null,
+            fieldAttribute("@timestamp", DataType.DATETIME),
+            TimeSeriesAggregate.Origin.TS_COMMAND,
+            probability,
+            seed,
+            false
+        );
+        SampledTimeSeriesAggregateExec timeSeriesAggregate = sampledTimeSeriesAggregateExec(
+            new ExchangeExec(Source.EMPTY, new FragmentExec(fragmentAggregate)),
+            tsid,
+            probability,
+            seed
+        );
+        Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
+        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.25);
+
+        PhysicalPlan result = applyRule(sampledAgg);
+
+        // The sampled time-series aggregates are replaced by regular ones.
+        assertThat(result.anyMatch(SampledTimeSeriesAggregateExec.class::isInstance), is(false));
+        TimeSeriesAggregateExec timeSeriesAggregateResult = result.collect(TimeSeriesAggregateExec.class).getFirst();
+        assertThat(
+            timeSeriesAggregateResult,
+            equalTo(timeSeriesAggregate.withoutSampling().replaceChild(timeSeriesAggregateResult.child()))
+        );
+        FragmentExec fragment = result.collect(FragmentExec.class).getFirst();
+        assertThat(fragment.fragment().getClass(), equalTo(TimeSeriesAggregate.class));
+
+        // Whole time series are sampled at the source, instead of rows.
+        assertThat(result.anyMatch(SampleExec.class::isInstance), is(false));
+        assertThat(fragment.fragment().anyMatch(Sample.class::isInstance), is(false));
+        Filter userFilter = (Filter) ((TimeSeriesAggregate) fragment.fragment()).child();
+        assertThat(userFilter.child(), instanceOf(Filter.class));
+        Filter sampleFilter = (Filter) userFilter.child();
+        assertThat(sampleFilter.child(), equalTo(relation));
+        assertTimeSeriesSample(sampleFilter.condition(), tsid, probability, seed);
+
+        // The aggregate corrects for the sampling of time series.
+        assertCorrectedWith(result, probability);
+    }
+
+    public void testReplace_timeSeries_samplesTimeSeriesWithoutFragment() {
+        // In a physical plan, like on a data node, the source doesn't output _tsid yet. The time series are still
+        // sampled at the source, by the _tsid the time-series aggregate groups by, which is extracted later.
+        MetadataAttribute tsid = tsid();
+        EsQueryExec source = new EsQueryExec(Source.EMPTY, "test", IndexMode.TIME_SERIES, List.of(), null, null, null, List.of());
+        Expression probability = Literal.fromDouble(Source.EMPTY, 0.25);
+        long seed = randomLong();
+        SampledTimeSeriesAggregateExec timeSeriesAggregate = sampledTimeSeriesAggregateExec(
+            new EvalExec(Source.EMPTY, source, List.of()),
+            tsid,
+            probability,
+            seed
+        );
+        Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
+        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.25);
+
+        PhysicalPlan result = applyRule(sampledAgg);
+
+        assertThat(result.anyMatch(SampledTimeSeriesAggregateExec.class::isInstance), is(false));
+        assertThat(result.anyMatch(SampleExec.class::isInstance), is(false));
+        FilterExec sampleFilter = result.collect(FilterExec.class).getFirst();
+        assertThat(sampleFilter.child(), equalTo(source));
+        assertTimeSeriesSample(sampleFilter.condition(), tsid, probability, seed);
+        assertCorrectedWith(result, probability);
+    }
+
+    public void testReplace_timeSeries_rejectsUnsampledTimeSeriesAggregate() {
+        // A time-series aggregate below a sampled aggregate is always a SampledTimeSeriesAggregateExec. Sampling rows
+        // below a regular one would change the value of each time series, so a regular one is a planning bug.
+        TimeSeriesAggregateExec timeSeriesAggregate = new TimeSeriesAggregateExec(
+            Source.EMPTY,
+            esQueryExec(),
+            List.of(tsid()),
+            List.of(tsid()),
+            AggregatorMode.FINAL,
+            List.of(),
+            null,
+            null
+        );
+        Alias count = countApproximateAlias(Literal.keyword(Source.EMPTY, "*"));
+        SampledAggregateExec sampledAgg = sampledAggregate(timeSeriesAggregate, List.of(count), List.of(), AggregatorMode.SINGLE, 0.5);
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> applyRule(sampledAgg));
+        assertThat(e.getMessage(), equalTo("time-series aggregate isn't sampled"));
+    }
+
+    private static MetadataAttribute tsid() {
+        return new MetadataAttribute(Source.EMPTY, MetadataAttribute.TSID_FIELD, DataType.TSID_DATA_TYPE, false);
+    }
+
+    private static void assertTimeSeriesSample(Expression condition, MetadataAttribute tsid, Expression probability, long seed) {
+        // TSID_HASH(_tsid, seed) < probability
+        assertThat(condition, instanceOf(LessThan.class));
+        LessThan lessThan = (LessThan) condition;
+        assertThat(lessThan.right(), is(probability));
+        assertThat(lessThan.left(), instanceOf(TsidHash.class));
+        TsidHash hash = (TsidHash) lessThan.left();
+        assertThat(hash.tsid(), equalTo(tsid));
+        // The seed of the sampled time-series aggregate, which is picked once on the coordinator, so that all nodes keep
+        // the same time series.
+        assertThat(hash.seed(), is(Literal.fromLong(Source.EMPTY, seed)));
+    }
+
+    /**
+     * Asserts that the COUNT, the first aggregate, is corrected with the given sample probability.
+     */
+    private static void assertCorrectedWith(PhysicalPlan result, Expression probability) {
+        assertThat(result, instanceOf(ProjectExec.class));
+        EvalExec eval = (EvalExec) ((ProjectExec) result).child();
+        assertThat(eval.fields().getFirst().child().anyMatch(probability::equals), is(true));
+    }
+
+    private static SampledTimeSeriesAggregateExec sampledTimeSeriesAggregateExec(
+        PhysicalPlan child,
+        MetadataAttribute tsid,
+        Expression probability,
+        long seed
+    ) {
+        return new SampledTimeSeriesAggregateExec(
+            Source.EMPTY,
+            child,
+            List.of(tsid),
+            List.of(tsid),
+            AggregatorMode.FINAL,
+            List.of(),
+            null,
+            null,
+            probability,
+            seed
+        );
+    }
+
     private static PhysicalPlan applyRule(SampledAggregateExec sampledAgg) {
         return new ReplaceSampledStatsBySampleAndStats(() -> {}).apply(sampledAgg);
     }
@@ -233,17 +392,7 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
         AggregatorMode mode,
         double probability
     ) {
-        ArrayList<NamedExpression> allAggregates = new ArrayList<>(originalAggregates);
-        for (NamedExpression agg : originalAggregates) {
-            allAggregates.add(
-                new Alias(
-                    Source.EMPTY,
-                    agg.name() + "_bucket",
-                    ((AggregateFunction) agg.children().getFirst()).withFilter(new Equals(Source.EMPTY, Literal.TRUE, Literal.TRUE))
-                )
-            );
-        }
-
+        List<NamedExpression> allAggregates = withBuckets(originalAggregates);
         return new SampledAggregateExec(
             Source.EMPTY,
             child,
@@ -256,6 +405,23 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
             AbstractPhysicalOperationProviders.intermediateAttributes(originalAggregates, groupings),
             null
         );
+    }
+
+    /**
+     * Returns the original aggregates, followed by a bucket aggregate for each of them.
+     */
+    private static List<NamedExpression> withBuckets(List<? extends NamedExpression> originalAggregates) {
+        List<NamedExpression> allAggregates = new ArrayList<>(originalAggregates);
+        for (NamedExpression agg : originalAggregates) {
+            allAggregates.add(
+                new Alias(
+                    Source.EMPTY,
+                    agg.name() + "_bucket",
+                    ((AggregateFunction) agg.children().getFirst()).withFilter(new Equals(Source.EMPTY, Literal.TRUE, Literal.TRUE))
+                )
+            );
+        }
+        return allAggregates;
     }
 
     private static EsQueryExec esQueryExec() {

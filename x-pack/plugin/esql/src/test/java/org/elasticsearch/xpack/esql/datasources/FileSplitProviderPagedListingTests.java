@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -49,6 +50,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -60,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Paged split discovery: one LIST page plus resume, chained pages matching eager, ineligible
@@ -728,6 +731,156 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(15, pagedPaths.size());
         } finally {
             terminate(io);
+        }
+    }
+
+    private record RecordedPageCall(String prefix, String namePrefix, boolean recursive, @Nullable String token) {}
+
+    public void testPagedFanOutPushesLiteralNamePrefixAcrossPagesAndMultiSlotResume() throws Exception {
+        String pattern = "s3://bucket/logs/*/01[0-1]*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2022/010.csv"),
+            entry("s3://bucket/logs/2022/011.csv"),
+            entry("s3://bucket/logs/2022/019.csv"), // decoy: passes namePrefix="01", filtered by matcher
+            entry("s3://bucket/logs/2022/999.csv"), // excluded by namePrefix="01"
+            entry("s3://bucket/logs/2023/010.csv"),
+            entry("s3://bucket/logs/2023/999.csv"),
+            entry("s3://bucket/logs/2024/010.csv"),
+            entry("s3://bucket/logs/2024/011.csv"), // slotIndex == 2 continuation page
+            entry("s3://bucket/logs/2024/999.csv")
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+        List<RecordedPageCall> pageCalls = Collections.synchronizedList(new ArrayList<>());
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        AtomicInteger resumeAtSlot2PlusWithToken = new AtomicInteger();
+        try {
+            List<String> pagedPaths = runPagedListing(pattern, harness, pageCalls, io, resume -> {
+                if (resume.slotIndex() >= 2 && resume.token() != null) {
+                    resumeAtSlot2PlusWithToken.incrementAndGet();
+                }
+            });
+            assertTrue("expected multi-page continuation resume at slotIndex >= 2", resumeAtSlot2PlusWithToken.get() > 0);
+            assertEquals(
+                List.of(
+                    "s3://bucket/logs/2022/010.csv",
+                    "s3://bucket/logs/2022/011.csv",
+                    "s3://bucket/logs/2023/010.csv",
+                    "s3://bucket/logs/2024/010.csv",
+                    "s3://bucket/logs/2024/011.csv"
+                ),
+                pagedPaths
+            );
+            assertFalse(pageCalls.isEmpty());
+            assertTrue("expected token != null continuation calls", pageCalls.stream().anyMatch(c -> c.token() != null));
+            for (RecordedPageCall call : pageCalls) {
+                assertEquals("01", call.namePrefix());
+                assertTrue(call.recursive());
+            }
+            assertFalse("non-01 key must not be enumerated", harness.enumeratedFiles().contains("s3://bucket/logs/2022/999.csv"));
+            assertFalse("non-01 key must not be enumerated", harness.enumeratedFiles().contains("s3://bucket/logs/2024/999.csv"));
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testPagedFanOutGlobstarFallbackAndPreGlobstarPrefixPushdown() throws Exception {
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/2022/sub_a/nested/x.csv"),
+            entry("s3://bucket/logs/2022/other/x.csv"),
+            entry("s3://bucket/logs/2023/sub_b/x.csv"),
+            entry("s3://bucket/logs/2024/sub_c/x.csv"),
+            entry("s3://bucket/logs/2022/01a.csv"),
+            entry("s3://bucket/logs/2023/nested/01b.csv")
+        );
+        ExecutorService io = Executors.newFixedThreadPool(4);
+        try {
+            // 1. Globstar at or before dirDepth -> namePrefix == ""
+            for (String pattern : List.of("s3://bucket/logs/**" + "/01*.csv", "s3://bucket/logs/*/**" + "/01*.csv")) {
+                List<RecordedPageCall> pageCalls = Collections.synchronizedList(new ArrayList<>());
+                List<String> pagedPaths = runPagedListing(pattern, new ListingWalkHarness(files, 1), pageCalls, io, null);
+                assertEquals(List.of("s3://bucket/logs/2022/01a.csv", "s3://bucket/logs/2023/nested/01b.csv"), pagedPaths);
+                assertFalse(pageCalls.isEmpty());
+                for (RecordedPageCall call : pageCalls) {
+                    assertEquals("", call.namePrefix());
+                }
+            }
+
+            // 2. Globstar AFTER dirDepth -> depth 1 pushes namePrefix == "sub_"
+            String preGlobstarPattern = "s3://bucket/logs/*/sub_*/**" + "/x.csv";
+            ListingWalkHarness harness = new ListingWalkHarness(files, 1);
+            List<RecordedPageCall> pageCalls = Collections.synchronizedList(new ArrayList<>());
+            List<String> pagedPaths = runPagedListing(preGlobstarPattern, harness, pageCalls, io, null);
+            assertEquals(
+                List.of(
+                    "s3://bucket/logs/2022/sub_a/nested/x.csv",
+                    "s3://bucket/logs/2023/sub_b/x.csv",
+                    "s3://bucket/logs/2024/sub_c/x.csv"
+                ),
+                pagedPaths
+            );
+            assertFalse(pageCalls.isEmpty());
+            for (RecordedPageCall call : pageCalls) {
+                assertEquals("sub_", call.namePrefix());
+            }
+            assertFalse(harness.enumeratedFiles().contains("s3://bucket/logs/2022/other/x.csv"));
+        } finally {
+            terminate(io);
+        }
+    }
+
+    private static List<String> runPagedListing(
+        String pattern,
+        ListingWalkHarness harness,
+        List<RecordedPageCall> pageCalls,
+        ExecutorService io,
+        @Nullable Consumer<ListingResume> onResume
+    ) throws Exception {
+        Settings settings = Settings.builder().put("esql.external.max_concurrent_requests", 2).build();
+        StorageProvider recording = new DelegatingStorageProvider() {
+            @Override
+            protected StorageProvider delegate() {
+                return harness;
+            }
+
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                throws IOException {
+                pageCalls.add(new RecordedPageCall(dir.toString(), namePrefix, recursive, token));
+                return harness.listObjectsPage(dir, namePrefix, recursive, token);
+            }
+
+            @Override
+            public void close() throws IOException {
+                harness.close();
+            }
+        };
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> recording));
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            SplitDiscoveryContext ctx = reducingPagedContext(pattern);
+            List<String> pagedPaths = new ArrayList<>();
+            Releasable fanOut = null;
+            try {
+                PlainActionFuture<SplitDiscoveryResult> firstFuture = new PlainActionFuture<>();
+                provider.discoverSplitsAsync(ctx, io, firstFuture);
+                SplitDiscoveryResult result = firstFuture.actionGet(10, TimeUnit.SECONDS);
+                fanOut = result.resume() != null ? result.resume().fanOut() : null;
+                collectPaths(result, pagedPaths);
+                Releasables.close(result.planningReservation());
+                while (result.resume() != null) {
+                    if (onResume != null) {
+                        onResume.accept(result.resume());
+                    }
+                    PlainActionFuture<SplitDiscoveryResult> nextFuture = new PlainActionFuture<>();
+                    provider.discoverSplitsAsync(ctx.withResume(result.resume()), io, nextFuture);
+                    result = nextFuture.actionGet(10, TimeUnit.SECONDS);
+                    collectPaths(result, pagedPaths);
+                    Releasables.close(result.planningReservation());
+                }
+            } finally {
+                Releasables.close(fanOut);
+            }
+            return pagedPaths;
         }
     }
 

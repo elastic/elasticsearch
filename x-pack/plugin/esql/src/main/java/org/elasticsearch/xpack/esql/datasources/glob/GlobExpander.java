@@ -103,8 +103,11 @@ public final class GlobExpander {
         /** A single file entry found during the {@code listChildren} descent — no further I/O needed. */
         record File(StorageEntry entry) implements Slot {}
 
-        /** A directory prefix whose contents are fetched via {@code listObjects} on the fan-out executor. */
-        record Folder(StoragePath prefix) implements Slot {}
+        /**
+         * A directory prefix whose contents are fetched via {@code listObjects} on the fan-out executor,
+         * narrowed by {@code namePrefix} for the immediate segment under {@code prefix} (empty when wide).
+         */
+        record Folder(StoragePath prefix, String namePrefix) implements Slot {}
     }
 
     /**
@@ -3180,7 +3183,7 @@ public final class GlobExpander {
                 slots.add(new Slot.File(f));
             }
             for (StoragePath d : dirs) {
-                slots.add(new Slot.Folder(d));
+                slots.add(new Slot.Folder(d, slotNamePrefix(d, rootPrefixStr, matcher)));
             }
             slots.sort(GlobExpander::compareSlotKeys);
             return slots;
@@ -3210,14 +3213,14 @@ public final class GlobExpander {
     }
 
     /**
-     * Whether {@code dir} is worth a slot. Keeps it whenever its path does not sit under the listing prefix, which
-     * is the same case the flat drain handles defensively: without the prefix there is no depth to test the pattern
-     * at, and skipping on a path nobody could relativise would drop files rather than requests.
+     * Relativises {@code dir} against {@code rootPrefixStr} and strips a trailing {@code '/'}. Returns
+     * {@code null} when {@code dir} does not sit under {@code rootPrefixStr}.
      */
-    private static boolean couldContainMatch(StoragePath dir, String rootPrefixStr, GlobMatcher matcher) {
+    @Nullable
+    private static String relativizeDir(StoragePath dir, String rootPrefixStr) {
         String dirPath = dir.toString();
         if (dirPath.startsWith(rootPrefixStr) == false) {
-            return true;
+            return null;
         }
         String relative = dirPath.substring(rootPrefixStr.length());
         // Every provider here strips the separator a store's own listing puts on a directory before building the
@@ -3227,7 +3230,27 @@ public final class GlobExpander {
         if (relative.endsWith("/")) {
             relative = relative.substring(0, relative.length() - 1);
         }
-        return matcher.couldContainMatch(relative);
+        return relative;
+    }
+
+    /**
+     * Whether {@code dir} is worth a slot. Keeps it whenever its path does not sit under the listing prefix, which
+     * is the same case the flat drain handles defensively: without the prefix there is no depth to test the pattern
+     * at, and skipping on a path nobody could relativise would drop files rather than requests.
+     */
+    private static boolean couldContainMatch(StoragePath dir, String rootPrefixStr, GlobMatcher matcher) {
+        String relative = relativizeDir(dir, rootPrefixStr);
+        return relative == null || matcher.couldContainMatch(relative);
+    }
+
+    /**
+     * The literal prefix every matching key immediately under {@code dir} must start with, or {@code ""} when
+     * {@code dir} cannot be relativised or its depth has no guaranteed literal prefix (e.g. a wildcard or
+     * {@code **} at or before that depth).
+     */
+    private static String slotNamePrefix(StoragePath dir, String rootPrefixStr, GlobMatcher matcher) {
+        String relative = relativizeDir(dir, rootPrefixStr);
+        return relative == null || relative.isEmpty() ? "" : matcher.literalPrefixForDirectory(relative);
     }
 
     /**
@@ -3307,6 +3330,7 @@ public final class GlobExpander {
      */
     private static SlotResult drainFolderSlot(
         StoragePath drainPrefix,
+        String namePrefix,
         String rootPrefixStr,
         StorageProvider provider,
         GlobMatcher matcher,
@@ -3329,7 +3353,7 @@ public final class GlobExpander {
         String excludedExample = null;
         String excludedExampleEntry = null;
 
-        try (StorageIterator iterator = provider.listObjects(drainPrefix, recursive)) {
+        try (StorageIterator iterator = provider.listObjects(drainPrefix, namePrefix, recursive)) {
             while (isCancelled.getAsBoolean() == false && iterator.hasNext()) {
                 StorageEntry entry = iterator.next();
                 checkListedObjectsLimit(sharedListedCount.incrementAndGet(), maxListedObjects);
@@ -3451,7 +3475,7 @@ public final class GlobExpander {
                         releasable.close();
                     }
                 }
-                case Slot.Folder(StoragePath prefix) -> {
+                case Slot.Folder(StoragePath prefix, String namePrefix) -> {
                     // Folder slots block on I/O — submit to the fan-out executor so the calling thread is free.
                     Runnable drain = () -> {
                         try {
@@ -3460,6 +3484,7 @@ public final class GlobExpander {
                                     i,
                                     drainFolderSlot(
                                         prefix,
+                                        namePrefix,
                                         rootPrefixStr,
                                         provider,
                                         matcher,

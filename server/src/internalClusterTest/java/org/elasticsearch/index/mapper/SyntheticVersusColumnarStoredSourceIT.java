@@ -29,8 +29,11 @@ import org.elasticsearch.datageneration.datasource.DefaultObjectGenerationHandle
 import org.elasticsearch.datageneration.datasource.MultifieldAddonHandler;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.junit.After;
@@ -54,6 +57,12 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
     public void resetRebalancing() {
         // indexAndFetchSources disables rebalancing; the persistent cluster setting must not leak out of the test.
         updateClusterSettings(Settings.builder().putNull(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey()));
+    }
+
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        // the tests pin the index version created, see versionAllowingDocValuesFormatSetting()
+        return false;
     }
 
     @Override
@@ -313,6 +322,10 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
         }
     }
 
+    private static IndexVersion versionAllowingDocValuesFormatSetting() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS);
+    }
+
     private void runTest(boolean useTimeSeriesDocValuesFormat) throws Exception {
         var spec = buildSpec();
         var template = new TemplateGenerator(spec).generate();
@@ -356,10 +369,15 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
         // - pin the replica count and the translog flush threshold, which ESIntegTestCase randomizes (a flush has the same effect).
         internalCluster().ensureAtLeastNumDataNodes(2);
         updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
+
+        // Columnar indices created on or after IndexVersions#COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS reject an explicit
+        // "index.use_time_series_doc_values_format". This test still toggles it to cover the stored-field fallback, so it creates
+        // its indices on the last version that accepts the setting.
         var syntheticSettings = Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC.toString())
             .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), useTimeSeriesDocValuesFormat)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, versionAllowingDocValuesFormatSetting())
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), ByteSizeValue.ofGb(1));
@@ -367,6 +385,7 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
             .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), useTimeSeriesDocValuesFormat)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, versionAllowingDocValuesFormatSetting())
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), ByteSizeValue.ofGb(1));

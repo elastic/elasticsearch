@@ -101,10 +101,18 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
 
     /** Settings of a {@code columnar_stored} index, optionally forcing the stored-field layout of {@code _ignored_source}. */
     private static Settings columnarStoredSettings(boolean docValuesFormat) {
-        return Settings.builder()
-            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
-            .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), docValuesFormat)
-            .build();
+        Settings.Builder builder = Settings.builder()
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString());
+        if (docValuesFormat == false) {
+            // Columnar indices always use the columnar doc values format and reject this setting on recent versions, so disabling it
+            // requires an index created before it was rejected.
+            builder.put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), false)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS)
+                );
+        }
+        return builder.build();
     }
 
     public void testColumnarStoredSourceIsSupported() throws IOException {
@@ -125,7 +133,12 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
      */
     public void testColumnarStoredSourceWithStoredIgnoredSourceFallsBack() throws IOException {
         Settings settings = columnarStoredSettings(false);
-        MapperService ms = columnarMapperService(settings, mapping(b -> b.startObject("host").field("type", "keyword").endObject()));
+        // columnarMapperService creates the index at the current version, which rejects the disabled doc values format
+        MapperService ms = createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS),
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).put(settings).build(),
+            mapping(b -> b.startObject("host").field("type", "keyword").endObject())
+        );
         assertNull(ShardBatchMapper.resolveMappers(schemaOf("host"), ms.mappingLookup(), columnarIndexSettings(settings)));
     }
 

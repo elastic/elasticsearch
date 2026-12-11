@@ -46,29 +46,72 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarChar` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:metadata = ""`
-
-  Metadata: `ARROW:extension:name = "arrow.json"`
-
-  Metadata: `elastic:type = "_source"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "utf8"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "",
+      "key" : "ARROW:extension:metadata"
+    }, {
+      "value" : "arrow.json",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "_source",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "_source"`
-
-  * `$data$`: `VarChar` non-null
-
-    Metadata: `ARROW:extension:metadata = ""`
-
-    Metadata: `ARROW:extension:name = "arrow.json"`
-
-    Metadata: `elastic:type = "_source"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "utf8"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "",
+        "key" : "ARROW:extension:metadata"
+      }, {
+        "value" : "arrow.json",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "_source",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "_source",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -82,21 +125,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "_tsid"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "_tsid",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "_tsid"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `elastic:type = "_tsid"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "_tsid",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "_tsid",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -106,17 +188,58 @@
 
 ::::::{dropdown} aggregate_metric_double
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "aggregate_metric_double"`
-
-  * `min`: `Float64` nullable
-
-  * `max`: `Float64` nullable
-
-  * `sum`: `Float64` nullable
-
-  * `value_count`: `Int32` nullable
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "min",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "max",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "sum",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "value_count",
+      "nullable" : true,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : true
+      },
+      "children" : [ ]
+    } ],
+    "metadata" : [ {
+      "value" : "aggregate_metric_double",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::::
 
@@ -126,21 +249,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `Boolean` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "boolean"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "bool"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "boolean",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "boolean"`
-
-  * `$data$`: `Boolean` non-null
-
-    Metadata: `elastic:type = "boolean"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "bool"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "boolean",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "boolean",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -154,25 +316,66 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-  Metadata: `elastic:type = "cartesian_point"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "geoarrow.wkb",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "cartesian_point",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "cartesian_point"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-    Metadata: `elastic:type = "cartesian_point"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "geoarrow.wkb",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "cartesian_point",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "cartesian_point",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -186,25 +389,66 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-  Metadata: `elastic:type = "cartesian_shape"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "geoarrow.wkb",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "cartesian_shape",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "cartesian_shape"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-    Metadata: `elastic:type = "cartesian_shape"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "geoarrow.wkb",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "cartesian_shape",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "cartesian_shape",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -218,21 +462,62 @@
 
 ::::{tab-item} Single value
 
-* Type: `Float64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_double"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "floatingpoint",
+      "precision" : "DOUBLE"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "counter_double",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_double"`
-
-  * `$data$`: `Float64` non-null
-
-    Metadata: `elastic:type = "counter_double"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "counter_double",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "counter_double",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -246,21 +531,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `Int32` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_integer"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 32,
+      "isSigned" : true
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "counter_integer",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_integer"`
-
-  * `$data$`: `Int32` non-null
-
-    Metadata: `elastic:type = "counter_integer"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : true
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "counter_integer",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "counter_integer",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -274,21 +602,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `Int64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 64,
+      "isSigned" : true
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "counter_long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "counter_long"`
-
-  * `$data$`: `Int64` non-null
-
-    Metadata: `elastic:type = "counter_long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 64,
+        "isSigned" : true
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "counter_long",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "counter_long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -302,21 +673,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `TimeStampMilli` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "timestamp",
+      "unit" : "MILLISECOND",
+      "timezone" : null
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "date",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date"`
-
-  * `$data$`: `TimeStampMilli` non-null
-
-    Metadata: `elastic:type = "date"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "timestamp",
+        "unit" : "MILLISECOND",
+        "timezone" : null
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "date",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "date",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -330,21 +744,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `TimeStampNano` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date_nanos"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "timestamp",
+      "unit" : "NANOSECOND",
+      "timezone" : null
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "date_nanos",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date_nanos"`
-
-  * `$data$`: `TimeStampNano` non-null
-
-    Metadata: `elastic:type = "date_nanos"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "timestamp",
+        "unit" : "NANOSECOND",
+        "timezone" : null
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "date_nanos",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "date_nanos",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -358,29 +815,96 @@
 
 ::::{tab-item} Single value
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date_range"`
-
-  * `from`: `TimeStampMilli` nullable
-
-  * `to`: `TimeStampMilli` nullable
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "from",
+      "nullable" : true,
+      "type" : {
+        "name" : "timestamp",
+        "unit" : "MILLISECOND",
+        "timezone" : null
+      },
+      "children" : [ ]
+    }, {
+      "name" : "to",
+      "nullable" : true,
+      "type" : {
+        "name" : "timestamp",
+        "unit" : "MILLISECOND",
+        "timezone" : null
+      },
+      "children" : [ ]
+    } ],
+    "metadata" : [ {
+      "value" : "date_range",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "date_range"`
-
-  * `$data$`: `Struct` non-null
-
-    Metadata: `elastic:type = "date_range"`
-
-    * `from`: `TimeStampMilli` nullable
-
-    * `to`: `TimeStampMilli` nullable
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "from",
+        "nullable" : true,
+        "type" : {
+          "name" : "timestamp",
+          "unit" : "MILLISECOND",
+          "timezone" : null
+        },
+        "children" : [ ]
+      }, {
+        "name" : "to",
+        "nullable" : true,
+        "type" : {
+          "name" : "timestamp",
+          "unit" : "MILLISECOND",
+          "timezone" : null
+        },
+        "children" : [ ]
+      } ],
+      "metadata" : [ {
+        "value" : "date_range",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "date_range",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -390,13 +914,37 @@
 
 ::::::{dropdown} dense_vector
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "dense_vector"`
-
-  * `$data$`: `Float32` non-null
-
-    Metadata: `elastic:type = "dense_vector"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "SINGLE"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "dense_vector",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "dense_vector",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::::
 
@@ -406,21 +954,62 @@
 
 ::::{tab-item} Single value
 
-* Type: `Float64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "double"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "floatingpoint",
+      "precision" : "DOUBLE"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "double",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "double"`
-
-  * `$data$`: `Float64` non-null
-
-    Metadata: `elastic:type = "double"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "double",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "double",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -434,29 +1023,92 @@
 
 ::::{tab-item} Single value
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "double_range"`
-
-  * `from`: `Float64` nullable
-
-  * `to`: `Float64` nullable
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "from",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "to",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    } ],
+    "metadata" : [ {
+      "value" : "double_range",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "double_range"`
-
-  * `$data$`: `Struct` non-null
-
-    Metadata: `elastic:type = "double_range"`
-
-    * `from`: `Float64` nullable
-
-    * `to`: `Float64` nullable
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "from",
+        "nullable" : true,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      }, {
+        "name" : "to",
+        "nullable" : true,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      } ],
+      "metadata" : [ {
+        "value" : "double_range",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "double_range",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -470,89 +1122,330 @@
 
 ::::{tab-item} Single value
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "exponential_histogram"`
-
-  * `scale`: `Int32` non-null
-
-  * `sum`: `Float64` nullable
-
-  * `min`: `Float64` nullable
-
-  * `max`: `Float64` nullable
-
-  * `zero`: `Struct` non-null
-
-    * `count`: `Int64` non-null
-
-    * `threshold`: `Float64` non-null
-
-  * `positive`: `Struct` non-null
-
-    * `indices`: `List` non-null
-
-      * `$data$`: `Int64` non-null
-
-    * `counts`: `List` non-null
-
-      * `$data$`: `Int64` non-null
-
-  * `negative`: `Struct` non-null
-
-    * `indices`: `List` non-null
-
-      * `$data$`: `Int64` non-null
-
-    * `counts`: `List` non-null
-
-      * `$data$`: `Int64` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "scale",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : true
+      },
+      "children" : [ ]
+    }, {
+      "name" : "sum",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "min",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "max",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "zero",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "count",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 64,
+          "isSigned" : true
+        },
+        "children" : [ ]
+      }, {
+        "name" : "threshold",
+        "nullable" : false,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      } ]
+    }, {
+      "name" : "positive",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "indices",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        } ]
+      }, {
+        "name" : "counts",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        } ]
+      } ]
+    }, {
+      "name" : "negative",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "indices",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        } ]
+      }, {
+        "name" : "counts",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        } ]
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "exponential_histogram",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "exponential_histogram"`
-
-  * `$data$`: `Struct` non-null
-
-    Metadata: `elastic:type = "exponential_histogram"`
-
-    * `scale`: `Int32` non-null
-
-    * `sum`: `Float64` nullable
-
-    * `min`: `Float64` nullable
-
-    * `max`: `Float64` nullable
-
-    * `zero`: `Struct` non-null
-
-      * `count`: `Int64` non-null
-
-      * `threshold`: `Float64` non-null
-
-    * `positive`: `Struct` non-null
-
-      * `indices`: `List` non-null
-
-        * `$data$`: `Int64` non-null
-
-      * `counts`: `List` non-null
-
-        * `$data$`: `Int64` non-null
-
-    * `negative`: `Struct` non-null
-
-      * `indices`: `List` non-null
-
-        * `$data$`: `Int64` non-null
-
-      * `counts`: `List` non-null
-
-        * `$data$`: `Int64` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "scale",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 32,
+          "isSigned" : true
+        },
+        "children" : [ ]
+      }, {
+        "name" : "sum",
+        "nullable" : true,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      }, {
+        "name" : "min",
+        "nullable" : true,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      }, {
+        "name" : "max",
+        "nullable" : true,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      }, {
+        "name" : "zero",
+        "nullable" : false,
+        "type" : {
+          "name" : "struct"
+        },
+        "children" : [ {
+          "name" : "count",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        }, {
+          "name" : "threshold",
+          "nullable" : false,
+          "type" : {
+            "name" : "floatingpoint",
+            "precision" : "DOUBLE"
+          },
+          "children" : [ ]
+        } ]
+      }, {
+        "name" : "positive",
+        "nullable" : false,
+        "type" : {
+          "name" : "struct"
+        },
+        "children" : [ {
+          "name" : "indices",
+          "nullable" : false,
+          "type" : {
+            "name" : "list"
+          },
+          "children" : [ {
+            "name" : "$data$",
+            "nullable" : false,
+            "type" : {
+              "name" : "int",
+              "bitWidth" : 64,
+              "isSigned" : true
+            },
+            "children" : [ ]
+          } ]
+        }, {
+          "name" : "counts",
+          "nullable" : false,
+          "type" : {
+            "name" : "list"
+          },
+          "children" : [ {
+            "name" : "$data$",
+            "nullable" : false,
+            "type" : {
+              "name" : "int",
+              "bitWidth" : 64,
+              "isSigned" : true
+            },
+            "children" : [ ]
+          } ]
+        } ]
+      }, {
+        "name" : "negative",
+        "nullable" : false,
+        "type" : {
+          "name" : "struct"
+        },
+        "children" : [ {
+          "name" : "indices",
+          "nullable" : false,
+          "type" : {
+            "name" : "list"
+          },
+          "children" : [ {
+            "name" : "$data$",
+            "nullable" : false,
+            "type" : {
+              "name" : "int",
+              "bitWidth" : 64,
+              "isSigned" : true
+            },
+            "children" : [ ]
+          } ]
+        }, {
+          "name" : "counts",
+          "nullable" : false,
+          "type" : {
+            "name" : "list"
+          },
+          "children" : [ {
+            "name" : "$data$",
+            "nullable" : false,
+            "type" : {
+              "name" : "int",
+              "bitWidth" : 64,
+              "isSigned" : true
+            },
+            "children" : [ ]
+          } ]
+        } ]
+      } ],
+      "metadata" : [ {
+        "value" : "exponential_histogram",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "exponential_histogram",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -566,29 +1459,72 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarChar` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:metadata = ""`
-
-  Metadata: `ARROW:extension:name = "arrow.json"`
-
-  Metadata: `elastic:type = "flattened"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "utf8"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "",
+      "key" : "ARROW:extension:metadata"
+    }, {
+      "value" : "arrow.json",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "flattened",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "flattened"`
-
-  * `$data$`: `VarChar` non-null
-
-    Metadata: `ARROW:extension:metadata = ""`
-
-    Metadata: `ARROW:extension:name = "arrow.json"`
-
-    Metadata: `elastic:type = "flattened"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "utf8"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "",
+        "key" : "ARROW:extension:metadata"
+      }, {
+        "value" : "arrow.json",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "flattened",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "flattened",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -602,29 +1538,72 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
-
-  Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-  Metadata: `elastic:type = "geo_point"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}",
+      "key" : "ARROW:extension:metadata"
+    }, {
+      "value" : "geoarrow.wkb",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "geo_point",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geo_point"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
-
-    Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-    Metadata: `elastic:type = "geo_point"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}",
+        "key" : "ARROW:extension:metadata"
+      }, {
+        "value" : "geoarrow.wkb",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "geo_point",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "geo_point",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -638,29 +1617,72 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
-
-  Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-  Metadata: `elastic:type = "geo_shape"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}",
+      "key" : "ARROW:extension:metadata"
+    }, {
+      "value" : "geoarrow.wkb",
+      "key" : "ARROW:extension:name"
+    }, {
+      "value" : "geo_shape",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geo_shape"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
-
-    Metadata: `ARROW:extension:name = "geoarrow.wkb"`
-
-    Metadata: `elastic:type = "geo_shape"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}",
+        "key" : "ARROW:extension:metadata"
+      }, {
+        "value" : "geoarrow.wkb",
+        "key" : "ARROW:extension:name"
+      }, {
+        "value" : "geo_shape",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "geo_shape",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -674,21 +1696,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `UInt64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geohash"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 64,
+      "isSigned" : false
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "geohash",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geohash"`
-
-  * `$data$`: `UInt64` non-null
-
-    Metadata: `elastic:type = "geohash"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 64,
+        "isSigned" : false
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "geohash",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "geohash",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -702,21 +1767,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `Int64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geohex"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 64,
+      "isSigned" : true
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "geohex",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geohex"`
-
-  * `$data$`: `Int64` non-null
-
-    Metadata: `elastic:type = "geohex"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 64,
+        "isSigned" : true
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "geohex",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "geohex",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -730,33 +1838,114 @@
 
 ::::{tab-item} Single value
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geotile"`
-
-  * `zoom`: `UInt8` non-null
-
-  * `x`: `UInt32` non-null
-
-  * `y`: `UInt32` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "zoom",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 8,
+        "isSigned" : false
+      },
+      "children" : [ ]
+    }, {
+      "name" : "x",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : false
+      },
+      "children" : [ ]
+    }, {
+      "name" : "y",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : false
+      },
+      "children" : [ ]
+    } ],
+    "metadata" : [ {
+      "value" : "geotile",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "geotile"`
-
-  * `$data$`: `Struct` non-null
-
-    Metadata: `elastic:type = "geotile"`
-
-    * `zoom`: `UInt8` non-null
-
-    * `x`: `UInt32` non-null
-
-    * `y`: `UInt32` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "zoom",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 8,
+          "isSigned" : false
+        },
+        "children" : [ ]
+      }, {
+        "name" : "x",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 32,
+          "isSigned" : false
+        },
+        "children" : [ ]
+      }, {
+        "name" : "y",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 32,
+          "isSigned" : false
+        },
+        "children" : [ ]
+      } ],
+      "metadata" : [ {
+        "value" : "geotile",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "geotile",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -770,37 +1959,122 @@
 
 ::::{tab-item} Single value
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "histogram"`
-
-  * `values`: `List` non-null
-
-    * `$data$`: `Float64` non-null
-
-  * `counts`: `List` non-null
-
-    * `$data$`: `Int64` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "values",
+      "nullable" : false,
+      "type" : {
+        "name" : "list"
+      },
+      "children" : [ {
+        "name" : "$data$",
+        "nullable" : false,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      } ]
+    }, {
+      "name" : "counts",
+      "nullable" : false,
+      "type" : {
+        "name" : "list"
+      },
+      "children" : [ {
+        "name" : "$data$",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 64,
+          "isSigned" : true
+        },
+        "children" : [ ]
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "histogram",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "histogram"`
-
-  * `$data$`: `Struct` non-null
-
-    Metadata: `elastic:type = "histogram"`
-
-    * `values`: `List` non-null
-
-      * `$data$`: `Float64` non-null
-
-    * `counts`: `List` non-null
-
-      * `$data$`: `Int64` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "struct"
+      },
+      "children" : [ {
+        "name" : "values",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "floatingpoint",
+            "precision" : "DOUBLE"
+          },
+          "children" : [ ]
+        } ]
+      }, {
+        "name" : "counts",
+        "nullable" : false,
+        "type" : {
+          "name" : "list"
+        },
+        "children" : [ {
+          "name" : "$data$",
+          "nullable" : false,
+          "type" : {
+            "name" : "int",
+            "bitWidth" : 64,
+            "isSigned" : true
+          },
+          "children" : [ ]
+        } ]
+      } ],
+      "metadata" : [ {
+        "value" : "histogram",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "histogram",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -814,21 +2088,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `Int32` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "integer"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 32,
+      "isSigned" : true
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "integer",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "integer"`
-
-  * `$data$`: `Int32` non-null
-
-    Metadata: `elastic:type = "integer"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 32,
+        "isSigned" : true
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "integer",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "integer",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -842,21 +2159,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarBinary` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "ip"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "binary"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "ip",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "ip"`
-
-  * `$data$`: `VarBinary` non-null
-
-    Metadata: `elastic:type = "ip"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "binary"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "ip",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "ip",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -870,21 +2226,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarChar` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "keyword"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "utf8"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "keyword",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "keyword"`
-
-  * `$data$`: `VarChar` non-null
-
-    Metadata: `elastic:type = "keyword"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "utf8"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "keyword",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "keyword",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -898,21 +2293,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `Int64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 64,
+      "isSigned" : true
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "long"`
-
-  * `$data$`: `Int64` non-null
-
-    Metadata: `elastic:type = "long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 64,
+        "isSigned" : true
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "long",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -922,31 +2360,104 @@
 
 ::::::{dropdown} null
 
-* Type: `Null` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "null"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "null"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "null",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::::
 
 ::::::{dropdown} tdigest
 
-* Type: `Struct` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "tdigest"`
-
-  * `min`: `Float64` nullable
-
-  * `max`: `Float64` nullable
-
-  * `sum`: `Float64` nullable
-
-  * `centroids`: `List` non-null
-
-    * `$data$`: `Float64` non-null
-
-  * `counts`: `List` non-null
-
-    * `$data$`: `Int64` non-null
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "struct"
+    },
+    "children" : [ {
+      "name" : "min",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "max",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "sum",
+      "nullable" : true,
+      "type" : {
+        "name" : "floatingpoint",
+        "precision" : "DOUBLE"
+      },
+      "children" : [ ]
+    }, {
+      "name" : "centroids",
+      "nullable" : false,
+      "type" : {
+        "name" : "list"
+      },
+      "children" : [ {
+        "name" : "$data$",
+        "nullable" : false,
+        "type" : {
+          "name" : "floatingpoint",
+          "precision" : "DOUBLE"
+        },
+        "children" : [ ]
+      } ]
+    }, {
+      "name" : "counts",
+      "nullable" : false,
+      "type" : {
+        "name" : "list"
+      },
+      "children" : [ {
+        "name" : "$data$",
+        "nullable" : false,
+        "type" : {
+          "name" : "int",
+          "bitWidth" : 64,
+          "isSigned" : true
+        },
+        "children" : [ ]
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "tdigest",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::::
 
@@ -956,21 +2467,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarChar` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "text"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "utf8"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "text",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "text"`
-
-  * `$data$`: `VarChar` non-null
-
-    Metadata: `elastic:type = "text"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "utf8"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "text",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "text",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -984,21 +2534,64 @@
 
 ::::{tab-item} Single value
 
-* Type: `UInt64` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "unsigned_long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "int",
+      "bitWidth" : 64,
+      "isSigned" : false
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "unsigned_long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "unsigned_long"`
-
-  * `$data$`: `UInt64` non-null
-
-    Metadata: `elastic:type = "unsigned_long"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "int",
+        "bitWidth" : 64,
+        "isSigned" : false
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "unsigned_long",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "unsigned_long",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
@@ -1008,9 +2601,25 @@
 
 ::::::{dropdown} unsupported
 
-* Type: `Null` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "unsupported"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "null"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "unsupported",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::::
 
@@ -1020,21 +2629,60 @@
 
 ::::{tab-item} Single value
 
-* Type: `VarChar` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "version"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "utf8"
+    },
+    "children" : [ ],
+    "metadata" : [ {
+      "value" : "version",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 
 ::::{tab-item} Multivalue
 
-* Type: `List` nullable
+:::{schema} arrow
 
-  Metadata: `elastic:type = "version"`
-
-  * `$data$`: `VarChar` non-null
-
-    Metadata: `elastic:type = "version"`
+```json
+{
+  "fields" : [ {
+    "name" : "value",
+    "nullable" : true,
+    "type" : {
+      "name" : "list"
+    },
+    "children" : [ {
+      "name" : "$data$",
+      "nullable" : false,
+      "type" : {
+        "name" : "utf8"
+      },
+      "children" : [ ],
+      "metadata" : [ {
+        "value" : "version",
+        "key" : "elastic:type"
+      } ]
+    } ],
+    "metadata" : [ {
+      "value" : "version",
+      "key" : "elastic:type"
+    } ]
+  } ]
+}
+```
+:::
 
 ::::
 

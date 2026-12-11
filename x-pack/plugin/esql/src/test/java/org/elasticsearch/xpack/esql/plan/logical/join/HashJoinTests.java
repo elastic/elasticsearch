@@ -13,13 +13,13 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.session.SubPlans;
 
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
@@ -33,8 +33,8 @@ import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Unit tests for {@link HashJoin}: coordinator hash join ({@link Join} subtype), and it participates in the coordinator phase loop
- * via its own {@link HashJoin#firstSubPlan} / {@link HashJoin#newMainPlan} hooks. Unlike the SEMI family ({@link AbstractInSubqueryJoin}),
- * its {@link HashJoin#newMainPlan} path simply replaces the right child with the materialized {@link LocalRelation} so the mapper can
+ * as a {@link SubPlanJoin}. Unlike the SEMI family ({@link AbstractInSubqueryJoin}),
+ * its {@link HashJoin#withSubPlanResult} path simply replaces the right child with the materialized {@link LocalRelation} so the mapper can
  * lower the node to {@code HashJoinExec} (+ lookup-ordinal filter for INNER) - it does not rewrite into an {@code IN} list.
  */
 public class HashJoinTests extends ESTestCase {
@@ -91,8 +91,9 @@ public class HashJoinTests extends ESTestCase {
         );
         assertThat(repeated, not(equalTo(plain)));
 
-        HashJoin.LogicalPlanTuple tuple = HashJoin.firstSubPlan(repeated, new HashSet<>());
-        HashJoin rebuilt = as(HashJoin.newMainPlan(repeated, tuple, localRelation(List.of(rightKey, value))), HashJoin.class);
+        SubPlans subPlans = SubPlans.of(repeated);
+        subPlans.complete(subPlans.next().id(), localRelation(List.of(rightKey, value)), null);
+        HashJoin rebuilt = as(subPlans.mainPlan(), HashJoin.class);
         assertThat(rebuilt.kind(), is(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN));
         assertThat(rebuilt.repeatedKeys(), is(true));
     }
@@ -105,14 +106,45 @@ public class HashJoinTests extends ESTestCase {
             HashJoin.Kind.PROMQL_ONE_TO_ONE
         );
 
-        HashJoin.LogicalPlanTuple tuple = HashJoin.firstSubPlan(hashJoin, new HashSet<>());
-        assertThat(tuple, notNullValue());
-        // The right subquery is the very instance held on the join, doubling as the identity key for newMainPlan.
-        assertThat(tuple.subPlan(), sameInstance(hashJoin.right()));
-        assertThat(tuple.originalSubPlan(), sameInstance(hashJoin.right()));
+        SubPlans subPlans = SubPlans.of(hashJoin);
+        SubPlans.SubPlan subPlan = subPlans.next();
+        assertThat(subPlan, notNullValue());
+        // The right subquery runs as it is, and a holder named after it takes its place on the join.
+        assertThat(subPlan.plan(), sameInstance(hashJoin.right()));
+        assertThat(subPlan.kind(), equalTo("hash_join"));
+        assertThat(subPlan.isSubqueryJoin(), is(true));
+        SubPlanHolder holder = as(as(subPlans.mainPlan(), HashJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.id(), equalTo(subPlan.id()));
+        assertThat(holder.output(), equalTo(hashJoin.right().output()));
     }
 
-    public void testFirstSubPlanSkipsAlreadyMaterializedRight() {
+    /**
+     * The session has to know, before it builds the result, whether the result travels to the data nodes with the join.
+     */
+    public void testSubPlanResultSentToDataNodes() {
+        FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
+        FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
+        HashJoin onCoordinator = hashJoin(leftKey, rightKey, null, HashJoin.Kind.ESQL_INNER_JOIN);
+        SubPlans.SubPlan coordinatorSubPlan = SubPlans.of(onCoordinator).next();
+        assertThat(coordinatorSubPlan.resultSentToDataNodes(), is(false));
+        assertThat(coordinatorSubPlan.checkCopiedResultSize(), is(false));
+
+        HashJoin onDataNodes = new HashJoin(
+            Source.EMPTY,
+            onCoordinator.left(),
+            onCoordinator.right(),
+            onCoordinator.leftFields(),
+            onCoordinator.rightFields(),
+            onCoordinator.addedFields(),
+            HashJoin.Kind.ESQL_INNER_JOIN,
+            ExecutesOn.ExecuteLocation.ANY
+        );
+        SubPlans.SubPlan dataNodeSubPlan = SubPlans.of(onDataNodes).next();
+        assertThat(dataNodeSubPlan.resultSentToDataNodes(), is(true));
+        assertThat(dataNodeSubPlan.checkCopiedResultSize(), is(true));
+    }
+
+    public void testNoSubPlanAfterRightIsMaterialized() {
         FieldAttribute leftKey = getFieldAttribute("k", DataType.LONG);
         FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
         LocalRelation materializedRight = localRelation(List.of(rightKey));
@@ -126,9 +158,9 @@ public class HashJoinTests extends ESTestCase {
             HashJoin.Kind.PROMQL_MANY_TO_ONE
         );
 
-        Set<LocalRelation> processed = new HashSet<>();
-        processed.add(materializedRight);
-        assertThat(HashJoin.firstSubPlan(hashJoin, processed), nullValue());
+        SubPlans subPlans = SubPlans.of(hashJoin);
+        subPlans.complete(subPlans.next().id(), materializedRight, null);
+        assertThat(subPlans.next(), nullValue());
     }
 
     public void testNewMainPlanReplacesRightWithLocalRelation() {
@@ -137,11 +169,13 @@ public class HashJoinTests extends ESTestCase {
         FieldAttribute value = getFieldAttribute("v", DataType.LONG);
         HashJoin hashJoin = hashJoin(leftKey, rightKey, value, HashJoin.Kind.PROMQL_ONE_TO_ONE);
 
-        HashJoin.LogicalPlanTuple tuple = HashJoin.firstSubPlan(hashJoin, new HashSet<>());
-        assertThat(tuple, notNullValue());
+        SubPlans subPlans = SubPlans.of(hashJoin);
+        SubPlans.SubPlan subPlan = subPlans.next();
+        assertThat(subPlan, notNullValue());
 
         LocalRelation materialized = localRelation(List.of(rightKey, value));
-        LogicalPlan newMain = HashJoin.newMainPlan(hashJoin, tuple, materialized);
+        subPlans.complete(subPlan.id(), materialized, null);
+        LogicalPlan newMain = subPlans.mainPlan();
 
         // Still a HashJoin (not rewritten into a Filter/HashJoin like the SEMI family), now with the materialized build side on its
         // right.

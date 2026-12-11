@@ -657,3 +657,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWaitForAWorkerEndsWhenTheQueryNeedsNoMore
   issue: https://github.com/elastic/elasticsearch/issues/169867
+- class: org.elasticsearch.xpack.esql.optimizer.rules.RuleUtilsFoldableRefsTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testLeftHashJoinBuildSideIsNotFoldable
+  issue: https://github.com/elastic/elasticsearch/issues/169870

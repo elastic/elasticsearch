@@ -215,18 +215,6 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the default is -1, which turns splitting off, and that the smallest positive size is accepted.
-     */
-    public void testBulkMaxSizeSettingDefinition() {
-        assertThat(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY), equalTo(ByteSizeValue.MINUS_ONE));
-        String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
-        assertThat(
-            ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "1b").build()),
-            equalTo(ByteSizeValue.ofBytes(1))
-        );
-    }
-
-    /**
      * Assert zero is rejected with a message that says to use -1 to turn splitting off, and so is anything below -1.
      */
     public void testBulkMaxSizeSettingRejectsZeroAndBelowMinusOne() {

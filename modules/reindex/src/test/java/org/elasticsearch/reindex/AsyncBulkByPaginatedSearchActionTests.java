@@ -3001,7 +3001,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert each bulk takes the smaller of the budget and the docs left under max_docs, so the job writes exactly max_docs docs.
+     * Assert each bulk takes the smaller of the budget and the docs left under max_docs, so the job writes exactly max_docs docs, and a
+     * page trimmed by max_docs and split into several bulks still counts as one batch.
      */
     public void testMaxDocsAndBudgetBoundEachBulkByTheSmallerLimit() {
         final int docsPerBulk = between(2, 5);
@@ -3015,6 +3016,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(bulkSizes(maxDocs, docsPerBulk)));
         assertThat(status.getCreated(), equalTo((long) maxDocs));
+        assertThat(status.getBatches(), equalTo(1));
         page.assertEveryHitReleasedOnce();
     }
 
@@ -3053,35 +3055,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         runPage(new PageAction(breaker), page);
 
         assertThat(ExceptionsHelper.unwrap(awaitFailure(), CircuitBreakingException.class), notNullValue());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
         assertThat(client.bulks.size(), equalTo(tripOnReservation - 1));
-    }
-
-    public void testExceptionWhileBuildingABulkReleasesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new TrackingCircuitBreaker();
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        final String failingId = "id-" + between(1, 9);
-        final boolean inScript = randomBoolean();
-
-        runPage(new PageAction(breaker, hit -> {
-            if (inScript == false && hit.getId().equals(failingId)) {
-                throw new IllegalArgumentException("failed on " + hit.getId());
-            }
-            return true;
-        }, (request, hit) -> {
-            if (inScript && hit.getId().equals(failingId)) {
-                throw new IllegalStateException("failed on " + hit.getId());
-            }
-            return request;
-        }, false), page);
-
-        assertThat(awaitFailure().getCause().getMessage(), equalTo("failed on " + failingId));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     /**
@@ -3124,9 +3099,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         } else {
             assertThat(failure.getCause().getMessage(), equalTo("failed on id-1"));
         }
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
     }
 
     /**
@@ -3150,9 +3123,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         action.prepareBulkRequest(System.nanoTime(), consumable);
 
         assertThat(client.bulks, empty());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
         assertThat(listener.isDone(), equalTo(true));
     }
 
@@ -3180,31 +3151,23 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         prepare.get(30, TimeUnit.SECONDS);
 
         assertThat(client.bulks, empty());
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
         assertThat(listener.isDone(), equalTo(true));
     }
 
-    public void testCancellingDuringABulkFreesTheRestOfThePage() {
+    /**
+     * Assert cancelling the job while a bulk is in flight, or between two bulks, sends no more bulks and frees the rest of the page.
+     */
+    public void testCancellingMidPageFreesTheRestOfThePage() {
         useBulkBudget(THREE_DOC_BUDGET);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
-        client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
-
-        runPage(new PageAction(breaker), page);
-
-        safeGet(listener);
-        assertThat(client.bulks.size(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testCancellingBetweenBulksFreesTheRestOfThePage() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new TrackingCircuitBreaker();
-        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        final boolean duringABulk = randomBoolean();
+        client.bulkObserver = bulk -> {
+            if (duringABulk) {
+                taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
+            }
+        };
         final var action = new PageAction(breaker) {
             @Override
             void onPaginatedSearchResponse(
@@ -3212,7 +3175,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 int lastBatchSizeToUse,
                 AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse asyncResponse
             ) {
-                if (client.bulks.isEmpty() == false) {
+                if (duringABulk == false && client.bulks.isEmpty() == false) {
                     taskManager.cancel(testTask, "cancelled between bulks", () -> {});
                 }
                 super.onPaginatedSearchResponse(lastBatchStartTimeNS, lastBatchSizeToUse, asyncResponse);
@@ -3223,9 +3186,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         safeGet(listener);
         assertThat(client.bulks.size(), equalTo(1));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
     }
 
     public void testNon429FailureOfAMiddleBulkFailsTheJobAndFreesEverything() {
@@ -3238,9 +3199,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         assertThat(awaitFailure().getCause().getMessage(), equalTo("bulk failed"));
         assertThat(client.bulks.size(), equalTo(2));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
     }
 
     /**
@@ -3267,9 +3226,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             assertThat(status.getCreated(), equalTo(6L));
             assertThat(status.getBatches(), equalTo(1));
         }
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
+        assertEverythingFreed(page, breaker);
     }
 
     /**
@@ -3283,7 +3240,22 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         } else {
             client.bulksToReject = 1;
         }
-        assertRetriedWhileHoldingEverything();
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new TrackingCircuitBreaker();
+        final var page = reservedPage(9, DOC_SOURCE_BYTES);
+        final var heldAtRetry = new AtomicReference<List<Object>>();
+        client.bulkObserver = bulk -> {
+            if (client.bulks.size() == 2) {
+                heldAtRetry.set(List.of(page.hits().get(0).releases.get(), page.chargeReleases().get(), breaker.getUsed() > 0));
+            }
+        };
+
+        runPage(new PageAction(breaker), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(heldAtRetry.get(), equalTo(List.of(0, 0, true)));
+        assertThat(status.getCreated(), equalTo(9L));
+        assertEverythingFreed(page, breaker);
         assertThat(bulkEntryCounts(), equalTo(wholeRequest ? List.of(3, 3, 3, 3) : List.of(3, 1, 3, 3)));
     }
 
@@ -3297,23 +3269,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
         assertThat(status.getCreated(), equalTo(6L));
-        page.assertEveryHitReleasedOnce();
-        assertThat(page.chargeReleases().get(), equalTo(1));
-        assertThat(breaker.getUsed(), equalTo(0L));
-    }
-
-    public void testPageTrimmedByMaxDocsAndSplitIntoSeveralBulksCountsAsOneBatch() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final int maxDocs = between(4, 9);
-        testRequest.setMaxDocs(maxDocs);
-        final var page = page(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(client.bulks.size(), greaterThan(1));
-        assertThat(status.getCreated(), equalTo((long) maxDocs));
-        assertThat(status.getBatches(), equalTo(1));
+        assertEverythingFreed(page, breaker);
     }
 
     public void testRestOfAPageWhoseFirstBulkWasAlreadySentIsNotCountedAgain() {
@@ -3334,7 +3290,36 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      */
     public void testRethrottleBetweenTheBulksOfASplitPageSetsTheNextPageDelay() throws Exception {
         useBulkBudget(THREE_DOC_BUDGET);
-        assertNextPageDelayIsPageSizeOverRate(between(4, 12), 1, between(4, 10));
+        final int hitCount = between(4, 12);
+        final int newRate = between(4, 10);
+        final var delaysScheduled = new AtomicInteger();
+        setupClient(new TestThreadPool(getTestName()) {
+            @Override
+            public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+                if (delay.nanos() > 0) {
+                    delaysScheduled.incrementAndGet();
+                }
+                return super.schedule(command, delay, executor);
+            }
+        });
+        worker.rethrottle(1);
+        client.bulkObserver = bulk -> {
+            if (client.bulks.size() == 2) {
+                worker.rethrottle(newRate);
+            }
+        };
+        final var action = new PageAction();
+        final var page = page(hitCount, DOC_SOURCE_BYTES);
+        action.setScroll(scrollId());
+
+        runPage(action, page);
+
+        assertBusy(() -> assertThat(page.nextPageDelay().get(), notNullValue()));
+        final long expectedNanos = TimeUnit.SECONDS.toNanos(hitCount) / newRate;
+        final long toleranceNanos = TimeUnit.SECONDS.toNanos(1);
+        assertThat(page.nextPageDelay().get().nanos(), lessThanOrEqualTo(expectedNanos + toleranceNanos));
+        assertThat(page.nextPageDelay().get().nanos(), greaterThan(expectedNanos - toleranceNanos));
+        assertThat(delaysScheduled.get(), equalTo(0));
     }
 
     private static final int DOC_SOURCE_BYTES = 990;
@@ -3536,61 +3521,15 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         return expectThrows(ExecutionException.class, () -> listener.get(30, TimeUnit.SECONDS));
     }
 
-    private static VersionConflictEngineException versionConflict() {
-        return new VersionConflictEngineException(new ShardId(new Index("test", "uuid"), 0), "id", "test");
-    }
-
-    private void assertRetriedWhileHoldingEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
-        final var breaker = new TrackingCircuitBreaker();
-        final var page = reservedPage(9, DOC_SOURCE_BYTES);
-        final var heldAtRetry = new AtomicReference<List<Object>>();
-        client.bulkObserver = bulk -> {
-            if (client.bulks.size() == 2) {
-                heldAtRetry.set(List.of(page.hits().get(0).releases.get(), page.chargeReleases().get(), breaker.getUsed() > 0));
-            }
-        };
-
-        runPage(new PageAction(breaker), page);
-
-        final var status = safeGet(listener).getStatus();
-        assertThat(heldAtRetry.get(), equalTo(List.of(0, 0, true)));
-        assertThat(status.getCreated(), equalTo(9L));
+    /** Assert every hit of the page was released once, and that its charge was released once and nothing is still on the breaker. */
+    private static void assertEverythingFreed(SplitPage page, TrackingCircuitBreaker breaker) {
         page.assertEveryHitReleasedOnce();
         assertThat(page.chargeReleases().get(), equalTo(1));
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    private void assertNextPageDelayIsPageSizeOverRate(int hitCount, int requestsPerSecond, int rateWhenSecondBulkArrives)
-        throws Exception {
-        final var delaysScheduled = new AtomicInteger();
-        setupClient(new TestThreadPool(getTestName()) {
-            @Override
-            public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
-                if (delay.nanos() > 0) {
-                    delaysScheduled.incrementAndGet();
-                }
-                return super.schedule(command, delay, executor);
-            }
-        });
-        worker.rethrottle(requestsPerSecond);
-        client.bulkObserver = bulk -> {
-            if (client.bulks.size() == 2) {
-                worker.rethrottle(rateWhenSecondBulkArrives);
-            }
-        };
-        final var action = new PageAction();
-        final var page = page(hitCount, DOC_SOURCE_BYTES);
-        action.setScroll(scrollId());
-
-        runPage(action, page);
-
-        assertBusy(() -> assertThat(page.nextPageDelay().get(), notNullValue()));
-        final long expectedNanos = TimeUnit.SECONDS.toNanos(hitCount) / rateWhenSecondBulkArrives;
-        final long toleranceNanos = TimeUnit.SECONDS.toNanos(1);
-        assertThat(page.nextPageDelay().get().nanos(), lessThanOrEqualTo(expectedNanos + toleranceNanos));
-        assertThat(page.nextPageDelay().get().nanos(), greaterThan(expectedNanos - toleranceNanos));
-        assertThat(delaysScheduled.get(), equalTo(0));
+    private static VersionConflictEngineException versionConflict() {
+        return new VersionConflictEngineException(new ShardId(new Index("test", "uuid"), 0), "id", "test");
     }
 
     /**

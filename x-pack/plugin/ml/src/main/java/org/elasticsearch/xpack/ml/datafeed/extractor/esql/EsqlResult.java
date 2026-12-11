@@ -17,8 +17,8 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * The result of one ES|QL extraction. {@code rowCount} is the number of rows written to {@code data}, which the windowed extractor
- * compares with the injected row limit to detect a truncated window.
+ * The result of one ES|QL extraction. {@code rowCount} is the number of rows written to {@code data}, which the chunked extractor
+ * compares with the injected row limit to detect a truncated chunk.
  */
 public record EsqlResult(
     SearchInterval searchInterval,

@@ -695,7 +695,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
         );
     }
 
-    public void testCreateGivenEsqlQueryShouldRouteToEsqlFactoryWithoutChunkingAndBypassRollupCheck() {
+    public void testCreateGivenEsqlQueryShouldRouteToChunkedEsqlFactoryAndBypassRollupCheck() {
         givenAggregatableRollup("myField", "max", 5, "termField");
 
         DataDescription.Builder dataDescription = new DataDescription.Builder();
@@ -706,7 +706,8 @@ public class DataExtractorFactoryTests extends ESTestCase {
         DatafeedConfig datafeedConfig = esqlDatafeedBuilder("esql-datafeed", "foo").setChunkingConfig(ChunkingConfig.newAuto()).build();
 
         ActionListener<DataExtractorFactory> listener = ActionTestUtils.assertNoFailureListener(dataExtractorFactory -> {
-            assertThat(dataExtractorFactory, instanceOf(EsqlDataExtractorFactory.class));
+            assertThat(dataExtractorFactory, instanceOf(ChunkedDataExtractorFactory.class));
+            assertThat(((ChunkedDataExtractorFactory) dataExtractorFactory).getDelegate(), instanceOf(EsqlDataExtractorFactory.class));
         });
 
         // The factory runs one DESCRIBE at creation.
@@ -751,7 +752,7 @@ public class DataExtractorFactoryTests extends ESTestCase {
             )
         );
 
-        EsqlDataExtractorFactory esqlFactory = (EsqlDataExtractorFactory) created.get();
+        EsqlDataExtractorFactory esqlFactory = (EsqlDataExtractorFactory) ((ChunkedDataExtractorFactory) created.get()).getDelegate();
         assertThat(esqlFactory.extraFilters(), sameInstance(extraFilters));
     }
 

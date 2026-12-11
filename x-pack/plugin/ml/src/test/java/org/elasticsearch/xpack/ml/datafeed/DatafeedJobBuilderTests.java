@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.ml.action.datafeed.TransportStartDatafeedAction;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
 import org.elasticsearch.xpack.ml.job.persistence.JobResultsPersister;
 import org.elasticsearch.xpack.ml.job.persistence.RestartTimeInfo;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
@@ -398,39 +399,49 @@ public class DatafeedJobBuilderTests extends ESTestCase {
 
     public void testBuildGivenAggregatingEsqlDatafeedAndRevertedSnapshotShouldResumeFromRevertedLatestRecord() throws Exception {
         // A revert with delete_intervening_results lowers both the latest final bucket and the latest record time.
-        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(5 * HOUR_MS, 6 * HOUR_MS, true), 7 * HOUR_MS - 1);
+        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(5 * HOUR_MS, 6 * HOUR_MS, true), 7 * HOUR_MS - 1, 7 * HOUR_MS);
     }
 
     public void testBuildGivenRawEsqlDatafeedAndRevertedSnapshotShouldResumeAtRevertedLatestRecord() throws Exception {
         long revertedRecord = 6 * HOUR_MS + TimeValue.timeValueMinutes(30).millis();
-        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(5 * HOUR_MS, revertedRecord, true), revertedRecord);
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(5 * HOUR_MS, revertedRecord, true), revertedRecord, revertedRecord + 1);
     }
 
     public void testBuildGivenAggregatingEsqlDatafeedAndEndStampedLatestRecordShouldAdvancePastTheBucket() throws Exception {
-        // The record closes the 9:00 bucket (bucket start + span - 1ms). The resume point is one ms before 11:00. The ES|QL
-        // extractor factory floors the window start to 10:00, the first bucket that was not emitted yet.
+        // The record closes the 9:00 bucket (bucket start + span - 1ms). The resume point is one ms before 11:00, and the extractor
+        // factory floors the window start to 10:00, the first bucket that was not emitted yet.
         long endStampedRecord = 10 * HOUR_MS - 1;
-        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(8 * HOUR_MS, endStampedRecord, true), 11 * HOUR_MS - 2);
+        assertEsqlLastEndTime(
+            AGGREGATING_ESQL_QUERY,
+            new RestartTimeInfo(8 * HOUR_MS, endStampedRecord, true),
+            11 * HOUR_MS - 2,
+            10 * HOUR_MS
+        );
     }
 
     public void testBuildGivenEsqlDatafeedAndFinalBucketEndAfterLatestRecordShouldResumeFromFinalBucketEnd() throws Exception {
         // The job's bucket span is one hour. Same rule as the DSL datafeed: the later of the two end times wins.
         long finalBucketEnd = 21 * HOUR_MS - 1;
-        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd);
-        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd);
+        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd, 21 * HOUR_MS);
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd, 21 * HOUR_MS);
     }
 
     public void testBuildGivenRawEsqlDatafeedAndRestartInsideBucketShouldResumeRightAfterLatestRecord() throws Exception {
         long latestRecord = 9 * HOUR_MS + TimeValue.timeValueMinutes(14).millis() + TimeValue.timeValueSeconds(53).millis();
         // The rows between the bucket start (09:00) and the latest record were already posted and must not be read again.
-        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(8 * HOUR_MS, latestRecord, true), latestRecord);
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(8 * HOUR_MS, latestRecord, true), latestRecord, latestRecord + 1);
     }
 
     /**
-     * Asserts the resume point the builder computes. It then runs lookback on the built job and asserts that the first extractor
-     * starts right after that point.
+     * Asserts the resume point the builder computes. It then runs lookback on the built job, over a
+     * real {@link ChunkedDataExtractorFactory}, and asserts the start of the first query the chunked extractor issues.
      */
-    private void assertEsqlLastEndTime(String esqlQuery, RestartTimeInfo restartTimeInfo, long expectedLastEndTimeMs) throws Exception {
+    private void assertEsqlLastEndTime(
+        String esqlQuery,
+        RestartTimeInfo restartTimeInfo,
+        long expectedLastEndTimeMs,
+        long expectedWindowStartMs
+    ) throws Exception {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
@@ -456,12 +467,13 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             return null;
         }).when(client).execute(same(FlushJobAction.INSTANCE), any(FlushJobAction.Request.class), anyActionListener());
 
-        DataExtractorFactory esqlFactory = mock(DataExtractorFactory.class);
+        DataExtractorFactory delegate = mock(DataExtractorFactory.class);
         // DESCRIBE reports a bucket interval only for the aggregating query, whose rows are stamped with the bucket start
-        when(esqlFactory.timeBucketMillis()).thenReturn(esqlQuery.equals(AGGREGATING_ESQL_QUERY) ? HOUR_MS : 0L);
+        when(delegate.timeBucketMillis()).thenReturn(esqlQuery.equals(AGGREGATING_ESQL_QUERY) ? HOUR_MS : 0L);
         DataExtractor emptySummaryExtractor = mock(DataExtractor.class);
         when(emptySummaryExtractor.getSummary()).thenReturn(new DataExtractor.DataSummary(null, null, 0L));
-        when(esqlFactory.newExtractor(anyLong(), anyLong())).thenReturn(emptySummaryExtractor);
+        when(delegate.newWindowedExtractor(anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong())).thenReturn(emptySummaryExtractor);
+        DataExtractorFactory chunkedFactory = new ChunkedDataExtractorFactory(datafeedConfig, job, xContentRegistry(), delegate);
 
         AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
         ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
@@ -473,9 +485,9 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             );
             wasHandlerCalled.set(true);
         });
-        datafeedJobBuilder.buildWithExtractorFactory(newDatafeedTask("datafeed1"), datafeedContext, esqlFactory, datafeedJobHandler);
+        datafeedJobBuilder.buildWithExtractorFactory(newDatafeedTask("datafeed1"), datafeedContext, chunkedFactory, datafeedJobHandler);
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
-        verify(esqlFactory).newExtractor(eq(expectedLastEndTimeMs + 1), anyLong());
+        verify(delegate).newWindowedExtractor(eq(expectedWindowStartMs), anyLong(), anyLong(), anyBoolean(), anyLong());
     }
 
     public void testBuildGivenEsqlDescribeFailureShouldPropagateIt() throws Exception {

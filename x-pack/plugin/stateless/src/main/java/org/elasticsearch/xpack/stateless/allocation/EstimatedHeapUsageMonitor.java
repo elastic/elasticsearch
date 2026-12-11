@@ -136,20 +136,30 @@ public class EstimatedHeapUsageMonitor {
             // not count as a new crossing. A reroute can only move shards to a node at or below the low watermark, so only
             // retry if one exists.
             final var previousHighWatermarkNodeIds = lastKnownNodeIdsExceedingHighWatermark.getAndSet(nodeIdsExceedingHighWatermark);
+            final var nodeIdsNewlyExceedingHighWatermark = Sets.difference(nodeIdsExceedingHighWatermark, previousHighWatermarkNodeIds);
             final boolean anyNodeAtOrBelowLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
-            if (previousHighWatermarkNodeIds.containsAll(nodeIdsExceedingHighWatermark) == false
-                || (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeAtOrBelowLowWatermark)) {
+            final boolean anyNodeNewlyExceedingHighWatermark = nodeIdsNewlyExceedingHighWatermark.isEmpty() == false;
+            if (anyNodeNewlyExceedingHighWatermark || (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeAtOrBelowLowWatermark)) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
-                        Strings.format(
-                            "%s usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
-                            description,
-                            highWatermark.getAsPercent(),
-                            nodeIdsExceedingHighWatermark
-                        )
+                        anyNodeNewlyExceedingHighWatermark
+                            ? Strings.format(
+                                "%s usages exceeded the high watermark [%.2f] for nodes %s, triggering reroute",
+                                description,
+                                highWatermark.getAsPercent(),
+                                nodeIdsNewlyExceedingHighWatermark
+                            )
+                            : Strings.format(
+                                "%s usages for nodes %s remain above the high watermark [%.2f], retrying reroute",
+                                description,
+                                nodeIdsExceedingHighWatermark,
+                                highWatermark.getAsPercent()
+                            )
                     );
                 }
-                final String reason = description + " usages exceeded high watermark";
+                final String reason = anyNodeNewlyExceedingHighWatermark
+                    ? description + " usages exceeded high watermark"
+                    : description + " usages remain above high watermark";
                 rerouteService.reroute(
                     reason,
                     Priority.NORMAL,

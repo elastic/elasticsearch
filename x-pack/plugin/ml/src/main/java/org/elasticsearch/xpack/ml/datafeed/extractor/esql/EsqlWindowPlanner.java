@@ -19,8 +19,9 @@ import java.util.Deque;
  * cuts each bucket into windows of that span. After a window of one bucket or less is halved, later windows keep the halved length,
  * also in the next bucket, so a dense stream does not hit the row limit again on every bucket. A short window that holds at least
  * half the row limit also caps the length of later windows. A window under half the row limit doubles the length again, up to the
- * maximum span or the bucket span, so sparse data after a dense spike does not stay in short windows. A parent breaker trip halves
- * the buckets of a multi-bucket window and caps later windows at that width. A request breaker trip reads one bucket at a time.
+ * maximum span or the bucket span, so sparse data after a dense spike does not stay in short windows. A memory breaker trip reads
+ * the window again with half its length and caps later windows at that length, so sparse data after the trip does not grow the
+ * windows back to the length that tripped. Each trip lowers the cap, so a range trips at most log2 of its first window length.
  */
 final class EsqlWindowPlanner {
 
@@ -29,13 +30,12 @@ final class EsqlWindowPlanner {
     private final boolean multiBucket;
     private final long maxSpanMs;
     private final long minWindowMs;
-    private final long maxSubBucketWindowMs;
     private final Deque<SearchInterval> requeued = new ArrayDeque<>();
 
     private long cursor;
     private long bucketsPerWindow = 1;
     private long bucketCeiling;
-    private boolean pinnedToSingleBucket;
+    private long subBucketCapMs;
     private long subBucketWindowMs;
     private SearchInterval current;
 
@@ -47,10 +47,10 @@ final class EsqlWindowPlanner {
         this.maxSpanMs = maxSpanMs;
         this.bucketCeiling = Math.max(1, maxSpanMs / bucketSpanMs);
         this.minWindowMs = minWindowMs;
-        this.maxSubBucketWindowMs = maxSpanMs < bucketSpanMs
+        this.subBucketCapMs = maxSpanMs < bucketSpanMs
             ? Math.max(minWindowMs, Math.floorDiv(maxSpanMs, minWindowMs) * minWindowMs)
             : Long.MAX_VALUE;
-        this.subBucketWindowMs = maxSubBucketWindowMs;
+        this.subBucketWindowMs = subBucketCapMs;
     }
 
     /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. Returns whether it moved. */
@@ -93,17 +93,17 @@ final class EsqlWindowPlanner {
     /** Records that {@code window} holds {@code rows} rows and sizes the next window from it. */
     void onWindowRead(SearchInterval window, long rows, long rowLimit) {
         long length = window.endMs() - window.startMs();
-        if (subBucketWindowMs < maxSubBucketWindowMs && rows < rowLimit / 2) {
+        if (subBucketWindowMs < subBucketCapMs && rows < rowLimit / 2) {
             // Doubling keeps the length a multiple of the minimum window length. At the bucket span the length no longer limits
-            // windows, so it goes back to the maximum, which also lets multi-bucket windows grow again.
+            // windows, so it goes back to the cap, which also lets multi-bucket windows grow again.
             long doubled = 2 * subBucketWindowMs;
-            subBucketWindowMs = doubled >= Math.min(maxSubBucketWindowMs, bucketSpanMs) ? maxSubBucketWindowMs : doubled;
+            subBucketWindowMs = doubled >= Math.min(subBucketCapMs, bucketSpanMs) ? subBucketCapMs : doubled;
         } else if (window == current && rows >= rowLimit / 2 && length < Math.min(subBucketWindowMs, bucketSpanMs)) {
             // A planned window holds half the row limit, so twice its length would reach the limit. The summary and gap probe pass
             // other intervals, whose length is not a multiple of the minimum window length, so they never cap.
             subBucketWindowMs = length;
         }
-        if (multiBucket == false || pinnedToSingleBucket) {
+        if (multiBucket == false) {
             return;
         }
         // Scale by length, not by buckets covered, so a window shorter than a bucket does not underestimate the rows per bucket.
@@ -118,7 +118,12 @@ final class EsqlWindowPlanner {
 
     /** Whether the last window reached the row limit and can still be split. */
     boolean isOverWindowLimit(long rows, long rowLimit) {
-        return current != null && rows >= rowLimit && (isCurrentMultiBucket() || halfOf(current) > current.startMs());
+        return rows >= rowLimit && canSplitCurrent();
+    }
+
+    /** Whether the last window covers more than one bucket or is longer than the minimum window length. */
+    boolean canSplitCurrent() {
+        return current != null && (isCurrentMultiBucket() || halfOf(current) > current.startMs());
     }
 
     /** Plans the last window again as smaller windows: half its buckets for a multi-bucket window, two halves otherwise. */
@@ -143,18 +148,17 @@ final class EsqlWindowPlanner {
     }
 
     /**
-     * Reads the last multi-bucket window again after a breaker trip. A request breaker trip means row counts do not predict a safe
-     * width, so this window and all later ones are one bucket. A parent breaker trip depends on node memory, so it halves the buckets
-     * of this window and caps later windows at that width. Each trip lowers the cap, so a sparse range trips at most log2(width) times.
+     * Plans the last window again with half its length after a memory breaker trip, and caps later windows at that length. Without
+     * the cap, sparse data after the trip would grow the windows back and trip the breaker again.
      */
-    void readCurrentAfterBreaker(boolean parentBreaker) {
-        if (parentBreaker) {
+    void splitCurrentAfterBreaker() {
+        if (isCurrentMultiBucket()) {
             bucketCeiling = Math.max(1, Math.min(bucketCeiling, bucketsCovered(current) / 2));
             readCurrentAgain(bucketCeiling);
             return;
         }
-        readCurrentAgain(1);
-        pinnedToSingleBucket = true;
+        splitCurrent();
+        subBucketCapMs = Math.min(subBucketCapMs, subBucketWindowMs);
     }
 
     private void readCurrentAgain(long buckets) {

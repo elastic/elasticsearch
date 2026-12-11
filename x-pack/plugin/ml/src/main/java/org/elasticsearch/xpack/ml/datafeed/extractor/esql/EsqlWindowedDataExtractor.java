@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -53,7 +52,6 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private final long rowLimit;
     private final boolean multiBucket;
     private boolean probed;
-    private boolean gapProbesDisabled;
     private int emptyWindowsSinceProbe;
     private int emptyWindowsBeforeProbe = 1;
     private volatile boolean cancelled;
@@ -146,11 +144,11 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         return new EsqlResult(covered, Optional.empty(), linkedClusterStates, 0);
     }
 
-    /** Re-reads a multi-bucket window in narrower windows after a breaker failure. A window of one bucket or less fails. */
+    /** Re-reads a window with half its length after a breaker failure. A window at its minimum length fails. */
     private void splitAfterBreaker(SearchInterval window, Exception failure, CircuitBreakingException breaker) {
-        if (planner.isCurrentMultiBucket()) {
+        if (planner.canSplitCurrent()) {
             LOGGER.debug("[{}] window [{}, {}) hit the memory breaker, splitting it", context.jobId(), window.startMs(), window.endMs());
-            planner.readCurrentAfterBreaker(isParentBreaker(breaker));
+            planner.splitCurrentAfterBreaker();
             return;
         }
         String message = Messages.getMessage(
@@ -165,7 +163,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
      * A lookback sizes the first window from one summary query. The same query skips the empty time before the first row, or all of
      * the range when it has no rows. This assumes the rows of a time range do not depend on rows outside it, as windowing requires.
      * The summary runs the user query over the whole lookback, so it can trip the memory breaker. The skip and the size are only an
-     * optimization, so a breaker failure means no skip, no gap probes, and a first window of one bucket.
+     * optimization, so a breaker failure means no skip and a first window of one bucket. A later gap probe runs over a shorter range
+     * and can succeed.
      */
     private void skipToEarliestData() {
         if (multiBucket == false || probed) {
@@ -186,7 +185,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 throw e;
             }
             LOGGER.debug(() -> "[" + context.jobId() + "] the summary query hit the memory breaker, reading without a skip", e);
-            gapProbesDisabled = true;
+            backOffGapProbes();
         } finally {
             linkedClusterStates = queries.getLinkedClusterStates();
         }
@@ -195,11 +194,11 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     /**
      * After empty windows, asks whether any row is left in the rest of the range and jumps to it. The wait for the next ask doubles
      * while an ask finds rows right ahead, so dense data with short empty stretches does not pay for a probe on every window. A
-     * failure of the probe fails the extraction, except for a circuit breaker, which disables later probes.
+     * failure of the probe fails the extraction, except for a circuit breaker, which makes the next probes wait longer. A probe covers
+     * the rest of the range, so it gets cheaper as the extraction moves on.
      */
     private void skipProvenEmptyStretch(SearchInterval emptyWindow) {
         if (multiBucket == false
-            || gapProbesDisabled
             || planner.hasRequeued()
             || ++emptyWindowsSinceProbe < emptyWindowsBeforeProbe
             || planner.hasNext() == false) {
@@ -214,7 +213,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 throw e;
             }
             LOGGER.debug(() -> "[" + context.jobId() + "] the gap probe tripped a circuit breaker, reading windows without it", e);
-            gapProbesDisabled = true;
+            backOffGapProbes();
             return;
         } finally {
             linkedClusterStates = queries.getLinkedClusterStates();
@@ -230,9 +229,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         emptyWindowsBeforeProbe = skipped ? 1 : Math.min(emptyWindowsBeforeProbe * 2, MAX_EMPTY_WINDOWS_BEFORE_PROBE);
     }
 
-    private static boolean isParentBreaker(CircuitBreakingException circuitBreakingException) {
-        String message = circuitBreakingException.getMessage();
-        return message != null && message.startsWith("[" + CircuitBreaker.PARENT + "] ");
+    private void backOffGapProbes() {
+        emptyWindowsBeforeProbe = Math.min(emptyWindowsBeforeProbe * 2, MAX_EMPTY_WINDOWS_BEFORE_PROBE);
     }
 
     private List<BucketDocument> readWindow(SearchInterval window) throws IOException {

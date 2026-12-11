@@ -147,8 +147,8 @@ public final class Messages {
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
             + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
     public static final String DATAFEED_ESQL_WINDOW_MEMORY =
-        "The ES|QL datafeed query for bucket [{0}, {1}) used too much memory and failed. "
-            + "Group by fewer fields, add a filter, or use a shorter bucket span.";
+        "The ES|QL datafeed query for the time range [{0}, {1}) used too much memory and failed. "
+            + "Return fewer fields, group by fewer fields, or add a filter.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

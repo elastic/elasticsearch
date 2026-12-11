@@ -245,7 +245,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     public void testBreakerOnMultiBucketWindowFallsBack() throws IOException {
-        // The summary sizes the first window to the whole range, which trips the breaker. The empty bucket 0 is skipped.
+        // The summary sizes the first window to the whole range, which trips the breaker. Each trip halves the window and the second
+        // one caps later windows at one bucket. The empty bucket 0 is skipped.
         FakeEsql esql = new FakeEsql((start, end) -> {
             if (end - start > SPAN) {
                 throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
@@ -262,6 +263,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             esql.reads,
             contains(
                 new SearchInterval(0, 4 * SPAN),
+                new SearchInterval(0, 2 * SPAN),
                 new SearchInterval(0, SPAN),
                 new SearchInterval(SPAN, 2 * SPAN),
                 new SearchInterval(2 * SPAN, 3 * SPAN),
@@ -275,28 +277,10 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
-    public void testBreakerKeepsWindowsAtOneBucket() throws IOException {
-        // Few rows per bucket would regrow the window to the maximum, so the breaker must pin it at one bucket.
+    public void testBreakerShouldCapLaterWindowsAtHalfTheTrippedWidth() throws IOException {
         FakeEsql esql = new FakeEsql((start, end) -> {
             if (end - start > SPAN) {
                 throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
-            }
-            return List.of(start);
-        });
-        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
-
-        while (extractor.hasNext()) {
-            extractor.next();
-        }
-
-        assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), equalTo(1L));
-    }
-
-    public void testParentBreakerShouldCapLaterWindowsAtHalfTheTrippedWidth() throws IOException {
-        String parentMessage = "[parent] Data too large, data for [indices:admin/search/search_shards] would be ";
-        FakeEsql esql = new FakeEsql((start, end) -> {
-            if (end - start > SPAN) {
-                throw new CircuitBreakingException(parentMessage, CircuitBreaker.Durability.TRANSIENT);
             }
             return List.of(start);
         });
@@ -311,6 +295,33 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         long wideReads = esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count();
         assertThat(wideReads, greaterThan(1L));
         assertThat(wideReads, lessThanOrEqualTo(12L));
+    }
+
+    public void testBreakerOnSingleBucketShouldReadInHalves() throws IOException {
+        List<Long> times = List.of(100L, 300_000L, 500_000L, 800_000L);
+        long limit = SPAN / 4;
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > limit) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return times.stream().filter(time -> time >= start && time < end).toList();
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 1, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(times));
+        assertThat(
+            esql.reads,
+            contains(
+                new SearchInterval(0, SPAN),
+                new SearchInterval(0, SPAN / 2),
+                new SearchInterval(0, SPAN / 4),
+                new SearchInterval(SPAN / 4, SPAN / 2),
+                new SearchInterval(SPAN / 2, SPAN),
+                new SearchInterval(SPAN / 2, 3 * SPAN / 4),
+                new SearchInterval(3 * SPAN / 4, SPAN)
+            )
+        );
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
     public void testBreakerOnSingleBucketFailsOnce() {
@@ -342,17 +353,19 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(times(first), contains(0L));
     }
 
-    public void testSummaryBreakerShouldDisableGapProbes() throws IOException {
+    public void testSummaryBreakerShouldMakeGapProbesWaitLonger() throws IOException {
         FakeEsql esql = new FakeEsql((start, end) -> List.of());
         esql.summaryFailure = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
-        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 16 * SPAN, SPAN, SPAN, 10_000);
 
         while (extractor.hasNext()) {
             extractor.next();
         }
 
-        assertThat(esql.summaryReads.size(), equalTo(1));
-        assertThat(extractor.hasNext(), equalTo(false));
+        // A maximum span of one bucket keeps the 16 empty windows apart. The summary and the probes after windows 1, 5 and 13 trip, and
+        // each trip doubles the wait.
+        assertThat(esql.reads.size(), equalTo(16));
+        assertThat(esql.summaryReads.size(), equalTo(4));
     }
 
     public void testBreakerOnRealTimeWindowOverTwoBucketsSplitsAtTheBucketBoundary() throws IOException {
@@ -421,14 +434,16 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         expectThrows(ResourceNotFoundException.class, () -> readAllTimes(extractor));
     }
 
-    public void testBreakerInAGapProbeShouldStopProbingAndKeepReading() throws IOException {
+    public void testBreakerInAGapProbeShouldBackOffAndKeepReading() throws IOException {
         FakeEsql esql = rawRows(List.of(100L, 3 * SPAN + 100));
         esql.rangeSummary = true;
         esql.breakerFromSummary = 2;
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 1000, 1, 10_000);
 
         assertThat(readAllTimes(extractor), equalTo(List.of(100L, 3 * SPAN + 100)));
-        assertThat(esql.summaryReads.size(), equalTo(2));
+        // 2,700 empty windows of 1 second lie between the rows. The wait doubles on each trip, so the probes stay near a dozen.
+        assertThat(esql.summaryReads.size(), greaterThan(2));
+        assertThat(esql.summaryReads.size(), lessThanOrEqualTo(12));
     }
 
     public void testRealtimeCycleLongerThanAJobBucketShouldBeOneQuery() throws IOException {

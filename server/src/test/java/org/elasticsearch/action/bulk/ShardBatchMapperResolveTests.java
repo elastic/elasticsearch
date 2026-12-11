@@ -1144,7 +1144,8 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
 
     /**
      * With subobjects disabled the sequential path still applies object-matching dynamic templates to an unmapped object under
-     * {@code dynamic: false} ({@code DocumentParser#parseObjectDynamic}), so a template can map and index a value there. The batch path cannot evaluate templates, and falls back for every unmapped leaf under {@code dynamic: false}.
+     * {@code dynamic: false} ({@code DocumentParser#parseObjectDynamic}), so a template can map and index a value there.
+     * The batch path cannot evaluate templates, and falls back for every unmapped leaf under {@code dynamic: false}.
      */
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedObjectMatchingDynamicTemplateFallsBack() throws IOException {

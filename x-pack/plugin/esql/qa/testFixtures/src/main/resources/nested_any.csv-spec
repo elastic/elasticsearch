@@ -560,3 +560,31 @@ id:keyword
 6
 7
 ;
+
+renameParentBeforeNestedAny
+required_capability: fn_nested_any
+
+FROM nested_orders
+| RENAME id AS order
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP order
+| SORT order
+;
+
+order:keyword
+1
+3
+;
+
+dropParentBeforeNestedAny
+required_capability: fn_nested_any
+
+FROM nested_orders
+| DROP id
+| WHERE NESTED_ANY(items.qty > 1)
+| STATS orders = COUNT(*)
+;
+
+orders:long
+2
+;

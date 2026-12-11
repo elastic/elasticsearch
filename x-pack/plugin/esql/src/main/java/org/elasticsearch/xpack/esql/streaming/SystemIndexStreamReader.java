@@ -32,7 +32,13 @@ public class SystemIndexStreamReader {
             if (get.isExists() == false) {
                 throw new ResourceNotFoundException(streamId);
             }
-            listener.onResponse(StreamMetadataDocument.fromSource(get.getSourceAsMap()));
+            StreamMetadata metadata = StreamMetadataDocument.fromSource(get.getSourceAsMap());
+            if (metadata == null) {
+                // The pages of a stream are documents of the same index, with the id <stream id>_<seq>. An id like that can find a
+                // page, which is not a stream.
+                throw new ResourceNotFoundException(streamId);
+            }
+            listener.onResponse(metadata);
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onFailure(new ResourceNotFoundException(streamId));

@@ -12,6 +12,7 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.ArrowType.ExtensionType;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -29,12 +30,17 @@ import java.util.function.BiFunction;
  */
 class BytesRefArrowFormatter extends BlockArrowFormatter {
 
-    BytesRefArrowFormatter(DataType esqlType, Types.MinorType minorType) {
-        super(esqlType, minorType);
+    BytesRefArrowFormatter(ArrowResponseState state, DataType esqlType, Types.MinorType minorType) {
+        super(state, esqlType, minorType);
     }
 
-    protected BytesRefArrowFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
-        super(esqlType, minorType, extraMetadata);
+    protected BytesRefArrowFormatter(
+        ArrowResponseState state,
+        DataType esqlType,
+        Types.MinorType minorType,
+        Map<String, String> extraMetadata
+    ) {
+        super(state, esqlType, minorType, extraMetadata);
     }
 
     @Override
@@ -55,12 +61,12 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         accumulateVectorValidity(bufs, bufWriters, block, asList);
 
         // Offsets vector
-        bufs.add(dummyArrowBuf(offsetVectorByteSize(block, asList)));
+        bufs.add(sizeHandle(offsetVectorByteSize(block, asList)));
 
         bufWriters.add(out -> writeOffsets(out, block, asList));
 
         // Data vector
-        bufs.add(dummyArrowBuf(dataVectorByteSize(block)));
+        bufs.add(sizeHandle(dataVectorByteSize(block)));
 
         bufWriters.add(out -> writeData(out, block));
     }
@@ -69,9 +75,11 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
         return (long) Integer.BYTES * (arrowValueCount(block, asList) + 1L);
     }
 
-    private static long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
-        // TODO could we "just" get the memory of the array and dump it?
-        BytesRef scratch = new BytesRef();
+    private long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
+        // The cursor gives a value's length without copying it, which getBytesRef does for values that span storage pages.
+        PagedBytesCursor cursor = state.cursor();
+        // Without multivalued positions, the value index of a position is the position itself.
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         int offset = 0;
         out.writeIntLE(offset);
         for (int position = 0; position < block.getPositionCount(); position++) {
@@ -81,52 +89,186 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 }
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                // FIXME: add a ByteRefsVector.getLength(position): there are some cases
-                // where getBytesRef will allocate, which isn't needed here.
-                offset = Math.addExact(offset, block.getBytesRef(valueIndex, scratch).length);
+                offset = Math.addExact(offset, block.get(valueIndex, cursor).remaining());
                 out.writeIntLE(offset);
             }
         }
         return offsetVectorByteSize(block, asList);
     }
 
-    private static long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
-        // TODO could we "just" get the memory of the array and dump it?
-        BytesRef scratch = new BytesRef();
+    private long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
+        PagedBytesCursor cursor = state.cursor();
+        BytesRef chunk = state.chunk();
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         long startPosition = out.position();
         for (int position = 0; position < block.getPositionCount(); position++) {
             if (block.isNull(position)) {
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                BytesRef value = block.getBytesRef(valueIndex, scratch);
-                out.write(value.bytes, value.offset, value.length);
+                block.get(valueIndex, cursor);
+                writeRemaining(out, cursor, chunk);
             }
         }
         return out.position() - startPosition;
     }
 
-    private static long dataVectorByteSize(BytesRefBlock block) {
+    /** Copies what is left of a value straight from the storage pages, as it can span several. */
+    private static void writeRemaining(RecyclerBytesStreamOutput out, PagedBytesCursor cursor, BytesRef chunk) {
+        while (cursor.remaining() > 0) {
+            cursor.readPageChunk(chunk);
+            out.writeBytes(chunk.bytes, chunk.offset, chunk.length);
+        }
+    }
+
+    private long dataVectorByteSize(BytesRefBlock block) {
         // TODO we can probably get the length from the vector without all this sum
         int length = 0;
-        BytesRef scratch = new BytesRef();
+        PagedBytesCursor cursor = state.cursor();
+        boolean singleValued = block.mayHaveMultivaluedFields() == false;
         for (int position = 0; position < block.getPositionCount(); position++) {
             if (block.isNull(position)) {
                 continue;
             }
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
+            int start = singleValued ? position : block.getFirstValueIndex(position);
+            int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
                 // Arrow's 32-bit offsets cap the data buffer at Integer.MAX_VALUE bytes.
-                length = Math.addExact(length, block.getBytesRef(valueIndex, scratch).length);
+                length = Math.addExact(length, block.get(valueIndex, cursor).remaining());
             }
         }
         return length;
+    }
+
+    /**
+     * IP addresses, stored as 16 bytes, as variable-size binary values where IPv4-mapped addresses are shortened to their 4
+     * bytes. Values are shortened as they are written, so a column never needs more than the two small holders it reads them
+     * through, whatever the number of rows.
+     * <p>
+     * The data buffer length and the offsets need every value's length before the data is written, so a value is looked at
+     * up to three times. Recognizing a mapped address only reads its first 12 bytes, which is cheaper than keeping the
+     * shortened values around.
+     */
+    static class AsIp extends BytesRefArrowFormatter {
+
+        private static final int IPV6_LENGTH = 16;
+        private static final int IPV4_LENGTH = 4;
+        /** The last 4 bytes of the 12 bytes in front of an IPv4 address that is mapped to IPv6: two bytes of 0, two of 0xFF. */
+        private static final int IPV4_MAPPED_MARKER = 0x0000FFFF;
+
+        /** What to do with the length of every value, in one of the passes over the block that Arrow's layout requires. */
+        private enum Pass {
+            /** Add up the lengths, to know the size of the data buffer. */
+            SIZE,
+            /** Write the end offset of every value. */
+            OFFSETS,
+            /** Write the values. */
+            DATA
+        }
+
+        AsIp(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.VARBINARY);
+        }
+
+        @Override
+        public void convert(
+            Block b,
+            boolean asList,
+            List<ArrowFieldNode> nodes,
+            List<ArrowBuf> bufs,
+            List<BufWriter> bufWriters,
+            List<Releasable> releasables
+        ) {
+            BytesRefBlock block = (BytesRefBlock) b;
+            addSimpleFieldNodes(block, asList, nodes);
+
+            if (asList) {
+                addListOffsets(bufs, bufWriters, block);
+            }
+            accumulateVectorValidity(bufs, bufWriters, block, asList);
+
+            bufs.add(sizeHandle(offsetVectorByteSize(block, asList)));
+            bufWriters.add(out -> pass(Pass.OFFSETS, out, block, asList));
+
+            bufs.add(sizeHandle(dataSize(block, asList)));
+            bufWriters.add(out -> pass(Pass.DATA, out, block, asList));
+        }
+
+        private long dataSize(BytesRefBlock block, boolean asList) {
+            try {
+                return pass(Pass.SIZE, null, block, asList);
+            } catch (IOException e) {
+                throw new AssertionError("this pass doesn't write", e);
+            }
+        }
+
+        /**
+         * Goes over the values of the block, with the length they have once shortened. Returns the size of the data buffer for
+         * {@link Pass#SIZE}, and the number of bytes written for the other passes.
+         */
+        private long pass(Pass pass, RecyclerBytesStreamOutput out, BytesRefBlock block, boolean asList) throws IOException {
+            PagedBytesCursor cursor = state.cursor();
+            BytesRef chunk = state.chunk();
+            boolean singleValued = block.mayHaveMultivaluedFields() == false;
+            long startPosition = pass == Pass.DATA ? out.position() : 0;
+            int offset = 0;
+            if (pass == Pass.OFFSETS) {
+                out.writeIntLE(offset);
+            }
+            for (int position = 0; position < block.getPositionCount(); position++) {
+                if (block.isNull(position)) {
+                    if (pass == Pass.OFFSETS && asList == false) {
+                        out.writeIntLE(offset);
+                    }
+                    continue;
+                }
+                assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
+                int start = singleValued ? position : block.getFirstValueIndex(position);
+                int end = singleValued ? position + 1 : start + block.getValueCount(position);
+                for (int valueIndex = start; valueIndex < end; valueIndex++) {
+                    block.get(valueIndex, cursor);
+                    int length = cursor.remaining();
+                    // Reading the prefix of the address moves the cursor.
+                    boolean ipv6Sized = length == IPV6_LENGTH;
+                    boolean shortened = ipv6Sized && skipIpV4MappedPrefix(cursor);
+                    switch (pass) {
+                        case SIZE -> offset = Math.addExact(offset, shortened ? IPV4_LENGTH : length);
+                        case OFFSETS -> {
+                            offset = Math.addExact(offset, shortened ? IPV4_LENGTH : length);
+                            out.writeIntLE(offset);
+                        }
+                        case DATA -> {
+                            if (ipv6Sized && shortened == false) {
+                                block.get(valueIndex, cursor);
+                            }
+                            writeRemaining(out, cursor, chunk);
+                        }
+                    }
+                }
+            }
+            return switch (pass) {
+                case SIZE -> offset;
+                case OFFSETS -> offsetVectorByteSize(block, asList);
+                case DATA -> out.position() - startPosition;
+            };
+        }
+
+        /**
+         * Reads the first 12 bytes of a 16 byte address, and tells whether they are those of an IPv4 address mapped to IPv6
+         * (see <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2">RFC 4291</a>), in which case only
+         * its 4 last bytes are left to read.
+         */
+        private static boolean skipIpV4MappedPrefix(PagedBytesCursor cursor) {
+            return cursor.readLong() == 0L && cursor.readInt() == IPV4_MAPPED_MARKER;
+        }
     }
 
     /**
@@ -141,18 +283,24 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
          * @param minorType Arrow type
          * @param valueConverter a function that takes (value, scratch) input parameters and returns the transformed value
          */
-        TransformedBytesRef(DataType esqlType, Types.MinorType minorType, BiFunction<BytesRef, BytesRef, BytesRef> valueConverter) {
-            super(esqlType, minorType);
+        TransformedBytesRef(
+            ArrowResponseState state,
+            DataType esqlType,
+            Types.MinorType minorType,
+            BiFunction<BytesRef, BytesRef, BytesRef> valueConverter
+        ) {
+            super(state, esqlType, minorType);
             this.valueConverter = valueConverter;
         }
 
         protected TransformedBytesRef(
+            ArrowResponseState state,
             DataType esqlType,
             Types.MinorType minorType,
             Map<String, String> extraMetadata,
             BiFunction<BytesRef, BytesRef, BytesRef> valueConverter
         ) {
-            super(esqlType, minorType, extraMetadata);
+            super(state, esqlType, minorType, extraMetadata);
             this.valueConverter = valueConverter;
         }
 
@@ -261,8 +409,9 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
     static class AsJson extends TransformedBytesRef {
         static final String ARROW_JSON = "arrow.json";
 
-        AsJson(DataType esqlType) {
+        AsJson(ArrowResponseState state, DataType esqlType) {
             super(
+                state,
                 esqlType,
                 Types.MinorType.VARCHAR,
                 Map.of(
@@ -298,8 +447,8 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
          */
         private static final String GEO_CRS_METADATA = "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}";
 
-        AsGeoArrowWkb(DataType esqlType) {
-            super(esqlType, Types.MinorType.VARBINARY, extensionMetadata(esqlType));
+        AsGeoArrowWkb(ArrowResponseState state, DataType esqlType) {
+            super(state, esqlType, Types.MinorType.VARBINARY, extensionMetadata(esqlType));
         }
 
         /**

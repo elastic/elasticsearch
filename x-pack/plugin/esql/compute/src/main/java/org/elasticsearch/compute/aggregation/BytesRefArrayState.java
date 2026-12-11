@@ -16,7 +16,6 @@ import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.common.util.ObjectArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.IntVector;
-import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -56,7 +55,10 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     private final CircuitBreaker breaker;
     private final String breakerLabel;
     private final long pagedPartitionThresholdBytes;
-    private ObjectArray<BreakingBytesRefBuilder> values;
+    /** One exactly-sized {@code byte[]} per group, or {@code null} for a group with no value. */
+    private ObjectArray<byte[]> values;
+    /** Bytes charged to the breaker for the arrays in {@link #values}, released on close. */
+    private long reservedValueBytes;
     private long totalValueBytes;
     private int totalValueCount;
     /**
@@ -78,22 +80,32 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     }
 
     BytesRef get(int groupId) {
-        return values.get(groupId).bytesRefView();
+        return new BytesRef(values.get(groupId));
     }
 
     void set(int groupId, BytesRef value) {
         ensureCapacity(groupId + 1);
 
-        var currentBuilder = values.get(groupId);
-        if (currentBuilder == null) {
-            currentBuilder = new BreakingBytesRefBuilder(breaker, breakerLabel, value.length);
-            values.set(groupId, currentBuilder);
+        byte[] current = values.get(groupId);
+        if (current == null) {
+            reserve(bytesUsedByByteArray(value.length));
+            current = new byte[value.length];
+            values.set(groupId, current);
             totalValueCount++;
         } else {
-            totalValueBytes -= currentBuilder.length();
+            final int oldLength = current.length;
+            if (oldLength != value.length) {
+                // Charge the difference first; a trip leaves the existing value intact.
+                reserve(bytesUsedByByteArray(value.length) - bytesUsedByByteArray(oldLength));
+                // The old bytes aren't needed, so drop them before allocating to keep only one array reachable.
+                current = null;
+                values.set(groupId, null);
+                current = new byte[value.length];
+                values.set(groupId, current);
+            }
+            totalValueBytes -= oldLength;
         }
-
-        currentBuilder.copyBytes(value);
+        System.arraycopy(value.bytes, value.offset, current, 0, value.length);
         totalValueBytes += value.length;
     }
 
@@ -172,9 +184,10 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
 
     @Override
     public void close() {
-        // Releases every group's builder plus the values array itself, batching the breaker
-        // release into a single call rather than one per group.
-        BreakingBytesRefBuilder.closeAll(values);
+        // Releases every group's array in one breaker call, then the values array itself.
+        breaker.addWithoutBreaking(-reservedValueBytes);
+        reservedValueBytes = 0;
+        values.close();
     }
 
     private static long bytesUsedByPointerPage(int length) {
@@ -391,11 +404,11 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
                     final int id = firstId + shiftedIds[base + i];
                     flatState.partitionOffsets[p][keyBase + i] = flatState.partitionDataUsed[p];
                     if (id < values.size()) {
-                        BreakingBytesRefBuilder builder = values.get(id);
-                        if (builder != null) {
-                            final int valueLen = builder.length();
+                        byte[] value = values.get(id);
+                        if (value != null) {
+                            final int valueLen = value.length;
                             ensureDataCapacity(p, flatState.partitionDataUsed[p] + valueLen);
-                            System.arraycopy(builder.bytes(), 0, flatState.partitionData[p], flatState.partitionDataUsed[p], valueLen);
+                            System.arraycopy(value, 0, flatState.partitionData[p], flatState.partitionDataUsed[p], valueLen);
                             flatState.partitionDataUsed[p] += valueLen;
                             if (flatState.seen != null) {
                                 flatState.seen[p][keyBase + i] = true;
@@ -410,6 +423,7 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
 
         private void splitPaged(int firstId, short[] shiftedIds, int[] batchPartitionCounts) {
             BytesRef empty = new BytesRef();
+            BytesRef view = new BytesRef();
             for (int p = 0; p < NUM_PARTITIONS; p++) {
                 final int count = batchPartitionCounts[p];
                 if (count == 0) {
@@ -422,9 +436,12 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
                 }
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
-                    BreakingBytesRefBuilder builder = id < values.size() ? values.get(id) : null;
-                    if (builder != null) {
-                        pagedState.partitionArrays[p].append(builder.bytesRefView());
+                    byte[] value = id < values.size() ? values.get(id) : null;
+                    if (value != null) {
+                        view.bytes = value;
+                        view.offset = 0;
+                        view.length = value.length;
+                        pagedState.partitionArrays[p].append(view);
                         if (pagedState.seen != null) {
                             pagedState.seen[p][currentCount + i] = true;
                         }
@@ -550,5 +567,19 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
         for (int i = 0; i < length; i++) {
             set(firstId + i, src.get(i, scratch));
         }
+    }
+
+    /** Charges {@code bytes} to the breaker, or releases them if negative, in one call. Zero makes no call. */
+    private void reserve(long bytes) {
+        if (bytes > 0) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, breakerLabel);
+        } else if (bytes < 0) {
+            breaker.addWithoutBreaking(bytes);
+        }
+        reservedValueBytes += bytes;
+    }
+
+    private static long bytesUsedByByteArray(int length) {
+        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 }

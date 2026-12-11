@@ -2176,6 +2176,7 @@ public final class TextFieldMapper extends FieldMapper {
             // The documents that carry the field but indexed nothing under it, and so need its index options stated separately.
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -2217,6 +2218,10 @@ public final class TextFieldMapper extends FieldMapper {
                 final BytesRef value = cursor.value();
 
                 if (value == null) {
+                    if (dropsNulls) {
+                        // A null is dropped, as ColumnarNullPolicy does on the row path.
+                        continue;
+                    }
                     if (binaryDvs != null) {
                         if (columnar) {
                             payload.appendSlot(null);
@@ -2341,7 +2346,7 @@ public final class TextFieldMapper extends FieldMapper {
 
         if (value == null) {
             // Record the null slot so synthetic source can rebuild the array with its nulls in the original positions (columnar mode).
-            final boolean keepsNullSlot = MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode());
+            final boolean keepsNullSlot = ColumnarNullPolicy.keepsNullSlot(context);
             if (fieldType().usesColumnarPayload()) {
                 if (keepsNullSlot) {
                     ColumnarBinaryDocValuesField.recordNull(context.doc(), fieldType().name(), payloadTypeWhenValueless);

@@ -94,7 +94,7 @@ public final class BytesRefArrowBufVector extends AbstractArrowBufVector<BytesRe
         int start = valueOffsetsBuffer.getInt((long) position * Integer.BYTES);
         int end = valueOffsetsBuffer.getInt((long) (position + 1) * Integer.BYTES);
         int length = end - start;
-        byte[] buf = new byte[length];
+        byte[] buf = scratch.scratchBytes(length);
         valueBuffer.getBytes(start, buf, 0, length);
         scratch.init(buf, 0, length);
         return scratch;

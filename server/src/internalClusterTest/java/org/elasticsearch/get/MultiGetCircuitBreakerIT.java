@@ -22,6 +22,7 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -45,6 +46,7 @@ import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -169,21 +171,17 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
      * calls the from-translog action directly, as a search shard would.
      */
     public void testDocumentFromTranslogWithoutRoomInBreakerFailsAlone() throws Exception {
-        assertAcked(
-            prepareCreate(INDEX).setSettings(indexSettings(1, 0).put("index.refresh_interval", -1))
-                .setMapping("payload", "type=keyword,index=false,doc_values=false")
-        );
-        ensureGreen(INDEX);
-        // A realtime get makes the engine store translog locations, so that the documents indexed next can be read from the translog
-        prepareIndex(INDEX).setId("0").setSource("payload", "first").get();
-        client().prepareGet(INDEX, "0").get();
+        createIndexReadFromTranslog();
         prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
         prepareIndex(INDEX).setId("small").setSource("payload", "small").get();
         ShardRouting shard = clusterService().state().routingTable().index(INDEX).shard(0).primaryShard();
 
         updateClusterSettings(Settings.builder().put(REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), REQUEST_LIMIT));
         try {
-            var response = getFromTranslog(shard, List.of("large", "small")).multiGetShardResponse();
+            List<String> ids = List.of("large", "small");
+            var fromTranslog = getFromTranslog(shard, ids);
+            assertServedFromTranslog(fromTranslog, ids);
+            var response = fromTranslog.multiGetShardResponse();
             assertTripped(getFailures(response).get(0));
             assertNotNull(getResponses(response).get(1));
             assertTrue(getResponses(response).get(1).isExists());
@@ -198,14 +196,7 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
      * the shard unavailable.
      */
     public void testSourceIsReleasedWhenShardFailsAfterCharging() throws Exception {
-        assertAcked(
-            prepareCreate(INDEX).setSettings(indexSettings(1, 0).put("index.refresh_interval", -1))
-                .setMapping("payload", "type=keyword,index=false,doc_values=false")
-        );
-        ensureGreen(INDEX);
-        // A realtime get makes the engine store translog locations, so that the document indexed next can be read from the translog
-        prepareIndex(INDEX).setId("0").setSource("payload", "first").get();
-        client().prepareGet(INDEX, "0").get();
+        createIndexReadFromTranslog();
         prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
         ShardRouting shard = clusterService().state().routingTable().index(INDEX).shard(0).primaryShard();
 
@@ -217,6 +208,8 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
         assertTrue(response.getResponses()[0].isFailed());
         assertTrue(response.getResponses()[1].isFailed());
 
+        // "large" is only charged before the shard request fails if it can still be read from the translog
+        assertServedFromTranslog(getFromTranslog(shard, List.of("large")), List.of("large"));
         var fromTranslog = sendGetFromTranslog(shard, List.of("large", UnavailableDocumentEnginePlugin.ID));
         Exception e = expectThrows(Exception.class, fromTranslog::actionGet);
         assertTrue(TransportActions.isShardNotAvailableException(e));
@@ -230,6 +223,54 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
             .setRealtime(randomBoolean())
             .setRefresh(randomBoolean())
             .get();
+    }
+
+    /**
+     * Creates the index of the tests that read documents from the translog. A flush makes the engine drop the documents it committed, and
+     * the from-translog action then returns them as not found without charging their sources. So nothing may flush the shard before the
+     * documents are read: the random index template can set a flush threshold below the size of the large document, and the default
+     * flush threshold age is a minute.
+     */
+    private void createIndexReadFromTranslog() {
+        assertAcked(
+            prepareCreate(INDEX).setSettings(
+                indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+                    .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), "1pb")
+                    .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_AGE_SETTING.getKey(), "1h")
+            ).setMapping("payload", "type=keyword,index=false,doc_values=false")
+        );
+        ensureGreen(INDEX);
+        // A realtime get makes the engine store translog locations, so that the documents indexed next can be read from the translog
+        prepareIndex(INDEX).setId("0").setSource("payload", "first").get();
+        client().prepareGet(INDEX, "0").get();
+    }
+
+    /**
+     * A document the from-translog action can't find is neither a response nor a failure, and its source is not charged, so the breaker
+     * assertions that follow would fail without saying why. The flushes and refreshes of the index tell what dropped it.
+     */
+    private static void assertServedFromTranslog(TransportShardMultiGetFomTranslogAction.Response response, List<String> ids) {
+        var shardResponse = response.multiGetShardResponse();
+        List<String> notFound = new ArrayList<>();
+        for (int i = 0; i < ids.size(); i++) {
+            if (getResponses(shardResponse).get(i) == null && getFailures(shardResponse).get(i) == null) {
+                notFound.add(ids.get(i));
+            }
+        }
+        if (notFound.isEmpty()) {
+            return;
+        }
+        var stats = indicesAdmin().prepareStats(INDEX).clear().setFlush(true).setRefresh(true).get().getPrimaries();
+        fail(
+            Strings.format(
+                "documents %s were not found in the translog (segment generation [%d]); index flushes [%d] (periodic [%d]), refreshes [%d]",
+                notFound,
+                response.segmentGeneration(),
+                stats.getFlush().getTotal(),
+                stats.getFlush().getPeriodic(),
+                stats.getRefresh().getTotal()
+            )
+        );
     }
 
     private static void assertTripped(MultiGetResponse.Failure failure) {

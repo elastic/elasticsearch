@@ -199,13 +199,17 @@ public class OnFailureColumnarRollingUpgradeIT extends AbstractLogsdbRollingUpgr
         // and [a,b] is stored with "a" primary + "b" in the sidecar; single_kw appears in _ignored.
         // For required_kw, the [null,"real"] array contains "real", which satisfies nullability:false, so the field
         // is NOT marked in _ignored. Synthetic source preserves the null slot, so _source.required_kw is
-        // [null,"real"] verbatim — the null is not discarded.
+        // [null,"real"] verbatim — the null is not discarded. An old cluster that already drops null elements keeps only
+        // "real", and the upgrade does not change that either.
+        boolean oldClusterDropsNulls = clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(
+            false
+        );
         expectedDocs.add(
             new ExpectedDoc(
                 "6",
                 "{\"@timestamp\":\"" + ts + "\",\"single_kw\":[\"a\",\"b\"],\"required_kw\":[null,\"real\"]}",
                 List.of("a", "b"),
-                Arrays.asList(null, "real"),
+                oldClusterDropsNulls ? "real" : Arrays.asList(null, "real"),
                 List.of("single_kw"),
                 "a",
                 List.of("b")

@@ -133,7 +133,7 @@ public class PushCountByKeywordToSourceTests extends AbstractLocalPhysicalPlanOp
     }
 
     private PhysicalPlan plan(String query, SearchStats stats) {
-        return plannerOptimizer.plan(query, stats, makeAnalyzer("mapping-all-types.json"));
+        return plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json")).plan(query, stats);
     }
 
     /**

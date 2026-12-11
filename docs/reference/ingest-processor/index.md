@@ -1,5 +1,8 @@
 ---
 navigation_title: "Processor reference"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/processors.html
 ---
@@ -16,11 +19,16 @@ An [ingest pipeline](docs-content://manage-data/ingest/transform-enrich/ingest-p
 
 Each successive processor depends on the output of the previous processor, so the order of processors is important. The modified documents are indexed into {{es}} after all processors are applied.
 
-{{es}} includes over 40 configurable processors. The subpages in this section contain reference documentation for each processor. To get a list of available processors, use the [nodes info](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-nodes-info) API.
+{{es}} includes over 40 configurable processors. The subpages in this section contain reference documentation for each processor.
+
+:::{note}
+:applies_to: serverless: unavailable
+To list the processors available in your {{stack}} deployment, use the [nodes info API](https://www.elastic.co/docs/api/elasticsearch/operation/operation-nodes-info).
 
 ```console
 GET _nodes/ingest?filter_path=nodes.*.ingest.processors
 ```
+:::
 
 
 ## Ingest processors by category [ingest-processors-categories]
@@ -84,7 +92,7 @@ Refer to [Enrich your data](docs-content://manage-data/ingest/transform-enrich/d
 [`network_direction` processor](/reference/ingest-processor/network-direction-processor.md)
 :   Calculates the network direction given a source IP address, destination IP address, and a list of internal networks.
 
-[`normalize_for_stream` processor](/reference/ingest-processor/normalize-for-stream.md) {applies_to}`stack: preview 9.1`
+[`normalize_for_stream` processor](/reference/ingest-processor/normalize-for-stream.md) {applies_to}`stack: preview 9.1` {applies_to}`serverless: preview`
 :   Normalizes non-OpenTelemetry documents to be OpenTelemetry-compliant.
 
 [`registered_domain` processor](/reference/ingest-processor/registered-domain-processor.md)
@@ -209,6 +217,9 @@ Refer to [Enrich your data](docs-content://manage-data/ingest/transform-enrich/d
 
 
 ## Add additional processors [ingest-process-plugins]
+```{applies_to}
+serverless: unavailable
+```
 
 You can install additional processors as [plugins](/reference/elasticsearch-plugins/index.md).
 

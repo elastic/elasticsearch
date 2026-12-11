@@ -481,6 +481,7 @@ public class CsvTestsDataLoader {
             "multi_column_joinable_lookup.csv",
             "lookup-settings.json"
         ),
+        new TestDataset("range_bounds_lookup").withSetting("lookup-settings.json"),
         new TestDataset("exp_histo_sample", "exp_histo_sample-mappings.json", "exp_histo_sample.csv", "exp_histo_sample-settings.json")
             .withRequiredCapabilities(EsqlCapabilities.Cap.EXPONENTIAL_HISTOGRAM_TECH_PREVIEW),
         new TestDataset("tdigest_standard_index").withRequiredCapabilities(EsqlCapabilities.Cap.TDIGEST_TECH_PREVIEW),

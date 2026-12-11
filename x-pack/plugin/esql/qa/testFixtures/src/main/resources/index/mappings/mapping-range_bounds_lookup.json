@@ -1,0 +1,25 @@
+{
+  "properties": {
+    "range_name": {
+      "type": "keyword"
+    },
+    "ip_start": {
+      "type": "ip"
+    },
+    "ip_end": {
+      "type": "ip"
+    },
+    "date_start": {
+      "type": "date"
+    },
+    "date_end": {
+      "type": "date"
+    },
+    "nanos_start": {
+      "type": "date_nanos"
+    },
+    "nanos_end": {
+      "type": "date_nanos"
+    }
+  }
+}

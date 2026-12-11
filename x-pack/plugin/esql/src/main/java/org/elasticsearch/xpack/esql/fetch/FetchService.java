@@ -183,7 +183,9 @@ public final class FetchService {
      * serialization, through the same handler and the same authorization.
      */
     public void sendFetch(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
-        QueryScheduler.QueryPart part = searchService.coordinate(parentTask);
+        // a part of the query its task already coordinates
+        TaskId queryId = new TaskId(clusterService.localNode().getId(), parentTask.getId());
+        QueryScheduler.QueryPart part = searchService.queryPart(queryId, parentTask);
         sendFetch(transportService, blockFactory, bigArrays, part, target, request, parentTask, listener);
     }
 

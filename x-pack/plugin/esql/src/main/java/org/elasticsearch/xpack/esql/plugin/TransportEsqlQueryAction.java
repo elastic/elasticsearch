@@ -538,7 +538,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                     recordCCSTelemetry(task, executionInfo, request, ex);
                     DriverCompletionInfo workDone = workDoneBeforeFailure(executionInfo, finalWork.get(), coordination);
                     collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
-                    request.setFailedPeakMemoryBytes(workDone.peakMemoryBytes());
+                    // the peak of the coordinator, which the failed work of the computes does not cover
+                    executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(workDone.peakMemoryBytes()));
                 }
                 listener.onFailure(ex);
             })

@@ -24,6 +24,7 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -37,6 +38,7 @@ import org.elasticsearch.ingest.common.IngestCommonPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -638,7 +640,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
      * A shard that fails an INTO fails the request of its data node, which sends its peak memory in a response header. Only the data
      * node builds the long string, for the filter that runs before the field that fails is loaded.
      */
-    public void testFailureOnADataNodeReportsItsPeakMemory() {
+    public void testFailureOnADataNodeReportsItsPeakMemory() throws Exception {
         assertAcked(indicesAdmin().prepareCreate(FAILING_SOURCE).setSettings(indexSettings(1, 0)).setMapping("""
             {
               "runtime": {
@@ -651,12 +653,14 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         EsqlQueryRequest request = syncEsqlQueryRequest(
             "FROM " + FAILING_SOURCE + " | WHERE LENGTH(REPEAT(k, 200000)) == 800000 | EVAL l = fail_me | KEEP k, l | INTO " + DESTINATION
         );
-        Exception e = expectThrows(
-            Exception.class,
-            () -> internalCluster().coordOnlyNodeClient().execute(EsqlQueryAction.INSTANCE, request).actionGet(30, TimeUnit.SECONDS)
-        );
-        assertThat(e.getMessage(), equalTo("Accessing failing field"));
-        assertThat(request.failedPeakMemoryBytes(), greaterThanOrEqualTo(800_000L));
+        Map<String, String> log = ActivityLoggingUtils.lastQueryLog(() -> {
+            Exception e = expectThrows(
+                Exception.class,
+                () -> internalCluster().coordOnlyNodeClient().execute(EsqlQueryAction.INSTANCE, request).actionGet(30, TimeUnit.SECONDS)
+            );
+            assertThat(e.getMessage(), equalTo("Accessing failing field"));
+        });
+        assertThat(Long.parseLong(log.get(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThanOrEqualTo(800_000L));
     }
 
     public void testShardFailureAfterBulkIsNotRetried() {

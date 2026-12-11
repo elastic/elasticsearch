@@ -119,14 +119,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "cpu_nanos", rollup.cpuNanos());
             msg.field(PROFILE_PREFIX + "driver_nanos", rollup.driverNanos());
             QueryLogging.addSearchLoad(msg, rollup.searchLoad());
-            msg.field(
-                QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY,
-                Math.max(rollup.peakMemoryBytes(), context.getFailedPeakMemoryBytes())
-            );
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, rollup.peakMemoryBytes());
         });
-        if (rollupCounters.isEmpty() && context.getFailedPeakMemoryBytes() > 0) {
-            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, context.getFailedPeakMemoryBytes());
-        }
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);
         if (remotes.isEmpty() == false) {

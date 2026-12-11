@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.lucene.util.Constants;
+import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -159,8 +161,13 @@ public class ExternalFailedQueryMeteringIT extends AbstractExternalDataSourceIT 
         String dataset = registerDataset("planning_ds", StoragePath.fileUri(root) + "/*.csv", Map.of("format", "csv"));
 
         EsqlQueryRequest failing = request("FROM " + dataset + " | WHERE missing > 1");
-        expectThrows(VerificationException.class, () -> client(coordinator).execute(EsqlQueryAction.INSTANCE, failing).actionGet(TIMEOUT));
-        assertThat(failing.failedPeakMemoryBytes(), greaterThan(0L));
+        Map<String, String> log = ActivityLoggingUtils.lastQueryLog(
+            () -> expectThrows(
+                VerificationException.class,
+                () -> client(coordinator).execute(EsqlQueryAction.INSTANCE, failing).actionGet(TIMEOUT)
+            )
+        );
+        assertThat(Long.parseLong(log.get(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThan(0L));
     }
 
     private String startClusterWithDataNodes() {

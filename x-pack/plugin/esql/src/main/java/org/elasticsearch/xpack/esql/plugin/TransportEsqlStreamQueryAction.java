@@ -545,7 +545,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     workDone.peakMemoryBytes(),
                     threadPool.getThreadContext()
                 );
-                request.setFailedPeakMemoryBytes(footer.failedPeakMemoryBytes());
+                executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
                 } else {

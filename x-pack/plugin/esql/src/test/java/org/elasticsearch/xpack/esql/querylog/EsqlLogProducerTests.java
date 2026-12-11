@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.tasks.Task;
@@ -31,11 +32,11 @@ public class EsqlLogProducerTests extends ESTestCase {
      * A failed query logs the peak memory it held before it failed, which covers its coordinator.
      */
     public void testFailedQueryLogsItsPeakMemory() {
-        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
         long peakMemoryBytes = randomLongBetween(1, Long.MAX_VALUE);
-        request.setFailedPeakMemoryBytes(peakMemoryBytes);
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(peakMemoryBytes));
 
-        ESLogMessage message = produce(failureContext(request));
+        ESLogMessage message = produce(failureContext(executionInfo));
 
         assertThat(message.get(PEAK_MEMORY_FIELD), equalTo(Long.toString(peakMemoryBytes)));
     }
@@ -55,27 +56,21 @@ public class EsqlLogProducerTests extends ESTestCase {
      * A query that failed before anything was measured logs its work, all of it 0, peak memory included.
      */
     public void testFailedQueryWithoutMeasuredMemoryLogsAPeakOfZero() {
-        Task task = new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of());
-        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        EsqlCaptureContext context = randomBoolean()
-            ? new EsqlCaptureContextBuilder(task, request, executionInfo).build(new RuntimeException("query failed"))
-            : new EsqlStreamCaptureContextBuilder(task, request, executionInfo, new PageStreamPublisher(), () -> null).build(
-                new RuntimeException("query failed")
-            );
-        ESLogMessage message = produce(context);
+        ESLogMessage message = produce(failureContext(executionInfo));
 
         assertThat(message.get(PEAK_MEMORY_FIELD), equalTo("0"));
         assertThat(message.get(QueryLogging.QUERY_FIELD_RESOURCES_LOAD), equalTo("0"));
     }
 
-    private EsqlCaptureContext failureContext(EsqlQueryRequest request) {
+    /** The context of a failed query, built for a sync or a streamed query. */
+    private EsqlCaptureContext failureContext(EsqlExecutionInfo executionInfo) {
         Task task = new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of());
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
         RuntimeException failure = new RuntimeException("query failed");
         if (randomBoolean()) {
-            return new EsqlCaptureContextBuilder(task, request, null).build(failure);
+            return new EsqlCaptureContextBuilder(task, request, executionInfo).build(failure);
         }
-        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         return new EsqlStreamCaptureContextBuilder(task, request, executionInfo, new PageStreamPublisher(), () -> null).build(failure);
     }
 

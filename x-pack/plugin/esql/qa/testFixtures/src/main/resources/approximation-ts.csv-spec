@@ -5,10 +5,6 @@
 // Approximation samples whole time series. "rows" is the number of rows read, as in regular
 // approximation, so rows=20000 samples 1 in 12 time series, so about 1667 per group.
 //
-// Currently, the time series are sampled after reading them, so documents_found is all rows
-// that pass the filters, not only the sampled ones, plus a few rows from counting them.
-// TODO: when the sampling is pushed to Lucene, decrease the expected documents_found.
-//
 // Note: as in approximation.csv-spec, this tests basic behavior, and the ranges of the
 // approximated values and confidence intervals are very loose, so the tests practically
 // never fail. 
@@ -40,7 +36,7 @@ SET approximation={"rows":20000, "confidence_level":null}\;
 TS many_series | STATS count=COUNT(value)
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 count:long
@@ -57,7 +53,7 @@ SET approximation={"rows":20000}\;
 TS many_series | STATS count=COUNT(value)
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 count:long   | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean
@@ -102,7 +98,7 @@ TS many_series
 | SORT t, group
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 count:long   | avg:double | t:datetime               | group:keyword | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
@@ -152,7 +148,7 @@ TS many_series
 | SORT t, group
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 count:long   | avg:double | t:datetime               | group:keyword | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean | _approximation_confidence_interval(avg):double | _approximation_certified(avg):boolean
@@ -173,7 +169,7 @@ TS many_series
 | SORT group
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double   | r:double            | n:long       | group:keyword | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean | _approximation_confidence_interval(r):double | _approximation_certified(r):boolean | _approximation_confidence_interval(n):long | _approximation_certified(n):boolean
@@ -193,7 +189,7 @@ TS many_series
 | SORT t
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double   | t:datetime               | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean
@@ -218,7 +214,7 @@ TS many_series
 | SORT group
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double   | b:double   | group:keyword | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean | _approximation_confidence_interval(b):double | _approximation_certified(b):boolean
@@ -240,7 +236,7 @@ TS many_series
 | SORT group
 ;
 
-documents_found: 240000..240100
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double     | group:keyword | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean
@@ -261,6 +257,7 @@ TS many_series
   | SORT group
 ;
 
+// all 9600 rows, since that's fewer than requested, plus a few for counting them
 documents_found: 9600..9700
 approximation_applied: false
 
@@ -302,7 +299,7 @@ TS many_series
   | LIMIT 1
 ;
 
-documents_found: 228000..228100
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double   | t:datetime               | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean
@@ -322,7 +319,7 @@ TS many_series
 | STATS a = AVG(AVG_OVER_TIME(value)), n = COUNT(value)
 ;
 
-documents_found: 228400..228500
+documents_found: 16000..24000
 approximation_applied: true
 
 a:double   | n:long       | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean | _approximation_confidence_interval(n):long | _approximation_certified(n):boolean
@@ -344,7 +341,7 @@ TS many_series
 | SORT group
 ;
 
-documents_found: 120000..120100
+documents_found: 8000..12000
 approximation_applied: true
 
 a:double   | r:double            | group:keyword | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean | _approximation_confidence_interval(r):double | _approximation_certified(r):boolean
@@ -368,7 +365,8 @@ TS many_series
 | SORT _fork
 ;
 
-documents_found: 249600..249700
+// 9600 for the exact branch, plus 16000..24000 for the sampled branch
+documents_found: 25600..33600
 approximation_applied: true
 
 a:double   | comment:keyword | _fork:keyword | _approximation_confidence_interval(a):double | _approximation_certified(a):boolean

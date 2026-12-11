@@ -1197,9 +1197,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> rawValues = new ArrayList<>();
         for (Expression item : items) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                rawValues.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    rawValues.add(val);
+                }
+            } else {
+                // canConvert(And) is disjunctive, so a non-literal IN item (e.g. a column reference
+                // under a nested AND inside OR) can reach here. Decline the whole IN rather than
+                // skipping only that item, which would make the predicate stricter.
+                return null;
             }
         }
         if (rawValues.isEmpty()) {
@@ -2314,9 +2321,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> values = new ArrayList<>();
         for (Expression item : inExpr.list()) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                values.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    values.add(val);
+                }
+            } else {
+                // Decline non-literal IN items (e.g. a column reference carried through partial AND):
+                // skipping only that item would drop matching rows, whereas null keeps all rows
+                // for the retained FilterExec under RECHECK.
+                return null;
             }
         }
         if (values.isEmpty()) {

@@ -23,13 +23,11 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -53,6 +51,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Golden behavior of the CSV/TSV read path, pinning the exact, observable output of the
@@ -1261,10 +1261,10 @@ public class CsvDirectBlockParityTests extends ESTestCase {
 
     public void testSkipRowsNonFirstSplitDoesNotSkipAgain() throws IOException {
         String csv = "CA,10.0.0.1,Mozilla\nNY,10.0.0.2,Safari\n";
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "state", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "ip", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "user_agent", DataType.KEYWORD)
+        List<DatasetField> schema = List.of(
+            datasetColumn("state", DataType.KEYWORD, false),
+            datasetColumn("ip", DataType.KEYWORD, false),
+            datasetColumn("user_agent", DataType.KEYWORD, false)
         );
         CsvFormatReader configured = (CsvFormatReader) baseReader(false).withConfig(Map.of("skip_rows", 2, "header_row", false));
         StorageObject object = new InMemoryStorageObject(csv.getBytes(StandardCharsets.UTF_8));

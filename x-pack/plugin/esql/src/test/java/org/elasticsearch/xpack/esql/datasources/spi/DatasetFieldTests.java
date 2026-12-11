@@ -73,6 +73,27 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(nullKeyError.getMessage(), equalTo("field [items] has child [qty] keyed as [null]"));
     }
 
+    /** {@code withName} renames the field and keeps its type, nullability and children. */
+    public void testWithName() {
+        Map<String, DatasetField> children = Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true));
+        DatasetField items = new DatasetField("items", DataType.OBJECT, false, children);
+
+        DatasetField renamed = items.withName("line_items");
+        assertThat(renamed, equalTo(new DatasetField("line_items", DataType.OBJECT, false, children)));
+        assertThat(items.name(), equalTo("items"));
+        assertThat(DatasetField.value("a", DataType.LONG, true).withName("b"), equalTo(DatasetField.value("b", DataType.LONG, true)));
+    }
+
+    /** {@code withNullability} sets nullability either way and keeps the name, type and children. */
+    public void testWithNullability() {
+        Map<String, DatasetField> children = Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true));
+        DatasetField items = new DatasetField("items", DataType.OBJECT, false, children);
+
+        assertThat(items.withNullability(true), equalTo(new DatasetField("items", DataType.OBJECT, true, children)));
+        assertThat(items.withNullability(true).withNullability(false), equalTo(items));
+        assertFalse(items.nullable());
+    }
+
     /** A field without children has an empty map that cannot be changed and does not follow the caller's map. */
     public void testNoChildrenIsEmptyAndImmutable() {
         DatasetField value = DatasetField.value("id", DataType.LONG, false);

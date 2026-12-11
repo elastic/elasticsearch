@@ -63,13 +63,7 @@ public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> r
             Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
             DeclaredReadSpec declaredReadSpec
         ) {
-            this(
-                metadata,
-                fileList,
-                schemaMap,
-                declaredReadSpec,
-                Analyzer.datasetFieldsAsAttributes(Source.EMPTY, ExternalSchema.fieldsOf(metadata.schema()))
-            );
+            this(metadata, fileList, schemaMap, declaredReadSpec, Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.schema()));
         }
 
         /** Returns a copy carrying the given declared read-instructions. */

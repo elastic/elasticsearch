@@ -47,13 +47,13 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -140,7 +140,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private final ParquetFileReader reader;
     private final MessageType projectedSchema;
-    private final List<Attribute> attributes;
+    private final List<DatasetField> attributes;
     private final int batchSize;
     private final BlockFactory blockFactory;
     private final String createdBy;
@@ -509,7 +509,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     OptimizedParquetColumnIterator(
         ParquetFileReader reader,
         MessageType projectedSchema,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         int batchSize,
         BlockFactory blockFactory,
         int rowLimit,
@@ -1869,7 +1869,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private static boolean[] classifyPredicateColumns(
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
         ParquetPushedExpressions pushed
     ) {
@@ -4761,7 +4761,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private RuntimeException wrapColumnReadException(int colIndex, Exception e) {
-        Attribute attr = attributes.get(colIndex);
+        DatasetField attr = attributes.get(colIndex);
         return ParquetReadFailures.wrap(
             e,
             "Failed to read Parquet column ["

@@ -185,8 +185,9 @@ EXPORT void vec_doti4_bulk_masked_2(
         docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
+// four documents per batch measured faster than two for D4Q8, both in and out of cache
 EXPORT void vec_dotd4q8_packed_bulk_2(const int8_t* docs, const int8_t* query, int32_t packed_len, int32_t count, f32_t* results) {
-    doti4_bulk_impl_avx512<int8_t, sequential_mapper, 2>(docs, query, packed_len, packed_len, NULL, count, results);
+    doti4_bulk_impl_avx512<int8_t, sequential_mapper, 4>(docs, query, packed_len, packed_len, NULL, count, results);
 }
 
 EXPORT void vec_dotd4q8_packed_bulk_masked_2(

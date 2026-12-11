@@ -5996,27 +5996,51 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             return relation.transformExpressionsUp(FieldAttribute.class, f -> {
                 if (f.field() instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
-                    Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
-                    var convert = new ToDateNanos(f.source(), f, context.configuration());
-                    tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
-                    // The allDates check filters out fields that are not mapped in all indices, which includes
-                    // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
-                    assert tcf.isPotentiallyUnmapped() == false
-                        : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
-                    var resolvedField = ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
-                    return new FieldAttribute(
-                        f.source(),
-                        f.parentName(),
-                        f.qualifier(),
-                        f.name(),
-                        resolvedField,
-                        f.nullable(),
-                        f.id(),
-                        f.synthetic()
-                    );
+                    return f.withField(dateNanosUnion(f, tcf, context));
+                }
+                if (f.field() instanceof NestedEsField column && column.scope() != null) {
+                    EsField scope = nestedDatesAsNanos(f, column.scope(), f.name(), loads, context);
+                    return scope == column.scope() ? f : f.withField(NestedEsField.of(column, (NestedScopeField) scope));
                 }
                 return f;
             });
+        }
+
+        /**
+         * {@code field} of the private nested schema with every child that the indices map as {@code date} and {@code date_nanos}
+         * read as {@code date_nanos}. The column of a collection makes its children from it, see {@link NestedEsField#of}.
+         */
+        private static EsField nestedDatesAsNanos(
+            FieldAttribute column,
+            EsField field,
+            String name,
+            boolean loads,
+            AnalyzerContext context
+        ) {
+            Map<String, EsField> properties = new LinkedHashMap<>();
+            boolean changed = false;
+            for (Map.Entry<String, EsField> entry : field.getProperties().entrySet()) {
+                String childName = name + "." + entry.getKey();
+                EsField child = nestedDatesAsNanos(column, entry.getValue(), childName, loads, context);
+                if (child instanceof NestedScopeField scope && scope.leaf() instanceof TypeConflictedField tcf && allDates(loads, tcf)) {
+                    FieldAttribute read = FieldAttribute.ofMappedField(column.source(), name, childName, tcf, true);
+                    child = scope.withLeaf(dateNanosUnion(read, tcf, context));
+                }
+                changed |= child != entry.getValue();
+                properties.put(entry.getKey(), child);
+            }
+            return changed ? field.withProperties(properties) : field;
+        }
+
+        private static EsField dateNanosUnion(FieldAttribute f, TypeConflictedField tcf, AnalyzerContext context) {
+            Map<ResolveUnionTypes.TypeResolutionKey, Expression> typeResolutions = new HashMap<>();
+            var convert = new ToDateNanos(f.source(), f, context.configuration());
+            tcf.types().forEach(type -> typeResolutions(convert, type, f, tcf, typeResolutions));
+            // The allDates check filters out fields that are not mapped in all indices, which includes
+            // potentiallyUnmapped fields. This assertion guards against future changes breaking that invariant.
+            assert tcf.isPotentiallyUnmapped() == false
+                : "Unexpected potentially unmapped field [" + tcf.getName() + "] in DateMillisToNanosInEsRelation";
+            return ResolveUnionTypes.resolvedUnionTypeFields(f, tcf, typeResolutions, null, context);
         }
 
         private static boolean allDates(boolean loads, TypeConflictedField tcf) {

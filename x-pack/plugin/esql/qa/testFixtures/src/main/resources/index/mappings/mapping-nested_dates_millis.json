@@ -1,0 +1,12 @@
+{
+    "properties": {
+        "id": { "type": "keyword" },
+        "ts": { "type": "date" },
+        "items": {
+            "type": "nested",
+            "properties": {
+                "ts": { "type": "date" }
+            }
+        }
+    }
+}

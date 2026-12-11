@@ -5406,6 +5406,15 @@ public class EsqlCapabilities {
          */
         FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
 
+        /**
+         * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
+         * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
+         * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
+         * score sort, which could drop rows when combined with a {@code LIMIT}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
+         */
+        FIX_SCORE_FILTER_PUSHDOWN,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

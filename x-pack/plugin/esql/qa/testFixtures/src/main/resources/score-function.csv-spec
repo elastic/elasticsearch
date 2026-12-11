@@ -210,3 +210,71 @@ FROM books
 book_no:keyword  |  title_match_world:double
 7912             |  2.6122074127197266
 ;
+
+scoreEqualsFilterOnSource
+required_capability: metadata_score
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE _score == 0.0
+| STATS c = COUNT(*)
+;
+
+c:long
+79
+;
+
+scoreNotEqualsFilterOnSource
+required_capability: metadata_score
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE _score != 0.5
+| STATS c = COUNT(*)
+;
+
+c:long
+79
+;
+
+scoreNotEqualsZeroFilterOnSource
+required_capability: metadata_score
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE _score != 0.0
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+scoreInFilterOnSource
+required_capability: metadata_score
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE _score IN (0.0, 1.5)
+| STATS c = COUNT(*)
+;
+
+c:long
+79
+;
+
+scoreNotEqualsZeroFilterAfterMatch
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+required_capability: fix_score_filter_pushdown
+
+FROM books METADATA _score
+| WHERE match(author, "Tolkien")
+| WHERE _score != 0.0
+| STATS c = COUNT(*)
+;
+
+c:long
+22
+;

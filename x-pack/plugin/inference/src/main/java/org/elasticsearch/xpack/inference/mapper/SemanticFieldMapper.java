@@ -103,7 +103,6 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.inference.TaskType.EMBEDDING;
-import static org.elasticsearch.search.SearchService.DEFAULT_SIZE;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKED_EMBEDDINGS_FIELD;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKED_OFFSET_FIELD;
 import static org.elasticsearch.xpack.inference.mapper.SemanticTextField.CHUNKING_SETTINGS_FIELD;
@@ -1261,7 +1260,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
          * Build a {@link QueryBuilder} that executes a semantic search for the given inference results against this field.
          * The query wraps a task-type-appropriate child query (KNN or sparse vector) inside a {@link NestedQueryBuilder}.
          */
-        public QueryBuilder semanticQuery(InferenceResults inferenceResults, Integer requestSize, float boost, String queryName) {
+        public QueryBuilder semanticQuery(InferenceResults inferenceResults, Integer k, float boost, String queryName) {
             String nestedFieldPath = getChunksFieldName(name());
             String inferenceResultsFieldName = getEmbeddingsFieldName(name());
             QueryBuilder childQueryBuilder;
@@ -1304,12 +1303,6 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
                             throw new IllegalArgumentException(
                                 generateDimensionCountMismatchMessage(dimensions, modelSettings.dimensions())
                             );
-                        }
-
-                        Integer k = requestSize;
-                        if (k != null) {
-                            // Ensure that k is at least the default size so that aggregations work when size is set to 0 in the request
-                            k = Math.max(k, DEFAULT_SIZE);
                         }
 
                         yield new KnnVectorQueryBuilder(inferenceResultsFieldName, inference, k, null, null, null, null)

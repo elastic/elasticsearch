@@ -10,6 +10,8 @@
 package org.elasticsearch.action.support.replication;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.indices.close.CloseIndexResponse;
+import org.elasticsearch.action.admin.indices.close.TransportVerifyShardBeforeCloseAction;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
@@ -21,6 +23,7 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.action.shard.FailedShardEntry;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.index.shard.IndexShard;
@@ -38,6 +41,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -85,7 +89,11 @@ public class PrimaryClosedDuringReplicationIT extends ESIntegTestCase {
         final long heldSeqNo = warmUpDocs + heldDocs - 1;
 
         final CountDownLatch replicaRequestHeld = new CountDownLatch(1);
-        final SubscribableListener<Void> replicaRequestGate = holdReplicaRequests(replicaNode, replicaRequestHeld);
+        final SubscribableListener<Void> replicaRequestGate = holdReplicaRequests(
+            replicaNode,
+            TransportShardBulkAction.ACTION_NAME,
+            replicaRequestHeld
+        );
         final SubscribableListener<Void> primaryFailureGate = holdPrimaryFailure(masterNode, primaryRouting.allocationId().getId());
         final AtomicBoolean primaryWasUnassigned = new AtomicBoolean();
         final ClusterStateListener primaryUnassignedListener = (ClusterChangedEvent event) -> {
@@ -101,7 +109,7 @@ public class PrimaryClosedDuringReplicationIT extends ESIntegTestCase {
 
             final IndexShard primaryShard = awaitPrimaryHasPersisted(primaryNode, shardId, heldSeqNo);
             primaryShard.failShard("test", new IOException("simulated"));
-            awaitPrimaryPhaseFinished(primaryNode);
+            awaitPrimaryPhaseFinished(primaryNode, TransportShardBulkAction.ACTION_NAME);
             primaryFailureGate.onResponse(null);
 
             final BulkResponse bulkResponse = safeGet(bulkFuture);
@@ -115,16 +123,83 @@ public class PrimaryClosedDuringReplicationIT extends ESIntegTestCase {
         }
     }
 
-    /** Holds the replica's incoming write request until the returned gate completes, and counts down once it has arrived. */
-    private static SubscribableListener<Void> holdReplicaRequests(String replicaNode, CountDownLatch requestHeld) {
-        final SubscribableListener<Void> gate = new SubscribableListener<>();
-        MockTransportService.getInstance(replicaNode)
-            .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[r]", (handler, request, channel, task) -> {
-                gate.addListener(
-                    ActionListener.wrap(ignored -> handler.messageReceived(request, channel, task), e -> fail(e, "unexpected"))
-                );
-                requestHeld.countDown();
+    /**
+     * Assert phase 1 of verify-before-close is retried on the promoted copy and the close is acknowledged with the index closed and its
+     * shard group green, when the primary fails while the replica's request is held and the replica becomes primary.
+     */
+    public void testCloseIndexAcknowledgedWhenPrimaryFailsDuringVerifyBeforeClose() throws Exception {
+        final String index = randomIdentifier();
+        final String masterNode = internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNodes(2);
+        createIndex(index, indexSettings(1, 1).build());
+        final ShardId shardId = new ShardId(resolveIndex(index), 0);
+        for (int i = between(0, 5); i > 0; i--) {
+            prepareIndex(index).setSource("field", randomAlphaOfLength(8)).get();
+        }
+        ensureGreen(index);
+
+        final ClusterService masterClusterService = internalCluster().getInstance(ClusterService.class, masterNode);
+        final ClusterState initialState = masterClusterService.state();
+        final ShardRouting primaryRouting = initialState.routingTable().shardRoutingTable(shardId).primaryShard();
+        final ShardRouting replicaRouting = initialState.routingTable().shardRoutingTable(shardId).replicaShards().get(0);
+        final String primaryNode = initialState.nodes().get(primaryRouting.currentNodeId()).getName();
+        final String replicaNode = initialState.nodes().get(replicaRouting.currentNodeId()).getName();
+
+        final CountDownLatch replicaRequestHeld = new CountDownLatch(1);
+        final SubscribableListener<Void> replicaRequestGate = holdReplicaRequests(
+            replicaNode,
+            TransportVerifyShardBeforeCloseAction.NAME,
+            replicaRequestHeld
+        );
+        final SubscribableListener<Void> primaryFailureGate = holdPrimaryFailure(masterNode, primaryRouting.allocationId().getId());
+        final AtomicInteger phase1OnFormerReplica = countPhase1VerifyRequests(replicaNode);
+
+        try {
+            final PlainActionFuture<CloseIndexResponse> closeFuture = new PlainActionFuture<>();
+            indicesAdmin().prepareClose(index).execute(closeFuture);
+            safeAwait(replicaRequestHeld);
+
+            final IndexShard primaryShard = internalCluster().getInstance(IndicesService.class, primaryNode).getShardOrNull(shardId);
+            assertNotNull(primaryShard);
+            primaryShard.failShard("test", new IOException("simulated"));
+            awaitPrimaryPhaseFinished(primaryNode, TransportVerifyShardBeforeCloseAction.NAME);
+            primaryFailureGate.onResponse(null);
+            replicaRequestGate.onResponse(null);
+
+            final CloseIndexResponse closeResponse = safeGet(closeFuture);
+            assertTrue("the close should be acknowledged", closeResponse.isAcknowledged());
+            assertTrue("the shards should have acknowledged the close", closeResponse.isShardsAcknowledged());
+            assertThat(masterClusterService.state().metadata().getProject().index(index).getState(), equalTo(IndexMetadata.State.CLOSE));
+            assertThat("phase 1 should have been retried on the promoted copy", phase1OnFormerReplica.get(), greaterThanOrEqualTo(1));
+            ensureGreen(index);
+        } finally {
+            primaryFailureGate.onResponse(null);
+            replicaRequestGate.onResponse(null);
+        }
+    }
+
+    /** Counts the phase 1 verify-before-close requests the node receives as a primary, passing each one on unchanged. */
+    private static AtomicInteger countPhase1VerifyRequests(String node) {
+        final AtomicInteger count = new AtomicInteger();
+        MockTransportService.getInstance(node)
+            .addRequestHandlingBehavior(TransportVerifyShardBeforeCloseAction.NAME + "[p]", (handler, request, channel, task) -> {
+                if (((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                    .getRequest() instanceof TransportVerifyShardBeforeCloseAction.ShardRequest shardRequest
+                    && shardRequest.isPhase1()) {
+                    count.incrementAndGet();
+                }
+                handler.messageReceived(request, channel, task);
             });
+        return count;
+    }
+
+    /** Holds the replica's incoming request for the action until the returned gate completes, and counts down once it has arrived. */
+    private static SubscribableListener<Void> holdReplicaRequests(String replicaNode, String action, CountDownLatch requestHeld) {
+        final SubscribableListener<Void> gate = new SubscribableListener<>();
+        MockTransportService.getInstance(replicaNode).addRequestHandlingBehavior(action + "[r]", (handler, request, channel, task) -> {
+            gate.addListener(ActionListener.wrap(ignored -> handler.messageReceived(request, channel, task), e -> fail(e, "unexpected")));
+            requestHeld.countDown();
+        });
         return gate;
     }
 
@@ -165,16 +240,12 @@ public class PrimaryClosedDuringReplicationIT extends ESIntegTestCase {
         return primaryShard;
     }
 
-    private void awaitPrimaryPhaseFinished(String primaryNode) throws Exception {
+    private void awaitPrimaryPhaseFinished(String primaryNode, String action) throws Exception {
         final TransportService primaryTransportService = internalCluster().getInstance(TransportService.class, primaryNode);
         assertBusy(
             () -> assertFalse(
                 "primary phase of the write is still running",
-                primaryTransportService.getTaskManager()
-                    .getTasks()
-                    .values()
-                    .stream()
-                    .anyMatch(t -> t.getAction().equals(TransportShardBulkAction.ACTION_NAME + "[p]"))
+                primaryTransportService.getTaskManager().getTasks().values().stream().anyMatch(t -> t.getAction().equals(action + "[p]"))
             )
         );
     }

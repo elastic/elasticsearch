@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -2652,7 +2653,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     ) {
         FormatReadContext.Builder b = FormatReadContext.builder()
             .projectedColumns(schema.stream().map(Attribute::name).toList())
-            .readSchema(schema)
+            .readSchema(ExternalSchema.fieldsOf(schema))
             .batchSize(batchSize);
         if (policy != null) {
             b.errorPolicy(policy);
@@ -2945,7 +2946,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
         List<Page> pages = readAllPages(
             reader,
             new CountingStorageObject(data, true),
-            FormatReadContext.builder().batchSize(1024).readSchema(readSchema).build(),
+            FormatReadContext.builder().batchSize(1024).readSchema(ExternalSchema.fieldsOf(readSchema)).build(),
             null
         );
         try {

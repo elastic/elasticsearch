@@ -7,13 +7,14 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-// ASH FastScan kernels, "1st tier" (AVX2). See org.elasticsearch.simdvec.AshFastScan for the layout.
+// ASH kernels, "1st tier" (AVX2). See org.elasticsearch.simdvec.AshFastScan and AshInt4Row for the layouts.
 
 #include <stdint.h>
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
 #include "amd64/amd64_ash_common.h"
+#include "vec_ash_common.h"
 
 // Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
 // each per pair, with the accumulation of amd64_ash_common.h, flushed every 256 pairs. The raw scores of all 32 vectors are
@@ -67,59 +68,27 @@ static inline __m256i d4q8_step(__m256i acc, const uint8_t* a, const int8_t* qlo
     return _mm256_add_epi32(acc, _mm256_madd_epi16(p, _mm256_set1_epi16(1)));
 }
 
-static inline int32_t hsum_epi32_256(__m256i v) {
-    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-    return _mm_cvtsi128_si32(s);
-}
-
-template <int N>
-static inline void d4q8_vectors(const uint8_t* const* as, const int8_t* q, const int32_t dims, int32_t* out) {
-    __m256i acc[N];
-    for (int b = 0; b < N; b++) {
-        acc[b] = _mm256_setzero_si256();
-    }
-    int chunk = 0;
-    for (; chunk + 128 <= dims; chunk += 128) {
-        for (int k = 0; k < 2; k++) {
-            const int8_t* qlo = q + chunk + 32 * k;
-            const int8_t* qhi = qlo + 64;
-            for (int b = 0; b < N; b++) {
-                acc[b] = d4q8_step(acc[b], as[b] + chunk / 2 + 32 * k, qlo, qhi);
-            }
+struct D4Q8Avx2 {
+    template <int N>
+    static inline void score(const uint8_t* const* rows, const int8_t* q, const int32_t dims, int32_t* sums) {
+        __m256i acc[N];
+        apply_indexed<N>([&](auto B) { acc[B] = _mm256_setzero_si256(); });
+        int chunk = 0;
+        for (; chunk + 128 <= dims; chunk += 128) {
+            apply_indexed<2>([&](auto K) {
+                const int8_t* qlo = q + chunk + 32 * K;
+                apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2 + 32 * K, qlo, qlo + 64); });
+            });
         }
-    }
-    if (chunk < dims) {
-        for (int b = 0; b < N; b++) {
-            acc[b] = d4q8_step(acc[b], as[b] + chunk / 2, q + chunk, q + chunk + 32);
+        if (chunk < dims) {
+            apply_indexed<N>([&](auto B) { acc[B] = d4q8_step(acc[B], rows[B] + chunk / 2, q + chunk, q + chunk + 32); });
         }
+        apply_indexed<N>([&](auto B) { sums[B] = mm256_reduce_epi32<_mm_add_epi32>(acc[B]); });
     }
-    for (int b = 0; b < N; b++) {
-        out[b] = hsum_epi32_256(acc[b]);
-    }
-}
+};
 
 EXPORT void vec_ash_d4q8_bulk(const int8_t* a, const int8_t* query, const int32_t dims, const int32_t count, f32_t* results) {
-    const uint8_t* base = (const uint8_t*)a;
-    const int32_t pitch = dims / 2;
-    int c = 0;
-    // four vectors per batch share the query loads
-    for (; c + 3 < count; c += 4) {
-        const uint8_t* as[4] = {base + (int64_t)c * pitch, base + (int64_t)(c + 1) * pitch, base + (int64_t)(c + 2) * pitch,
-                                base + (int64_t)(c + 3) * pitch};
-        int32_t out[4];
-        d4q8_vectors<4>(as, query, dims, out);
-        for (int b = 0; b < 4; b++) {
-            results[c + b] = (f32_t)out[b];
-        }
-    }
-    for (; c < count; c++) {
-        const uint8_t* as[1] = {base + (int64_t)c * pitch};
-        int32_t out[1];
-        d4q8_vectors<1>(as, query, dims, out);
-        results[c] = (f32_t)out[0];
-    }
+    ash_d4q8_bulk<D4Q8Avx2, sequential_mapper>((const uint8_t*)a, query, dims, dims / 2, nullptr, count, results);
 }
 
 EXPORT void vec_ash_d4q8_bulk_masked(
@@ -130,15 +99,8 @@ EXPORT void vec_ash_d4q8_bulk_masked(
     const int32_t count,
     f32_t* results
 ) {
-    const uint8_t* base = (const uint8_t*)a;
-    const int32_t pitch = dims / 2;
-    uint32_t m = count >= 32 ? (uint32_t)mask : (uint32_t)mask & ((1u << count) - 1);
-    while (m != 0) {
-        const int i = __builtin_ctz(m);
-        m &= m - 1;
-        const uint8_t* as[1] = {base + (int64_t)i * pitch};
-        int32_t out[1];
-        d4q8_vectors<1>(as, query, dims, out);
-        results[i] = (f32_t)out[0];
-    }
+    const int32_t block_mask = clamp_mask(mask, count);
+    ash_d4q8_bulk<D4Q8Avx2, masked_mapper, masked_output>(
+        (const uint8_t*)a, query, dims, dims / 2, &block_mask, __builtin_popcount((uint32_t)block_mask), results
+    );
 }

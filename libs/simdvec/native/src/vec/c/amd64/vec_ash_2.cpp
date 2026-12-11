@@ -7,14 +7,15 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-// ASH FastScan kernels, "2nd tier" (AVX-512). See org.elasticsearch.simdvec.AshFastScan for the layout, and vec_ash_1.cpp
-// for the tier 1 version.
+// ASH kernels, "2nd tier" (AVX-512 with VNNI). See org.elasticsearch.simdvec.AshFastScan and AshInt4Row for the layouts,
+// and vec_ash_1.cpp for the tier 1 versions of the same functions.
 
 #include <stdint.h>
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
 #include "amd64/amd64_ash_common.h"
+#include "vec_ash_common.h"
 
 // The tier 1 kernel on twice the width. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and 16-31; lanes
 // 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes, and lanes 0 + 2 and 1 + 3 are
@@ -67,58 +68,39 @@ EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, c
 // int4 rows x int8 query with VPDPBUSD: a 64-byte load is a whole chunk of 128 dimensions, its low nibbles against query
 // dimensions 0-63 of the chunk and its high nibbles against 64-127; a final half chunk of 64 dimensions uses the 256-bit
 // form.
-template <int N>
-static inline void d4q8_vectors_2(const uint8_t* const* as, const int8_t* q, const int32_t dims, int32_t* out) {
-    const __m512i mask = _mm512_set1_epi8(0x0F);
-    __m512i acc[N];
-    for (int b = 0; b < N; b++) {
-        acc[b] = _mm512_setzero_si512();
-    }
-    int chunk = 0;
-    for (; chunk + 128 <= dims; chunk += 128) {
-        const __m512i qlo = _mm512_loadu_si512((const void*)(q + chunk));
-        const __m512i qhi = _mm512_loadu_si512((const void*)(q + chunk + 64));
-        for (int b = 0; b < N; b++) {
-            const __m512i x = _mm512_loadu_si512((const void*)(as[b] + chunk / 2));
-            acc[b] = _mm512_dpbusd_epi32(acc[b], _mm512_and_si512(x, mask), qlo);
-            acc[b] = _mm512_dpbusd_epi32(acc[b], _mm512_and_si512(_mm512_srli_epi16(x, 4), mask), qhi);
+struct D4Q8Avx512 {
+    template <int N>
+    static inline void score(const uint8_t* const* rows, const int8_t* q, const int32_t dims, int32_t* sums) {
+        const __m512i mask = _mm512_set1_epi8(0x0F);
+        __m512i acc[N];
+        apply_indexed<N>([&](auto B) { acc[B] = _mm512_setzero_si512(); });
+        int chunk = 0;
+        for (; chunk + 128 <= dims; chunk += 128) {
+            const __m512i qlo = _mm512_loadu_si512((const void*)(q + chunk));
+            const __m512i qhi = _mm512_loadu_si512((const void*)(q + chunk + 64));
+            apply_indexed<N>([&](auto B) {
+                const __m512i x = _mm512_loadu_si512((const void*)(rows[B] + chunk / 2));
+                acc[B] = _mm512_dpbusd_epi32(acc[B], _mm512_and_si512(x, mask), qlo);
+                acc[B] = _mm512_dpbusd_epi32(acc[B], _mm512_and_si512(_mm512_srli_epi16(x, 4), mask), qhi);
+            });
         }
-    }
-    if (chunk < dims) {
-        const __m256i mask256 = _mm256_set1_epi8(0x0F);
-        const __m256i qlo = _mm256_loadu_si256((const __m256i*)(q + chunk));
-        const __m256i qhi = _mm256_loadu_si256((const __m256i*)(q + chunk + 32));
-        for (int b = 0; b < N; b++) {
-            const __m256i x = _mm256_loadu_si256((const __m256i*)(as[b] + chunk / 2));
-            __m256i t = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(x, mask256), qlo);
-            t = _mm256_dpbusd_epi32(t, _mm256_and_si256(_mm256_srli_epi16(x, 4), mask256), qhi);
-            acc[b] = _mm512_add_epi32(acc[b], _mm512_zextsi256_si512(t));
+        if (chunk < dims) {
+            const __m256i mask256 = _mm256_set1_epi8(0x0F);
+            const __m256i qlo = _mm256_loadu_si256((const __m256i*)(q + chunk));
+            const __m256i qhi = _mm256_loadu_si256((const __m256i*)(q + chunk + 32));
+            apply_indexed<N>([&](auto B) {
+                const __m256i x = _mm256_loadu_si256((const __m256i*)(rows[B] + chunk / 2));
+                __m256i t = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(x, mask256), qlo);
+                t = _mm256_dpbusd_epi32(t, _mm256_and_si256(_mm256_srli_epi16(x, 4), mask256), qhi);
+                acc[B] = _mm512_add_epi32(acc[B], _mm512_zextsi256_si512(t));
+            });
         }
+        apply_indexed<N>([&](auto B) { sums[B] = _mm512_reduce_add_epi32(acc[B]); });
     }
-    for (int b = 0; b < N; b++) {
-        out[b] = _mm512_reduce_add_epi32(acc[b]);
-    }
-}
+};
 
 EXPORT void vec_ash_d4q8_bulk_2(const int8_t* a, const int8_t* query, const int32_t dims, const int32_t count, f32_t* results) {
-    const uint8_t* base = (const uint8_t*)a;
-    const int32_t pitch = dims / 2;
-    int c = 0;
-    for (; c + 3 < count; c += 4) {
-        const uint8_t* as[4] = {base + (int64_t)c * pitch, base + (int64_t)(c + 1) * pitch, base + (int64_t)(c + 2) * pitch,
-                                base + (int64_t)(c + 3) * pitch};
-        int32_t out[4];
-        d4q8_vectors_2<4>(as, query, dims, out);
-        for (int b = 0; b < 4; b++) {
-            results[c + b] = (f32_t)out[b];
-        }
-    }
-    for (; c < count; c++) {
-        const uint8_t* as[1] = {base + (int64_t)c * pitch};
-        int32_t out[1];
-        d4q8_vectors_2<1>(as, query, dims, out);
-        results[c] = (f32_t)out[0];
-    }
+    ash_d4q8_bulk<D4Q8Avx512, sequential_mapper>((const uint8_t*)a, query, dims, dims / 2, nullptr, count, results);
 }
 
 EXPORT void vec_ash_d4q8_bulk_masked_2(
@@ -129,15 +111,8 @@ EXPORT void vec_ash_d4q8_bulk_masked_2(
     const int32_t count,
     f32_t* results
 ) {
-    const uint8_t* base = (const uint8_t*)a;
-    const int32_t pitch = dims / 2;
-    uint32_t m = count >= 32 ? (uint32_t)mask : (uint32_t)mask & ((1u << count) - 1);
-    while (m != 0) {
-        const int i = __builtin_ctz(m);
-        m &= m - 1;
-        const uint8_t* as[1] = {base + (int64_t)i * pitch};
-        int32_t out[1];
-        d4q8_vectors_2<1>(as, query, dims, out);
-        results[i] = (f32_t)out[0];
-    }
+    const int32_t block_mask = clamp_mask(mask, count);
+    ash_d4q8_bulk<D4Q8Avx512, masked_mapper, masked_output>(
+        (const uint8_t*)a, query, dims, dims / 2, &block_mask, __builtin_popcount((uint32_t)block_mask), results
+    );
 }

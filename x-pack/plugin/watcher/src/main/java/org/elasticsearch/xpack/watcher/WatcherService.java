@@ -220,7 +220,7 @@ public class WatcherService implements WatcherEventConsumer {
         // this is unlikely, but can happen, if the thread pool schedules two of those runnables at the same time
         // by checking the cluster state version before and after loading the watches we can potentially just exit without applying the
         // changes
-        processedClusterStateVersion.set(state.getVersion());
+        processedClusterStateVersion.updateAndGet(current -> Math.max(current, state.getVersion()));
 
         triggerService.pauseExecution();
         int cancelledTaskCount = executionService.clearExecutionsAndQueue(() -> {});
@@ -240,8 +240,12 @@ public class WatcherService implements WatcherEventConsumer {
      */
     public void start(ClusterState state, Runnable postWatchesLoadedCallback, Consumer<Exception> exceptionConsumer) {
         executionService.unPause();
-        processedClusterStateVersion.set(state.getVersion());
+        processedClusterStateVersion.updateAndGet(current -> Math.max(current, state.getVersion()));
         executor.execute(wrapWatcherService(() -> {
+            // Set the pending flag at the start of the lifecycle task, before any version guard
+            // This ensures that even if this start is superseded by a newer state,
+            // the requirement to load triggered watches is preserved for the subsequent reload.
+            triggeredWatchesPending.set(true);
             if (reloadInner(state, "starting", true)) {
                 postWatchesLoadedCallback.run();
             }
@@ -275,12 +279,6 @@ public class WatcherService implements WatcherEventConsumer {
         // If triggered watches are pending from a previous superseded reload, load them now.
         // This ensures that triggered watches are not lost when a reload is interrupted.
         final boolean loadTriggeredWatchesActual = loadTriggeredWatches || triggeredWatchesPending.get();
-
-        // Set the pending flag before loading watches to ensure that even if this reload
-        // is superseded by a newer state, the requirement to load triggered watches is preserved.
-        if (loadTriggeredWatchesActual) {
-            triggeredWatchesPending.set(true);
-        }
 
         Collection<Watch> watches = loadWatches(state);
         Collection<TriggeredWatch> triggeredWatches = Collections.emptyList();
@@ -335,7 +333,7 @@ public class WatcherService implements WatcherEventConsumer {
      * @param invalidatingStateVersion the cluster-state version that invalidates in-flight reloads
      */
     public void pauseExecution(String reason, long invalidatingStateVersion) {
-        processedClusterStateVersion.set(invalidatingStateVersion);
+        processedClusterStateVersion.updateAndGet(current -> Math.max(current, invalidatingStateVersion));
         executor.execute(wrapWatcherService(() -> {
             // Only pause if this invalidating version is still current.
             // If a newer reload has already succeeded with a higher version,

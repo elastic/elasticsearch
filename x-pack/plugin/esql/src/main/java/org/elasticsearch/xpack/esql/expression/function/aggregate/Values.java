@@ -99,7 +99,7 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
             "unsigned_long",
             "version" },
         appliesTo = {
-            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "8.14.0"),
+            @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.0.0"),
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.4.0"), },
         briefSummary = "Returns unique deduplicated values as a multivalued field.",
         description = """

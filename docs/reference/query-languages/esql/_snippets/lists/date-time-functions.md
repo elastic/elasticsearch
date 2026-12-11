@@ -13,19 +13,19 @@
 * [`DATE_TRUNC`](../../functions-operators/date-time-functions/date_trunc.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/date_trunc.md
   :::
-* [`DAY`](../../functions-operators/date-time-functions/day.md) {applies_to}`stack: ga 9.6`
+* [`DAY`](../../functions-operators/date-time-functions/day.md) {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/day.md
   :::
-* [`DAY_NAME`](../../functions-operators/date-time-functions/day_name.md) {applies_to}`stack: ga 9.2`
+* [`DAY_NAME`](../../functions-operators/date-time-functions/day_name.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/day_name.md
   :::
-* [`HOUR`](../../functions-operators/date-time-functions/hour.md) {applies_to}`stack: ga 9.6`
+* [`HOUR`](../../functions-operators/date-time-functions/hour.md) {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/hour.md
   :::
-* [`MONTH`](../../functions-operators/date-time-functions/month.md) {applies_to}`stack: ga 9.6`
+* [`MONTH`](../../functions-operators/date-time-functions/month.md) {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/month.md
   :::
-* [`MONTH_NAME`](../../functions-operators/date-time-functions/month_name.md) {applies_to}`stack: ga 9.2`
+* [`MONTH_NAME`](../../functions-operators/date-time-functions/month_name.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/month_name.md
   :::
 * [`NOW`](../../functions-operators/date-time-functions/now.md)
@@ -46,9 +46,9 @@
 * [`RANGE_WITHIN`](../../functions-operators/date-time-functions/range_within.md) {applies_to}`stack: preview 9.5.0` {applies_to}`serverless: preview`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/range_within.md
   :::
-* [`TRANGE`](../../functions-operators/date-time-functions/trange.md) {applies_to}`stack: ga 9.3`
+* [`TRANGE`](../../functions-operators/date-time-functions/trange.md) {applies_to}`stack: ga 9.3` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/trange.md
   :::
-* [`YEAR`](../../functions-operators/date-time-functions/year.md) {applies_to}`stack: ga 9.6`
+* [`YEAR`](../../functions-operators/date-time-functions/year.md) {applies_to}`stack: ga 9.6` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/year.md
   :::

@@ -64,11 +64,14 @@ import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.transport.AbstractSimpleTransportTestCase;
 import org.elasticsearch.transport.AbstractTransportRequest;
+import org.elasticsearch.transport.ConnectionProfile;
+import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestHandler;
+import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponse;
 import org.junit.After;
 import org.junit.Before;
@@ -1179,7 +1182,7 @@ public class ExchangeServiceTests extends ESTestCase {
             assertFalse(drained.isDone());
 
             exchange0.finishUnusedRemoteSink(node0, connection, "unused");
-            // the target answers the request before it removes the sink
+            // This call does not wait for the request. The sink is removed before the target answers.
             assertBusy(() -> assertTrue(exchange1.isEmpty()));
             safeAwait(drained);
         }
@@ -1251,8 +1254,8 @@ public class ExchangeServiceTests extends ESTestCase {
                         Exception e = expectThrows(ExecutionException.class, () -> fetch.get(10, TimeUnit.SECONDS));
                         assertNotNull(ExceptionsHelper.unwrap(e, TaskCancelledException.class));
                     }
-                    // The target answers the close before it removes the sink, so the coordinator can be done first.
-                    assertBusy(() -> assertThat(exchange1.sinkKeys(), equalTo(Set.of("holder"))));
+                    // The close response is sent only after the sink is removed.
+                    assertThat(exchange1.sinkKeys(), equalTo(Set.of("holder")));
                     // "holder" is answered only below, so a ban that is still there once the sink is gone was there when the close
                     // arrived.
                     assertTrue(
@@ -1482,11 +1485,11 @@ public class ExchangeServiceTests extends ESTestCase {
     }
 
     /**
-     * A shard-bound open that arrives after admission closed is refused with a {@link NodeClosedException} from the target and leaves
-     * no sink, whether it comes from another node or from the node itself. An open without a kind is still admitted after the cutoff
-     * and is not waited for by the drain.
+     * An open of either kind that arrives after admission closed is refused with a {@link NodeClosedException} from the target and
+     * leaves no sink, whether it comes from another node or from the node itself. An open without a kind is still admitted after the
+     * cutoff and is not waited for by the drain.
      */
-    public void testAdmissionClosedRefusesOnlyShardBoundOpens() {
+    public void testAdmissionClosedRefusesShardBoundAndDataFederationOpens() {
         MockTransportService node0 = newTransportService();
         ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
         exchange0.registerTransportHandler(node0);
@@ -1502,22 +1505,24 @@ public class ExchangeServiceTests extends ESTestCase {
 
             // The sender tells a refusal by this shape, so it has to be the same over the connection of the node to itself.
             Transport.Connection localConnection = node1.getConnection(node1.getLocalNode());
-            for (boolean local : List.of(false, true)) {
-                PlainActionFuture<Void> refused = new PlainActionFuture<>();
-                ExchangeService.openExchange(
-                    local ? node1 : node0,
-                    local ? localConnection : connection,
-                    "refused",
-                    randomExchangeBuffer(),
-                    OpenKind.SHARD_BOUND,
-                    threadPool.generic(),
-                    refused
-                );
-                // get() rather than actionGet(), which would unwrap the remote exception the coordinator classifies
-                Throwable e = expectThrows(ExecutionException.class, () -> refused.get(10, TimeUnit.SECONDS)).getCause();
-                assertThat(e, instanceOf(RemoteTransportException.class));
-                assertThat(e.getCause(), instanceOf(NodeClosedException.class));
-                assertTrue("a refused open must not create a sink", exchange1.isEmpty());
+            for (OpenKind kind : OpenKind.values()) {
+                for (boolean local : List.of(false, true)) {
+                    PlainActionFuture<Void> refused = new PlainActionFuture<>();
+                    ExchangeService.openExchange(
+                        local ? node1 : node0,
+                        local ? localConnection : connection,
+                        "refused",
+                        randomExchangeBuffer(),
+                        kind,
+                        threadPool.generic(),
+                        refused
+                    );
+                    // get() rather than actionGet(), which would unwrap the remote exception the coordinator classifies
+                    Throwable e = expectThrows(ExecutionException.class, () -> refused.get(10, TimeUnit.SECONDS)).getCause();
+                    assertThat(e, instanceOf(RemoteTransportException.class));
+                    assertThat(e.getCause(), instanceOf(NodeClosedException.class));
+                    assertTrue("a refused open must not create a sink", exchange1.isEmpty());
+                }
             }
 
             PlainActionFuture<Void> admitted = new PlainActionFuture<>();
@@ -1530,20 +1535,21 @@ public class ExchangeServiceTests extends ESTestCase {
     }
 
     /**
-     * The drain waits for every shard-bound exchange admitted before the cutoff, and only for those: exchanges without a kind, opened
-     * before or after the cutoff, are still there when it completes. Repeated closes return the same listener.
+     * The drain waits for every exchange admitted with a kind before the cutoff, shard-bound or data federation, and only for those:
+     * exchanges without a kind, opened before or after the cutoff, are still there when it completes. Repeated closes return the
+     * same listener.
      */
-    public void testDrainWaitsForAdmittedShardBoundExchanges() {
+    public void testDrainWaitsForAdmittedExchanges() {
         try (ExchangeService exchange = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory())) {
             assertTrue(exchange.admitOpen("shard-bound-1", randomExchangeBuffer(), OpenKind.SHARD_BOUND));
-            assertTrue(exchange.admitOpen("shard-bound-2", randomExchangeBuffer(), OpenKind.SHARD_BOUND));
+            assertTrue(exchange.admitOpen("shard-bound-2", randomExchangeBuffer(), OpenKind.DATA_FEDERATION));
             assertTrue(exchange.admitOpen("no-kind", randomExchangeBuffer(), null));
             assertFalse(exchange.isAdmissionClosed());
 
             SubscribableListener<Void> drained = exchange.closeAdmission();
             assertFalse(drained.isDone());
             assertThat(exchange.closeAdmission(), sameInstance(drained));
-            assertFalse("refused after the cutoff", exchange.admitOpen("late", randomExchangeBuffer(), OpenKind.SHARD_BOUND));
+            assertFalse("refused after the cutoff", exchange.admitOpen("late", randomExchangeBuffer(), randomFrom(OpenKind.values())));
             assertFalse(exchange.sinkKeys().contains("late"));
             assertTrue(exchange.admitOpen("late-no-kind", randomExchangeBuffer(), null));
 
@@ -1561,8 +1567,8 @@ public class ExchangeServiceTests extends ESTestCase {
 
     /**
      * Opens with and without a kind, finishes and the cutoff race. Every open is either admitted, with a sink, or refused, without
-     * one; only shard-bound opens are refused, and none of them is admitted after the cutoff. The drain completes only once every
-     * admitted shard-bound exchange is gone.
+     * one; only opens with a kind are refused, and none of them is admitted after the cutoff. The drain completes only once every
+     * admitted exchange with a kind is gone.
      */
     public void testCloseAdmissionRacesOpensAndFinishes() throws InterruptedException {
         try (ExchangeService exchange = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory())) {
@@ -1581,8 +1587,8 @@ public class ExchangeServiceTests extends ESTestCase {
                     safeAwait(barrier);
                     for (int i = 0; i < opensPerThread; i++) {
                         String id = "exchange-" + thread + "-" + i;
-                        OpenKind kind = randomBoolean() ? OpenKind.SHARD_BOUND : null;
-                        boolean shardBound = kind == OpenKind.SHARD_BOUND;
+                        OpenKind kind = randomBoolean() ? randomFrom(OpenKind.values()) : null;
+                        boolean shardBound = kind != null;
                         boolean closedBefore = closed.get();
                         opens.incrementAndGet();
                         if (exchange.admitOpen(id, randomExchangeBuffer(), kind)) {
@@ -1737,6 +1743,94 @@ public class ExchangeServiceTests extends ESTestCase {
     }
 
     /**
+     * The exchanges admitted with a kind that their opener never claims are removed when the connection their opens came over
+     * closes, and hold the drain no longer: the opener cannot reach them any more. One that a compute request claimed stays, since
+     * the task of that request is what removes it, and so does one opened without a kind, which is not watched.
+     */
+    public void testClosedConnectionRemovesUnclaimedAdmittedExchange() throws Exception {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        // one channel, so that the opens come over the same one and its close decides on all the exchanges at once
+        AbstractSimpleTransportTestCase.connectToNode(
+            node0,
+            node1.getLocalNode(),
+            ConnectionProfile.buildSingleChannelProfile(TransportRequestOptions.Type.REG, null, null, null, null, null)
+        );
+        try (exchange0; exchange1; node0; node1) {
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            OpenKind kind = randomFrom(OpenKind.values());
+            for (String exchangeId : List.of("unclaimed", "claimed", "no-kind", "unclaimed-too")) {
+                PlainActionFuture<Void> opened = new PlainActionFuture<>();
+                ExchangeService.openExchange(
+                    node0,
+                    connection,
+                    exchangeId,
+                    randomExchangeBuffer(),
+                    exchangeId.equals("no-kind") ? null : kind,
+                    threadPool.generic(),
+                    opened
+                );
+                opened.actionGet(10, TimeUnit.SECONDS);
+            }
+            // as a compute request resolves its sink
+            assertNotNull(exchange1.getSinkHandlerIfOpen("claimed"));
+            SubscribableListener<Void> drained = exchange1.closeAdmission();
+            assertFalse(drained.isDone());
+
+            node0.disconnectFromNode(node1.getLocalNode());
+            assertBusy(() -> assertThat(exchange1.sinkKeys(), equalTo(Set.of("claimed", "no-kind"))));
+            assertFalse("the claimed exchange holds the drain", drained.isDone());
+            // a compute request that arrives late finds no exchange to run on
+            expectThrows(ResourceNotFoundException.class, () -> exchange1.getSinkHandlerIfOpen(randomFrom("unclaimed", "unclaimed-too")));
+            finishSink(exchange1, "claimed");
+            safeAwait(drained);
+            finishSink(exchange1, "no-kind");
+        }
+    }
+
+    /**
+     * The connection drops while the target admits an open, so that the opener never gets the reply and does not know of the
+     * exchange. The target removes it, whether it sees the connection closed before or after it admitted the open.
+     */
+    public void testAdmittedOpenWhoseReplyIsLostIsRemoved() throws Exception {
+        MockTransportService node0 = newTransportService();
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService();
+        ExchangeService exchange1 = new ExchangeService(farReaperSettings(), threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        AtomicBoolean admitted = new AtomicBoolean();
+        node1.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            node0.disconnectFromNode(node1.getLocalNode());
+            handler.messageReceived(request, channel, task);
+            admitted.set(true);
+        });
+        try (exchange0; exchange1; node0; node1) {
+            PlainActionFuture<Void> opened = new PlainActionFuture<>();
+            ExchangeService.openExchange(
+                node0,
+                node0.getConnection(node1.getLocalNode()),
+                "lost-reply",
+                randomExchangeBuffer(),
+                randomFrom(OpenKind.values()),
+                threadPool.generic(),
+                opened
+            );
+            expectThrows(NodeDisconnectedException.class, () -> opened.actionGet(10, TimeUnit.SECONDS));
+            assertBusy(() -> {
+                assertTrue(admitted.get());
+                assertTrue(exchange1.isEmpty());
+            });
+            safeAwait(exchange1.closeAdmission());
+        }
+    }
+
+    /**
      * A node from before the open kind neither sends nor reads it, so an open over a connection that negotiated the transport version
      * before the kind is admitted after the cutoff, and the drain does not wait for it. Either side may be the older one; the older
      * side runs the current code at that version, which is how the wire format of an older node is checked here.
@@ -1776,15 +1870,19 @@ public class ExchangeServiceTests extends ESTestCase {
     }
 
     /**
-     * The kind, or its absence, survives the wire. A node that predates the kind neither sends nor reads one, and a kind that the
-     * reader does not know fails the request rather than being admitted as something else.
+     * The kind, or its absence, survives the wire. A node that predates the kind neither sends nor reads one, a node that predates a
+     * constant is sent none in its place, and a kind that the reader does not know fails the request rather than being admitted as
+     * something else.
      */
     public void testOpenExchangeRequestSerialization() throws IOException {
         NamedWriteableRegistry registry = new NamedWriteableRegistry(List.of());
         String sessionId = randomAlphaOfLength(10);
         int exchangeBuffer = randomExchangeBuffer();
         TransportVersion before = TransportVersionUtils.getPreviousVersion(ExchangeService.ESQL_OPEN_EXCHANGE_KIND);
-        for (OpenKind kind : Arrays.asList(OpenKind.SHARD_BOUND, null)) {
+        TransportVersion beforeDataFederation = TransportVersionUtils.getPreviousVersion(
+            ExchangeService.ESQL_OPEN_EXCHANGE_DATA_FEDERATION
+        );
+        for (OpenKind kind : Arrays.asList(OpenKind.SHARD_BOUND, OpenKind.DATA_FEDERATION, null)) {
             var request = new ExchangeService.OpenExchangeRequest(sessionId, exchangeBuffer, kind);
 
             var current = copyWriteable(request, registry, ExchangeService.OpenExchangeRequest::new, TransportVersion.current());
@@ -1797,6 +1895,11 @@ public class ExchangeServiceTests extends ESTestCase {
             assertThat(old.sessionId(), equalTo(sessionId));
             assertThat(old.exchangeBuffer(), equalTo(exchangeBuffer));
             assertNull(old.kind());
+
+            // A node between the two versions reads the kinds, but is not sent the data federation one: it admits that open.
+            var between = copyWriteable(request, registry, ExchangeService.OpenExchangeRequest::new, beforeDataFederation);
+            assertThat(between.sessionId(), equalTo(sessionId));
+            assertThat(between.kind(), equalTo(kind == OpenKind.DATA_FEDERATION ? null : kind));
         }
 
         OpenKind last = OpenKind.values()[OpenKind.values().length - 1];
@@ -1818,7 +1921,80 @@ public class ExchangeServiceTests extends ESTestCase {
      * The kind goes over the wire as its ordinal, so the constants keep their order, and a new one is appended.
      */
     public void testOpenKindOrdinals() {
-        EnumSerializationTestUtils.assertEnumSerialization(OpenKind.class, OpenKind.SHARD_BOUND);
+        EnumSerializationTestUtils.assertEnumSerialization(OpenKind.class, OpenKind.SHARD_BOUND, OpenKind.DATA_FEDERATION);
+    }
+
+    /**
+     * A data federation open over a connection below the version of that kind is sent without it, so it is admitted after the cutoff
+     * and the drain does not wait for it, as an open from a node without the kind is.
+     */
+    public void testDataFederationOpenOverOlderTransportVersionIsAdmittedAfterCutoff() throws Exception {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(ExchangeService.ESQL_OPEN_EXCHANGE_DATA_FEDERATION);
+        assertTrue(before.supports(ExchangeService.ESQL_OPEN_EXCHANGE_KIND));
+        MockTransportService node0 = newTransportService(TransportVersion.current());
+        ExchangeService exchange0 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange0.registerTransportHandler(node0);
+        MockTransportService node1 = newTransportService(before);
+        ExchangeService exchange1 = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory());
+        exchange1.registerTransportHandler(node1);
+        AbstractSimpleTransportTestCase.connectToNode(node0, node1.getLocalNode());
+        try (exchange0; exchange1; node0; node1) {
+            Transport.Connection connection = node0.getConnection(node1.getLocalNode());
+            assertThat(connection.getTransportVersion(), equalTo(before));
+            assertTrue(exchange1.closeAdmission().isDone());
+
+            PlainActionFuture<Void> opened = new PlainActionFuture<>();
+            ExchangeService.openExchange(
+                node0,
+                connection,
+                "older",
+                randomExchangeBuffer(),
+                OpenKind.DATA_FEDERATION,
+                threadPool.generic(),
+                opened
+            );
+            opened.actionGet(10, TimeUnit.SECONDS);
+            assertThat(exchange1.sinkKeys(), equalTo(Set.of("older")));
+            assertThat(exchange1.refusedDataFederationOpens(), equalTo(0L));
+
+            exchange0.finishUnusedRemoteSink(node0, connection, "older");
+            assertBusy(() -> assertTrue(exchange1.isEmpty()));
+        }
+    }
+
+    /**
+     * Before the cutoff an open without a kind is not recorded, so it does not hold the drain. An open a node sends to itself carries
+     * no kind, and relies on this.
+     */
+    public void testOpenWithoutAKindIsNotRecorded() {
+        try (ExchangeService exchange = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory())) {
+            assertTrue(exchange.admitOpen("no-kind", randomExchangeBuffer(), null));
+            assertTrue("nothing was recorded", exchange.closeAdmission().isDone());
+            assertThat(exchange.sinkKeys(), equalTo(Set.of("no-kind")));
+            finishSink(exchange, "no-kind");
+        }
+    }
+
+    /**
+     * Only the data federation opens refused after the cutoff are counted: not those admitted before it, not shard-bound refusals and
+     * not opens without a kind.
+     */
+    public void testRefusedDataFederationOpensAreCounted() {
+        try (ExchangeService exchange = new ExchangeService(Settings.EMPTY, threadPool, ESQL_TEST_EXECUTOR, blockFactory())) {
+            assertTrue(exchange.admitOpen("admitted", randomExchangeBuffer(), OpenKind.DATA_FEDERATION));
+            assertThat(exchange.refusedDataFederationOpens(), equalTo(0L));
+            exchange.closeAdmission();
+
+            int refusals = between(1, 5);
+            for (int i = 0; i < refusals; i++) {
+                assertFalse(exchange.admitOpen("refused-" + i, randomExchangeBuffer(), OpenKind.DATA_FEDERATION));
+            }
+            assertFalse(exchange.admitOpen("shard-bound", randomExchangeBuffer(), OpenKind.SHARD_BOUND));
+            assertTrue(exchange.admitOpen("no-kind", randomExchangeBuffer(), null));
+            assertThat(exchange.refusedDataFederationOpens(), equalTo((long) refusals));
+            finishSink(exchange, "admitted");
+            finishSink(exchange, "no-kind");
+        }
     }
 
     /**

@@ -142,7 +142,7 @@ public class CompositeRolesStore {
     private final RestrictedIndices restrictedIndices;
     private final ThreadContext threadContext;
     private final Executor roleBuildingExecutor;
-    /** Subscribers of a pending lookup are completed here, so a burst does not run serially on the thread that finishes the lookup. */
+    /** Completes the subscribers of a pending lookup, the starting request included, so a burst does not run serially on one thread. */
     private final Executor lookupCompletionExecutor;
     private final List<ImplicitPrivilegesProvider> implicitPrivilegesProviders;
     private final boolean dlsFlsEnabled;

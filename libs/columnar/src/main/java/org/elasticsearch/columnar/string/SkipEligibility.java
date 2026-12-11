@@ -25,8 +25,8 @@ import java.util.Arrays;
  * least {@code minEntriesToReject}, is rejected when its score reaches {@code minScoreToReject}. Otherwise nothing is
  * concluded.
  *
- * @param sampleSize         the number of values the score is averaged over. A column with fewer than twice this many
- *                           entries is scored by all of them
+ * @param sampleSize         the most values the score is averaged over. A column with no more entries than this is
+ *                           scored by all of them
  * @param minEntriesToKeep   the fewest entries a region is kept for
  * @param maxScoreToKeep     the highest score a region is kept at
  * @param minEntriesToReject the fewest entries a rejection is concluded from
@@ -43,7 +43,7 @@ public record SkipEligibility(
     /** The fewest sampled values a score can be averaged over. */
     public static final int MIN_SAMPLE_SIZE = 1;
 
-    /** The most sampled values a score can be averaged over. Every one is compared with every entry. */
+    /** The largest sample size that can be set. Every sampled value is compared with every entry. */
     public static final int MAX_SAMPLE_SIZE = 4096;
 
     /** The sample size and thresholds that a writer uses unless it is told otherwise. */
@@ -145,7 +145,7 @@ public record SkipEligibility(
      * scores one.
      */
     double score(byte[][] lowers, byte[][] uppers, byte[][] probes, int entries) {
-        final int stride = Math.max(1, entries / sampleSize);
+        final int stride = Math.max(1, Math.ceilDiv(entries, sampleSize));
         long containing = 0;
         long drawn = 0;
         for (int p = 0; p < entries; p += stride) {

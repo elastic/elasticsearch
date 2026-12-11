@@ -208,7 +208,7 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
             try {
                 assertAcked(clusterAdmin().prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap").get());
             } catch (SnapshotMissingException e) {
-                // The new master already completed the original delete
+                // The original delete already completed
             }
         }
 

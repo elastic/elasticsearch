@@ -1,5 +1,5 @@
-area: "Columnar, Codec"
+area: Columnar
 issues: []
 pr: 169802
-summary: "Feat(columnar): add string compression index settings"
-type: feature
+summary: Add experimental index settings to tune ColumNAR string compression
+type: enhancement

@@ -454,6 +454,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
         if (rowGroups.isEmpty()) {
             return empty();
         }
+        assert rowGroupSurvives == null || rowGroupSurvives.length == rowGroups.size()
+            : "survivor mask length [" + rowGroupSurvives.length + "] != row groups [" + rowGroups.size() + "]";
 
         if (storageObject != null) {
             try {
@@ -818,8 +820,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     /**
      * {@code true} when {@code mask} is {@code null} (today: preload every row group) or
-     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips the ranges that mask governs
-     * for that group.
+     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips that group's ranges: dictionary
+     * or bloom ranges for {@code dictUseful} / {@code bloomUseful}, every range for
+     * {@code rowGroupSurvives}.
      */
     private static boolean maskAllows(@Nullable boolean[] mask, int rgIdx) {
         return mask == null || mask[rgIdx];

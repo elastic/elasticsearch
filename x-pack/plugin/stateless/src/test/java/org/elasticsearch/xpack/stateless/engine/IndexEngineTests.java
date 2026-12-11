@@ -1210,7 +1210,10 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 commitService.getShardLocalCommitsTracker(config.getShardId()).shardLocalReadersTracker()
             )
         );
-        assertThat(e.getMessage(), containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve referenced blobs"));
+        assertThat(
+            e.getMessage(),
+            containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve referenced blobs")
+        );
         assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
 
         // the index writer lock must have been released as well, so that a new engine can be opened on the same store

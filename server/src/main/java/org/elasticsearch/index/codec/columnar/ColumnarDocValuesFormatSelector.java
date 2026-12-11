@@ -62,11 +62,18 @@ public final class ColumnarDocValuesFormatSelector {
     }
 
     /**
-     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or
-     * before {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could all read when it was created, so a node
-     * that does not know the newer one never receives it.
+     * The layout new segments of an index are written in. An index created before {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS},
+     * {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could
+     * all read when it was created, so a node that does not know the newer one never receives it. Every segment of an index is
+     * written in the one layout, so a merge never takes inputs of an older one.
+     *
+     * <p>{@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} comes after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, so an index
+     * written in {@link FormatVersion#VERSION_NO_NULL_SLOTS} has mappers that drop every null.
      */
     static FormatVersion writeVersion(final IndexVersion indexVersionCreated) {
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_NO_NULL_SLOTS)) {
+            return FormatVersion.VERSION_NO_NULL_SLOTS;
+        }
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_VALUES_LENGTH)) {
             return FormatVersion.VERSION_VALUES_LENGTH;
         }

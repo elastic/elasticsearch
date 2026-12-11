@@ -3,6 +3,7 @@ applies_to:
   stack:
   serverless:
 navigation_title: "{{esql}}"
+description: Filter, transform, and analyze Elasticsearch data with ES|QL, a piped query language for search, aggregations, and visualizations.
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/esql-language.html
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/esql.html
@@ -11,17 +12,17 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/esql-examples.html
 products:
   - id: elasticsearch
+type: overview
 ---
 
 # {{esql}} reference [esql-language]
 
-**Elasticsearch Query Language ({{esql}})** is a piped query language for filtering, transforming, and analyzing data.
+{{es}} Query Language ({{esql}}) is a piped query language for filtering, transforming, and analyzing data.
+You can write queries to find events, run statistical analysis, and create visualizations.
+It supports a wide range of commands, functions, and operators to perform various data operations, such as filter, aggregation, time-series analysis, and more.
 
-## What's {{esql}}? [_the_esql_compute_engine]
-
-You can author {{esql}} queries to find specific events, perform statistical analysis, and create visualizations. It supports a wide range of commands, functions, and operators to perform various data operations, such as filter, aggregation, time-series analysis, and more. It initially supported a subset of the features available in Query DSL, but it is rapidly evolving with every {{serverless-full}} and Stack release.
-
-{{esql}} is designed to be easy to read and write, making it accessible for users with varying levels of technical expertise. It is particularly useful for data analysts, security professionals, and developers who need to work with large datasets in Elasticsearch.
+{{esql}} is designed to be easy to read and write, making it accessible for users with varying levels of technical expertise.
+It is particularly useful for data analysts, security professionals, and developers who need to work with large datasets in {{es}}.
 
 ::::{include} esql/_snippets/common/query-performance-tip.md
 ::::
@@ -39,6 +40,7 @@ FROM sample_data
 ```
 
 Note that each line in the query represents a step in the data processing pipeline:
+
 - The `FROM` clause specifies the index or data stream to query
 - The `SORT` clause sorts the data by the `@timestamp` field in descending order
 - The `LIMIT` clause restricts the output to the top 3 results
@@ -53,13 +55,18 @@ You can interact with {{esql}} in two ways:
 - **Interactive interfaces**: Work with {{esql}} through Elastic user interfaces including Kibana Discover, Dashboards, Dev Tools, and analysis tools in Elastic Security and Observability.
   - Refer to [Using {{esql}} in {{kib}}](docs-content://explore-analyze/query-filter/languages/esql-kibana.md).
 
+## {{esql}} settings
 
-## ES|QL circuit breaker settings [esql-circuit-breaker]
+Configure {{esql}} with these settings:
 
-The relevant circuit breaker settings can be found in the [Circuit Breakers page](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md#circuit-breakers-page-esql).
+- [{{esql}} query settings](/reference/elasticsearch/configuration-reference/esql-settings.md)
+- [Circuit breaker settings](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md#circuit-breakers-page-esql)
+- {applies_to}`stack: preview 9.6+` [Data Federation cluster settings](/reference/query-languages/esql/esql-data-federation-cluster-settings.md)
 
-## ES|QL shard routing settings [esql-shard-routing-settings]
+## Next steps
 
-`esql.query.shard_routing_wait_timeout`
-: (Dynamic, time value) How long an {{esql}} query waits for newer shard routing after all known eligible copies of a shard fail as unavailable. The limit applies to each such stall of a shard, not to the query as a whole: if newer routing supplies a copy that also fails, the shard can wait again. The default is `30s`. Set this to `0` to disable the wait and retry the shard immediately under the current routing. On {{serverless-full}}, only the operator can change this setting.
+Continue with these pages:
 
+- [Get started with {{esql}} queries](esql/esql-getting-started.md)
+- [Basic {{esql}} syntax](esql/esql-syntax.md)
+- [Use cases for {{esql}}](esql/esql-use-cases.md)

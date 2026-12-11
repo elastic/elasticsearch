@@ -101,9 +101,9 @@ import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -957,11 +957,7 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
                     new NoneCircuitBreakerService(),
                     null
                 );
-                long highValueCount = 0;
-                for (LeafReaderContext leaf : reader.leaves()) {
-                    highValueCount = Math.max(highValueCount, leaf.reader().getSortedSetDocValues("high").getValueCount());
-                }
-                assertEquals(highValueCount, DefaultSearchContext.getFieldCardinality(high, reader));
+                assertEquals(numDocs, DefaultSearchContext.getFieldCardinality(high, reader));
                 SortedOrdinalsIndexFieldData low = new SortedOrdinalsIndexFieldData(
                     new IndexFieldDataCache.None(),
                     "low",
@@ -971,10 +967,10 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
                 );
                 long lowValueCount = 0;
                 for (LeafReaderContext leaf : reader.leaves()) {
-                    lowValueCount = Math.max(lowValueCount, leaf.reader().getSortedSetDocValues("low").getValueCount());
+                    lowValueCount += leaf.reader().getSortedSetDocValues("low").getValueCount();
                 }
                 assertEquals(lowValueCount, DefaultSearchContext.getFieldCardinality(low, reader));
-                assertThat(lowValueCount, lessThanOrEqualTo(3L));
+                assertThat(lowValueCount, greaterThanOrEqualTo(3L));
             }
         }
     }

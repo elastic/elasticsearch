@@ -191,6 +191,20 @@ public class SearchExecutionContextTests extends ESTestCase {
         assertEquals(expected, ((AbstractLeafOrdinalsFieldData) forField.load(null)).getOrdinalsValues().lookupOrd(0).utf8ToString());
     }
 
+    public void testRequestSize() {
+        SearchExecutionContext context = createSearchExecutionContext(IndexMetadata.INDEX_UUID_NA_VALUE, null);
+        assertNull(context.requestSize());
+
+        // A caller that learns the size after it built the context sets it, and copies of the context take it along
+        context.setRequestSize(25);
+        assertThat(context.requestSize(), equalTo(25));
+        assertThat(new SearchExecutionContext(context).requestSize(), equalTo(25));
+        assertThat(new SearchExecutionContext(context, null).requestSize(), equalTo(25));
+
+        context.setRequestSize(null);
+        assertNull(context.requestSize());
+    }
+
     public void testGetFullyQualifiedIndex() {
         String clusterAlias = randomAlphaOfLengthBetween(5, 10);
         String indexUuid = randomAlphaOfLengthBetween(3, 10);

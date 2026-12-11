@@ -154,7 +154,8 @@ public class SearchExecutionContext extends QueryRewriteContext {
     private SliceSelection sliceSelection = SliceSelection.UNSPECIFIED;
     private boolean rewriteToNamedQueries = false;
 
-    private final Integer requestSize;
+    @Nullable
+    private Integer requestSize;
     private final MapperMetrics mapperMetrics;
     private final ShardSearchStats shardSearchStats;
     @Nullable
@@ -825,8 +826,19 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return searcher;
     }
 
+    /**
+     * The number of documents the request asks this shard for, or {@code null} if it is not known.
+     */
+    @Nullable
     public Integer requestSize() {
         return requestSize;
+    }
+
+    /**
+     * Sets the number of documents the request asks this shard for.
+     */
+    public void setRequestSize(@Nullable Integer requestSize) {
+        this.requestSize = requestSize;
     }
 
     /**

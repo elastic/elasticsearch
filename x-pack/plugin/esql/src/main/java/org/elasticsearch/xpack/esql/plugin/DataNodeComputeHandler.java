@@ -1635,6 +1635,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         private final List<DataNodeRequest.Shard> shards;
         @Nullable
         private final SharedSortBound sortBound;
+        /**
+         * The number of rows the plan asks each shard for, or {@code null} if it does not bound them.
+         * See {@link PlannerUtils#requestSizeForDataNodeRequest}.
+         */
+        @Nullable
+        private final Integer requestSize;
 
         DataNodeRequestExecutor(
             EsqlFlags flags,
@@ -1670,6 +1676,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             this.blockingSink = exchangeSink(() -> {});
             this.planTimeProfile = new PlanTimeProfile();
             this.sortBound = sortBound;
+            this.requestSize = PlannerUtils.requestSizeForDataNodeRequest(request.plan());
             boolean ascending = ShardTimestampOrder.ascending(request.plan());
             this.shards = ShardTimestampOrder.order(
                 request.shards(),
@@ -1854,6 +1861,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         }
                         // The slices the plan reads, for the field mappers that build its queries.
                         context.getSearchExecutionContext().setSliceSelection(slices);
+                        // The rows the plan asks the shard for, for the queries that size themselves from it.
+                        // See PlannerUtils#requestSizeForDataNodeRequest.
+                        context.getSearchExecutionContext().setRequestSize(requestSize);
                         context.preProcess();
                         newContexts.add(context);
                     } catch (Exception e) {

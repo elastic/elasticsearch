@@ -24,6 +24,7 @@ import java.util.Map;
 import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.core.StringContains.containsString;
 
 public abstract class SemanticMatchTestCase extends ESRestTestCase {
@@ -148,6 +149,138 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
                 .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
             List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
         );
+    }
+
+    /**
+     * A {@code MATCH} on a {@code semantic_text} field with dense embeddings runs a kNN search, which matches as many
+     * documents as the {@code LIMIT} of the query asks the shard for, rather than its default of 10.
+     */
+    public void testDenseSemanticTextMatchesAsManyDocumentsAsTheLimit() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        assertThat(values(runEsqlQuery("""
+            FROM test-semantic-many
+            | WHERE MATCH(semantic_text_field, "document")
+            | LIMIT 25
+            | KEEP id
+            """)), hasSize(25));
+    }
+
+    public void testDenseSemanticTextMatchesAsManyDocumentsAsTheTopN() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        assertThat(values(runEsqlQuery("""
+            FROM test-semantic-many METADATA _score
+            | WHERE MATCH(semantic_text_field, "document")
+            | SORT _score DESC
+            | LIMIT 25
+            | KEEP id
+            """)), hasSize(25));
+    }
+
+    /**
+     * Each subquery runs its search with its own limit.
+     */
+    public void testDenseSemanticTextSubqueriesWithDifferentLimits() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        Map<String, Object> result = runEsqlQuery("""
+            FROM (FROM test-semantic-many
+                  | WHERE MATCH(semantic_text_field, "document")
+                  | LIMIT 15
+                  | EVAL branch = "limit 15"
+                  | KEEP id, branch),
+                 (FROM test-semantic-many
+                  | WHERE MATCH(semantic_text_field, "document")
+                  | SORT id
+                  | LIMIT 25
+                  | EVAL branch = "top 25"
+                  | KEEP id, branch)
+            | STATS c = COUNT(*) BY branch
+            | SORT branch
+            """);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "c").entry("type", "long"))
+                .item(matchesMap().entry("name", "branch").entry("type", "keyword")),
+            List.of(List.of(15, "limit 15"), List.of(25, "top 25"))
+        );
+    }
+
+    /**
+     * Like subqueries, each branch of a {@code FORK} runs its search with its own limit.
+     */
+    public void testDenseSemanticTextForkBranchesWithDifferentLimits() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        assumeTrue("Requires FORK support", EsqlCapabilities.Cap.FORK_V9.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        Map<String, Object> result = runEsqlQuery("""
+            FROM test-semantic-many
+            | FORK (WHERE MATCH(semantic_text_field, "document")
+                    | LIMIT 15)
+                   (WHERE MATCH(semantic_text_field, "document")
+                    | SORT id
+                    | LIMIT 25)
+            | STATS c = COUNT(*) BY _fork
+            | SORT _fork
+            """);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "c").entry("type", "long"))
+                .item(matchesMap().entry("name", "_fork").entry("type", "keyword")),
+            List.of(List.of(15, "fork1"), List.of(25, "fork2"))
+        );
+    }
+
+    /**
+     * An aggregation has no limit to ask the shard for, so the kNN search matches its default of 10 documents. This pins the
+     * behaviour down rather than endorses it.
+     */
+    public void testDenseSemanticTextAggregationWithoutLimit() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+        createDenseIndexWithManyDocuments();
+
+        Map<String, Object> result = runEsqlQuery("""
+            FROM test-semantic-many
+            | WHERE MATCH(semantic_text_field, "document")
+            | STATS c = COUNT(*)
+            """);
+        assertResultMap(result, matchesList().item(matchesMap().entry("name", "c").entry("type", "long")), List.of(List.of(10)));
+    }
+
+    /**
+     * Creates an index with more documents than the limits of the tests that read it, in a single shard so that the rows
+     * of a query are the documents one kNN search matched.
+     */
+    private void createDenseIndexWithManyDocuments() throws IOException {
+        createIndex(adminClient(), "test-semantic-many", Settings.builder().put("index.number_of_shards", 1).build(), """
+                "properties": {
+                  "id": { "type": "integer" },
+                  "semantic_text_field": {
+                   "type": "semantic_text",
+                   "inference_id": "test_dense_inference"
+                  }
+                }
+            """);
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            bulk.append("{\"index\": { \"_index\": \"test-semantic-many\" } }\n");
+            bulk.append("{\"id\": ").append(i).append(", \"semantic_text_field\": \"document number ").append(i).append("\"}\n");
+        }
+        Request request = new Request("POST", "/_bulk?refresh=true");
+        request.setJsonEntity(bulk.toString());
+        Map<String, Object> response = entityAsMap(client().performRequest(request));
+        assertThat(response.get("errors"), equalTo(false));
+    }
+
+    @SuppressWarnings("unchecked") // the response of an ES|QL query holds its rows as a list of lists
+    private static List<List<Object>> values(Map<String, Object> result) {
+        return (List<List<Object>>) result.get("values");
     }
 
     @Before

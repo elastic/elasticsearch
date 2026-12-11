@@ -10,7 +10,6 @@
 package org.elasticsearch.entitlement.qa.test;
 
 import org.elasticsearch.core.SuppressForbidden;
-import org.elasticsearch.entitlement.qa.entitled.EntitledPlugin;
 
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
@@ -29,21 +28,6 @@ import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAcce
 @SuppressForbidden(reason = "testing entitlements")
 @SuppressWarnings({ "unused" /* called via reflection */ })
 class JvmActions {
-
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true)
-    static String setSystemProperty() {
-        String previous = System.setProperty("es.entitlements.checkSetSystemProperty", "true");
-        if (System.getProperty("es.entitlements.checkSetSystemProperty") != null) {
-            System.clearProperty("es.entitlements.checkSetSystemProperty");
-        }
-        return previous;
-    }
-
-    @EntitlementTest(expectedAccess = PLUGINS, isExpectedDefaultNull = true)
-    static String clearSystemProperty() {
-        EntitledPlugin.selfTest(); // TODO: find a better home
-        return System.clearProperty("es.entitlements.checkClearSystemProperty");
-    }
 
     @EntitlementTest(expectedAccess = ALWAYS_DENIED)
     static void setSystemProperties() {

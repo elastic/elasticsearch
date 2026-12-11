@@ -13,6 +13,7 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -30,6 +31,7 @@ import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -97,6 +99,10 @@ public class ExternalQueryMemoryIT extends AbstractEsqlIntegTestCase {
      */
     @Before
     public void setUpSlowFile() throws Exception {
+        setUpSlowFile(createTempFile("external-query-memory-", ".csv"));
+    }
+
+    static void setUpSlowFile(Path slowFile) throws Exception {
         ExternalAsyncStopAndCancelIT.requestArrived = new CountDownLatch(1);
         ExternalAsyncStopAndCancelIT.releaseHandler = new CountDownLatch(1);
         ExternalAsyncStopAndCancelIT.trickleHold = null;
@@ -104,7 +110,7 @@ public class ExternalQueryMemoryIT extends AbstractEsqlIntegTestCase {
         ExternalAsyncStopAndCancelIT.planningArrived = null;
         ExternalAsyncStopAndCancelIT.trickleBytesServed.set(0);
 
-        ExternalAsyncStopAndCancelIT.slowFile = createTempFile("external-query-memory-", ".csv");
+        ExternalAsyncStopAndCancelIT.slowFile = slowFile;
         StringBuilder body = new StringBuilder("id:integer,value:integer\n");
         for (int i = 0; i < LEADING_ROWS; i++) {
             body.append(i).append(',').append(i * 10).append('\n');
@@ -132,6 +138,10 @@ public class ExternalQueryMemoryIT extends AbstractEsqlIntegTestCase {
 
     @After
     public void releaseSlowFile() {
+        releaseSlowFileStatics();
+    }
+
+    static void releaseSlowFileStatics() {
         if (ExternalAsyncStopAndCancelIT.releaseHandler != null) {
             ExternalAsyncStopAndCancelIT.releaseHandler.countDown();
         }
@@ -224,23 +234,30 @@ public class ExternalQueryMemoryIT extends AbstractEsqlIntegTestCase {
         assertQueryForgotten(queryId);
     }
 
-    private static void assumeExternalCsv() {
+    static void assumeExternalCsv() {
         assumeTrue("requires EXTERNAL command capability", EXTERNAL_COMMAND.isEnabled());
         assumeTrue("external_parsing_parallelism / page_size pragmas are snapshot-only", Build.current().isSnapshot());
     }
 
     private ActionFuture<EsqlQueryResponse> startPausedCsv(String marker) {
+        return startPausedCsv(client(), marker);
+    }
+
+    static String slowCsvQuery(String marker) {
         String uri = SCHEME + "://" + StoragePath.fileUri(ExternalAsyncStopAndCancelIT.slowFile).substring("file://".length());
-        String query = "// " + marker + "\nEXTERNAL \"" + uri + "\" | LIMIT 1000000";
-        EsqlQueryRequest request = syncEsqlQueryRequest(query).pragmas(
+        return "// " + marker + "\nEXTERNAL \"" + uri + "\" | LIMIT 1000000";
+    }
+
+    static ActionFuture<EsqlQueryResponse> startPausedCsv(Client client, String marker) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(slowCsvQuery(marker)).pragmas(
             new QueryPragmas(
                 Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 1).put(QueryPragmas.PAGE_SIZE.getKey(), 5).build()
             )
         );
-        return client().execute(EsqlQueryAction.INSTANCE, request);
+        return client.execute(EsqlQueryAction.INSTANCE, request);
     }
 
-    private static TaskId awaitCsvProducing(String marker) throws Exception {
+    static TaskId awaitCsvProducing(String marker) throws Exception {
         assertTrue(
             "storage fixture must receive the EXTERNAL read request",
             ExternalAsyncStopAndCancelIT.requestArrived.await(30, TimeUnit.SECONDS)

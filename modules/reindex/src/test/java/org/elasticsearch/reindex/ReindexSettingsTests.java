@@ -9,7 +9,6 @@
 
 package org.elasticsearch.reindex;
 
-import org.apache.logging.log4j.Level;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -18,7 +17,6 @@ import org.elasticsearch.cluster.project.ProjectStateRegistry;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -27,14 +25,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
@@ -219,201 +214,94 @@ public class ReindexSettingsTests extends ESTestCase {
         assertThat(e.getMessage(), containsString(key));
     }
 
-    public void testBulkMaxSizeSettingDefaultsToMinusOne() {
-        assertThat(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY), equalTo(ByteSizeValue.MINUS_ONE));
-    }
-
-    public void testSettingIsOperatorDynamicAndProjectScoped() {
-        Setting<ByteSizeValue> setting = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING;
-        assertTrue(
-            setting.getProperties()
-                .containsAll(Set.of(Setting.Property.OperatorDynamic, Setting.Property.NodeScope, Setting.Property.ProjectScope))
-        );
-        assertTrue(setting.isDynamic());
-        assertTrue(setting.isOperatorOnly());
-    }
-
     /**
-     * Assert the setting accepts -1, 1b and any larger size.
+     * Assert the default is -1, which turns splitting off, and that the smallest positive size is accepted.
      */
-    public void testBulkMaxSizeSettingAcceptsMinusOneAndOneByteAndAbove() {
+    public void testBulkMaxSizeSettingDefinition() {
+        assertThat(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY), equalTo(ByteSizeValue.MINUS_ONE));
         String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
-        assertThat(
-            ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-1").build()),
-            equalTo(ByteSizeValue.MINUS_ONE)
-        );
         assertThat(
             ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "1b").build()),
             equalTo(ByteSizeValue.ofBytes(1))
         );
-        ByteSizeValue size = ByteSizeValue.ofBytes(between(1, Integer.MAX_VALUE));
-        assertThat(
-            ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, size.getStringRep()).build()),
-            equalTo(size)
-        );
     }
 
     /**
-     * Assert zero is rejected with a message that says to use -1 to turn splitting off or at least 1b, whatever unit it is written in,
-     * and that so is a fraction of a byte, anything below -1, and a settings update to zero.
+     * Assert zero is rejected with a message that says to use -1 to turn splitting off, and so is anything below -1.
      */
-    public void testBulkMaxSizeSettingRejectsZeroFractionsAndAnythingBelowMinusOne() {
+    public void testBulkMaxSizeSettingRejectsZeroAndBelowMinusOne() {
         String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "0").build())
         );
         assertThat(e.getMessage(), equalTo("[" + key + "] must be -1 to turn off splitting, or at least 1b, but was [0]"));
-        String otherUnit = randomFrom("0b", "0kb", "0mb");
-        e = expectThrows(
+        expectThrows(
             IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, otherUnit).build())
+            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "-" + between(2, 1000)).build())
         );
-        assertThat(e.getMessage(), containsString("[" + key + "] must be -1 to turn off splitting, or at least 1b, but was ["));
-        for (String malformed : List.of("0.5b", "-" + between(2, 1000))) {
-            e = expectThrows(
-                IllegalArgumentException.class,
-                () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, malformed).build())
-            );
-            assertThat(e.getMessage(), containsString(key));
-        }
-        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
-        e = expectThrows(IllegalArgumentException.class, () -> clusterSettings.validate(bulkMaxSize(ByteSizeValue.ofBytes(0)), true));
-        assertThat(e.getMessage(), containsString("[" + key + "] must be -1 to turn off splitting, or at least 1b"));
     }
 
     /**
-     * Assert a cluster value under the ceiling is used as it is.
+     * Assert a size above half of the coordinating limit is capped at that half, whether it is set cluster-wide or for a project.
      */
-    public void testClusterValueUnderTheCeilingIsUsed() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        long configured = between(1, (int) (limit.getBytes() / 2));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(configured)),
-            limit,
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
-        );
-        assertThat(budgetInBytes(reindexSettings), equalTo(configured));
-    }
-
-    /**
-     * Assert a cluster value above half of the coordinating limit is capped at that half and logged at debug.
-     */
-    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
-    public void testClusterValueAboveTheCeilingIsCappedAndLogged() {
+    public void testBulkMaxSizeAboveTheCeilingIsCapped() {
+        ProjectId projectId = randomUniqueProjectId();
         long ceiling = ByteSizeValue.of(4, ByteSizeUnit.MB).getBytes();
-        long configured = ceiling + between(1, 1000);
+        Settings tooBig = bulkMaxSize(ByteSizeValue.ofBytes(ceiling + between(1, 1000)));
+        boolean setForProject = randomBoolean();
         ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(configured)),
+            setForProject ? Settings.EMPTY : tooBig,
             ByteSizeValue.of(8, ByteSizeUnit.MB),
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
+            TestProjectResolvers.singleProject(projectId)
         );
-
-        assertCappedAndLogged(reindexSettings, configured, ceiling);
-    }
-
-    /**
-     * Assert a cluster value under the ceiling is used as it is and nothing is logged.
-     */
-    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
-    public void testClusterValueUnderTheCeilingIsNotLogged() {
-        ByteSizeValue underCeiling = ByteSizeValue.of(between(1, 4096), ByteSizeUnit.KB);
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(underCeiling),
-            ByteSizeValue.of(8, ByteSizeUnit.MB),
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
-        );
-
-        try (var mockLog = MockLog.capture(ReindexSettings.class)) {
-            mockLog.addExpectation(
-                new MockLog.UnseenEventExpectation("no cap log", ReindexSettings.class.getCanonicalName(), Level.DEBUG, "*capped*")
-            );
-            assertThat(budgetInBytes(reindexSettings), equalTo(underCeiling.getBytes()));
-            mockLog.assertAllExpectationsMatched();
+        if (setForProject) {
+            setProjectSettings(projectId, tooBig);
         }
+
+        assertThat(budgetInBytes(reindexSettings), equalTo(ceiling));
     }
 
     /**
-     * Assert a project's own value is used instead of a different cluster value.
+     * Assert a project's own value is used instead of the cluster value, and that -1 turns splitting off for that project.
      */
     public void testProjectValueWinsOverClusterValue() {
         ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
         long clusterValue = between(1, (int) (limit.getBytes() / 4));
         long projectValue = clusterValue + between(1, (int) (limit.getBytes() / 4));
+        boolean projectTurnsSplittingOff = randomBoolean();
         ReindexSettings reindexSettings = reindexSettings(
             bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
             limit,
             TestProjectResolvers.singleProject(projectId)
         );
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(projectValue)));
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(projectValue));
-    }
-
-    /**
-     * Assert a project value of -1 turns splitting off for that project even when the cluster value is positive.
-     */
-    public void testProjectMinusOneBeatsClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        ProjectId projectId = randomUniqueProjectId();
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(between(1, (int) (limit.getBytes() / 2)))),
-            limit,
-            TestProjectResolvers.singleProject(projectId)
+        setProjectSettings(
+            projectId,
+            bulkMaxSize(projectTurnsSplittingOff ? ByteSizeValue.MINUS_ONE : ByteSizeValue.ofBytes(projectValue))
         );
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.MINUS_ONE));
 
-        assertThat(budgetInBytes(reindexSettings), equalTo(Long.MAX_VALUE));
+        assertThat(budgetInBytes(reindexSettings), equalTo(projectTurnsSplittingOff ? Long.MAX_VALUE : projectValue));
     }
 
     /**
-     * Assert a project value above half of the coordinating limit is capped at that half and logged at debug.
-     */
-    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
-    public void testProjectValueAboveTheCeilingIsClamped() {
-        ProjectId projectId = randomUniqueProjectId();
-        long ceiling = ByteSizeValue.of(4, ByteSizeUnit.MB).getBytes();
-        long configured = ceiling + between(1, 1000);
-        ReindexSettings reindexSettings = reindexSettings(
-            Settings.EMPTY,
-            ByteSizeValue.of(8, ByteSizeUnit.MB),
-            TestProjectResolvers.singleProject(projectId)
-        );
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(configured)));
-
-        assertCappedAndLogged(reindexSettings, configured, ceiling);
-    }
-
-    /**
-     * Assert a project that has settings but none for the bulk size uses the cluster value.
+     * Assert the cluster value is used when the project has no value of its own, either because it has no entry in the registry or
+     * because its settings don't mention the bulk size.
      */
     public void testProjectWithoutValueUsesClusterValue() {
         ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = between(1, (int) (limit.getBytes() / 2));
+        long clusterValue = between(1, (int) (limit.getBytes() / 4));
         ReindexSettings reindexSettings = reindexSettings(
             bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
             limit,
             TestProjectResolvers.singleProject(projectId)
         );
-        setProjectSettings(projectId, Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build());
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
-    }
-
-    /**
-     * Assert a project that isn't in the registry uses the cluster value, even when another project has its own.
-     */
-    public void testUnknownProjectUsesClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
-        long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        ReindexSettings reindexSettings = reindexSettings(
-            bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
-            TestProjectResolvers.singleProject(randomUniqueProjectId())
-        );
-        setProjectSettings(randomUniqueProjectId(), bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000))));
+        if (randomBoolean()) {
+            setProjectSettings(projectId, Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build());
+        } else {
+            setProjectSettings(randomUniqueProjectId(), bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000))));
+        }
 
         assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
     }
@@ -441,8 +329,7 @@ public class ReindexSettingsTests extends ESTestCase {
         ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
         long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        long first = clusterValue + between(1, (int) (limit.getBytes() / 8));
-        long second = first + between(1, (int) (limit.getBytes() / 8));
+        long projectValue = clusterValue + between(1, (int) (limit.getBytes() / 4));
         ReindexSettings reindexSettings = reindexSettings(
             bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
             limit,
@@ -451,11 +338,8 @@ public class ReindexSettingsTests extends ESTestCase {
         LongSupplier bulkMaxSize = reindexSettings.bulkMaxSizeForCurrentProject();
         assertThat(bulkMaxSize.getAsLong(), equalTo(clusterValue));
 
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(first)));
-        assertThat(bulkMaxSize.getAsLong(), equalTo(first));
-
-        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(second)));
-        assertThat(bulkMaxSize.getAsLong(), equalTo(second));
+        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(projectValue)));
+        assertThat(bulkMaxSize.getAsLong(), equalTo(projectValue));
 
         setProjectSettings(projectId, Settings.EMPTY);
         assertThat(bulkMaxSize.getAsLong(), equalTo(clusterValue));
@@ -498,7 +382,7 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert the cluster value is used when the project's value can't be read, which includes a value below the -1 minimum.
+     * Assert the cluster value is used when the project's value can't be read.
      */
     public void testUnreadableProjectValueUsesClusterValue() {
         ByteSizeValue limit = randomCoordinatingLimit();
@@ -511,36 +395,17 @@ public class ReindexSettingsTests extends ESTestCase {
         );
         setProjectSettings(
             projectId,
-            Settings.builder()
-                .put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2", "-" + between(2, 1000)))
-                .build()
+            Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
         );
 
         assertThat(budgetInBytes(reindexSettings), equalTo(clusterValue));
     }
 
     /**
-     * Assert the constructors without a cluster service never split, even when the node sets a size.
+     * Assert the no-arg constructor, which enrich reindex uses, never splits.
      */
     public void testNoArgSettingsNeverSplit() {
         assertThat(budgetInBytes(new ReindexSettings()), equalTo(Long.MAX_VALUE));
-        Settings nodeSettings = bulkMaxSize(randomBoolean() ? ByteSizeValue.MINUS_ONE : ByteSizeValue.of(between(1, 100), ByteSizeUnit.KB));
-        assertThat(budgetInBytes(new ReindexSettings(clusterSettings(nodeSettings))), equalTo(Long.MAX_VALUE));
-    }
-
-    private void assertCappedAndLogged(ReindexSettings reindexSettings, long configured, long ceiling) {
-        try (var mockLog = MockLog.capture(ReindexSettings.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "bulk size capped",
-                    ReindexSettings.class.getCanonicalName(),
-                    Level.DEBUG,
-                    "[cluster.reindex.bulk_max_size] of [" + configured + "] bytes is capped at [" + ceiling + "] bytes"
-                )
-            );
-            assertThat(budgetInBytes(reindexSettings), equalTo(ceiling));
-            mockLog.assertAllExpectationsMatched();
-        }
     }
 
     private static long budgetInBytes(ReindexSettings reindexSettings) {

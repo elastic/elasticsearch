@@ -2991,7 +2991,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
         final var page = page(docs, between(1, 1000));
 
-        runPage(PageAction.deleting(this), page);
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> request, true), page);
 
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(bulkSizes(docs, deletesPerBulk)));
@@ -3418,11 +3418,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     private void useBulkBudget(long budgetInBytes) {
-        useBulkBudget(budgetInBytes, ByteSizeValue.ofGb(1));
-    }
-
-    private void useBulkBudget(long budgetInBytes, ByteSizeValue coordinatingLimit) {
-        useBulkSettings(bulkSizeSettings(budgetInBytes), coordinatingLimit, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        useBulkSettings(bulkSizeSettings(budgetInBytes), ByteSizeValue.ofGb(1), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
     }
 
     private void useBulkSettings(Settings nodeSettings, ByteSizeValue coordinatingLimit, ProjectResolver projectResolver) {
@@ -3551,10 +3547,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         PageAction(CircuitBreaker breaker) {
             this(breaker, hit -> true, (request, hit) -> request, false);
-        }
-
-        static PageAction deleting(AsyncBulkByPaginatedSearchActionTests test) {
-            return test.new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> request, true);
         }
 
         @Override

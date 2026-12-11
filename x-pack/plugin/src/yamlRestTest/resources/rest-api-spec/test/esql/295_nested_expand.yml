@@ -1333,7 +1333,7 @@ setup:
   - length: { values: 1 }
 
 ---
-"Full-text matching on a text child uses its mapped analyzer but not its mapped position gap":
+"Full-text matching on a text child uses its mapped analyzer but neither its mapped position gap nor its search analyzer":
   - do:
       indices.create:
         index: ne_match_analyzer
@@ -1348,6 +1348,9 @@ setup:
                 type: text
                 analyzer: english
                 position_increment_gap: 0
+              parent_search:
+                type: text
+                search_analyzer: keyword
               items:
                 type: nested
                 properties:
@@ -1355,12 +1358,15 @@ setup:
                     type: text
                     analyzer: english
                     position_increment_gap: 0
+                  search:
+                    type: text
+                    search_analyzer: keyword
   - do:
       bulk:
         refresh: true
         body:
           - { "index": { "_index": "ne_match_analyzer", "_id": "a" } }
-          - { "id": "a", "parent_note": [ "alpha beta", "gamma delta" ], "items": [ { "note": [ "alpha beta", "gamma delta" ] } ] }
+          - { "id": "a", "parent_note": [ "alpha beta", "gamma delta" ], "parent_search": "hello world", "items": [ { "note": [ "alpha beta", "gamma delta" ], "search": "hello world" } ] }
           - { "index": { "_index": "ne_match_analyzer", "_id": "b" } }
           - { "id": "b", "parent_note": "running dogs", "items": [ { "note": "running dogs" } ] }
   - do:
@@ -1386,6 +1392,17 @@ setup:
         body:
           query: 'FROM ne_match_analyzer | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, "beta gamma") | KEEP id | LIMIT 10'
   - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | WHERE MATCH(parent_search, "Hello") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | NESTED_EXPAND items | WHERE MATCH(items.search, "Hello") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a"] }
 
 ---
 "Expanded children of other types are plain columns, and KNN over a vector child is an exact search":

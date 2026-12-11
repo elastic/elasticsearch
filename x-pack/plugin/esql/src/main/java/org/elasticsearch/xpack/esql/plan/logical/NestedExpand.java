@@ -175,7 +175,8 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /**
      * An expanded child is a column of the expanded rows, not a field of the parent document the {@link EsRelation} reads, so
      * a full-text function over it has no index to search and takes the per-row runtime search. It is exposed as a
-     * {@link ReferenceAttribute} with the child's id, name and type, and a {@code text} child carries its mapped analyzer.
+     * {@link ReferenceAttribute} with the child's id, name and type, and a {@code text} child carries the name of its mapped
+     * analyzer. Its mapped position gap and search analyzer do not apply to the search.
      * These children stay {@link FieldAttribute}s: the children whose types conflict across indices and the conversions that the
      * analyzer generates for them, which its type-conflict resolution works on; children of an unsupported type; and a
      * {@code text} child whose analyzer is unknown, which has none to search with, so a full-text function over it is rejected.

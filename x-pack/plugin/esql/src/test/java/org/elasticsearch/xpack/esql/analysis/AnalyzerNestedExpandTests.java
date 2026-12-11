@@ -252,6 +252,15 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(AnalyzedTextExpression.valuesAnalyzerOf(note), equalTo("standard"));
     }
 
+    public void testTextExpandedChildCarriesANonStandardMappedAnalyzer() {
+        Attribute stemmed = expandedColumn(
+            nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.stemmed"),
+            "items.stemmed"
+        );
+        assertThat(stemmed, instanceOf(ReferenceAttribute.class));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(stemmed), equalTo("english"));
+    }
+
     public void testTextExpandedChildWithUnreportedAnalyzerStaysAField() {
         Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
         assertThat(legacy, instanceOf(FieldAttribute.class));
@@ -607,6 +616,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("id", "keyword"),
             field("items", "nested"),
             new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(100)
+                .build(),
+            new IndexFieldCapabilitiesBuilder("items.stemmed", "text").indexAnalyzer("english")
                 .indexAnalyzerPositionIncrementGap(100)
                 .build(),
             field("items.legacy", "text")

@@ -336,6 +336,38 @@ public class SageMakerServiceSettingsTests extends InferenceSettingsTestCase<Sag
         }
     }
 
+    public void testFromMap_ExplicitNullOptionalFields_AreTreatedAsUnset() {
+        var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_OPENAI_API, null, null, null, null);
+        settingsMap.put(SageMakerServiceSettings.TARGET_MODEL, null);
+        settingsMap.put(SageMakerServiceSettings.TARGET_CONTAINER_HOSTNAME, null);
+        settingsMap.put(SageMakerServiceSettings.INFERENCE_COMPONENT_NAME, null);
+        settingsMap.put(SageMakerServiceSettings.BATCH_SIZE, null);
+
+        var serviceSettings = SageMakerServiceSettings.fromMap(
+            SCHEMAS,
+            TaskType.TEXT_EMBEDDING,
+            settingsMap,
+            randomFrom(ConfigurationParseContext.values())
+        );
+
+        assertThat(serviceSettings.targetModel(), is(nullValue()));
+        assertThat(serviceSettings.targetContainerHostname(), is(nullValue()));
+        assertThat(serviceSettings.inferenceComponentName(), is(nullValue()));
+        assertThat(serviceSettings.batchSize(), is(nullValue()));
+        assertThat(settingsMap, is(anEmptyMap()));
+    }
+
+    public void testFromMap_ExplicitNullRequiredField_ThrowsMissingSetting() {
+        var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_API, null, null, null, null);
+        settingsMap.put(SageMakerServiceSettings.REGION, null);
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SageMakerServiceSettings.fromMap(SCHEMAS, TaskType.TEXT_EMBEDDING, settingsMap, ConfigurationParseContext.REQUEST)
+        );
+        assertThat(e.getMessage(), is("[service_settings] does not contain the required setting [region]"));
+    }
+
     public void testFromMap_NonPositiveBatchSize_ThrowsException() {
         var settingsMap = buildServiceSettingsMap(TEST_ENDPOINT_NAME, TEST_REGION, TEST_API, null, null, null, -1);
 

@@ -25,6 +25,7 @@ import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xpack.inference.common.amazon.AwsSecretSettings;
 import org.elasticsearch.xpack.inference.common.parser.ServiceSettingsOPBuilder;
@@ -263,15 +264,24 @@ public record SageMakerServiceSettings(
         );
     }
 
+    /**
+     * Explicit {@code null} values are accepted and treated as unset, as they were before the parser refactor. For the required fields
+     * this surfaces as the usual missing-setting error from {@link Builder#validate()}.
+     */
     private static ObjectParser<Builder, ConfigurationParseContext> createCommonParser() {
         var parser = new ServiceSettingsOPBuilder<>(true, Builder::new).build();
-        parser.declareString(Builder::setEndpointName, new ParseField(ENDPOINT_NAME));
-        parser.declareString(Builder::setRegion, new ParseField(REGION));
-        parser.declareString(Builder::setApi, new ParseField(API));
-        parser.declareString(Builder::setTargetModel, new ParseField(TARGET_MODEL));
-        parser.declareString(Builder::setTargetContainerHostname, new ParseField(TARGET_CONTAINER_HOSTNAME));
-        parser.declareString(Builder::setInferenceComponentName, new ParseField(INFERENCE_COMPONENT_NAME));
-        parser.declareInt(Builder::setBatchSize, new ParseField(BATCH_SIZE));
+        parser.declareStringOrNull(Builder::setEndpointName, new ParseField(ENDPOINT_NAME));
+        parser.declareStringOrNull(Builder::setRegion, new ParseField(REGION));
+        parser.declareStringOrNull(Builder::setApi, new ParseField(API));
+        parser.declareStringOrNull(Builder::setTargetModel, new ParseField(TARGET_MODEL));
+        parser.declareStringOrNull(Builder::setTargetContainerHostname, new ParseField(TARGET_CONTAINER_HOSTNAME));
+        parser.declareStringOrNull(Builder::setInferenceComponentName, new ParseField(INFERENCE_COMPONENT_NAME));
+        parser.declareField(
+            Builder::setBatchSize,
+            p -> p.currentToken() == XContentParser.Token.VALUE_NULL ? null : p.intValue(),
+            new ParseField(BATCH_SIZE),
+            ObjectParser.ValueType.INT_OR_NULL
+        );
         return parser;
     }
 

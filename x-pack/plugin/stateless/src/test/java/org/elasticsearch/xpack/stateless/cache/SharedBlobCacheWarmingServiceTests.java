@@ -530,8 +530,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(4))
                         .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                         .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSizeInBytes))
-                        // this test explicitly covers the "offline warming" search shard recovery path
-                        .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
                         .put(
                             SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP.getKey(),
                             ByteSizeValue.ofBytes(SharedBytes.PAGE_SIZE)
@@ -1886,10 +1884,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(),
                         ByteSizeValue.ofBytes(SharedBytes.PAGE_SIZE * 4L)
                     )
-                    // disable offline warming: FakeStatelessNode has no BCC blob data, so
-                    // readReferencedCompoundCommitsUsingCache would hang the async chain
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false)
                     .build();
             }
 
@@ -1941,7 +1935,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 commit,
                 node.searchDirectory,
                 mock(WarmingRatioProvider.class),
-                null,
+                Map.of(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob data
                 () -> {},
                 future
             );
@@ -2000,12 +1994,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(9))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(SharedBytes.PAGE_SIZE))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(SharedBytes.PAGE_SIZE));
-                if (headerFooterWarming) {
-                    // Only warm headers and footers: FakeStatelessNode has no BCC blob data, so reading the referenced compound commits for
-                    // offline warming would hang the async chain.
-                    settings.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
-                        .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false);
-                }
                 return settings.build();
             }
 
@@ -2163,7 +2151,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofKb(512))
                         // range size must match region size to avoid warming going outside the blob size/region size.
                         .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofKb(512))
-                        .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean())
                         .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), randomBoolean())
                         .build();
                 }
@@ -2711,10 +2698,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSize))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(rangeSize))
                     .put(SharedBlobCacheWarmingService.PREWARMING_RANGE_MINIMIZATION_STEP.getKey(), ByteSizeValue.ofBytes(stepSize))
-                    // this test is designed to cover warming of commit files headers & footers but offline warming works differently
-                    // and is out of scope for this test
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), "false")
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), "false")
                     .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), preWarmForIdLookupEnabled)
                     .build();
             }
@@ -2762,9 +2745,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(16))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
-                    // We use offline warming to force caching of entire BCC file.
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
                     .build();
             }
 
@@ -3433,9 +3413,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final IndexShard indexShard = mockIndexShard(fakeNode);
             final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
-            // Offline warming is disabled in the node settings, and warmCacheForShardOpen(SEARCH) runs only the ShardWarmer recovery
-            // prewarming,
-            // which warms region 0 of every segment via maybeFetchRange (the call we capture).
+            // warmCacheForShardOpen(SEARCH) runs only the ShardWarmer recovery prewarming, which warms region 0 of every segment via
+            // maybeFetchRange (the call we capture).
             fakeNode.warmingService.warmCacheForShardOpen(SEARCH, indexShard, lastCommit, fakeNode.searchDirectory, false, warmListener);
             safeGet(warmListener);
             assertWarmingDurationMetricRecorded(
@@ -3502,10 +3481,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(4))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
-                    // Disable the SEARCH offline-warming branch (it does real reads via fetchRange); this keeps SEARCH warming running
-                    // only the ShardWarmer recovery prewarming, whose maybeFetchRange calls are the ones we capture and short-circuit.
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false)
-                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
                     .build();
             }
 

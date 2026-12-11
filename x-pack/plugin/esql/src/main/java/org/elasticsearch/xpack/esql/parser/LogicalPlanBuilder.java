@@ -1316,7 +1316,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         // clause, so to preserve its historical behaviour (_file.* resolvable in WHERE / STATS BY
         // / KEEP) we inject the _file.* names as if the user had written
         // `METADATA _file.path, _file.name, ...`.
-        // ResolveExternalRelations.bindMetadataFields binds them to ExternalMetadataAttributes; the
+        // Analyzer.ResolveExternalMetadata binds them to ExternalMetadataAttributes; the
         // EXTERNAL surfacing rule still hides them from default output unless a Keep lists them.
         // There is no schema auto-attach of _file.* on every external source: that leaked
         // columns through DROP / wildcard.

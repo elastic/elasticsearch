@@ -1141,8 +1141,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             );
             final var inlineShardStarter = allocation.inlineShardStarter();
             assert inlineShardStarter == null || allocation.isSimulating() : "In-line shard starter should only be active when simulating";
-            // the model, and the next decision, must see the started shard if the simulation starts it as the allocator moves it
-            final ShardRouting shard = inlineShardStarter == null ? relocatingShards.v2() : inlineShardStarter.apply(relocatingShards.v2());
+            // A cannot-remain move is started in-line when simulating, so the model and the next decision in this call see it applied.
+            // Not-preferred and rebalancing moves end the call after one move, so they are left in flight for the caller to start.
+            final ShardRouting shard = inlineShardStarter == null || type != MoveType.CANNOT_REMAIN
+                ? relocatingShards.v2()
+                : inlineShardStarter.apply(relocatingShards.v2());
             targetNode.addShard(projectIndex(shard), shard);
             if (logger.isTraceEnabled()) {
                 logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());

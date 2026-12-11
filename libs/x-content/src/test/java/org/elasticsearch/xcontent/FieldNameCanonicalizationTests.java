@@ -48,10 +48,10 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
      * Names are randomly made at run time so that no other test or code is likely to have put them in a symbol table already. The lengths
      * cover the shapes that Jackson stores differently, names of up to 4, 8 and 12 bytes (one, two and three 32 bit quads) and longer ones.
      */
-    private static List<String> randomFieldNames(XContentType type) {
+    private static List<String> randomFieldNames() {
         List<String> names = new ArrayList<>();
         for (int length : new int[] { 3, 7, 11, 12, 13, 40 }) {
-            names.add(randomAlphaOfLength(length) + "-" + type);
+            names.add(randomAlphaOfLength(length));
         }
         return names;
     }
@@ -98,7 +98,7 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
 
     private void assertKeysAreShared(ParserFactory parserFactory) throws IOException {
         for (XContentType type : TYPES) {
-            List<String> names = randomFieldNames(type);
+            List<String> names = randomFieldNames();
 
             List<String> first = keys(parserFactory, type, document(type, names));
             List<String> second = keys(parserFactory, type, document(type, names));
@@ -123,7 +123,7 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
     /** The bytes path and the stream path of a factory use the same symbol table, so a document read one way shares with the other. */
     public void testKeysAreSharedBetweenBytesAndStream() throws IOException {
         for (XContentType type : TYPES) {
-            List<String> names = randomFieldNames(type);
+            List<String> names = randomFieldNames();
 
             List<String> fromBytes = keys(FROM_BYTES, type, document(type, names));
             List<String> fromStream = keys(FROM_STREAM, type, document(type, names));
@@ -142,7 +142,7 @@ public class FieldNameCanonicalizationTests extends ESTestCase {
      */
     public void testRepeatedKeysWithinOneDocumentAreShared() throws IOException {
         for (XContentType type : TYPES) {
-            List<String> names = randomFieldNames(type);
+            List<String> names = randomFieldNames();
             List<String> keys = keys(FROM_BYTES, type, document(type, names));
             // the top level names, then "nested", then the names inside "nested", which are the same names again
             int n = names.size();

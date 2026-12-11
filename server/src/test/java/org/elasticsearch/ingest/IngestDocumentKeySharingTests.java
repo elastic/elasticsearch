@@ -54,7 +54,7 @@ public class IngestDocumentKeySharingTests extends ESTestCase {
     private static List<String> randomFieldNames() {
         List<String> names = new ArrayList<>();
         for (int length : new int[] { 3, 7, 11, 12, 13, 40 }) {
-            names.add(randomAlphaOfLength(length) + "-" + length);
+            names.add(randomAlphaOfLength(length));
         }
         return names;
     }

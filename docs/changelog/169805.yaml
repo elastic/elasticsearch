@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169805
+summary: "Revert \"[ES|QL] Cancel the stream task of a stream without security checks\""
+type: bug

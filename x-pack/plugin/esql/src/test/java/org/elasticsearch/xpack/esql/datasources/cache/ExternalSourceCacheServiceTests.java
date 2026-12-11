@@ -22,10 +22,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FileSetFingerprint;
 import org.elasticsearch.xpack.esql.datasources.HivePartitionDetector;
@@ -37,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.WarningSinks;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -57,6 +54,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
@@ -1304,16 +1302,15 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
-    public void testSchemaCacheEntryNameIdSafety() {
+    public void testSchemaCacheEntryRebuildsTheSameColumns() {
         SchemaCacheEntry entry = testSchemaEntry();
-        List<Attribute> attrs1 = entry.toAttributes();
-        List<Attribute> attrs2 = entry.toAttributes();
-        assertEquals(attrs1.size(), attrs2.size());
-        for (int i = 0; i < attrs1.size(); i++) {
-            assertEquals(attrs1.get(i).name(), attrs2.get(i).name());
-            assertEquals(attrs1.get(i).dataType(), attrs2.get(i).dataType());
-            assertNotEquals("NameId must differ between calls to toAttributes()", attrs1.get(i).id(), attrs2.get(i).id());
+        List<DatasetField> columns = entry.toAttributes();
+        assertEquals(entry.columnNames().length, columns.size());
+        for (int i = 0; i < columns.size(); i++) {
+            assertEquals(entry.columnNames()[i], columns.get(i).name());
+            assertEquals(entry.columnTypes()[i], columns.get(i).dataType());
         }
+        assertEquals("every call rebuilds the same columns", columns, entry.toAttributes());
     }
 
     public void testListingCacheStoresHiveFileList() throws Exception {
@@ -1378,9 +1375,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             );
             assertNotEquals("two reader configurations must address two records", keyHeader, keyNoHeader);
 
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 keyHeader,
                 k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp-header"), Map.of())
@@ -1416,9 +1411,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".ndjson", "", Map.of("format", "ndjson")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -1456,9 +1449,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String path = "s3://bucket/data/a.ndjson";
             long mtime = 1000L;
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             // Same path, mtime, format config and read config; the stores differ, which is the only thing a
             // contribution cannot report.
             SchemaCacheKey storeA = SchemaCacheKey.build(
@@ -1516,9 +1507,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String path = "s3://bucket/data/a.ndjson";
             long mtime = 1000L;
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             // Same participants throughout — only the definition version and the credential digest differ, and
             // neither of those was inside the compared value before the three components became one identity.
             SchemaCacheKey versionOne = SchemaCacheKey.build(
@@ -1638,9 +1627,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".csv", "", Map.of("format", "csv")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -1724,9 +1711,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".csv", "", Map.of("format", "csv")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -1778,9 +1763,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String path = "s3://bucket/data/file.csv";
             long mtime = 1000L;
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             DatasetIdentity identity = TestDatasetIdentities.identity(".csv", "", Map.of("format", "csv"));
             List<SchemaCacheKey> sampleSizes = List.of(
                 SchemaCacheKey.build(path, mtime, identity, false),
@@ -1842,7 +1825,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
 
     private static void seedStampedSchema(ExternalSourceCacheService service, SchemaCacheKey key, String path, String readConfig)
         throws Exception {
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "uid", DataType.LONG, Nullability.TRUE, null, false));
+        List<DatasetField> schema = List.of(datasetColumn("uid", DataType.LONG, true));
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
@@ -1868,9 +1851,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".csv", "", Map.of("format", "csv")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -1924,9 +1905,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".bz2", "", Map.of("format", "csv")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
@@ -1965,9 +1944,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".bz2", "", Map.of("format", "csv")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
@@ -2503,10 +2480,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 TestDatasetIdentities.identity(".ndjson", "", Map.of("format", "ndjson")),
                 false
             );
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false),
-                new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true), datasetColumn("b", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, "fp"), Map.of())
@@ -2650,7 +2624,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertTrue("precondition: this is the declared-strict rail", strictKey.declaredStrict());
             assertNotEquals("and it is a different address from the inferred record", strictKey, inferredKey);
 
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true));
             for (SchemaCacheKey key : List.of(strictKey, inferredKey)) {
                 service.getOrComputeSchema(
                     key,
@@ -2698,7 +2672,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     private static SchemaCacheKey seedDoubleTypedRecord(ExternalSourceCacheService service, String path, long mtime, String readConfig)
         throws Exception {
         SchemaCacheKey key = SchemaCacheKey.build(path, mtime, TestDatasetIdentities.identity(".csv", "id", Map.of()), false);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "v", DataType.DOUBLE, Nullability.TRUE, null, false));
+        List<DatasetField> schema = List.of(datasetColumn("v", DataType.DOUBLE, true));
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
@@ -4207,7 +4181,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String path = "s3://bucket/data/a.csv";
             long mtime = 1000L;
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, TestDatasetIdentities.identity(".csv", "id", Map.of()), false);
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -4264,7 +4238,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String path = "s3://bucket/data/a.csv";
             long mtime = 1000L;
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, TestDatasetIdentities.identity(".csv", "id", Map.of()), false);
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -4328,7 +4302,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
-                    List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false)),
+                    List.of(datasetColumn("a", DataType.LONG, true)),
                     "csv",
                     path,
                     Map.of(
@@ -4367,10 +4341,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String path = "file:///data/two-cols.csv";
             long mtime = 1000L;
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, TestDatasetIdentities.identity(".csv", "id", Map.of()), false);
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false),
-                new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true), datasetColumn("b", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -4432,7 +4403,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String path = "s3://bucket/data/a.csv";
             long mtime = 1000L;
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, TestDatasetIdentities.identity(".csv", "id", Map.of()), false);
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(
@@ -4488,7 +4459,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         String fingerprint,
         String readConfig
     ) throws Exception {
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false));
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(
@@ -4503,7 +4474,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
 
     private static void seedSchemaCache(ExternalSourceCacheService service, SchemaCacheKey key, String path, String fingerprint)
         throws Exception {
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false));
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false));
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
@@ -4519,7 +4490,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         String columnName,
         DataType columnType
     ) throws Exception {
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, columnName, columnType, Nullability.TRUE, null, false));
+        List<DatasetField> schema = List.of(datasetColumn(columnName, columnType, true));
         service.getOrComputeSchema(
             key,
             k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
@@ -4800,10 +4771,10 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     private static SchemaCacheEntry testSchemaEntry() {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "value", DataType.DOUBLE, Nullability.TRUE, null, false)
+        List<DatasetField> schema = List.of(
+            datasetColumn("id", DataType.LONG, false),
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("value", DataType.DOUBLE, true)
         );
         return SchemaCacheEntry.from(schema, "parquet", "s3://bucket/data/file.parquet", Map.of(), Map.of());
     }

@@ -53,10 +53,6 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -67,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnBlockConversions;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
@@ -371,7 +368,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             TypeDescription schema = reader.getSchema();
-            List<Attribute> attributes = convertOrcSchemaToAttributes(schema);
+            List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
             SourceStatistics statistics = extractStatistics(reader, schema);
             return new SimpleSourceMetadata(attributes, formatName(), object.path().toString(), statistics, null);
         }
@@ -640,9 +637,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<Attribute> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
 
-        List<Attribute> projectedAttributes = resolveProjection(attributes, projectedColumns);
+        List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
         Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
@@ -778,7 +775,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long rangeEnd = context.rangeEnd();
         List<String> projectedColumns = context.projectedColumns();
         int batchSize = context.batchSize();
-        List<Attribute> resolvedAttributes = context.resolvedAttributes();
+        List<DatasetField> resolvedAttributes = context.resolvedAttributes();
         OrcReaderCounters counters = context.readCounters() instanceof OrcReaderCounters c ? c : null;
 
         if (rangeEnd <= rangeStart) {
@@ -803,11 +800,11 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         Reader reader = OrcFile.createReader(path, orcReaderOptions(fs).orcTail(tail));
         TypeDescription schema = reader.getSchema();
 
-        final List<Attribute> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
+        final List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
             ? resolvedAttributes
             : convertOrcSchemaToAttributes(schema);
 
-        List<Attribute> projectedAttributes = resolveProjection(attributes, projectedColumns);
+        List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
         Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
@@ -915,13 +912,13 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return n;
     }
 
-    private static List<Attribute> resolveProjection(List<Attribute> attributes, List<String> projectedColumns) {
+    private static List<DatasetField> resolveProjection(List<DatasetField> attributes, List<String> projectedColumns) {
         if (projectedColumns == null || projectedColumns.isEmpty()) {
             return attributes;
         }
-        List<Attribute> projected = new ArrayList<>();
-        Map<String, Attribute> attributeMap = new HashMap<>();
-        for (Attribute attr : attributes) {
+        List<DatasetField> projected = new ArrayList<>();
+        Map<String, DatasetField> attributeMap = new HashMap<>();
+        for (DatasetField attr : attributes) {
             attributeMap.put(attr.name(), attr);
         }
         for (String columnName : projectedColumns) {
@@ -932,10 +929,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 projected.add(SyntheticColumns.newRowPositionAttribute());
                 continue;
             }
-            Attribute attr = attributeMap.get(columnName);
-            projected.add(
-                attr != null ? attr : new ReferenceAttribute(Source.EMPTY, null, columnName, DataType.NULL, Nullability.TRUE, null, false)
-            );
+            DatasetField attr = attributeMap.get(columnName);
+            projected.add(attr != null ? attr : DatasetField.value(columnName, DataType.NULL, true));
         }
         return projected;
     }
@@ -1137,7 +1132,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     static final int MAX_STRUCT_FLATTENING_DEPTH = 64;
 
     /**
-     * Recursively converts an ORC {@link TypeDescription} into ESQL {@link Attribute}s, flattening
+     * Recursively converts an ORC {@link TypeDescription} into {@link DatasetField}s, flattening
      * nested STRUCT fields into dotted attribute names (e.g. {@code event.action}). Primitive and
      * LIST-of-primitive fields emit at their parent's dotted path; MAP, LIST&lt;STRUCT&gt;, UNION,
      * and anything else not understood surface as a single {@link DataType#UNSUPPORTED} attribute
@@ -1152,12 +1147,12 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      *
      * <p>ORC's {@link TypeDescription} carries no schema-level non-null guarantee — every column is
      * nullable at the schema level (per-file non-null observations live in footer column statistics,
-     * not in the type itself). Attributes are built as {@link Nullability#TRUE} so downstream planner
+     * not in the type itself). Fields are built nullable so downstream planner
      * rules (e.g. {@code Coalesce} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting)
      * don't drop legitimate null rows based on a wrong type-level assumption.
      */
-    private static List<Attribute> convertOrcSchemaToAttributes(TypeDescription schema) {
-        List<Attribute> attributes = new ArrayList<>();
+    private static List<DatasetField> convertOrcSchemaToAttributes(TypeDescription schema) {
+        List<DatasetField> attributes = new ArrayList<>();
         walkDottedLeaves(schema, (dottedPath, type, truncated) -> {
             if (truncated) {
                 LOGGER.debug(
@@ -1165,11 +1160,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     dottedPath,
                     MAX_STRUCT_FLATTENING_DEPTH
                 );
-                attributes.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
+                attributes.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
             } else {
-                attributes.add(
-                    new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertOrcTypeToEsql(type), Nullability.TRUE, null, false)
-                );
+                attributes.add(DatasetField.value(dottedPath, convertOrcTypeToEsql(type), true));
             }
         });
         return attributes;
@@ -1489,7 +1482,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     private static class OrcPageIterator implements CloseableIterator<Page> {
         private final Reader reader;
         private final RecordReader rows;
-        private final List<Attribute> attributes;
+        private final List<DatasetField> attributes;
         private final BlockFactory blockFactory;
         private final VectorizedRowBatch batch;
         private final StripeSkipTable stripeSkipTable;
@@ -1564,7 +1557,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             Reader reader,
             RecordReader rows,
             TypeDescription schema,
-            List<Attribute> attributes,
+            List<DatasetField> attributes,
             int batchSize,
             long rowBatchBytes,
             BlockFactory blockFactory,
@@ -1606,7 +1599,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 topLevelToIndex.put(topLevelNames.get(i), i);
             }
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attr = attributes.get(col);
+                DatasetField attr = attributes.get(col);
                 String name = attr.name();
                 int[] path = fieldNameToPath.get(name);
                 if (path == null) {
@@ -1704,7 +1697,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             SkipWarnings dropWarnings = null;
             String dropReason = null;
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attr = attributes.get(col);
+                DatasetField attr = attributes.get(col);
                 TypeDescription leafType = leafTypes[col];
                 if (leafType == null || col == rowPositionColumnIndex) {
                     continue;
@@ -1898,7 +1891,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             Block[] blocks = new Block[attributes.size()];
 
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attribute = attributes.get(col);
+                DatasetField attribute = attributes.get(col);
                 String fieldName = attribute.name();
                 DataType dataType = attribute.dataType();
 

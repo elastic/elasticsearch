@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FileSetFingerprint;
 
@@ -40,8 +39,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         return new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             path,
             meta,
@@ -106,8 +104,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry shortName = new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             meta,
@@ -118,8 +115,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry longName = new SchemaCacheEntry(
             new String[] { "c".repeat(100_000) },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             meta,
@@ -134,8 +130,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry small = new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             Map.of(),
@@ -146,8 +141,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry large = new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             Map.of(),
@@ -172,8 +166,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry bare = new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             emptyStripes,
@@ -184,8 +177,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         SchemaCacheEntry striped = new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             "s3://b/f.csv",
             withStripes,
@@ -230,8 +222,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
                     new SchemaCacheEntry(
                         new String[] { "c" },
                         new DataType[] { DataType.KEYWORD },
-                        new Nullability[] { Nullability.TRUE },
-                        new boolean[] { false },
+                        new boolean[] { true },
                         "csv",
                         "s3://bucket/f" + i + ".csv",
                         meta,
@@ -336,8 +327,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
                 SchemaCacheEntry entry = new SchemaCacheEntry(
                     new String[] { "c" },
                     new DataType[] { DataType.KEYWORD },
-                    new Nullability[] { Nullability.TRUE },
-                    new boolean[] { false },
+                    new boolean[] { true },
                     "csv",
                     "s3://bucket/mid" + i + ".csv",
                     meta,
@@ -425,8 +415,7 @@ public class SchemaCacheWeightAccountingTests extends ESTestCase {
         return new SchemaCacheEntry(
             new String[] { "c" },
             new DataType[] { DataType.KEYWORD },
-            new Nullability[] { Nullability.TRUE },
-            new boolean[] { false },
+            new boolean[] { true },
             "csv",
             path,
             meta,

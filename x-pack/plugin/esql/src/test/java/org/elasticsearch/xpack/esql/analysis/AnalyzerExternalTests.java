@@ -59,6 +59,7 @@ import java.util.Set;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -760,8 +761,8 @@ public class AnalyzerExternalTests extends ESTestCase {
         Map<String, Object> asCsv = Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", "sales_csv"));
         Map<String, Object> asTsv = Map.of("format", "tsv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("dataset", "sales_tsv"));
         // One column apiece, named for the read, so each relation's own schema is visible in its output.
-        List<Attribute> csvSchema = List.of(referenceAttribute("from_csv", INTEGER));
-        List<Attribute> tsvSchema = List.of(referenceAttribute("from_tsv", KEYWORD));
+        List<DatasetField> csvSchema = List.of(datasetColumn("from_csv", INTEGER, false));
+        List<DatasetField> tsvSchema = List.of(datasetColumn("from_tsv", KEYWORD, false));
         ExternalSourceResolution resolution = new ExternalSourceResolution(
             Map.of(
                 new ExternalSourceSpec(S3_PATH, asCsv),
@@ -823,7 +824,7 @@ public class AnalyzerExternalTests extends ESTestCase {
         for (Map<String, Object> config : List.of(firstConfig, secondConfig)) {
             sources.put(
                 new ExternalSourceSpec(S3_PATH, config),
-                resolvedSourceWith(List.of(referenceAttribute("id", LONG), referenceAttribute("name", KEYWORD)))
+                resolvedSourceWith(List.of(datasetColumn("id", LONG, false), datasetColumn("name", KEYWORD, false)))
             );
         }
         ExternalSourceResolution resolution = new ExternalSourceResolution(sources);
@@ -883,7 +884,7 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /** A resolved source over {@code schema}, with nothing listed: this case is about which schema binds where. */
-    private static ExternalSourceResolution.ResolvedSource resolvedSourceWith(List<Attribute> schema) {
+    private static ExternalSourceResolution.ResolvedSource resolvedSourceWith(List<DatasetField> schema) {
         return new ExternalSourceResolution.ResolvedSource(new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -891,7 +892,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

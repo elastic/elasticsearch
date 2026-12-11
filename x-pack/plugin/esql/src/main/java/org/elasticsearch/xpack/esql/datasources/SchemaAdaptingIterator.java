@@ -14,11 +14,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
@@ -149,7 +149,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
 
     SchemaAdaptingIterator(
         CloseableIterator<Page> delegate,
-        List<Attribute> outputSchema,
+        List<DatasetField> outputSchema,
         ColumnMapping mapping,
         BlockFactory blockFactory
     ) {
@@ -158,7 +158,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
 
     SchemaAdaptingIterator(
         CloseableIterator<Page> delegate,
-        List<Attribute> outputSchema,
+        List<DatasetField> outputSchema,
         ColumnMapping mapping,
         BlockFactory blockFactory,
         int rowPositionInputIndex
@@ -168,7 +168,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
 
     SchemaAdaptingIterator(
         CloseableIterator<Page> delegate,
-        List<Attribute> outputSchema,
+        List<DatasetField> outputSchema,
         ColumnMapping mapping,
         BlockFactory blockFactory,
         int rowPositionInputIndex,
@@ -179,7 +179,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
 
     SchemaAdaptingIterator(
         CloseableIterator<Page> delegate,
-        List<Attribute> outputSchema,
+        List<DatasetField> outputSchema,
         ColumnMapping mapping,
         BlockFactory blockFactory,
         int rowPositionInputIndex,
@@ -191,7 +191,7 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
 
     SchemaAdaptingIterator(
         CloseableIterator<Page> delegate,
-        List<Attribute> outputSchema,
+        List<DatasetField> outputSchema,
         ColumnMapping mapping,
         BlockFactory blockFactory,
         int rowPositionInputIndex,
@@ -216,9 +216,9 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         this.perFileColumnTypes = perFileColumnTypes;
         this.informationalWarningSink = informationalWarningSink;
         this.dropHelper = dropHelper;
-        this.outputColumnNames = outputSchema.stream().map(Attribute::name).toArray(String[]::new);
+        this.outputColumnNames = outputSchema.stream().map(DatasetField::name).toArray(String[]::new);
         this.expectedElementTypes = outputSchema.stream()
-            .map(a -> DeclaredTypeCoercions.elementTypeFor(a.dataType()))
+            .map(f -> DeclaredTypeCoercions.elementTypeFor(f.dataType()))
             .toArray(ElementType[]::new);
         // Defer absent-column warnings to first adaptPage: splits whose row groups are entirely
         // pruned by predicate statistics return zero rows, so warning at construction time would

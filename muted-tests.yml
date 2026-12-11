@@ -397,11 +397,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testWokenDriverRunsBeforeQueuedDrivers
   issue: https://github.com/elastic/elasticsearch/issues/165298
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testSourcesFinishedUnregistersSink
-  issue: https://github.com/elastic/elasticsearch/issues/165591
 - class: org.elasticsearch.xpack.stateless.engine.translog.StatelessTranslogIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

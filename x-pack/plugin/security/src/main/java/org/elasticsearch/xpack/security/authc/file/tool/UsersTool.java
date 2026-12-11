@@ -189,8 +189,9 @@ class UsersTool extends MultiCommand {
                 }
             }
 
-            Map<String, String[]> userRoles = new HashMap<>(FileUserRolesStore.parseFile(rolesFile, null));
-            if (Files.exists(rolesFile)) {
+            Map<String, String[]> userRoles = FileUserRolesStore.parseFile(rolesFile, null);
+            if (userRoles != null) {
+                userRoles = new HashMap<>(userRoles);
                 String[] roles = userRoles.remove(username);
                 if (roles != null) {
                     FileUserRolesStore.writeFile(userRoles, rolesFile);
@@ -289,11 +290,18 @@ class UsersTool extends MultiCommand {
             FileAttributesChecker attributesChecker = new FileAttributesChecker(usersFile, rolesFile);
 
             Map<String, char[]> usersMap = FileUserPasswdStore.parseFile(usersFile, null, env.settings());
+            if (usersMap == null) {
+                throw new UserException(ExitCodes.CONFIG, "Configuration file [" + usersFile + "] is missing");
+            }
             if (usersMap.containsKey(username) == false) {
                 throw new UserException(ExitCodes.NO_USER, "User [" + username + "] doesn't exist");
             }
 
             Map<String, String[]> userRoles = FileUserRolesStore.parseFile(rolesFile, null);
+            if (userRoles == null) {
+                terminal.println("Roles file [" + rolesFile + "] does not exist, will attempt to create it");
+                userRoles = Map.of();
+            }
             List<String> roles = new ArrayList<>();
             if (userRoles.get(username) != null) {
                 roles.addAll(Arrays.asList(userRoles.get(username)));

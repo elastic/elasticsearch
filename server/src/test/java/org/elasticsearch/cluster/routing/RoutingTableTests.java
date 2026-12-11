@@ -634,4 +634,34 @@ public class RoutingTableTests extends ESAllocationTestCase {
         }
         return imdBuilder.build();
     }
+
+    public void testRemoveStartedReplicasOnLeavingNodesFirst() {
+        // an initializing copy goes before a started one, so that a started copy keeps serving until the shutdown moves it
+        final List<String> rightRemoveOrder = List.of("unassigned", "node2", "node4", "node3");
+        Index index = new Index("index", "uuid");
+        ShardId shardId = new ShardId(index, 0);
+        List<ShardRouting> shards = new ArrayList<>();
+        shards.add(TestShardRouting.newShardRouting(shardId, "node1", true, STARTED));
+        shards.add(TestShardRouting.newShardRouting(shardId, null, false, UNASSIGNED));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node2", false, INITIALIZING));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node3", false, STARTED));
+        shards.add(TestShardRouting.newShardRouting(shardId, "node4", false, STARTED));
+
+        for (int removed = 0; removed <= rightRemoveOrder.size(); removed++) {
+            IndexRoutingTable.Builder builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, index);
+            Randomness.shuffle(shards);
+            shards.forEach(builder::addShard);
+            for (int round = 0; round < removed; round++) {
+                builder.removeReplica("node4"::equals);
+            }
+            final IndexShardRoutingTable shard = builder.build().shard(0);
+            for (int i = 0; i < rightRemoveOrder.size(); i++) {
+                final String copy = rightRemoveOrder.get(i);
+                final boolean present = shard.replicaShards()
+                    .stream()
+                    .anyMatch(r -> copy.equals("unassigned") ? r.unassigned() : copy.equals(r.currentNodeId()));
+                assertThat(shard.toString(), present, equalTo(i >= removed));
+            }
+        }
+    }
 }

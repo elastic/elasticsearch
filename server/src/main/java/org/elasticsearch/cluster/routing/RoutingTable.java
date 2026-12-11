@@ -441,6 +441,18 @@ public class RoutingTable implements Iterable<IndexRoutingTable>, Diffable<Routi
          * @return the builder
          */
         public Builder updateNumberOfReplicas(final int numberOfReplicas, final String[] indices) {
+            return updateNumberOfReplicas(numberOfReplicas, indices, Predicates.never());
+        }
+
+        /**
+         * Update the number of replicas for the specified indices. Fewer replicas remove a started copy on a leaving node before other started copies.
+         *
+         * @param numberOfReplicas the number of replicas
+         * @param indices          the indices to update the number of replicas for
+         * @param leaving          whether a node is leaving the cluster
+         * @return the builder
+         */
+        public Builder updateNumberOfReplicas(final int numberOfReplicas, final String[] indices, final Predicate<String> leaving) {
             if (indicesRouting == null) {
                 throw new IllegalStateException("once build is called the builder cannot be reused");
             }
@@ -464,7 +476,7 @@ public class RoutingTable implements Iterable<IndexRoutingTable>, Diffable<Routi
                     }
                 } else if (currentNumberOfReplicas > numberOfReplicas) {
                     for (int i = 0; i < (currentNumberOfReplicas - numberOfReplicas); i++) {
-                        builder.removeReplica();
+                        builder.removeReplica(leaving);
                     }
                 }
                 indicesRouting.put(index, builder.build());

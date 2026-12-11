@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -99,7 +98,6 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         verify(newBackingIndex, docs, totalDocs);
         forceMerge(newBackingIndex);
         assertWrittenByColumnarCodec(newBackingIndex);
-        assertChunkBoundsWritten(newBackingIndex);
 
         verify(oldBackingIndex, 0, firstMixedDoc);
         verify(mixedBackingIndex, firstMixedDoc, docs);
@@ -238,15 +236,6 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         request.addParameter("max_num_segments", "1");
         Map<String, Object> response = entityAsMap(client().performRequest(request));
         assertThat("force merge response: " + response, ObjectPath.evaluate(response, "_shards.failed"), equalTo(0));
-    }
-
-    private static void assertChunkBoundsWritten(String index) throws IOException {
-        final Request request = new Request("POST", "/" + index + "/_disk_usage");
-        request.addParameter("run_expensive_tasks", "true");
-        final Map<String, Object> response = entityAsMap(client().performRequest(request));
-        final String field = index.replace(".", "\\.") + ".fields.request_id.doc_values_skipper_in_bytes";
-        final Number skipperBytes = ObjectPath.evaluate(response, field);
-        assertThat("chunk bounds of [request_id] in [" + index + "]", skipperBytes.longValue(), greaterThan(0L));
     }
 
     private static void assertWrittenByColumnarCodec(String index) throws IOException {

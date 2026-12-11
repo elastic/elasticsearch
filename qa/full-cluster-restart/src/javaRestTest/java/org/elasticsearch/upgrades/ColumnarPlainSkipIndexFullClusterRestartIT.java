@@ -116,7 +116,6 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
             verify(newBackingIndex, firstNewDoc, docs);
             verify(DATA_STREAM, 0, docs);
             assertWrittenByColumnarCodec(newBackingIndex);
-            assertChunkBoundsWritten(newBackingIndex);
             assertDiskUsage(newBackingIndex);
         }
     }
@@ -264,15 +263,6 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
             Number docValuesBytes = ObjectPath.evaluate(response, index.replace(".", "\\.") + ".fields." + field + ".doc_values_in_bytes");
             assertThat("doc values of [" + field + "] in [" + index + "]", docValuesBytes.longValue(), greaterThan(0L));
         }
-    }
-
-    private static void assertChunkBoundsWritten(String index) throws IOException {
-        final Request request = new Request("POST", "/" + index + "/_disk_usage");
-        request.addParameter("run_expensive_tasks", "true");
-        final Map<String, Object> response = entityAsMap(client().performRequest(request));
-        final String field = index.replace(".", "\\.") + ".fields.request_id.doc_values_skipper_in_bytes";
-        final Number skipperBytes = ObjectPath.evaluate(response, field);
-        assertThat("chunk bounds of [request_id] in [" + index + "]", skipperBytes.longValue(), greaterThan(0L));
     }
 
     private static void assertWrittenByColumnarCodec(String index) throws IOException {

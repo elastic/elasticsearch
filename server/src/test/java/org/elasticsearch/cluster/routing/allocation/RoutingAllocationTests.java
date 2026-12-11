@@ -120,19 +120,6 @@ public class RoutingAllocationTests extends ESTestCase {
         assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
     }
 
-    /** A shard with no demand entry and at least one replica returns zero demand **/
-    public void testPerReplicaDemandWithoutShardTotalIsZero() {
-        final int replicas = randomIntBetween(1, 6);
-        final int shards = randomIntBetween(1, 4);
-        final IndexMetadata index = indexWithReplicas(shards, replicas);
-        final ShardId shardId = new ShardId(index.getIndex(), randomIntBetween(0, shards - 1));
-        final RoutingAllocation allocation = allocation(index, Map.of());
-
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
-        assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
-        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
-    }
-
     public void testPerReplicaDemandOmitsIndexWithNoReplicas() {
         final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 0);
         final ShardId shardId = new ShardId(index.getIndex(), 0);

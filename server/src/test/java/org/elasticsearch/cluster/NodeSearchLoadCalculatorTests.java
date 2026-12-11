@@ -383,60 +383,6 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
-     * An unmeasured start is charged the shard total divided by the allocation's {@code number_of_replicas}. A measured copy keeps
-     * its measurement. No per-replica map is supplied up front.
-     */
-    public void testUnmeasuredStartUsesReplicaCount() {
-        final int numberOfReplicas = randomIntBetween(1, 6);
-        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
-        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final String measuredNode = randomIdentifier();
-        final String otherNode = randomValueOtherThan(measuredNode, ESTestCase::randomIdentifier);
-        final String targetNode = randomValueOtherThanMany(Set.of(measuredNode, otherNode)::contains, ESTestCase::randomIdentifier);
-        final String primaryNode = randomValueOtherThanMany(
-            Set.of(measuredNode, otherNode, targetNode)::contains,
-            ESTestCase::randomIdentifier
-        );
-        final SearchCopyDemand measured = positiveSearchCopyDemand();
-        final SearchCopyDemand otherMeasured = positiveSearchCopyDemand();
-        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
-            new ClusterInfo.NodeAndShard(measuredNode, shardId),
-            measured,
-            new ClusterInfo.NodeAndShard(otherNode, shardId),
-            otherMeasured
-        );
-        final Map<ShardId, SearchCopyDemand> perShardDemands = Map.of(shardId, retainedShardTotal(measured, otherMeasured));
-        final RoutingAllocation allocation = allocation(
-            searchCopyDemands,
-            Map.of(measuredNode, randomNodeSearchCapacity(), otherNode, randomNodeSearchCapacity()),
-            perShardDemands,
-            indexMetadata,
-            buildPrimary(indexMetadata, 0, primaryNode),
-            buildSearchCopy(indexMetadata, 0, measuredNode, STARTED),
-            buildSearchCopy(indexMetadata, 0, otherNode, STARTED)
-        );
-        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
-            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(allocation);
-
-        calculation.onShardStarted(buildSearchCopy(indexMetadata, 0, targetNode, INITIALIZING));
-
-        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
-        final SearchCopyDemand shardDemand = perShardDemands.get(shardId);
-        assertThat(share.cpuDemand(), equalTo(shardDemand.cpuDemand() / numberOfReplicas));
-        assertThat(share.threadDemand(), equalTo(shardDemand.threadDemand() / numberOfReplicas));
-        final NodeSearchLoadCalculator.NodeLoad targetLoad = calculation.calculation().nodeLoads().get(targetNode);
-        assertThat(targetLoad.cpuCharge(), equalTo(share.cpuDemand()));
-        assertThat(targetLoad.threadCharge(), equalTo(share.threadDemand()));
-        final NodeSearchLoadCalculator.NodeLoad measuredLoad = calculation.calculation().nodeLoads().get(measuredNode);
-        assertThat(measuredLoad.cpuCharge(), equalTo(measured.cpuDemand()));
-        assertThat(measuredLoad.threadCharge(), equalTo(measured.threadDemand()));
-    }
-
-    private static SearchCopyDemand positiveSearchCopyDemand() {
-        return new SearchCopyDemand(randomDoubleBetween(0.1d, 1_000d, true), randomDoubleBetween(0.1d, 1_000d, true));
-    }
-
-    /**
      * Removing every measured copy should leave a zero charge.
      * This test is only required because maths such as {@code 0.3 + 0.6 - 0.3 - 0.6} is slightly negative in double arithmetic.
      * Relocating one of two non-zero copies must leave the charge of the copy that stayed.

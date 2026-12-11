@@ -4,3 +4,19 @@ downsample_limited_role:
   indices:
     - names: [ "limited-source", "limited-target" ]
       privileges: [ "read", "manage" ]
+
+# Manages the source without being able to read it, and can only read the targets.
+# Used by downsample-with-security/10_basic.yml.
+downsample_unreadable_source_role:
+  indices:
+    - names: [ "unreadable-source" ]
+      privileges: [ "manage" ]
+    - names: [ "readable-target-*" ]
+      privileges: [ "read" ]
+
+# The same privileges on a data stream and on the targets. Its backing indices are only covered through the data stream.
+# Used by downsample-with-security/10_basic.yml.
+downsample_data_stream_role:
+  indices:
+    - names: [ "inherited-metrics-*", "downsample-*" ]
+      privileges: [ "all" ]

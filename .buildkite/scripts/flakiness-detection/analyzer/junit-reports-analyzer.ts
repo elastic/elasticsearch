@@ -5,6 +5,8 @@ import { StringDecoder } from "string_decoder";
 import { join } from "path";
 import sax from "sax";
 
+import { findNonBlockingTest, NON_BLOCKING_TESTS, type NonBlockingTest } from "../domain.ts";
+
 export type FailureKind = "assertion" | "suite-timeout" | "temp-dir-exhausted" | "error" | "other";
 
 export interface FailureEntry {
@@ -27,6 +29,8 @@ export interface TestSummary {
   failures: number;
   failureKinds: FailureKind[];
   exampleFailures: ExampleFailure[];
+  // Set when the test is on the non-blocking list: its failures count as exempted, not real.
+  exemptReason?: string;
 }
 
 export interface BatchSummary {
@@ -47,6 +51,8 @@ export interface FlakinessReport {
   totals: {
     iterations: number;
     realFailures: number;
+    // Failures of tests on the non-blocking list, which would otherwise be real failures.
+    exemptedFailures: number;
     suiteTimeoutMarkers: number;
     tempDirExhaustedMarkers: number;
     successfulCases: number;
@@ -148,8 +154,10 @@ async function findXmlReports(root: string): Promise<string[]> {
 }
 
 interface AggregateState {
+  nonBlockingTests: readonly NonBlockingTest[];
   perTestMap: Map<string, TestSummary>;
   realFailures: number;
+  exemptedFailures: number;
   suiteTimeoutMarkers: number;
   tempDirExhaustedMarkers: number;
   tempDirExhaustedClasses: Set<string>;
@@ -187,6 +195,10 @@ function ensureEntry(state: AggregateState, className: string, method: string): 
       failureKinds: [],
       exampleFailures: [],
     };
+    const nonBlocking = findNonBlockingTest(className, method, state.nonBlockingTests);
+    if (nonBlocking) {
+      entry.exemptReason = nonBlocking.reason;
+    }
     state.perTestMap.set(key, entry);
   }
   return entry;
@@ -404,7 +416,12 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
             state.tempDirExhaustedClasses.add(curCase.entry.className);
             batchTempDirExhausted += 1;
           } else {
-            state.realFailures += 1;
+            if (curCase.entry.exemptReason === undefined) {
+              state.realFailures += 1;
+              batchFailed += 1;
+            } else {
+              state.exemptedFailures += 1;
+            }
             curCase.entry.failures += 1;
             curCase.entry.failureKinds.push(kind);
             const failureName = nameWithFailureSeed(curCase.rawName, pending.text);
@@ -414,7 +431,6 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
             ) {
               curCase.entry.exampleFailures.push({ name: failureName, message });
             }
-            batchFailed += 1;
           }
         } else if (!curCase.skipped) {
           curCase.entry.passes += 1;
@@ -443,11 +459,14 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
 
 export async function analyzeReports(
   roots: string[],
-  minMtimeMs?: number
+  minMtimeMs?: number,
+  nonBlockingTests: readonly NonBlockingTest[] = NON_BLOCKING_TESTS
 ): Promise<FlakinessReport> {
   const state: AggregateState = {
+    nonBlockingTests,
     perTestMap: new Map(),
     realFailures: 0,
+    exemptedFailures: 0,
     suiteTimeoutMarkers: 0,
     tempDirExhaustedMarkers: 0,
     tempDirExhaustedClasses: new Set(),
@@ -471,8 +490,9 @@ export async function analyzeReports(
     perTest: [...state.perTestMap.values()],
     tempDirExhaustedClasses: [...state.tempDirExhaustedClasses],
     totals: {
-      iterations: state.successfulCases + state.realFailures + state.suiteTimeoutMarkers + state.tempDirExhaustedMarkers,
+      iterations: state.successfulCases + state.realFailures + state.exemptedFailures + state.suiteTimeoutMarkers + state.tempDirExhaustedMarkers,
       realFailures: state.realFailures,
+      exemptedFailures: state.exemptedFailures,
       suiteTimeoutMarkers: state.suiteTimeoutMarkers,
       tempDirExhaustedMarkers: state.tempDirExhaustedMarkers,
       successfulCases: state.successfulCases,

@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.columnar.string;
 
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 
 import java.io.IOException;
@@ -102,6 +103,47 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
             assertEquals(StringMatchOracle.expected(docSlots, terms::contains), StringMatchOracle.matched(reader.matchAnyOf(terms, terms)));
         });
+    }
+
+    public void testAdvancingOverAClusteredColumnLandsOnTheNextMatch() throws IOException {
+        final BytesRef[] pool = pool();
+        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean(), randomBoolean());
+        withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
+            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            for (int round = 0; round < 10; round++) {
+                final BytesRef term = randomFrom(pool);
+                assertAdvances(StringMatchOracle.expected(docSlots, term::equals), reader.matchTerm(term));
+
+                final BytesRef other = randomFrom(pool);
+                final BytesRef lower = term.compareTo(other) <= 0 ? term : other;
+                final BytesRef upper = term.compareTo(other) <= 0 ? other : term;
+                assertAdvances(
+                    StringMatchOracle.expected(docSlots, value -> StringMatchOracle.inRange(value, lower, true, upper, true)),
+                    reader.matchRange(lower, true, upper, true)
+                );
+
+                final BytesRef prefix = new BytesRef(term.bytes, term.offset, between(1, term.length));
+                assertAdvances(
+                    StringMatchOracle.expected(docSlots, value -> StringMatchOracle.startsWith(value, prefix)),
+                    reader.matchPrefix(prefix)
+                );
+
+                final NavigableSet<BytesRef> terms = new TreeSet<>(List.of(term, other));
+                assertAdvances(StringMatchOracle.expected(docSlots, terms::contains), reader.matchAnyOf(terms, terms));
+            }
+        });
+    }
+
+    private static void assertAdvances(List<Integer> expected, DocIdSetIterator iterator) throws IOException {
+        int doc = -1;
+        while (doc != DocIdSetIterator.NO_MORE_DOCS) {
+            final boolean step = randomBoolean();
+            final int target = step ? doc + 1 : doc + between(1, 2 * PER_GROUP);
+            doc = step ? iterator.nextDoc() : iterator.advance(target);
+            final int found = Collections.binarySearch(expected, target);
+            final int next = found >= 0 ? found : -found - 1;
+            assertEquals("from " + target, next < expected.size() ? expected.get(next) : DocIdSetIterator.NO_MORE_DOCS, doc);
+        }
     }
 
     public void testTheBoundsOfAChunkKeepAsManyBytesAsTheOptionSays() throws IOException {

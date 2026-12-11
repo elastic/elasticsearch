@@ -44,10 +44,10 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
-import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.IgnoreMalformedStoredValues;
@@ -56,6 +56,7 @@ import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
 import org.elasticsearch.index.mapper.OnFailureStoredValues;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.mapper.flattened.KeyFilteredSlots;
 import org.elasticsearch.transport.Transports;
@@ -687,7 +688,7 @@ public final class FieldSubsetReader extends SequentialStoredFieldsLeafReader {
      */
     private static final class FilteredIgnoredSourceDocValues extends MultiValuedSortableBinaryDocValues.DecodedBinaryDocValues
         implements
-            BlockLoader.OptionalDecodeMemoryUsageEstimator {
+            BytesChargeable {
 
         private final BinaryDocValues delegate;
         private final MultiValuedSortableBinaryDocValues multiValues;
@@ -714,8 +715,8 @@ public final class FieldSubsetReader extends SequentialStoredFieldsLeafReader {
         }
 
         @Override
-        public long maxDecodeBytes() {
-            return delegate instanceof BlockLoader.OptionalDecodeMemoryUsageEstimator estimator ? estimator.maxDecodeBytes() : -1;
+        public long bytesToCharge() {
+            return delegate instanceof BytesChargeable estimator ? estimator.bytesToCharge() : TrackingBinaryDocValues.ESTIMATED_SIZE;
         }
 
         @Override

@@ -10,6 +10,7 @@
 package org.elasticsearch.action.support;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.UntypedActionRequest;
@@ -25,8 +26,10 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.notNullValue;
@@ -125,9 +128,110 @@ public class TransportActionTests extends ESTestCase {
         assertThat(response.executingThreadId, equalTo(Thread.currentThread().getId()));
     }
 
+    /**
+     * Transport inbound path: already on the action executor, then {@code executeDirect}. If an action filter
+     * resumes the chain on another pool (as {@code SecurityActionFilter} can on {@code generic}), {@code doExecute}
+     * must still run on the action executor — see #166896.
+     */
+    public void testExecuteDirectReForksOntoActionExecutorAfterAsyncFilter() throws Exception {
+        String actionName = randomAlphaOfLength(randomInt(30));
+        var actionExecutor = threadPool.executor(ThreadPool.Names.MANAGEMENT);
+
+        ActionFilter asyncFilter = new ActionFilter() {
+            @Override
+            public int order() {
+                return 0;
+            }
+
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+                Task task,
+                String action,
+                Request request,
+                ActionListener<Response> listener,
+                ActionFilterChain<Request, Response> chain
+            ) {
+                threadPool.generic().execute(() -> chain.proceed(task, action, request, listener));
+            }
+        };
+
+        AtomicInteger actionExecutorSubmissions = new AtomicInteger();
+        Executor countingActionExecutor = command -> {
+            actionExecutorSubmissions.incrementAndGet();
+            actionExecutor.execute(command);
+        };
+
+        var transportAction = getTestTransportAction(actionName, countingActionExecutor, new ActionFilters(Set.of(asyncFilter)));
+        PlainActionFuture<TestResponse> future = new PlainActionFuture<>();
+
+        // Simulate HandledTransportAction: transport has already dispatched onto the action executor.
+        actionExecutor.execute(() -> transportAction.executeDirect(null, new TestRequest(), future));
+
+        var response = future.get();
+        assertThat(response, notNullValue());
+        assertThat(response.executingThreadName, containsString("[management]"));
+        assertThat(
+            "async filter resume on generic should cause a re-fork onto the action executor",
+            actionExecutorSubmissions.get(),
+            equalTo(1)
+        );
+    }
+
+    public void testExecuteDirectDoesNotReForkWhenFilterStaysOnSamePool() throws Exception {
+        String actionName = randomAlphaOfLength(randomInt(30));
+        var actionExecutor = threadPool.executor(ThreadPool.Names.MANAGEMENT);
+
+        // Sync proceed, or async resume on another thread of the same pool — neither should re-fork.
+        ActionFilter filter = new ActionFilter() {
+            @Override
+            public int order() {
+                return 0;
+            }
+
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+                Task task,
+                String action,
+                Request request,
+                ActionListener<Response> listener,
+                ActionFilterChain<Request, Response> chain
+            ) {
+                if (randomBoolean()) {
+                    chain.proceed(task, action, request, listener);
+                } else {
+                    // Submit onto the real pool (not the counting wrapper) so this is not counted as a re-fork.
+                    actionExecutor.execute(() -> chain.proceed(task, action, request, listener));
+                }
+            }
+        };
+
+        AtomicInteger actionExecutorSubmissions = new AtomicInteger();
+        Executor countingActionExecutor = command -> {
+            actionExecutorSubmissions.incrementAndGet();
+            actionExecutor.execute(command);
+        };
+
+        var transportAction = getTestTransportAction(actionName, countingActionExecutor, new ActionFilters(Set.of(filter)));
+        PlainActionFuture<TestResponse> future = new PlainActionFuture<>();
+
+        actionExecutor.execute(() -> transportAction.executeDirect(null, new TestRequest(), future));
+
+        var response = future.get();
+        assertThat(response, notNullValue());
+        assertThat(response.executingThreadName, containsString("[management]"));
+        assertThat("staying on the action executor pool must not pay an extra executor hop", actionExecutorSubmissions.get(), equalTo(0));
+    }
+
     private TransportAction<TestRequest, TestResponse> getTestTransportAction(String actionName, Executor executor) {
-        ActionFilters actionFilters = ActionFilters.EMPTY;
-        TransportAction<TestRequest, TestResponse> transportAction = new TransportAction<>(
+        return getTestTransportAction(actionName, executor, ActionFilters.EMPTY);
+    }
+
+    private TransportAction<TestRequest, TestResponse> getTestTransportAction(
+        String actionName,
+        Executor executor,
+        ActionFilters actionFilters
+    ) {
+        return new TransportAction<>(
             actionName,
             actionFilters,
             new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet()),
@@ -138,7 +242,6 @@ public class TransportActionTests extends ESTestCase {
                 listener.onResponse(new TestResponse(Thread.currentThread().getName(), Thread.currentThread().getId()));
             }
         };
-        return transportAction;
     }
 
     private static class TestRequest extends UntypedActionRequest {

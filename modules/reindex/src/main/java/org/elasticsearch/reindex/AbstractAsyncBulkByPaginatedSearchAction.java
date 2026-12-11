@@ -10,6 +10,7 @@
 package org.elasticsearch.reindex;
 
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchGenerationException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.Version;
@@ -32,6 +33,7 @@ import org.elasticsearch.common.BackoffPolicy;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
@@ -61,7 +63,11 @@ import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -763,12 +769,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return;
             }
 
-            if (paginatedHitSource.hasMoreBatches() == false) {
-                // Index contains fewer matching docs than max_docs (found < max_docs <= batch size)
-                refreshAndFinish(emptyList(), emptyList(), false);
-                return;
-            }
-
             onSuccess.run();
         } catch (Exception t) {
             finishHim(t);
@@ -787,6 +787,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
             onPaginatedSearchResponse(asyncResponse);
+            return;
+        }
+        if (paginatedHitSource.hasMoreBatches() == false) {
+            // A source with no cursor has nothing to ask for after this page.
+            refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
         if (task.isRelocationRequested()) {
@@ -1176,7 +1181,13 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         @Override
         public void setSource(Map<String, Object> source) {
-            request.source(source);
+            // Write the source into small pages instead of one large byte array. Large arrays waste heap that the circuit breaker
+            // does not account for, which can lead to an OOM on large documents.
+            try (XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON, new BytesStreamOutput())) {
+                request.source(BytesReference.bytes(builder.map(source)), XContentType.JSON);
+            } catch (IOException e) {
+                throw new ElasticsearchGenerationException("Failed to generate source", e);
+            }
         }
 
         @Override

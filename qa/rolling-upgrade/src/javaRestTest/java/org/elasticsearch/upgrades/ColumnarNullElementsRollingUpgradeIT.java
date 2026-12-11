@@ -208,7 +208,7 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         }
     }
 
-    /** The ids of the nodes that hold a copy of the shard the document {@code id} is routed to. */
+    /** The ids of the nodes that hold an active copy of the shard the document {@code id} is routed to. */
     private static List<String> nodesWithCopy(String index, String id) throws IOException {
         Request request = new Request("GET", "/" + index + "/_search_shards");
         request.addParameter("routing", id);
@@ -216,7 +216,10 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         List<Map<String, Object>> copies = ObjectPath.evaluate(response, "shards.0");
         List<String> nodes = new ArrayList<>();
         for (Map<String, Object> copy : copies) {
-            nodes.add((String) copy.get("node"));
+            // Skip the target of a relocation, which may not have received the document yet.
+            if ("INITIALIZING".equals(copy.get("state")) == false) {
+                nodes.add((String) copy.get("node"));
+            }
         }
         assertThat("copies of the shard of " + index + "/" + id, nodes.size(), equalTo(2));
         return nodes;

@@ -644,12 +644,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
         return out;
     }
 
-    public void testStreamingRecoverySkewSafeMissesStripeCapture() throws Exception {
-        // reader-B2 (elastic/elasticsearch#150920): on the STREAMING decoder path a lenient parse-error recovery
-        // rebuilds the parser and resets the byte baseline (parserSliceStart stays 0), so every record after the
-        // malformed line is attributed a stripe TOO EARLY. forEachRun's alignment is count-only and NDJSON has no
-        // emit-time byte tripwire, so the mis-attributed stripes would commit. Must safe-miss. Proven to publish
-        // skewed fragments without the offsetBaselineLost gate.
+    public void testStreamingRecoveryKeepsStripeOffsetsExact() throws Exception {
+        // A lenient parse-error recovery on the streaming path re-anchors on the chunk buffer, so record offsets stay
+        // file-global and stripe capture still publishes: the malformed record is simply absent from its stripe.
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 30; i++) {
             sb.append(i == 6 ? "{\"a\":!}\n" : "{\"a\":" + (i % 10) + "}\n"); // record 6 malformed, same 8-byte width
@@ -673,12 +670,15 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
                 it.next().releaseBlocks();
             }
         }
-        assertNull("a streaming-recovery offset-baseline reset must safe-miss the whole stripe publish", sink.get(o.path().toString()));
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        assertNotNull("recovery must not disable stripe capture", raw);
+        long totalRows = raw.stream().mapToLong(m -> ((Number) m.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue()).sum();
+        assertEquals("every record except the malformed one is harvested", 29L, totalRows);
     }
 
     public void testCleanStreamingScanStillHarvestsStripes() throws Exception {
-        // Over-suppression guard: offsetBaselineLost fires ONLY on recovery, so a clean streaming scan (no
-        // malformed line) still harvests + publishes stripe stats. Also the suite's first streaming-path coverage.
+        // A clean streaming scan (no malformed line) harvests + publishes stripe stats. Also the suite's first
+        // streaming-path coverage.
         byte[] bytes = ndjson(0, 12);
         StorageObject o = streamingMemoryObject(bytes);
         FormatReadContext ctx = FormatReadContext.builder()
@@ -727,7 +727,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -872,7 +874,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override

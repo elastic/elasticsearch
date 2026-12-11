@@ -12,7 +12,9 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -36,8 +38,11 @@ import java.util.function.IntPredicate;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -139,14 +144,150 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String dataset = registerDataset("zero_split_page1", glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
-        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers())) {
-            assertThat(getValuesList(response).get(0).get(0), equalTo((long) FILES * ROWS_PER_FILE));
+        // SUM(id) avoids warm COUNT(*) short-circuiting on the second run after paged harvests row_count.
+        String q = "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)";
+        List<List<Object>> pagedRows;
+        EsqlQueryProfile pagedProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers())) {
+            pagedRows = getValuesList(response);
+            assertThat(pagedRows.get(0).get(1), equalTo((long) FILES * ROWS_PER_FILE));
+            pagedProfile = response.getExecutionInfo().queryProfile();
         }
         assertThat(
             "0-split page 1 must list later pages rather than drop the empty self-assign",
             CountingStorageProvider.listingPages(),
             greaterThan(1L)
         );
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(pagedRows));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(eagerProfile.filesScanned(), equalTo(FILES));
+        assertThat(eagerProfile.splitsScanned(), equalTo(FILES));
+        assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));
+        assertThat(pagedProfile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+        assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+        assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
+    }
+
+    public void testStatsCountProfileMatchesEager() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("stats_profile", FILES, ROWS_PER_FILE);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchema(coordinator, dataset);
+
+        String q = "FROM " + dataset + " | STATS s = SUM(id), c = COUNT(*)";
+        long planningBytesPerList = 128L;
+        EsqlQueryProfile pagedTc1 = null;
+        EsqlQueryProfile pagedTc4 = null;
+        List<List<Object>> pagedRows = null;
+        for (int tc : List.of(1, 4)) {
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            CountingStorageProvider.recordPlanningIoPerList(planningBytesPerList);
+            try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(tc))) {
+                assertThat("tc=" + tc, CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+                if (tc == 1) {
+                    pagedRows = getValuesList(response);
+                    pagedTc1 = response.getExecutionInfo().queryProfile();
+                } else {
+                    assertThat(getValuesList(response), equalTo(pagedRows));
+                    pagedTc4 = response.getExecutionInfo().queryProfile();
+                    assertThat(externalScanStatuses(response).size(), greaterThanOrEqualTo(2));
+                }
+            }
+        }
+
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(pagedRows));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(eagerProfile.filesScanned(), equalTo(FILES));
+        assertThat(eagerProfile.splitsScanned(), equalTo(FILES));
+        assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));
+        for (EsqlQueryProfile pagedProfile : List.of(pagedTc1, pagedTc4)) {
+            assertThat(pagedProfile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+            assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+            assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
+            assertThat(pagedProfile.bytesScanned(), equalTo(eagerProfile.bytesScanned()));
+            // Subtract resolution I/O (tc=1 warms remaining file stats at resolution) to isolate Page-1 + refill LIST I/O.
+            assertThat(
+                pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(),
+                equalTo((long) FILES / PAGE_SIZE)
+            );
+            assertThat(
+                pagedProfile.externalPlanningBytesRead() - pagedProfile.externalResolutionBytesRead(),
+                equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList)
+            );
+        }
+        assertThat(pagedTc4.externalResolutionRequests(), equalTo(0L));
+        assertThat(pagedTc4.externalPlanningRequests(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat(pagedTc4.externalPlanningBytesRead(), equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList));
+    }
+
+    /**
+     * Smoke guard for paged {@code LIMIT} with profiling enabled: {@code FROM | LIMIT 1} is a pushed
+     * limit where {@code shouldQuiesceBeforeRefill()} returns {@code false}, so producers can still
+     * append later pages before the first row is delivered. Verifies no crash, {@code bytesPlanned > 0},
+     * and at least Page 1 ({@code PAGE_SIZE .. FILES}) is counted.
+     */
+    public void testPagedLimitEarlyStopProfile() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("limit_profile", FILES, ROWS_PER_FILE);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchema(coordinator, dataset);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, "FROM " + dataset + " | LIMIT 1", pagedReducers())) {
+            assertThat(getValuesList(response).size(), equalTo(1));
+            EsqlQueryProfile profile = response.getExecutionInfo().queryProfile();
+            assertThat(profile.filesScanned(), greaterThanOrEqualTo(PAGE_SIZE));
+            assertThat(profile.filesScanned(), lessThanOrEqualTo(FILES));
+            assertThat(profile.splitsScanned(), greaterThanOrEqualTo(PAGE_SIZE));
+            assertThat(profile.splitsScanned(), lessThanOrEqualTo(FILES));
+            assertThat(profile.bytesPlanned(), greaterThan(0L));
+        }
+    }
+
+    /**
+     * Release-build {@code WHERE | LIMIT} query that must refill through the last listing page
+     * (only the last file matches). Runs with default pragmas (no snapshot-only
+     * {@code external_paged_reducers}), so Page-1-only scan or planning-I/O accounting fails.
+     */
+    public void testReleaseBuildLimitRefillProfile() throws Exception {
+        String dataset = registerCsvActionDataset("release_limit_refill_profile", FILES, ROWS_PER_FILE, f -> f == FILES - 1);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1", QueryPragmas.EMPTY).close();
+
+        long planningBytesPerList = 128L;
+        String q = "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.recordPlanningIoPerList(planningBytesPerList);
+        EsqlQueryProfile pagedProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, null)) {
+            assertThat(getValuesList(response).size(), equalTo(ROWS_PER_FILE));
+            pagedProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat(pagedProfile.filesScanned(), equalTo(FILES));
+        assertThat(pagedProfile.splitsScanned(), equalTo(FILES));
+        assertThat(pagedProfile.bytesPlanned(), greaterThan(0L));
+        assertThat(pagedProfile.externalPlanningRequests(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat(pagedProfile.externalPlanningBytesRead(), equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList));
+
+        QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
+        CountingStorageProvider.reset();
+        CountingStorageProvider.recordPlanningIoPerList(planningBytesPerList);
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eager)) {
+            assertThat(getValuesList(response).size(), equalTo(ROWS_PER_FILE));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
     }
 
     /**
@@ -178,16 +319,43 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         warmSchema(coordinator, streamed);
         warmSchema(coordinator, eager);
 
-        String q = "FROM " + streamed + ", " + eager + " | STATS c = COUNT(*)";
+        String q = "FROM " + streamed + ", " + eager + " | STATS s = SUM(id), c = COUNT(*)";
         List<List<Object>> expected;
-        try (EsqlQueryResponse response = query(coordinator, q, eagerPragmas())) {
-            expected = getValuesList(response);
-        }
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
-        try (EsqlQueryResponse response = query(coordinator, q, pagedReducers())) {
-            assertThat(getValuesList(response), equalTo(expected));
+        EsqlQueryProfile pagedProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers())) {
+            expected = getValuesList(response);
+            pagedProfile = response.getExecutionInfo().queryProfile();
         }
+        assertThat(
+            "streamed leaf must page (3 pages) plus 1 page from the eager leaf",
+            CountingStorageProvider.listingPages(),
+            equalTo((long) FILES / PAGE_SIZE + 1)
+        );
+        EsqlQueryProfile eagerProfile;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, eagerPragmas())) {
+            assertThat(getValuesList(response), equalTo(expected));
+            eagerProfile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(eagerProfile.filesScanned(), equalTo(FILES + 1));
+        assertThat(eagerProfile.splitsScanned(), equalTo(FILES + 1));
+        assertThat(eagerProfile.bytesPlanned(), greaterThan(0L));
+        assertThat(pagedProfile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+        assertThat(pagedProfile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+        assertThat(pagedProfile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
+    }
+
+    public void testStreamedStatsReturnsPlanningBreakerToBaseline() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("breaker_stats", FILES, ROWS_PER_FILE);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchema(coordinator, dataset);
+        long before = requestBreakerUsed(coordinator);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers())) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) FILES * ROWS_PER_FILE));
+        }
+        assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
     }
 
     public void testStatsListsEachPageOnce() throws Exception {
@@ -212,6 +380,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String dataset = registerCsvDataset("stats_cancel_refill", FILES, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
+        long before = requestBreakerUsed(coordinator);
 
         CountingStorageProvider.holdOnResume();
         String marker = "paged_stats_refill_cancel_" + System.nanoTime();
@@ -238,10 +407,32 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
                     .count();
                 assertThat("cancelled STATS refill must not leak the query task", leftover, equalTo(0L));
             });
+            assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
         } finally {
             if (CountingStorageProvider.resumeRelease() != null) {
                 CountingStorageProvider.resumeRelease().countDown();
             }
+        }
+    }
+
+    public void testListingCapFailureReturnsPlanningBreakerToBaseline() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("breaker_refill_fail", FILES, ROWS_PER_FILE);
+        String coordinator = internalCluster().getNodeNames()[0];
+        // Fresh listing: a warm complete list would miss the listed-objects cap.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        long before = requestBreakerUsed(coordinator);
+        updateClusterSettings(Settings.builder().put("esql.external.max_listed_objects", 3));
+        try {
+            Exception thrown = expectThrows(
+                Exception.class,
+                () -> query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers()).close()
+            );
+            assertThat(ExceptionsHelper.unwrapCause(thrown).getMessage(), containsString("max_listed_objects"));
+            assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_listed_objects"));
         }
     }
 
@@ -280,8 +471,22 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         );
     }
 
+    private static QueryPragmas pagedReducers(int taskConcurrency) {
+        return new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .put("task_concurrency", taskConcurrency)
+                .build()
+        );
+    }
+
     private static QueryPragmas eagerPragmas() {
         return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build());
+    }
+
+    private long requestBreakerUsed(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST).getUsed();
     }
 
     private void cancelThenReleaseHold(String coordinator, String marker) throws Exception {

@@ -194,6 +194,12 @@ tasks.register("updateCIBwcVersions") {
     writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
     writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
     expandList(
+      ".buildkite/pipelines/lucene-snapshot/run-tests.yml",
+      ".buildkite/pipelines/lucene-snapshot/run-tests.template.yml",
+      "BWC_LIST",
+      filterIntermediatePatches(unreleasedIndexCompatible)
+    )
+    expandList(
       ".buildkite/pipelines/intake.yml",
       ".buildkite/pipelines/intake.template.yml",
       "BWC_LIST",

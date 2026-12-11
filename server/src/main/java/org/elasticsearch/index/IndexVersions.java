@@ -316,6 +316,7 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_DROPS_NULL_ELEMENTS = def(9_142_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_IP_FIELD = def(9_143_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_VALUES_LENGTH = def(9_144_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion DISK_BBQ_ES970_FORMAT = def(9_145_0_00, Version.LUCENE_10_5_2);
 
     public static final IndexVersion UPGRADE_TO_LUCENE_10_6_0 = def(9_300_00_0, Version.LUCENE_10_6_0);
     public static final IndexVersion UPGRADE_TO_LUCENE_11_0_0 = def(9_301_00_0, Version.LUCENE_11_0_0);

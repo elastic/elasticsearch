@@ -282,8 +282,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      * https://github.com/elastic/elasticsearch/issues/167192).
      */
     public void testSliceEnabledRequiresRoutingThroughIndexMetadata() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings sliced = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         DocumentMapper slicedMapper = createMapperService(sliced, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
             .documentMapper();
@@ -313,7 +311,7 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      */
     public void testExplicitRequiredRoutingIsInSource() throws Exception {
         Settings settings = getIndexSettings();
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && randomBoolean()) {
+        if (randomBoolean()) {
             settings = Settings.builder().put(settings).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         }
         DocumentMapper mapper = createMapperService(
@@ -332,8 +330,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
     }
 
     public void testSliceEnabledWritesRoutingOnNestedDocuments() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings settings = Settings.builder()
             .put(getIndexSettings())
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
@@ -365,8 +361,6 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
      * The slice filter of the search execution context matches the root and nested documents of the selected slices only.
      */
     public void testSliceFilterMatchesSelectedSlices() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
         MapperService mapperService = createMapperService(settings, mapping(b -> {
             b.startObject("n");
@@ -424,9 +418,70 @@ public class RoutingFieldMapperTests extends MetadataMapperTestCase {
         });
     }
 
-    public void testSliceEnabledIncludeInParentDoesNotDuplicateRootRouting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+<<<<<<< HEAD
+=======
+    /**
+     * The slice filter targets {@code _slice_key} so each segment answers it through the index sort instead of
+     * scanning {@code _routing} doc values laid out in hash order.
+     */
+    public void testSliceFilterUsesIndexSortScorer() throws Exception {
+        Settings settings = Settings.builder().put(getIndexSettings()).put(IndexSettings.SLICE_ENABLED.getKey(), true).build();
+        MapperService mapperService = createMapperService(settings, mapping(b -> {}));
 
+        withLuceneIndex(mapperService, iw -> {
+            for (String slice : List.of("s1", "s2", "s3")) {
+                for (int d = 0; d < 5; d++) {
+                    iw.addDocument(mapperService.documentMapper().parse(source(slice + d, b -> {}, slice)).rootDoc());
+                }
+            }
+        }, reader -> {
+            // the query cache would wrap the scorer supplier and hide its type
+            IndexSearcher searcher = new IndexSearcher(reader);
+            searcher.setQueryCache(null);
+            SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
+
+            context.setSliceSelection(SliceSelection.of(List.of("s1")));
+            Query filter = context.sliceFilter();
+            assertEquals(
+                XSortedSetDocValuesRangeQuery.newSlowExactQuery(SliceIndexing.SLICE_KEY_FIELD_NAME, SliceIndexing.encodeSliceKey("s1")),
+                filter
+            );
+            assertEquals(5, searcher.count(filter));
+
+            Weight weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
+            assertFalse(reader.leaves().isEmpty());
+            for (LeafReaderContext leaf : reader.leaves()) {
+                assertThat(weight.scorerSupplier(leaf), instanceOf(XSortedSkipperScorerSupplier.class));
+            }
+
+            // several slices become one exact query per slice
+            context.setSliceSelection(SliceSelection.of(List.of("s1", "s3")));
+            assertEquals(
+                new ConstantScoreQuery(
+                    new BooleanQuery.Builder().add(
+                        XSortedSetDocValuesRangeQuery.newSlowExactQuery(
+                            SliceIndexing.SLICE_KEY_FIELD_NAME,
+                            SliceIndexing.encodeSliceKey("s1")
+                        ),
+                        BooleanClause.Occur.SHOULD
+                    )
+                        .add(
+                            XSortedSetDocValuesRangeQuery.newSlowExactQuery(
+                                SliceIndexing.SLICE_KEY_FIELD_NAME,
+                                SliceIndexing.encodeSliceKey("s3")
+                            ),
+                            BooleanClause.Occur.SHOULD
+                        )
+                        .build()
+                ),
+                context.sliceFilter()
+            );
+            assertEquals(10, searcher.count(context.sliceFilter()));
+        });
+    }
+
+>>>>>>> a7a85fd449e2feb222d7031fbb8b5e89002de551
+    public void testSliceEnabledIncludeInParentDoesNotDuplicateRootRouting() throws Exception {
         Settings settings = Settings.builder()
             .put(getIndexSettings())
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)

@@ -152,7 +152,7 @@ public class PointFieldMapper extends AbstractPointGeometryFieldMapper<Cartesian
 
         @Nullable
         private String offsetsFieldName(MapperBuilderContext context) {
-            if (indexCreatedVersion.before(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER)) {
+            if (indexCreatedVersion.before(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)) {
                 return null;
             }
             // point has no multi_value parameter, so it always accepts arrays.

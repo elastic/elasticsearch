@@ -154,7 +154,7 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarKeepsArrayOrder() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER);
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
         assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
         assertThat(
             syntheticSource(mapper, b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")),
@@ -162,9 +162,14 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
         );
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_PRESERVES_ARRAY_ORDER} keeps returning the values sorted and deduplicated. */
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the values sorted and
+     * deduplicated.
+     */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER));
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
         assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
         ParsedDocument doc = mapper.parse(source(b -> b.array("field", "9.6.2", "4.8.7", "4.8.7", "1.2.7")));
         assertThat(doc.rootDoc().getFields("field.offsets"), empty());

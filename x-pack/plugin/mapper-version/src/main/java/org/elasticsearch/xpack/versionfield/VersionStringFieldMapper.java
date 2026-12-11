@@ -155,7 +155,7 @@ public class VersionStringFieldMapper extends FieldMapper {
 
         @Nullable
         private String offsetsFieldName(MapperBuilderContext context) {
-            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER)) {
+            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)) {
                 return null;
             }
             // Version fields have no multi_value parameter, so they always accept arrays.

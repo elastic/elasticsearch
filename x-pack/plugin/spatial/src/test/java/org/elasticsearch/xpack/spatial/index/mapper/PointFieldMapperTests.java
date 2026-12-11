@@ -570,7 +570,7 @@ public class PointFieldMapperTests extends CartesianFieldMapperTests {
     }
 
     public void testColumnarKeepsArrayOrder() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER);
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
         assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
         assertThat(
             syntheticSource(mapper, b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")),
@@ -578,9 +578,11 @@ public class PointFieldMapperTests extends CartesianFieldMapperTests {
         );
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_PRESERVES_ARRAY_ORDER} keeps returning the points sorted. */
+    /** An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the points sorted. */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER));
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
         assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
         ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (57.5 44.5)", "POINT (19.5 39.5)", "POINT (57.5 44.5)")));
         assertThat(doc.rootDoc().getFields("field.offsets"), empty());

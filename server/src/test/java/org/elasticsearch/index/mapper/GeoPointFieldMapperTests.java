@@ -807,7 +807,7 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
     private static final String QUANTIZED_B = "{\"lat\":-40.00000000465661,\"lon\":-60.00000002793968}";
 
     public void testColumnarKeepsArrayOrder() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER);
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER);
         assertThat(mapper.mappers().getMapper("field").getOffsetFieldName(), equalTo("field.offsets"));
         assertThat(
             syntheticSource(mapper, b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")),
@@ -815,9 +815,11 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         );
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_PRESERVES_ARRAY_ORDER} keeps returning the points sorted. */
+    /** An index created before {@link IndexVersions#COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER} keeps returning the points sorted. */
     public void testColumnarBeforeArrayOrderSortsValues() throws IOException {
-        DocumentMapper mapper = columnarDocumentMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER));
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)
+        );
         assertNull(mapper.mappers().getMapper("field").getOffsetFieldName());
         ParsedDocument doc = mapper.parse(source(b -> b.array("field", "POINT (20 10)", "POINT (-60 -40)", "POINT (20 10)")));
         assertThat(doc.rootDoc().getFields("field.offsets"), empty());

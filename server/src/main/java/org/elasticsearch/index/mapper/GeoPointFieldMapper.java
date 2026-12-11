@@ -265,7 +265,7 @@ public class GeoPointFieldMapper extends AbstractPointGeometryFieldMapper<GeoPoi
         @Nullable
         private String offsetsFieldName(MapperBuilderContext context) {
             // Script values have no array in the source, so there is no order to keep.
-            if (hasScript || indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_PRESERVES_ARRAY_ORDER)) {
+            if (hasScript || indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER)) {
                 return null;
             }
             // geo_point has no multi_value parameter, so it always accepts arrays.

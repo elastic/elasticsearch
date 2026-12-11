@@ -17,6 +17,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
@@ -89,10 +90,17 @@ public final class QueryCpuCap {
     public static Exception resolve(Exception failure, EsqlExecutionInfo executionInfo) {
         ElasticsearchException exceeded = find(failure);
         if (exceeded != null) {
-            executionInfo.cpuCapExceeded(exceeded);
+            executionInfo.recordCpuCapExceeded(exceeded);
         }
         Exception recorded = executionInfo.cpuCapFailure();
-        return recorded != null ? recorded : failure;
+        if (recorded == null) {
+            return failure;
+        }
+        // a failure of another node that came first is not hidden by the cap that was noticed during the teardown; a cancel says nothing
+        if (exceeded == null && ExceptionsHelper.unwrap(failure, TaskCancelledException.class) == null) {
+            recorded.addSuppressed(failure);
+        }
+        return recorded;
     }
 
     /**

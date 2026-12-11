@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
@@ -21,12 +22,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class QueryCpuCapTests extends ESTestCase {
@@ -76,11 +80,11 @@ public class QueryCpuCapTests extends ESTestCase {
         assertThat(QueryCpuCap.resolve(cancelled, info), sameInstance(cancelled));
         Exception wrapped = new ElasticsearchException("wrapped", cancelled);
         assertThat(QueryCpuCap.resolve(wrapped, info), sameInstance(wrapped));
-        assertFalse(info.cpuCapExceeded());
+        assertThat(info.cpuCapFailure(), nullValue());
 
         ElasticsearchStatusException exceeded = QueryCpuCap.exceeded(1, 2);
-        info.cpuCapExceeded(exceeded);
-        assertTrue(info.cpuCapExceeded());
+        info.recordCpuCapExceeded(exceeded);
+        assertThat(info.cpuCapFailure(), notNullValue());
         assertThat(QueryCpuCap.resolve(cancelled, info), sameInstance(exceeded));
     }
 
@@ -94,7 +98,7 @@ public class QueryCpuCapTests extends ESTestCase {
             QueryCpuCap.resolve(remote, info),
             sameInstance(exceeded)
         );
-        assertTrue(info.cpuCapExceeded());
+        assertThat(info.cpuCapFailure(), notNullValue());
     }
 
     /** A cancel that the cap caused can be what a query ends with, with the cap only suppressed: the cap is still what is reported. */
@@ -104,14 +108,14 @@ public class QueryCpuCapTests extends ESTestCase {
         Exception cancelled = new TaskCancelledException("cancelled on failure");
         cancelled.addSuppressed(exceeded);
         assertThat(QueryCpuCap.resolve(cancelled, info), sameInstance(exceeded));
-        assertTrue(info.cpuCapExceeded());
+        assertThat(info.cpuCapFailure(), notNullValue());
     }
 
     public void testTheFirstFailureRecordedStays() {
         EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         ElasticsearchStatusException first = QueryCpuCap.exceeded(1, 2);
-        info.cpuCapExceeded(first);
-        info.cpuCapExceeded(QueryCpuCap.exceeded(1, 3));
+        info.recordCpuCapExceeded(first);
+        info.recordCpuCapExceeded(QueryCpuCap.exceeded(1, 3));
         assertThat(info.cpuCapFailure(), sameInstance(first));
     }
 
@@ -121,8 +125,51 @@ public class QueryCpuCapTests extends ESTestCase {
         info.queryProfile().planningCpuNanos(100);
         info.queryProfile().addSplitDiscoveryCpuNanos(20);
         assertThat(info.cpuBaselineNanos(), equalTo(120L));
-        info.finishedComputeCpuNanos(() -> 3);
+        info.trackPhaseCpu(() -> 3);
         assertThat(info.cpuBaselineNanos(), equalTo(123L));
+    }
+
+    public void testTheCpuOfAPhaseStaysInTheBaselineWhenItEnds() {
+        EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicLong first = new AtomicLong(5);
+        AtomicLong second = new AtomicLong(7);
+        Releasable firstPhase = info.trackPhaseCpu(first::get);
+        Releasable secondPhase = info.trackPhaseCpu(second::get);
+        assertThat("phases that overlap each count", info.cpuBaselineNanos(), equalTo(12L));
+
+        first.set(6);
+        firstPhase.close();
+        first.set(1000); // what the phase reports after it ended is not read again
+        assertThat("an ended phase keeps what it used", info.cpuBaselineNanos(), equalTo(13L));
+        firstPhase.close();
+        assertThat("closing twice adds it once", info.cpuBaselineNanos(), equalTo(13L));
+
+        second.set(10);
+        secondPhase.close();
+        assertThat(info.cpuBaselineNanos(), equalTo(16L));
+    }
+
+    public void testResolveKeepsTheFailureThatCameBeforeTheCap() {
+        EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        ElasticsearchStatusException cap = QueryCpuCap.exceeded(1, 2);
+        info.recordCpuCapExceeded(cap);
+        Exception other = new ElasticsearchStatusException("access denied", RestStatus.FORBIDDEN);
+
+        Exception resolved = QueryCpuCap.resolve(other, info);
+
+        assertThat(resolved, sameInstance(cap));
+        assertThat(resolved.getSuppressed(), arrayContaining(sameInstance(other)));
+    }
+
+    public void testResolveDoesNotKeepACancelAsSuppressed() {
+        EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        ElasticsearchStatusException cap = QueryCpuCap.exceeded(1, 2);
+        info.recordCpuCapExceeded(cap);
+
+        Exception resolved = QueryCpuCap.resolve(new TaskCancelledException("cancelled"), info);
+
+        assertThat(resolved, sameInstance(cap));
+        assertThat(resolved.getSuppressed().length, equalTo(0));
     }
 
     public void testWatcherFiresOnceWhenTheDriversAndTheBaselineExceedTheCap() {

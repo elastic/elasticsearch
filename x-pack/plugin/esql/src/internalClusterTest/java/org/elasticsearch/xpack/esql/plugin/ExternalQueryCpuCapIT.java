@@ -64,6 +64,8 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
     private static final int ROWS_PER_FILE = 500_000;
     /** Rows each FORK branch of the merge test returns: hashing them in the merge costs about a second of CPU. */
     private static final int MERGE_ROWS = 300_000;
+    /** Runs for several seconds: with a status interval of one second, the first check must still find the query running. */
+    private static final String LONG_HEAVY_QUERY = " | EVAL h = " + nestedHash(48) + " | STATS c = COUNT_DISTINCT(h)";
     private static final String HEAVY_QUERY = " | EVAL h = " + nestedHash(12) + " | STATS c = COUNT_DISTINCT(h)";
     /** Well above what planning spends and well below what reading the files costs. */
     private static final String CAP = "1s";
@@ -250,6 +252,50 @@ public class ExternalQueryCpuCapIT extends AbstractExternalDataSourceIT {
             assertThat(EsqlQueryMetricsCollectorIT.lastOutcome, equalTo(QueryMetricsListener.Outcome.SUCCESS));
             assertThat(EsqlQueryMetricsCollectorIT.lastMetrics, not(hasKey(QueryMetricsListener.QUOTA_TERMINATED)));
         }
+    }
+
+    /** The cap is for queries that read an external source: a query on an index is never cut, however low the cap is. */
+    public void testAQueryOnAnIndexIsNeverCut() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        client().admin().indices().prepareCreate("plain_index").setMapping("v", "type=long").get();
+        for (int i = 0; i < 100; i++) {
+            client().prepareIndex("plain_index").setSource("v", i).get();
+        }
+        client().admin().indices().prepareRefresh("plain_index").get();
+        setCap("1nanos");
+
+        // an index query is not metered, so there is no outcome to look at: it succeeds, with the right answer
+        try (
+            EsqlQueryResponse response = runOn(
+                coordinator,
+                "FROM plain_index | EVAL h = " + nestedHash(4).replace("id", "v") + " | STATS c = COUNT(*)"
+            )
+        ) {
+            assertThat(response.column(0).next(), equalTo(100L));
+        }
+    }
+
+    /** A pragma that accepts the risks cannot postpone the checks of the cap: the status interval is cut to its default (one second). */
+    public void testALongStatusIntervalPragmaDoesNotPostponeTheCap() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        String dataset = registerBigDataset(FILES);
+        setCap(CAP);
+
+        Exception e = expectThrows(Exception.class, () -> {
+            EsqlQueryRequest request = request("FROM " + dataset + LONG_HEAVY_QUERY, "round_robin");
+            request.pragmas(
+                new QueryPragmas(
+                    Settings.builder()
+                        .put(request.pragmas().settings())
+                        .put(QueryPragmas.STATUS_INTERVAL.getKey(), TimeValue.timeValueHours(1))
+                        .build()
+                )
+            );
+            client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TIMEOUT).close();
+        });
+
+        assertCapError(e);
+        assertReportedAsCappedOnce();
     }
 
     private static String nestedHash(int depth) {

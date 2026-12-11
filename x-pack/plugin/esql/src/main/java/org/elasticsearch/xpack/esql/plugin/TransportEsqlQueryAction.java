@@ -600,7 +600,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_NANOS, qp.splitDiscoveryNanos());
                 metrics.put(QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS, splitDiscoveryCpu);
                 metrics.put(QueryMetricsListener.BYTES_READ, ci.bytesRead());
-                if (outcome == QueryMetricsListener.Outcome.CANCELLED && executionInfo.cpuCapExceeded()) {
+                if (outcome == QueryMetricsListener.Outcome.CANCELLED && executionInfo.cpuCapFailure() != null) {
                     // The reason a query that is cancelled is not billed, for the collectors that tell it apart
                     metrics.put(QueryMetricsListener.QUOTA_TERMINATED, 1L);
                 }

@@ -18,6 +18,7 @@ import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.action.RestActions;
 import org.elasticsearch.search.crossproject.ProjectRoutingRequestInfo;
@@ -157,8 +158,11 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private transient volatile long cpuCapNanos = -1;
     /** The failure of the query if it exceeded the cap: the first one that is recorded stays. Coordinator-only, not serialized. */
     private final transient AtomicReference<Exception> cpuCapFailure = new AtomicReference<>();
-    /** The CPU of the computes of the query that have finished, which {@link #cpuBaselineNanos} adds to what planning used. */
-    private transient volatile LongSupplier finishedComputeCpuNanos = () -> 0L;
+    private final transient Object computeCpuLock = new Object();
+    /** The CPU of the phases of the query that are over, which {@link #cpuBaselineNanos} adds to what planning used. Guarded. */
+    private transient long overPhasesCpuNanos;
+    /** What the phases of the query that are running report so far, which {@link #cpuBaselineNanos} adds too. Guarded. */
+    private final transient List<LongSupplier> runningPhasesCpuNanos = new ArrayList<>();
     // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
@@ -373,13 +377,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * Records that the query exceeded the cap on its CPU time. The first failure recorded stays: it is the one the client gets, so
      * that the error does not depend on which part of the query noticed first. Not serialized.
      */
-    public void cpuCapExceeded(Exception failure) {
+    public void recordCpuCapExceeded(Exception failure) {
         cpuCapFailure.compareAndSet(null, failure);
-    }
-
-    /** @return whether the query exceeded the cap on its CPU time */
-    public boolean cpuCapExceeded() {
-        return cpuCapFailure.get() != null;
     }
 
     /** @return the failure that recorded that the query exceeded the cap on its CPU time, or {@code null} */
@@ -389,11 +388,30 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     }
 
     /**
-     * Installs how to read the CPU of the computes of the query that have finished, for {@link #cpuBaselineNanos}. The compute that
-     * dispatches the work to the data nodes installs the accumulator that every group and the coordinator's own drivers report to.
+     * Starts counting a phase of the query, such as the main query or one sub-plan, in {@link #cpuBaselineNanos}. {@code cpuNanos}
+     * reads the CPU of the computes of the phase that have finished so far: the accumulator that every group and the coordinator's
+     * drivers report to. Closing the result adds what the phase used to the total of the phases that are over, so that the CPU of a
+     * phase stays in the query when the phase ends, and phases that overlap each count. The phase is moved from running to over
+     * under one lock, so no reader counts it twice.
      */
-    public void finishedComputeCpuNanos(LongSupplier supplier) {
-        this.finishedComputeCpuNanos = Objects.requireNonNull(supplier);
+    public Releasable trackPhaseCpu(LongSupplier cpuNanos) {
+        synchronized (computeCpuLock) {
+            runningPhasesCpuNanos.add(cpuNanos);
+        }
+        return new Releasable() {
+            private boolean closed;
+
+            @Override
+            public void close() {
+                synchronized (computeCpuLock) {
+                    if (closed == false) {
+                        closed = true;
+                        runningPhasesCpuNanos.remove(cpuNanos);
+                        overPhasesCpuNanos += cpuNanos.getAsLong();
+                    }
+                }
+            }
+        };
     }
 
     /**
@@ -402,7 +420,13 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * used so far. The finished computes are read first, as {@link QueryCpuCap.Watcher} requires.
      */
     public long cpuBaselineNanos() {
-        long finished = finishedComputeCpuNanos.getAsLong();
+        long finished;
+        synchronized (computeCpuLock) {
+            finished = overPhasesCpuNanos;
+            for (LongSupplier running : runningPhasesCpuNanos) {
+                finished += running.getAsLong();
+            }
+        }
         return finished + queryProfile().planningCpuNanos() + queryProfile().splitDiscoveryCpuNanos();
     }
 

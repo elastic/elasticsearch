@@ -1906,13 +1906,17 @@ public class ComputeService {
                 new QueryLoad()
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
-            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.map(completionInfo -> {
+            final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
+            try (var computeListener = new ComputeListener(cancelQueryOnFailure, ActionListener.runBefore(listener, () -> {
+                Releasables.close(trackedCpu.get());
+            }).map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
                 if (exchangeSinkSupplier == null) {
                     failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
                 }
                 return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }), execInfo::addFailedWork)) {
+                trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
                 runCompute(
                     rootTask,
                     computeContext,
@@ -2153,10 +2157,12 @@ public class ComputeService {
     ) {
         List<Attribute> outputAttributes = resolvedPlan.output();
         var exchangeSource = new ExchangeSourceHandler(configuration.pragmas().exchangeBufferSize(), searchExecutor);
+        // what every group and the drivers of this node report to is what the cap on the CPU of the query adds up while this runs
+        final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
         listener = ActionListener.runBefore(listener, () -> {
             exchangeService.removeExchangeSourceHandler(sessionId);
-            // the reader holds the compute listener, which the execution info must not keep alive once the query is done
-            execInfo.finishedComputeCpuNanos(() -> 0L);
+            // closed once the phase is over: its CPU stays in the query, and the execution info stops holding the compute listener
+            Releasables.close(trackedCpu.get());
         });
         exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
         try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
@@ -2192,8 +2198,7 @@ public class ComputeService {
                 planTimeProfile,
                 computeListener.acquireCompute()
             );
-            // What every group and the drivers of this node report to is what the cap on the CPU of the query adds up
-            execInfo.finishedComputeCpuNanos(computeListener::executionCpuNanosSoFar);
+            trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
             // Dispatch to each data node with its assigned splits
             dataNodeComputeHandler.startExternalComputeOnDataNodes(
                 sessionId,
@@ -2746,7 +2751,7 @@ public class ComputeService {
                     }
                     // Recorded only now that the compute fails with it: the drivers can have finished before the cancel
                     if (capExecInfo != null) {
-                        capExecInfo.cpuCapExceeded(exceeded);
+                        capExecInfo.recordCpuCapExceeded(exceeded);
                     }
                     l.onFailure(exceeded);
                 }), capWatcher::close);
@@ -3064,6 +3069,17 @@ public class ComputeService {
         return maxQueryCpuNanos;
     }
 
+    /** The CPU cap of the query that {@code context} computes for: the one of its execution info, else the node's. 0 when none applies. */
+    private long cpuCapNanos(ComputeContext context, boolean hasExternalSource) {
+        if (context.cpuCap() != null) {
+            return context.cpuCap().nanos();
+        }
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
+        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
+        return external ? Math.max(cap, 0L) : 0L;
+    }
+
     /**
      * Watches the drivers of a compute for the cap on the CPU time of a query, or returns {@code null} if the compute is not
      * watched: no cap is set, or the compute does not read an external source. A compute on the coordinator reads the cap the query
@@ -3076,17 +3092,6 @@ public class ComputeService {
      *
      * @param failure set to the failure of the cap when it is exceeded
      */
-    /** The CPU cap of the query that {@code context} computes for: the one of its execution info, else the node's. 0 when none applies. */
-    private long cpuCapNanos(ComputeContext context, boolean hasExternalSource) {
-        if (context.cpuCapNanos() > 0) {
-            return context.cpuCapNanos();
-        }
-        EsqlExecutionInfo executionInfo = context.executionInfo();
-        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
-        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
-        return external ? Math.max(cap, 0L) : 0L;
-    }
-
     private QueryCpuCap.Watcher cpuCapWatcher(
         ComputeContext context,
         List<Driver> drivers,
@@ -3098,7 +3103,7 @@ public class ComputeService {
         if (cap <= 0) {
             return null;
         }
-        LongSupplier baseline = context.cpuBaselineNanos() != null ? context.cpuBaselineNanos()
+        LongSupplier baseline = context.cpuCap() != null ? context.cpuCap().baselineNanos()
             : executionInfo != null ? executionInfo::cpuBaselineNanos
             : () -> 0L;
         return new QueryCpuCap.Watcher(cap, baseline, drivers, exceeded -> {

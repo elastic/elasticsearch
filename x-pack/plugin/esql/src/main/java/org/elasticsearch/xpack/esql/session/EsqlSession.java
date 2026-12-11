@@ -1133,9 +1133,10 @@ public class EsqlSession {
         executionInfo.queryProfile().planningCpuNanos(planningCpu.finish());
         // Layer 1 of the cap on the CPU time of a query: planning alone can exceed it, and then nothing is run
         long cpuCapNanos = executionInfo.cpuCapNanos();
-        if (executionInfo.externalSource() && cpuCapNanos > 0 && executionInfo.cpuBaselineNanos() > cpuCapNanos) {
-            Exception exceeded = QueryCpuCap.exceeded(cpuCapNanos, executionInfo.cpuBaselineNanos());
-            executionInfo.cpuCapExceeded(exceeded);
+        long baselineNanos = executionInfo.externalSource() && cpuCapNanos > 0 ? executionInfo.cpuBaselineNanos() : 0L;
+        if (cpuCapNanos > 0 && baselineNanos > cpuCapNanos) {
+            Exception exceeded = QueryCpuCap.exceeded(cpuCapNanos, baselineNanos);
+            executionInfo.recordCpuCapExceeded(exceeded);
             listener.onFailure(exceeded);
             return;
         }

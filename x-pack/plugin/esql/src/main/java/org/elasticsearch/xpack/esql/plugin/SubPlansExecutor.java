@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
+import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.Result;
 
@@ -345,7 +346,11 @@ final class SubPlansExecutor {
                     )
                         // not the execution info itself: this compute must not report to it. The plan of a merge reads only
                         // exchanges, so it cannot show that the query is external
-                        .withCpuCap(execInfo.externalSource() ? execInfo.cpuCapNanos() : 0L, execInfo::cpuBaselineNanos),
+                        .withCpuCap(
+                            execInfo.externalSource() && execInfo.cpuCapNanos() > 0
+                                ? new CpuCap(execInfo.cpuCapNanos(), execInfo::cpuBaselineNanos)
+                                : null
+                        ),
                     plan,
                     computeService.plannerSettings().get(),
                     LocalPhysicalOptimization.ENABLED,

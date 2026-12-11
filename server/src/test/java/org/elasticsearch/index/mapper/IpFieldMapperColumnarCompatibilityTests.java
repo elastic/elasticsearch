@@ -741,6 +741,137 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
         );
     }
 
+    // =========================================================================
+    // Points indexing (index: true). The columnar path emits a points column next to the doc values.
+    // =========================================================================
+
+    public void testIndexedSingleAndArrayValues() throws IOException {
+        // Default multi_value: the ordered path, which builds a separate points column.
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "ip").field("index", true).endObject()),
+            columnarSettings(),
+            batch(
+                "indexed ip values",
+                1L,
+                doc("d1", 1L, "{\"f\":\"192.168.0.1\"}"),
+                doc("d2", 2L, "{\"f\":[\"10.0.0.2\",\"10.0.0.1\",\"10.0.0.2\"]}"),
+                doc("d3", 3L, "{\"f\":[]}"),
+                doc("d4", 4L, "{}"),
+                doc("d5", 5L, "{\"f\":[\"2001:db8::1\",\"10.0.0.1\"]}")
+            )
+        );
+    }
+
+    public void testIndexedNulls() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "ip").field("index", true).endObject()),
+            columnarSettings(),
+            batch(
+                "indexed ip nulls",
+                1L,
+                doc("d1", 1L, "{\"f\":null}"),
+                doc("d2", 2L, "{\"f\":[\"10.0.0.1\",null,\"10.0.0.2\"]}"),
+                doc("d3", 3L, "{\"f\":[null]}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    public void testIndexedNullValueSubstitution() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "ip").field("index", true).field("null_value", "0.0.0.0").endObject()),
+            columnarSettings(),
+            batch(
+                "indexed ip null_value",
+                1L,
+                doc("d1", 1L, "{\"f\":null}"),
+                doc("d2", 2L, "{\"f\":[\"1.2.3.4\",null]}"),
+                doc("d3", 3L, "{\"f\":\"1.2.3.4\"}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    public void testIndexedMultiValueFalse() throws IOException {
+        // multi_value=false: the unordered path, where the doc-values data also backs the points column.
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "ip").field("index", true).field("multi_value", false).endObject()),
+            columnarSettings(),
+            batch(
+                "indexed ip multi_value=false",
+                1L,
+                doc("d1", 1L, "{\"f\":\"10.0.0.1\"}"),
+                doc("d2", 2L, "{}"),
+                doc("d3", 3L, "{\"f\":\"2001:db8::1\"}"),
+                doc("d4", 4L, "{\"f\":null}")
+            )
+        );
+    }
+
+    public void testIndexedNullValueMultiValueFalse() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(
+                b -> b.startObject(FIELD)
+                    .field("type", "ip")
+                    .field("index", true)
+                    .field("multi_value", false)
+                    .field("null_value", "0.0.0.0")
+                    .endObject()
+            ),
+            columnarSettings(),
+            batch("indexed ip null_value multi_value=false", 1L, doc("d1", 1L, "{\"f\":null}"), doc("d2", 2L, "{\"f\":\"1.2.3.4\"}"))
+        );
+    }
+
+    public void testIndexedIgnoreMalformed() throws IOException {
+        // A malformed element indexes neither a doc value nor a point.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "ip").field("index", true).field("ignore_malformed", true).endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "indexed ip ignore_malformed",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"bad\",\"10.0.0.2\",\"10.0.0.1\"]}"),
+                doc("d2", 2L, "{\"f\":\"bad\"}"),
+                doc("d3", 3L, "{\"f\":[\"zzz\",\"aaa\"]}"),
+                doc("d4", 4L, "{\"f\":\"10.0.0.3\"}")
+            )
+        );
+    }
+
+    public void testIndexedTsdbNonDimension() throws IOException {
+        // A plain ip in a TSDB index has SORTED_SET doc values with points: the unordered path.
+        final Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
+            .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), "dim")
+            .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "-9999-01-01T00:00:00Z")
+            .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "9999-01-01T00:00:00Z")
+            .build();
+        final MapperService mapperService = createMapperService(settings, mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "ip").field("index", true).endObject();
+        }));
+        final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
+        assertTrue("precondition: the field has points", mapper.fieldType().indexType().hasPoints());
+        assertTrue(mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
+    }
+
+    public void testIndexedWithoutDocValuesIsNotColumnar() throws IOException {
+        // Points are emitted next to the doc values, so a points-only field keeps to the row path. Columnar index modes ignore
+        // [doc_values: false], so this needs TSDB, where a plain ip field can opt out of doc values.
+        final MapperService mapperService = createMapperService(tsdbKeepSettings(null), mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "ip").field("index", true).field("doc_values", false).endObject();
+        }));
+        final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
+        assertTrue("precondition: the field has points", mapper.fieldType().indexType().hasPoints());
+        assertFalse("precondition: the field has no doc values", mapper.fieldType().hasDocValues());
+        assertFalse(mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of()));
+    }
+
     public void testIgnoreMalformedWithNullValue() throws IOException {
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "ip").field("ignore_malformed", true).field("null_value", "0.0.0.0").endObject();

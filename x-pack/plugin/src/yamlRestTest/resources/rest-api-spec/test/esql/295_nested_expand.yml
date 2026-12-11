@@ -665,129 +665,6 @@ setup:
           query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.qty, other.attrs.size | LIMIT 10'
 
 ---
-"A runtime field in one index does not hide a key of a nested flattened field in another":
-  - requires:
-      test_runner_features: [capabilities]
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [flattened_keys, nested_runtime_fields]
-      reason: "flattened keys are behind a feature flag"
-  - do:
-      indices.create:
-        index: ne_flat_mix_a
-        body:
-          settings:
-            number_of_shards: 1
-          mappings:
-            runtime:
-              items.attrs.color:
-                type: keyword
-                script:
-                  source: "emit('blue')"
-            properties:
-              items:
-                type: nested
-                properties:
-                  qty:
-                    type: long
-  - do:
-      indices.create:
-        index: ne_flat_mix_b
-        body:
-          settings:
-            number_of_shards: 1
-          mappings:
-            properties:
-              items:
-                type: nested
-                properties:
-                  qty:
-                    type: long
-                  attrs:
-                    type: flattened
-  - do:
-      bulk:
-        refresh: true
-        body:
-          - { "index": { "_index": "ne_flat_mix_a", "_id": "a" } }
-          - { "items": [ { "qty": 2 } ] }
-          - { "index": { "_index": "ne_flat_mix_b", "_id": "b" } }
-          - { "items": [ { "qty": 1, "attrs": { "color": "red" } } ] }
-  - do:
-      esql.query:
-        allow_partial_results: false
-        body:
-          query: 'FROM ne_flat_mix_* | NESTED_EXPAND items | KEEP items.qty, items.attrs.color | SORT items.qty | LIMIT 10'
-  - match: { columns.1.name: items.attrs.color }
-  - match: { columns.1.type: keyword }
-  - match: { values: [[1, "red"], [2, "blue"]] }
-
----
-"A runtime date in one index and a nested date_nanos child in another are read as date_nanos":
-  - requires:
-      test_runner_features: [capabilities]
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [nested_runtime_fields]
-      reason: "a runtime field under a nested name is a column of the parent"
-  - do:
-      indices.create:
-        index: ne_dates_runtime
-        body:
-          settings:
-            number_of_shards: 1
-          mappings:
-            runtime:
-              items.ts:
-                type: date
-                script:
-                  source: "emit(doc['parent_ts'].value.toInstant().toEpochMilli())"
-            properties:
-              id:
-                type: keyword
-              parent_ts:
-                type: date
-              items:
-                type: nested
-                properties:
-                  qty:
-                    type: long
-  - do:
-      indices.create:
-        index: ne_dates_nanos
-        body:
-          settings:
-            number_of_shards: 1
-          mappings:
-            properties:
-              id:
-                type: keyword
-              items:
-                type: nested
-                properties:
-                  ts:
-                    type: date_nanos
-  - do:
-      bulk:
-        refresh: true
-        body:
-          - { "index": { "_index": "ne_dates_runtime", "_id": "1" } }
-          - { "id": "r", "parent_ts": "2024-01-02T00:00:00Z", "items": [ { "qty": 1 }, { "qty": 2 } ] }
-          - { "index": { "_index": "ne_dates_nanos", "_id": "1" } }
-          - { "id": "n", "items": [ { "ts": "2024-01-03T00:00:00.000000001Z" }, { "ts": "2024-01-01T00:00:00.000000001Z" } ] }
-  - do:
-      esql.query:
-        body:
-          query: 'FROM ne_dates_runtime, ne_dates_nanos | NESTED_EXPAND items | KEEP id, items.ts | SORT items.ts | LIMIT 10'
-  - match: { columns.1.name: items.ts }
-  - match: { columns.1.type: date_nanos }
-  - match: { values: [["n", "2024-01-01T00:00:00.000000001Z"], ["r", "2024-01-02T00:00:00.000Z"], ["r", "2024-01-02T00:00:00.000Z"], ["n", "2024-01-03T00:00:00.000000001Z"]] }
-
----
 "A runtime field hides a key of a nested flattened field of the same name in its own index":
   - requires:
       test_runner_features: [capabilities]
@@ -1392,7 +1269,7 @@ setup:
   - match: { values.1: ["a", "other"] }
 
 ---
-"A name that is a runtime field in one index and a nested child in another is read per index":
+"A name that is a runtime field in one index and a nested child in another cannot be read after the expansion":
   - requires:
       test_runner_features: [capabilities]
       capabilities:
@@ -1506,29 +1383,17 @@ setup:
   - match: { columns.1.type: unsupported }
   - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
   - do:
-      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field of type \[long\] in some indices and a field of nested \[items\] of type \[keyword\] in others/'
+      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field in some indices and a field of nested \[items\] in others/'
       esql.query:
         body:
           query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'
-  # Where both indices give the name the same type, each index gives its own values
+  # The name is unsupported even where both indices give it the same type
   - do:
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_long, ne_mix_long | NESTED_EXPAND items | KEEP id, items.v | SORT id, items.v | LIMIT 10'
-  - length: { values: 3 }
-  - match: { values.0: ["l", 9] }
-  - match: { values.1: ["rl", 7] }
-  - match: { values.2: ["rl", 7] }
-  # The query's own column takes the name the command could keep the parent's value under
-  - do:
-      esql.query:
-        body:
-          query: 'FROM ne_mix_runtime_long, ne_mix_long | EVAL `$$nested_expand$parent$items.v` = "keep me" | NESTED_EXPAND items | KEEP id, `$$nested_expand$parent$items.v`, items.v | SORT id, items.v | LIMIT 10'
-  - length: { values: 3 }
-  - match: { values.0: ["l", "keep me", 9] }
-  - match: { values.1: ["rl", "keep me", 7] }
-  - match: { values.2: ["rl", "keep me", 7] }
-
+          query: 'FROM ne_mix_runtime_long, ne_mix_long | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["l", null], ["rl", null], ["rl", null]] }
 ---
 "A source-only runtime keyword under a nested name reads the parent's synthetic source like stored source":
   - requires:

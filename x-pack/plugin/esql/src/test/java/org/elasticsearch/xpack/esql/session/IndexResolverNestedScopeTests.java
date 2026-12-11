@@ -213,23 +213,6 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         return mapping.get(object).getProperties().get(name);
     }
 
-    public void testARuntimeFieldOfTheParentDoesNotHideAKeyOfAFlattenedFieldInTheNestedScope() {
-        FieldCapabilitiesIndexResponse runtime = index(
-            "runtime",
-            field("items", "nested"),
-            new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
-        );
-        FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
-        Map<String, EsField> mapping = resolve(
-            new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of()),
-            true,
-            runtime,
-            flattened
-        );
-        EsField attrs = nestedLeaf(mapping, "items", "attrs");
-        assertThat(attrs.getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
-    }
-
     public void testARuntimeFieldOfTheSameNameHidesAKeyOfAFlattenedFieldInItsOwnIndex() {
         FieldCapabilitiesIndexResponse both = index(
             "both",

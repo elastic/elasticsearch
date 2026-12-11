@@ -2113,11 +2113,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             children.sort(Comparator.comparing(FieldAttribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            List<Alias> parentValues = new ArrayList<>();
-            List<Alias> merged = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
-            Set<String> takenNames = new HashSet<>();
-            expand.child().output().forEach(attribute -> takenNames.add(attribute.name()));
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
@@ -2131,75 +2127,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
-                boolean conflicted = parentField != null
-                    && (parentField.field() instanceof TypeConflictedField || expandedChild.field() instanceof TypeConflictedField);
-                boolean dates = parentField != null && parentField.dataType().isDate() && expandedChild.dataType().isDate();
-                if (parentField != null && (conflicted || (parentField.dataType() != expandedChild.dataType() && dates == false))) {
-                    // The name has more than one type, so it is unsupported: the expansion does not stop, and using the name is an error
-                    List<String> parentTypes = typeNames(parentField.field());
-                    List<String> childTypes = typeNames(expandedChild.field());
-                    String message = Strings.format(
-                        "NESTED_EXPAND cannot read [%s]: it is a runtime field of type [%s] in some indices and a field of "
-                            + "nested [%s] of type [%s] in others",
-                        childName,
-                        String.join(", ", parentTypes),
-                        path,
-                        String.join(", ", childTypes)
-                    );
-                    Set<String> types = new TreeSet<>(parentTypes);
-                    types.addAll(childTypes);
-                    expanded.add(
-                        new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, List.copyOf(types)), message)
-                    );
+                if (parentField == null) {
+                    expanded.add(expandedChild);
                     continue;
                 }
-                expanded.add(expandedChild);
-                if (parentField != null) {
-                    Alias parentValue = new Alias(expand.source(), parentValueName(takenNames, childName), parentField, null, true);
-                    parentValues.add(parentValue);
-                    Expression parentSide = parentValue.toAttribute();
-                    Expression childSide = expandedChild;
-                    if (parentField.dataType() != expandedChild.dataType()) {
-                        // A date and a date_nanos are read as date_nanos, as they are for a field mapped with both types
-                        parentSide = asDateNanos(parentSide, context);
-                        childSide = asDateNanos(childSide, context);
-                    }
-                    merged.add(new Alias(expand.source(), childName, new Coalesce(expand.source(), parentSide, List.of(childSide))));
-                }
+                // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
+                // does not stop, and using the name is an error
+                String message = "NESTED_EXPAND cannot read ["
+                    + childName
+                    + "]: it is a runtime field in some indices and a field of nested ["
+                    + path
+                    + "] in others";
+                List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
+                    .toList();
+                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            if (parentValues.isEmpty()) {
-                return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
-            }
-            // Indices that define a name under the collection as a runtime field and map it as a child of the collection give it
-            // two owners. The expansion's own column replaces the parent's by name, so the parent's value is kept under a hidden
-            // name until it is merged back: each shard has only one of the two values.
-            LogicalPlan parentWithValues = new Eval(expand.source(), expand.child(), parentValues);
-            return new Eval(expand.source(), new NestedExpand(expand.source(), parentWithValues, null, path, expanded, paths), merged);
-        }
-
-        /** The names of the types of {@code field}, sorted; more than one when the indices disagree on its type. */
-        private static List<String> typeNames(EsField field) {
-            if (field instanceof TypeConflictedField conflicted) {
-                return new TreeSet<>(conflicted.getTypesToIndices().keySet()).stream().toList();
-            }
-            return List.of(field.getDataType().typeName());
-        }
-
-        private static Expression asDateNanos(Expression value, AnalyzerContext context) {
-            return value.dataType() == DATE_NANOS ? value : new ToDateNanos(value.source(), value, context.configuration());
-        }
-
-        /**
-         * A name for the parent's value of {@code childName} that is not in {@code takenNames}, and is added to them. An
-         * {@code Eval} replaces a column of the same name, and the {@code $$} prefix does not keep a query from using it.
-         */
-        private static String parentValueName(Set<String> takenNames, String childName) {
-            String base = Attribute.rawTemporaryName("nested_expand", "parent", childName);
-            String name = base;
-            for (int suffix = 1; takenNames.add(name) == false; suffix++) {
-                name = base + "$" + suffix;
-            }
-            return name;
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
         /**

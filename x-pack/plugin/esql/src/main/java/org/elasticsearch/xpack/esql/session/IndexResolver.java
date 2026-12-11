@@ -528,9 +528,8 @@ public class IndexResolver {
      *                                 kill switch). When {@code false}, {@code flattened} fields are resolved as
      *                                 {@link DataType#UNSUPPORTED}, reverting to pre-flattened-support behavior.
      * @param namedFields the names the query uses, which may be keys, or {@code null} if the query reads no keys
-     * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} or
-     *                    {@code NESTED_ANY} does. When {@code false} it left them out, so no field is looked up as a nested one
-     *                    and the private schema is not built.
+     * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} does. When
+     *                    {@code false} it left them out, so no field is looked up as a nested one and the private schema is not built.
      */
     public record FieldsInfo(
         FieldCapabilitiesResponse caps,
@@ -584,18 +583,6 @@ public class IndexResolver {
          * it is the {@code keyword} key of that name. Empty unless every node reads keys.
          */
         Set<String> keyNames() {
-            return keyNames(false);
-        }
-
-        /**
-         * The names the query uses that may be keys of a {@code flattened} field in nested scope. A leaf outside that scope, such as a
-         * runtime field of the parent documents, does not keep another index from reading the name as a key there.
-         */
-        Set<String> nestedKeyNames() {
-            return keyNames(true);
-        }
-
-        private Set<String> keyNames(boolean nestedScope) {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
@@ -604,7 +591,7 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0 && (nestedScope || isLeaf(name) == false)) {
+                if (name.indexOf('.') > 0 && isLeaf(name) == false) {
                     keys.add(name);
                 }
             }
@@ -730,13 +717,8 @@ public class IndexResolver {
                     indexDedupCache,
                     true
                 ),
-                fieldsInfo.nestedKeyNames(),
+                fieldsInfo.keyNames(),
                 (name, fields) -> {
-                    IndexFieldCapabilities exact = fields.get(name);
-                    if (exact != null && exact.isRuntimeField()) {
-                        // The shard reads the exact name before a key, so a runtime field of that name hides the key in its own index
-                        return null;
-                    }
                     IndexFieldCapabilities root = flattenedRoot(fields, name);
                     return root != null && NestedScopeField.inNestedScope(root, fields) ? key(name, root) : null;
                 }

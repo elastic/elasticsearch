@@ -197,42 +197,26 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testRuntimeFieldInOneIndexAndChildInAnotherGivesEachIndexItsOwnValues() {
+    public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorOnlyWhenUsed() {
         createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
         createIndex("mp", CHILD, false);
-        assertRows(
-            "FROM rt, mp METADATA _index | NESTED_EXPAND items | KEEP _index, items.qty, items.calc | SORT _index, items.qty",
-            List.of(List.of("mp", 1L, 3L), List.of("mp", 2L, 4L), List.of("rt", 1L, List.of(3L, 4L)), List.of("rt", 2L, List.of(3L, 4L)))
-        );
-    }
-
-    public void testTheValueKeptForAMergedNameIsNotAColumn() {
-        createIndex("rt", RUNTIME_FROM_SOURCE, false);
-        createIndex("mp", CHILD, false);
-        try (var response = run("FROM rt, mp | NESTED_EXPAND items")) {
-            List<String> names = response.columns().stream().map(c -> c.name()).toList();
-            assertThat(names, equalTo(List.of("id", "items.qty", "items.calc")));
-        }
-    }
-
-    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnErrorOnlyWhenUsed() {
-        createIndex("rt", RUNTIME_FROM_SOURCE, false);
         createIndex("kw", CHILD.replace("\"calc\": { \"type\": \"long\" }", "\"calc\": { \"type\": \"keyword\" }"), false);
-        assertRows(
-            "FROM rt, kw | NESTED_EXPAND items | KEEP id, items.qty | SORT items.qty",
-            List.of(List.of("a", 1L), List.of("a", 1L), List.of("a", 2L), List.of("a", 2L))
-        );
-        VerificationException e = expectThrows(
-            VerificationException.class,
-            () -> run("FROM rt, kw | NESTED_EXPAND items | EVAL c = TO_STRING(items.calc) | KEEP c").close()
-        );
-        assertThat(
-            e.getMessage(),
-            containsString(
-                "NESTED_EXPAND cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
-                    + "nested [items] of type [keyword] in others"
-            )
-        );
+        for (String indices : List.of("rt, mp", "rt, kw")) {
+            assertRows(
+                "FROM " + indices + " METADATA _index | NESTED_EXPAND items | KEEP _index, items.qty | SORT _index, items.qty",
+                List.of(List.of(indices.substring(4), 1L), List.of(indices.substring(4), 2L), List.of("rt", 1L), List.of("rt", 2L))
+            );
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> run("FROM " + indices + " | NESTED_EXPAND items | EVAL c = TO_STRING(items.calc) | KEEP c").close()
+            );
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "NESTED_EXPAND cannot read [items.calc]: it is a runtime field in some indices and a field of nested [items] in others"
+                )
+            );
+        }
     }
 
     private void createRuntimeAndChildIndices() {
@@ -260,21 +244,6 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
         );
     }
 
-    public void testRuntimeFieldAndChildWithoutAValueStayNullAfterTheExpansion() {
-        createRuntimeAndChildIndices();
-        assertRows(
-            "FROM rt, mp METADATA _index | NESTED_EXPAND items | KEEP _index, id, items.qty, items.calc | SORT _index, id, items.qty",
-            List.of(
-                List.of("mp", "a", 1L, 3L),
-                List.of("mp", "a", 2L, 4L),
-                Arrays.asList("mp", "b", 9L, null),
-                List.of("rt", "a", 1L, List.of(3L, 4L)),
-                List.of("rt", "a", 2L, List.of(3L, 4L)),
-                Arrays.asList("rt", "b", 9L, null)
-            )
-        );
-    }
-
     public void testRenamedRuntimeFieldKeepsTheParentValueAndTheChildTakesTheName() {
         createRuntimeAndChildIndices();
         assertRows(
@@ -288,24 +257,6 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
                 Arrays.asList("rt", "a", 2L, null, List.of(3L, 4L)),
                 Arrays.asList("rt", "b", 9L, null, null)
             )
-        );
-    }
-
-    public void testPredicateAfterTheExpansionSeesEachIndexOwnValues() {
-        createRuntimeAndChildIndices();
-        assertRows(
-            "FROM rt, mp METADATA _index | NESTED_EXPAND items | WHERE items.calc IS NOT NULL "
-                + "| STATS n = COUNT(*) BY _index | SORT _index",
-            List.of(List.of(2L, "mp"), List.of(2L, "rt"))
-        );
-        assertRows(
-            "FROM rt, mp METADATA _index | NESTED_EXPAND items | WHERE items.calc IS NULL | STATS n = COUNT(*) BY _index | SORT _index",
-            List.of(List.of(1L, "mp"), List.of(1L, "rt"))
-        );
-        assertRows(
-            "FROM rt, mp METADATA _index | NESTED_EXPAND items | WHERE MV_MAX(items.calc) == 4 "
-                + "| STATS n = COUNT(*) BY _index | SORT _index",
-            List.of(List.of(1L, "mp"), List.of(2L, "rt"))
         );
     }
 

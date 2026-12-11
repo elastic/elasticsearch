@@ -216,7 +216,7 @@ public final class NestedChildren implements Releasable {
         if (union == null && DataType.isString(type)) {
             return ValuesSourceReaderOperator.load(keys);
         }
-        return EsPhysicalOperationProviders.convertedKey(union, Source.EMPTY, name, type, keys, configuration);
+        return context.convertedNestedKey(union, name, type, keys, configuration);
     }
 
     private final DriverContext context;

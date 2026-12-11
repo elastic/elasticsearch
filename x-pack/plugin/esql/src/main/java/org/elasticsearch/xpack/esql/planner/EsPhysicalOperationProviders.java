@@ -43,6 +43,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
+import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DynamicFieldType;
@@ -1057,6 +1058,19 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         @Override
         public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) throws IOException {
             return SortBuilder.buildSort(sorts, ctx, false);
+        }
+
+        @Override
+        public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
+            Optional<SortAndFormats> sort = buildSort(sorts);
+            if (matchesAllDocs && sort.isPresent()) {
+                LongValuesComparatorSource.maybeMarkAsMatchTail(
+                    ctx.getIndexSettings().getIndexSortConfig(),
+                    ctx.getMappingLookup(),
+                    sort.get().sort
+                );
+            }
+            return sort;
         }
 
         @Override

@@ -20,6 +20,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -61,17 +62,23 @@ import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.mockito.Mockito;
 
@@ -816,6 +823,52 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2021-04-29T00:00:00Z")
             .put(IndexSettings.TIME_SERIES_TEMPORALITY_FIELD.getKey(), temporalityFieldName)
             .build();
+    }
+
+    public void testEachShardDecidesWhichBranchesOfAnOrAreNative() throws IOException {
+        FieldAttribute k = new FieldAttribute(
+            Source.EMPTY,
+            "k",
+            new EsField("k", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        Expression kIsX = new Equals(Source.EMPTY, k, new Literal(Source.EMPTY, new BytesRef("x"), DataType.KEYWORD), null);
+        Expression aGreaterThanB = new GreaterThan(Source.EMPTY, intField("a"), intField("b"), null);
+        Expression or = new Or(Source.EMPTY, kIsX, aGreaterThanB);
+
+        ResidualNode withDocValues = ResidualNode.of(or, shardMapping(0, "keyword", b -> {}), EsqlFlags.DEFAULTS);
+        ResidualNode withoutDocValues = ResidualNode.of(
+            or,
+            shardMapping(1, "keyword", b -> b.field("doc_values", false)),
+            EsqlFlags.DEFAULTS
+        );
+        ResidualNode otherType = ResidualNode.of(or, shardMapping(2, "long", b -> {}), EsqlFlags.DEFAULTS);
+
+        ResidualNode.Disjunction disjunction = (ResidualNode.Disjunction) withDocValues;
+        assertThat(disjunction.branches().get(0), instanceOf(ResidualNode.Native.class));
+        assertThat(disjunction.branches().get(1), instanceOf(ResidualNode.Evaluated.class));
+        assertThat(withoutDocValues, equalTo(new ResidualNode.Evaluated(or)));
+        assertThat(otherType, equalTo(new ResidualNode.Evaluated(or)));
+    }
+
+    private EsPhysicalOperationProviders.DefaultShardContext shardMapping(
+        int index,
+        String keywordType,
+        CheckedConsumer<XContentBuilder, IOException> options
+    ) throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext(createMapperService(mapping(b -> {
+            b.startObject("k").field("type", keywordType);
+            options.accept(b);
+            b.endObject();
+        })), null);
+        return new EsPhysicalOperationProviders.DefaultShardContext(index, new NoOpReleasable(), context, AliasFilter.EMPTY);
+    }
+
+    private static FieldAttribute intField(String name) {
+        return new FieldAttribute(
+            Source.EMPTY,
+            name,
+            new EsField(name, DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
     }
 
     protected static SearchExecutionContext createMockContext() {

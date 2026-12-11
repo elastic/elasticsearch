@@ -15,6 +15,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 
 import java.util.List;
 
@@ -50,6 +52,11 @@ sealed interface ResidualNode {
         public Expression expression() {
             return Predicates.combineAnd(conjuncts.stream().map(ResidualNode::expression).toList());
         }
+    }
+
+    /** The node of {@code conjunct} for the docs of {@code shard}, decided by what that shard can query. */
+    static ResidualNode of(Expression conjunct, EsPhysicalOperationProviders.DefaultShardContext shard, EsqlFlags flags) {
+        return of(conjunct, LucenePushdownPredicates.from(SearchContextStats.fromShards(List.of(shard)), flags));
     }
 
     static ResidualNode of(Expression conjunct, LucenePushdownPredicates predicates) {

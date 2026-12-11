@@ -122,6 +122,7 @@ import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.DriverParallelism;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.LocalExecutionPlannerContext;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.PhysicalOperation;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -268,6 +269,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
 
     private final QueryWarnings singleValueQueryWarnings;
 
+    private final EsqlFlags flags;
+
     public EsPhysicalOperationProviders(
         FoldContext foldContext,
         Configuration configuration,
@@ -277,7 +280,30 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         LongSupplier directoryBytesRead,
         QueryWarnings singleValueQueryWarnings
     ) {
+        this(
+            foldContext,
+            configuration,
+            shardContexts,
+            analysisRegistry,
+            plannerSettings,
+            directoryBytesRead,
+            singleValueQueryWarnings,
+            EsqlFlags.DEFAULTS
+        );
+    }
+
+    public EsPhysicalOperationProviders(
+        FoldContext foldContext,
+        Configuration configuration,
+        IndexedByShardId<? extends ShardContext> shardContexts,
+        AnalysisRegistry analysisRegistry,
+        PlannerSettings plannerSettings,
+        LongSupplier directoryBytesRead,
+        QueryWarnings singleValueQueryWarnings,
+        EsqlFlags flags
+    ) {
         super(foldContext, analysisRegistry);
+        this.flags = flags;
         this.configuration = configuration;
         this.shardContexts = shardContexts;
         this.plannerSettings = plannerSettings;
@@ -624,9 +650,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
         );
         Map<String, Operator.OperatorFactory> readers = new HashMap<>();
-        List<StageFactory> conjunctStages = new ArrayList<>();
+        List<Map<Integer, StageFactory>> conjunctStages = new ArrayList<>();
         for (Expression conjunct : conjuncts) {
-            conjunctStages.add(stageFactory(ResidualNode.of(conjunct, LucenePushdownPredicates.DEFAULT), readers, nullsFiltered, context));
+            conjunctStages.add(shardStageFactories(conjunct, readers, nullsFiltered, context));
         }
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
@@ -640,7 +666,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             PassStage[] stages = new PassStage[conjunctStages.size()];
             try {
                 for (int i = 0; i < stages.length; i++) {
-                    stages[i] = conjunctStages.get(i).build(driverContext, shardIndex);
+                    stages[i] = conjunctStages.get(i).get(shardIndex).build(driverContext, shardIndex);
                 }
             } catch (RuntimeException e) {
                 Releasables.closeWhileHandlingException(stages);
@@ -649,6 +675,28 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             }
             return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
         }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
+    }
+
+    /**
+     * The stage factory of {@code conjunct} for each shard of the node. A shard queries the branches of an {@code OR} that it can run
+     * exactly as native leaves, so shards that differ in what they can query run the same conjunct differently and agree on its result.
+     * A shard that is not a {@link DefaultShardContext} decides with {@link LucenePushdownPredicates#DEFAULT}.
+     */
+    private Map<Integer, StageFactory> shardStageFactories(
+        Expression conjunct,
+        Map<String, Operator.OperatorFactory> readers,
+        Set<String> nullsFiltered,
+        LocalExecutionPlannerContext context
+    ) {
+        Map<ResidualNode, StageFactory> byNode = new HashMap<>();
+        Map<Integer, StageFactory> byShard = new HashMap<>();
+        for (ShardContext shard : shardContexts.iterable()) {
+            ResidualNode node = shard instanceof DefaultShardContext defaultShard
+                ? ResidualNode.of(conjunct, defaultShard, flags)
+                : ResidualNode.of(conjunct, LucenePushdownPredicates.DEFAULT);
+            byShard.put(shard.index(), byNode.computeIfAbsent(node, n -> stageFactory(n, readers, nullsFiltered, context)));
+        }
+        return byShard;
     }
 
     /** Builds a stage of a pass for a driver and the shard whose docs it narrows. */

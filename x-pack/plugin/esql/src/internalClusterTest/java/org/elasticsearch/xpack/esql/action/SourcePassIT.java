@@ -475,6 +475,82 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE (k == \"x\" OR a > b) AND LENGTH(k) > 0");
     }
 
+    public void testAnOrAcrossIndicesWhereOnlyOneCanQueryTheKeywordFromItsDocValues() {
+        String withDocValues = "or_doc_values";
+        String withoutDocValues = "or_no_doc_values";
+        createOrIndex(withDocValues, "type=keyword");
+        createOrIndex(withoutDocValues, "type=keyword,doc_values=false");
+        indexOrDocs(withDocValues, 0);
+        indexOrDocs(withoutDocValues, DOCS);
+
+        sameRowsIn(withDocValues + "," + withoutDocValues, "WHERE k == \"x\" OR a > b | KEEP id | SORT id | LIMIT 1000");
+        sameRowsIn(withDocValues + "," + withoutDocValues, "WHERE k == \"x\" OR k == \"y\" OR a > b | STATS c = COUNT(*)");
+    }
+
+    public void testAnOrOverATextFieldWithAKeywordSubfieldInOnlyOneIndex() {
+        String withSubfield = "or_text_keyword";
+        String withoutSubfield = "or_text_only";
+        client().admin().indices().prepareCreate(withSubfield).setMapping("""
+            {
+              "properties": {
+                "id": {"type": "integer"},
+                "a": {"type": "integer"},
+                "b": {"type": "integer"},
+                "t": {"type": "text", "fields": {"keyword": {"type": "keyword"}}}
+              }
+            }
+            """).get();
+        client().admin()
+            .indices()
+            .prepareCreate(withoutSubfield)
+            .setMapping("id", "type=integer", "a", "type=integer", "b", "type=integer", "t", "type=text")
+            .get();
+        for (String index : List.of(withSubfield, withoutSubfield)) {
+            BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            for (int i = 0; i < DOCS; i++) {
+                Map<String, Object> doc = new HashMap<>();
+                doc.put("id", index.equals(withSubfield) ? i : DOCS + i);
+                doc.put("a", randomIntBetween(0, 50));
+                doc.put("b", randomIntBetween(0, 50));
+                if (randomInt(4) != 0) {
+                    doc.put("t", randomFrom("x", "y", "x y", "Zz"));
+                }
+                bulk.add(client().prepareIndex(index).setSource(doc));
+            }
+            assertFalse(bulk.get().hasFailures());
+        }
+
+        sameRowsIn(withSubfield + "," + withoutSubfield, "WHERE t == \"x\" OR a > b | KEEP id | SORT id | LIMIT 1000");
+    }
+
+    private static void createOrIndex(String name, String keywordMapping) {
+        client().admin()
+            .indices()
+            .prepareCreate(name)
+            .setSettings(Settings.builder().put("index.number_of_shards", between(1, 2)))
+            .setMapping("id", "type=integer", "a", "type=integer", "b", "type=integer", "k", keywordMapping)
+            .get();
+    }
+
+    private static void indexOrDocs(String name, int firstId) {
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < DOCS; i++) {
+            Map<String, Object> doc = new HashMap<>();
+            doc.put("id", firstId + i);
+            if (randomInt(9) != 0) {
+                doc.put("a", randomIntBetween(0, 50));
+            }
+            if (randomInt(9) != 0) {
+                doc.put("b", randomIntBetween(0, 50));
+            }
+            if (randomInt(4) != 0) {
+                doc.put("k", randomFrom("x", "y", "zz", "wwww"));
+            }
+            bulk.add(client().prepareIndex(name).setSource(doc));
+        }
+        assertFalse(bulk.get().hasFailures());
+    }
+
     public void testAnOrWithALimit() {
         String query = "FROM " + INDEX + " | WHERE k == \"x\" OR a > b | KEEP id | SORT id | LIMIT 7";
         assertThat(rows(query, true), equalTo(rows(query, false)));

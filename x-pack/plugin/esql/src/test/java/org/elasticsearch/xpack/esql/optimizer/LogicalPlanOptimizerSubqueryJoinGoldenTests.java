@@ -566,4 +566,91 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | WHERE MATCH(language_name, "French")
             """, STAGES);
     }
+
+    // -- remote clusters --
+
+    /**
+     * A left side that reads a remote cluster, even alongside local indices, keeps the join on the coordinator, so the subquery's
+     * result never leaves the coordinating cluster. The left side's rows come to the coordinator through an exchange, with only the
+     * columns read after the join.
+     */
+    public void testJoinWithRemoteLeftSideRunsOnCoordinator() {
+        runGoldenTest("""
+            FROM employees,remote:employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, PHYSICAL_STAGES);
+    }
+
+    /**
+     * The subquery runs on the coordinating cluster, which reads the remote index, so a subquery that reads a remote cluster doesn't
+     * change where the join runs: next to the left side's rows, on the data nodes.
+     */
+    public void testJoinWithRemoteSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, STAGES);
+    }
+
+    /**
+     * Once the first join is a hash join, its subquery is still a query of its own, so the remote index it reads doesn't keep the
+     * second join on the coordinator.
+     */
+    public void testJoinAfterJoinWithRemoteSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages | RENAME language_name AS remote_name) ON language_code
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name, remote_name
+            """, STAGES);
+    }
+
+    /**
+     * An {@code IN} subquery runs on its own too, so the remote index it reads doesn't keep the join on the coordinator.
+     */
+    public void testJoinAfterRemoteInSubqueryRunsOnDataNodes() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | WHERE language_code IN (FROM remote:languages | KEEP language_code)
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | STATS c = COUNT(*) BY language_name
+            """, STAGES);
+    }
+
+    /**
+     * A join nested in the subquery runs within the subquery's own query, so its remote left side keeps it on the coordinator, while
+     * the outer join, whose left side is local, runs on the data nodes.
+     */
+    public void testJoinInSubqueryWithRemoteLeftSideRunsOnCoordinator() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (
+                FROM remote:languages
+                | INNER JOIN (FROM languages | RENAME language_name AS local_name) ON language_code
+              ) ON language_code
+            | STATS c = COUNT(*) BY language_name, local_name
+            """, STAGES);
+    }
+
+    /**
+     * The join runs on the data nodes when its left side is local, so a remote {@code ENRICH} and a {@code LOOKUP JOIN} can follow
+     * it. The {@code STATS} in the subquery runs within the subquery's own query, so it doesn't block them either.
+     */
+    public void testRemoteCommandsAfterJoinWithRemoteSubquery() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM remote:languages | STATS c = COUNT(*) BY language_code) ON language_code
+            | ENRICH _remote:languages_remote ON language_code
+            | LOOKUP JOIN languages_lookup ON language_code
+            | KEEP emp_no, c, language_name
+            """, STAGES);
+    }
 }

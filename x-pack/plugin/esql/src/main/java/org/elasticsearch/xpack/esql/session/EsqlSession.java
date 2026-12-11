@@ -92,6 +92,7 @@ import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.anonymizer.PlanAnonymizer;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.approximation.ApproximationDriver;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
@@ -863,7 +864,8 @@ public class EsqlSession {
             analyzerSettings.timeseriesResultTruncationDefaultSize(),
             resolved,
             viewResolution.viewQueries()
-        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled());
+        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled())
+            .withUnlimitedResults(request.unlimitedResults());
 
         // Pre-analysis pass over the uncompacted plan from ViewResolver: reshape user-written
         // Subquery/UnionAll structures into BranchPlan. ViewShadowRelation siblings and nested
@@ -1065,6 +1067,7 @@ public class EsqlSession {
                             );
                             // The completion info is the query total, rolled up on every node whether or not profiles are kept.
                             executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
+                            executionInfo.queryProfile().foldCompletionExternalStats(executionInfo.externalPlanning());
                             l.onResponse(withAdditionalData);
                         })
                         .addListener(listener);
@@ -1201,7 +1204,7 @@ public class EsqlSession {
         }
         return Maps.merge(
             bucketMetadata,
-            ApproximationPlan.createColumnMetadata(optimizedPlan.output()),
+            ApproximationColumns.createColumnMetadata(optimizedPlan.output()),
             (a, b) -> Maps.merge(a, b, (m1, m2) -> {
                 throw new IllegalStateException("Should not produce metadata with the same key");
             })
@@ -1671,9 +1674,12 @@ public class EsqlSession {
             AtomicReference<Page> localRelationPage = new AtomicReference<>();
             subPlanAndCallback = new SubPlanAndCallback(next.id(), next.plan(), result -> {
                 // A join that may run on the data nodes sends its build side's data along with it.
-                LocalRelation resultWrapper = next.resultSentToDataNodes()
-                    ? resultToPlan(next.plan().source(), result, sendableBlockFactory(blockFactory), true)
-                    : resultToPlan(next.plan().source(), result);
+                LocalRelation resultWrapper = resultToPlan(
+                    next.plan().source(),
+                    result,
+                    next.resultSentToDataNodes() ? sendableBlockFactory(blockFactory) : blockFactory,
+                    next.checkCopiedResultSize()
+                );
                 // An IN subquery join may release this page eagerly (filter / empty paths) or swap
                 // it for a smaller, breaker-tracked dedup page (hash-join path) so the cleanup
                 // below releases the right one at end of main plan execution.
@@ -1852,10 +1858,6 @@ public class EsqlSession {
                 }
             })
         );
-    }
-
-    private LocalRelation resultToPlan(Source planSource, Result result) {
-        return resultToPlan(planSource, result, blockFactory, false);
     }
 
     /**
@@ -3871,7 +3873,13 @@ public class EsqlSession {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
             // metrics it aggregates; that query is analyzed in turn to resolve its fields.
             plan = analyzer.analyze(
-                ExemplarsRewriter.exemplarsQuery(plan, r.indexResolution().values(), r.exemplarsResolution(), exemplarsSettings)
+                ExemplarsRewriter.exemplarsQuery(
+                    plan,
+                    r.indexResolution().values(),
+                    r.exemplarsResolution(),
+                    exemplarsSettings,
+                    configuration.unlimitedResults()
+                )
             );
         }
         plan.setAnalyzed();
@@ -4039,9 +4047,15 @@ public class EsqlSession {
         PlanTimeProfile planTimeProfile
     ) {
         long start = planTimeProfile == null ? 0L : System.nanoTime();
-        var plan = physicalPlanOptimizer.optimize(
-            physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase)
-        );
+        PhysicalPlan mapped = physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase);
+        if (physicalPlanOptimizer.context().configuration().unlimitedResults()) {
+            // No implicit Limit was added, so a plan without a pipeline breaker maps to a bare FragmentExec. Give it the exchange
+            // that a Limit would have made, so that it still splits into a coordinator plan and a data node plan. This must happen
+            // before optimization: ProjectAwayColumns only puts the fragment's output into a fragment under an exchange, and without
+            // it the data node loads only the fields its plan references, which can leave out columns of the output.
+            mapped = Mapper.ensureExchangeForSubPlan(mapped);
+        }
+        var plan = physicalPlanOptimizer.optimize(mapped);
         if (planTimeProfile != null) {
             planTimeProfile.addPhysicalOptimizationPlanTime(System.nanoTime() - start);
         }

@@ -1,0 +1,15 @@
+config:
+  allow-labels:
+    - test-fips
+steps:
+  - label: part-7-fips
+    command: .ci/scripts/run-gradle.sh -Dignore.tests.seed -Dtests.fips.enabled=true -Dtests.fips.mode=140-2 checkPart7
+    timeout_in_minutes: 300
+    agents:
+      provider: gcp
+      image: family/elasticsearch-ubuntu-2404
+      machineType: n4d-custom-32-98304
+      diskType: hyperdisk-balanced
+      buildDirectory: /dev/shm/bk
+      preemptible: true
+      spotZones: "asia-south2-a,asia-south2-b,asia-south2-c,us-east1-c,us-west1-b,us-west1-c"

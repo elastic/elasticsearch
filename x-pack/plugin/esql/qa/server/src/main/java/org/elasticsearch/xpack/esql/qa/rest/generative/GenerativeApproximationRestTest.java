@@ -23,8 +23,8 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMA
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FIX_SUM_AGG_LONG_OVERFLOW;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND;
-import static org.elasticsearch.xpack.esql.approximation.ApproximationPlan.CERTIFIED_COLUMN_PREFIX;
-import static org.elasticsearch.xpack.esql.approximation.ApproximationPlan.CONFIDENCE_INTERVAL_COLUMN_PREFIX;
+import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CERTIFIED_COLUMN_PREFIX;
+import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CONFIDENCE_INTERVAL_COLUMN_PREFIX;
 import static org.hamcrest.Matchers.equalTo;
 
 /**

@@ -28,7 +28,6 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.ObjectMapper;
-import org.elasticsearch.index.mapper.RuntimeField;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -291,9 +290,9 @@ class FieldCapabilitiesFetcher {
             }
 
             // Check the ancestor of the field to find nested and object fields.
-            // Runtime fields are excluded since they can override any path.
-            // TODO find a way to do this that does not require an instanceof check
-            if (ft instanceof RuntimeField == false && includeParentObjects) {
+            // Runtime fields can be defined under any path, so only the ancestors backed by an object mapper are reported for them.
+            if (includeParentObjects) {
+                boolean isRuntimeField = context.isRuntimeField(ft.name());
                 int dotIndex = ft.name().lastIndexOf('.');
                 while (dotIndex > -1) {
                     String parentField = ft.name().substring(0, dotIndex);
@@ -302,7 +301,9 @@ class FieldCapabilitiesFetcher {
                         break;
                     }
                     // checks if the parent field contains sub-fields
-                    if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
+                    if (context.getFieldType(parentField) == null
+                        && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false
+                        && (isRuntimeField == false || objectMappers.containsKey(parentField))) {
                         // no field type and not under a subobjects:false context, it must be an object field
                         String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
                         // A synthesized object may have no backing ObjectMapper, e.g. for a dotted leaf under a root-level

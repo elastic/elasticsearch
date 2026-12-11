@@ -245,6 +245,8 @@ public class MapperFeatures implements FeatureSpecification {
         );
     }
 
+    static final NodeFeature FIELD_CAPS_RUNTIME_FIELD_PARENTS = new NodeFeature("mapper.field_caps.runtime_field_parents");
+
     @Override
     public Set<NodeFeature> getTestFeatures() {
         return Set.of(
@@ -365,7 +367,8 @@ public class MapperFeatures implements FeatureSpecification {
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
             EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
             DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS,
-            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION
+            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION,
+            FIELD_CAPS_RUNTIME_FIELD_PARENTS
         );
     }
 }

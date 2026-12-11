@@ -28,6 +28,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -592,7 +595,223 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertFalse(FieldCapabilitiesFetcher.analyzerNamesDigest(Set.of()).isEmpty());
     }
 
-    private IndexShard getMockIndexShard() {
+    public void testRuntimeFieldUnderUnmappedPathDoesNotSynthesizeParentObject() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "dynamic" : false,
+              "properties" : {
+                "id" : { "type" : "keyword" }
+              },
+              "runtime" : {
+                "items.calc" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+        assertThat(response.get("id").type(), equalTo("keyword"));
+        assertThat(response, not(hasKey("items")));
+    }
+
+    public void testDeeplyNestedRuntimeFieldDoesNotSynthesizeAnyParentObject() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "dynamic" : false,
+              "runtime" : {
+                "a.b.c" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("a.b.c").type(), equalTo("long"));
+        assertThat(response, not(hasKey("a.b")));
+        assertThat(response, not(hasKey("a")));
+    }
+
+    public void testRuntimeFieldShadowingOnlyNestedChildKeepsNestedParent() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "items" : {
+                  "type" : "nested",
+                  "properties" : {
+                    "calc" : { "type" : "keyword" }
+                  }
+                }
+              },
+              "runtime" : {
+                "items.calc" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+        assertThat(response.get("items").type(), equalTo("nested"));
+    }
+
+    public void testRuntimeFieldShadowingOnlyObjectChildKeepsObjectParent() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "obj" : {
+                  "properties" : {
+                    "calc" : { "type" : "keyword" }
+                  }
+                }
+              },
+              "runtime" : {
+                "obj.calc" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("obj.calc").type(), equalTo("long"));
+        assertThat(response.get("obj").type(), equalTo("object"));
+    }
+
+    public void testRuntimeFieldsAlongsideMappedSiblingsOnlyKeepRealParents() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "obj" : {
+                  "properties" : {
+                    "name" : { "type" : "keyword" }
+                  }
+                },
+                "items" : {
+                  "type" : "nested",
+                  "properties" : {
+                    "qty" : { "type" : "long" }
+                  }
+                }
+              },
+              "runtime" : {
+                "obj.calc" : { "type" : "long" },
+                "obj.unmapped.calc" : { "type" : "long" },
+                "items.calc" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("obj").type(), equalTo("object"));
+        assertThat(response.get("obj.name").type(), equalTo("keyword"));
+        assertThat(response.get("obj.calc").type(), equalTo("long"));
+        assertThat(response.get("obj.unmapped.calc").type(), equalTo("long"));
+        assertThat(response, not(hasKey("obj.unmapped")));
+        assertThat(response.get("items").type(), equalTo("nested"));
+        assertThat(response.get("items.qty").type(), equalTo("long"));
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+    }
+
+    public void testRuntimeFieldUnderUnmappedPathDoesNotAffectParentOfMappedFields() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "obj" : {
+                  "properties" : {
+                    "name" : { "type" : "keyword" }
+                  }
+                }
+              },
+              "runtime" : {
+                "other.calc" : { "type" : "long" }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(createSearchExecutionContext(mapperService));
+
+        assertThat(response.get("obj").type(), equalTo("object"));
+        assertThat(response, not(hasKey("other")));
+    }
+
+    public void testRequestRuntimeFieldUnderUnmappedPathDoesNotSynthesizeParentObject() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "dynamic" : false,
+              "properties" : {
+                "id" : { "type" : "keyword" }
+              }
+            } }
+            """);
+        SearchExecutionContext sec = createSearchExecutionContext(mapperService, Map.of("items.calc", Map.of("type", "long")));
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(sec);
+
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+        assertThat(response, not(hasKey("items")));
+    }
+
+    public void testRequestRuntimeFieldShadowingOnlyNestedChildKeepsNestedParent() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "items" : {
+                  "type" : "nested",
+                  "properties" : {
+                    "calc" : { "type" : "keyword" }
+                  }
+                }
+              }
+            } }
+            """);
+        SearchExecutionContext sec = createSearchExecutionContext(mapperService, Map.of("items.calc", Map.of("type", "long")));
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(sec);
+
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+        assertThat(response.get("items").type(), equalTo("nested"));
+    }
+
+    public void testRequestRuntimeFieldAlongsideMappedSiblingKeepsNestedParent() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "items" : {
+                  "type" : "nested",
+                  "properties" : {
+                    "qty" : { "type" : "long" }
+                  }
+                }
+              }
+            } }
+            """);
+        SearchExecutionContext sec = createSearchExecutionContext(
+            mapperService,
+            Map.of("items.calc", Map.of("type", "long"), "items.unmapped.calc", Map.of("type", "long"))
+        );
+
+        Map<String, IndexFieldCapabilities> response = retrieveFieldCaps(sec);
+
+        assertThat(response.get("items").type(), equalTo("nested"));
+        assertThat(response.get("items.calc").type(), equalTo("long"));
+        assertThat(response.get("items.unmapped.calc").type(), equalTo("long"));
+        assertThat(response, not(hasKey("items.unmapped")));
+    }
+
+    private static Map<String, IndexFieldCapabilities> retrieveFieldCaps(SearchExecutionContext sec) {
+        return FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            Strings.EMPTY_ARRAY,
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+    }
+
+    private static IndexShard getMockIndexShard() {
         IndexShard indexShard = mock(IndexShard.class);
         when(indexShard.getFieldInfos()).thenReturn(FieldInfos.EMPTY);
         return indexShard;

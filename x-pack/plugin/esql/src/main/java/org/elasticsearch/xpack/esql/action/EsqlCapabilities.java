@@ -5000,6 +5000,13 @@ public class EsqlCapabilities {
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
 
         /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
+
+        /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the
          * expression always evaluates to NULL, or a NULL in an IN list never matches.
          */
@@ -5386,6 +5393,12 @@ public class EsqlCapabilities {
          * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
          */
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

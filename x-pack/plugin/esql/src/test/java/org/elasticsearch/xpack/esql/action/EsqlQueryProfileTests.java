@@ -347,6 +347,78 @@ public class EsqlQueryProfileTests extends AbstractWireSerializingTestCase<EsqlQ
         assertThat(toJson(withProbes), containsString("\"split_discovery_probes\":16"));
     }
 
+    public void testFoldCompletionExternalStatsFoldsRefillsWithoutDoubleCountingPageOne() {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(100);
+        }
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(2, 3, 500L);
+        profile.foldPlanningIo(reservation);
+        assertEquals(100L, profile.externalPlanningBytesRead());
+        assertEquals(1L, profile.externalPlanningRequests());
+
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(40);
+        }
+        reservation.planningIo().addRefillScanStats(4, 6, 1200L);
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(6, profile.filesScanned());
+        assertEquals(9, profile.splitsScanned());
+        assertEquals(1700L, profile.bytesPlanned());
+        assertEquals(140L, profile.externalPlanningBytesRead());
+        assertEquals(2L, profile.externalPlanningRequests());
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(6, profile.filesScanned());
+        assertEquals(9, profile.splitsScanned());
+        assertEquals(1700L, profile.bytesPlanned());
+        assertEquals(140L, profile.externalPlanningBytesRead());
+        assertEquals(2L, profile.externalPlanningRequests());
+
+        profile.foldCompletionExternalStats(null);
+        assertEquals(6, profile.filesScanned());
+    }
+
+    public void testExternalScanStatsSaturatesAcrossPageOneAndRefills() throws IOException {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(Integer.MAX_VALUE - 2, Integer.MAX_VALUE - 3, 500L);
+        reservation.planningIo().addRefillScanStats(10, 10, 200L);
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(Integer.MAX_VALUE, profile.filesScanned());
+        assertEquals(Integer.MAX_VALUE, profile.splitsScanned());
+        assertEquals(700L, profile.bytesPlanned());
+        String json = toJson(profile);
+        assertThat(json, containsString("\"files_scanned\":" + Integer.MAX_VALUE));
+        assertThat(json, containsString("\"splits_scanned\":" + Integer.MAX_VALUE));
+    }
+
+    public void testExternalBytesPlannedAndPlanningIoSaturateWithoutWrapping() throws IOException {
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE);
+        EsqlQueryProfile profile = new EsqlQueryProfile();
+        profile.addExternalScanStats(1, 1, 0L);
+        profile.addExternalPlanningIo(Long.MAX_VALUE, 1L);
+        reservation.planningIo().addRefillScanStats(1, 1, Long.MAX_VALUE);
+        reservation.planningIo().addRefillScanStats(1, 1, Long.MAX_VALUE);
+        reservation.planningIo().addRefillScanStats(1, 1, 2L);
+        try (var ignored = ExternalPlanningIo.activate(reservation.planningIo())) {
+            ExternalPlanningIo.addMetadataGet(Long.MAX_VALUE);
+            ExternalPlanningIo.addMetadataGet(2L);
+        }
+
+        profile.foldCompletionExternalStats(reservation);
+        assertEquals(4, profile.filesScanned());
+        assertEquals(4, profile.splitsScanned());
+        assertEquals(Long.MAX_VALUE, profile.bytesPlanned());
+        assertEquals(Long.MAX_VALUE, profile.externalPlanningBytesRead());
+        String json = toJson(profile);
+        assertThat(json, containsString("\"bytes_planned\":" + Long.MAX_VALUE));
+        assertThat(json, containsString("\"planning_bytes_read\":" + Long.MAX_VALUE));
+    }
+
     private static String toJson(EsqlQueryProfile profile) throws IOException {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
             builder.startObject();

@@ -60,6 +60,7 @@ import org.elasticsearch.compute.operator.topn.GroupedTopNOperatorStatus;
 import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.license.XPackLicenseState;
@@ -76,6 +77,7 @@ import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.plugins.spi.SPIClassIterator;
 import org.elasticsearch.rest.RestHandler;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
@@ -127,6 +129,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
@@ -291,6 +294,13 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * See {@link #externalBlobStorePool()} for why this is separate from {@code esql_worker}.
      */
     public static final String EXTERNAL_IO_THREAD_POOL_NAME = "esql_external_io";
+
+    /**
+     * Name of the scaling pool that fills the node's disk cache of dataset reads, sized like {@link #EXTERNAL_IO_THREAD_POOL_NAME}.
+     * Separate from it because readers on that pool wait for the fills of other readers: a fill queued behind readers that wait
+     * for it would never run. Searchable snapshots keep their cache's fetches on a pool of their own for the same reason.
+     */
+    public static final String EXTERNAL_CACHE_FILL_THREAD_POOL_NAME = "esql_external_cache_fill";
 
     public static final Setting<Integer> ESQL_WORKER_THREAD_POOL_SIZE = Setting.intSetting(
         "esql.worker.thread_pool_size",
@@ -468,7 +478,22 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     @Override
     public void close() throws IOException {
-        IOUtils.close(dataSourceModule);
+        IOUtils.close(dataSourceModule, datasetByteCache);
+    }
+
+    /**
+     * The node's disk cache for dataset reads, or {@code null} with {@link DatasetByteCache#FEATURE_FLAG} off. Closed by {@link #close()}.
+     */
+    private volatile DatasetByteCache datasetByteCache;
+
+    // overridable for testing
+    protected DatasetByteCache createDatasetByteCache(
+        Settings settings,
+        NodeEnvironment nodeEnvironment,
+        ThreadPool threadPool,
+        MeterRegistry meterRegistry
+    ) {
+        return DatasetByteCache.create(settings, nodeEnvironment, threadPool, EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, meterRegistry);
     }
 
     @Override
@@ -636,6 +661,15 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
             cacheService::isEnabled
         );
+        if (DatasetByteCache.FEATURE_FLAG.isEnabled()) {
+            datasetByteCache = createDatasetByteCache(
+                settings,
+                services.nodeEnvironment(),
+                services.threadPool(),
+                services.telemetryProvider().getMeterRegistry()
+            );
+        }
+        dataSourceModule.storageProviderRegistry().setByteCache(datasetByteCache);
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
@@ -1156,40 +1190,63 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         int configuredSize = ESQL_WORKER_THREAD_POOL_SIZE.get(settings);
         int poolSize = configuredSize > 0 ? configuredSize : ThreadPool.searchOrGetThreadPoolSize(allocatedProcessors);
         int queueSize = workerQueueSize(JvmInfo.jvmInfo().getMem().getHeapMax().getBytes(), allocatedProcessors);
-        return List.of(
-            new FixedExecutorBuilder(
-                settings,
-                ESQL_WORKER_THREAD_POOL_NAME,
-                poolSize,
-                queueSize,
-                ESQL_WORKER_THREAD_POOL_NAME,
-                EsExecutors.TaskTrackingConfig.builder()
-                    .trackOngoingTasks()
-                    .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
-                    .attributeTaskLoad()
-                    .build()
-            ),
-            // Dedicated scaling pool for blocking external blob-store I/O and the streaming parse pipeline, kept
-            // separate from esql_worker so the segmentator/parser tasks cannot starve the compute drivers that
-            // consume their output. Max is the heap- and CPU-scaled concurrency knob (memory-capped,
-            // ceiling 100, or a max_concurrent_requests override still clipped by the memory term) that also
-            // sizes the permit semaphore, so pool capacity tracks the concurrency the reads are permitted.
-            // Scales from 0 so idle nodes pay nothing. Tracks execution time so TaskLoadAttribution.charging
-            // can attribute I/O wall as busy and CPU as compute, same as shards.
-            new ScalingExecutorBuilder(
-                EXTERNAL_IO_THREAD_POOL_NAME,
-                0,
-                ExternalSourceSettings.externalIoThreads(settings),
-                TimeValue.timeValueSeconds(30),
-                false,
-                "thread_pool." + EXTERNAL_IO_THREAD_POOL_NAME,
-                EsExecutors.TaskTrackingConfig.builder()
-                    .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
-                    .attributeTaskLoad()
-                    .build(),
-                EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
+        List<ExecutorBuilder<?>> pools = new ArrayList<>(
+            List.of(
+                new FixedExecutorBuilder(
+                    settings,
+                    ESQL_WORKER_THREAD_POOL_NAME,
+                    poolSize,
+                    queueSize,
+                    ESQL_WORKER_THREAD_POOL_NAME,
+                    EsExecutors.TaskTrackingConfig.builder()
+                        .trackOngoingTasks()
+                        .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
+                        .attributeTaskLoad()
+                        .build()
+                ),
+                // Dedicated scaling pool for blocking external blob-store I/O and the streaming parse pipeline, kept
+                // separate from esql_worker so the segmentator/parser tasks cannot starve the compute drivers that
+                // consume their output. Max is the heap- and CPU-scaled concurrency knob (memory-capped,
+                // ceiling 100, or a max_concurrent_requests override still clipped by the memory term) that also
+                // sizes the permit semaphore, so pool capacity tracks the concurrency the reads are permitted.
+                // Scales from 0 so idle nodes pay nothing. Tracks execution time so TaskLoadAttribution.charging
+                // can attribute I/O wall as busy and CPU as compute, same as shards.
+                new ScalingExecutorBuilder(
+                    EXTERNAL_IO_THREAD_POOL_NAME,
+                    0,
+                    ExternalSourceSettings.externalIoThreads(settings),
+                    TimeValue.timeValueSeconds(30),
+                    false,
+                    "thread_pool." + EXTERNAL_IO_THREAD_POOL_NAME,
+                    EsExecutors.TaskTrackingConfig.builder()
+                        .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
+                        .attributeTaskLoad()
+                        .build(),
+                    EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
+                )
             )
         );
+        if (DatasetByteCache.FEATURE_FLAG.isEnabled()) {
+            // The disk cache's fill pool, sized and tracked like esql_external_io, whose reads it fills. It rejects after shutdown,
+            // as searchable snapshots' fetch pool does, so a reader waiting for a fill is failed instead of waiting for a fill that
+            // will never run.
+            pools.add(
+                new ScalingExecutorBuilder(
+                    EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    0,
+                    ExternalSourceSettings.externalIoThreads(settings),
+                    TimeValue.timeValueSeconds(30),
+                    true,
+                    "thread_pool." + EXTERNAL_CACHE_FILL_THREAD_POOL_NAME,
+                    EsExecutors.TaskTrackingConfig.builder()
+                        .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
+                        .attributeTaskLoad()
+                        .build(),
+                    EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
+                )
+            );
+        }
+        return pools;
     }
 
     @Override

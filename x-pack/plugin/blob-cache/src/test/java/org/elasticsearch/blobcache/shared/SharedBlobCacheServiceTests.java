@@ -5937,6 +5937,227 @@ public class SharedBlobCacheServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@code tryReadIfPresent} serves a range in the middle of a region whose first bytes were never cached, where {@code tryRead}
+     * misses because it needs the region present from its start, and reports a range that is partly absent, or in a region that is
+     * not in the cache, as not there without allocating a region.
+     */
+    public void testTryReadIfPresentReadsAMidRegionRange() throws Exception {
+        final long regionSize = size(10);
+        final long fileLength = 2 * regionSize;
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_MMAP.getKey(), randomBoolean())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var cacheFile = cacheService.getCacheFile(
+                generateCacheKey(),
+                fileLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
+            final byte[] testData = randomByteArrayOfLength((int) fileLength);
+            final ByteRange cached = ByteRange.of(size(4), size(7));
+            populateFrom(cacheFile, cached, testData);
+            final int freeRegions = cacheService.freeRegionCount();
+
+            final int offset = (int) size(5) + between(0, SharedBytes.PAGE_SIZE);
+            final int length = between(1, (int) (cached.end() - offset));
+            assertFalse("tryRead needs the region present from its start", cacheFile.tryRead(ByteBuffer.allocate(length), offset));
+            final ByteBuffer hit = ByteBuffer.allocate(length);
+            assertTrue(cacheFile.tryReadIfPresent(hit, offset));
+            assertFalse(hit.hasRemaining());
+            assertArrayEquals(Arrays.copyOfRange(testData, offset, offset + length), hit.array());
+
+            // Straddles the end of the cached range: nothing is read and the buffer is left as it was.
+            final ByteBuffer partly = ByteBuffer.allocate((int) size(2)).position(7);
+            assertFalse(cacheFile.tryReadIfPresent(partly, size(6)));
+            assertEquals(7, partly.position());
+            // Before the cached range, in the same region.
+            assertFalse(cacheFile.tryReadIfPresent(ByteBuffer.allocate(100), size(1)));
+            // Spans two regions.
+            assertFalse(cacheFile.tryReadIfPresent(ByteBuffer.allocate((int) size(2)), regionSize - size(1)));
+            // In a region that is not in the cache: no region is allocated for it.
+            assertFalse(cacheFile.tryReadIfPresent(ByteBuffer.allocate(100), regionSize + size(1)));
+            assertThat(cacheService.freeRegionCount(), equalTo(freeRegions));
+        }
+    }
+
+    /**
+     * {@code tryReadIfPresent} claims nothing: a range another reader is filling is reported as not there and does not wait, and a
+     * range it reported absent is still a gap for the next {@code populate}, whose writer is called for it.
+     */
+    public void testTryReadIfPresentLeavesPendingAndAbsentRangesToTheirWriters() throws Exception {
+        final long regionSize = size(10);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final var cacheFile = cacheService.getCacheFile(
+                generateCacheKey(),
+                regionSize,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
+            final byte[] testData = randomByteArrayOfLength((int) regionSize);
+
+            // A writer that holds its gap: the range is pending until the writer completes.
+            final AtomicReference<ActionListener<Void>> held = new AtomicReference<>();
+            final PlainActionFuture<Integer> pendingRead = new PlainActionFuture<>();
+            cacheFile.populate(
+                ByteRange.of(0, size(3)),
+                ByteRange.of(0, size(3)),
+                (channel, pos, relativePos, len) -> len,
+                (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completion) -> held.set(completion),
+                "test",
+                pendingRead
+            );
+            assertNotNull(held.get());
+            assertFalse(cacheFile.tryReadIfPresent(ByteBuffer.allocate(100), size(1)));
+            assertFalse("the pending fill is left to its writer", pendingRead.isDone());
+            held.get().onFailure(new IOException("fill failed"));
+            expectThrows(Exception.class, pendingRead::actionGet);
+
+            // Reported absent, so the next populate gets the gap and fills it.
+            assertFalse(cacheFile.tryReadIfPresent(ByteBuffer.allocate(100), size(1)));
+            final AtomicInteger writes = new AtomicInteger();
+            final ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
+            final PlainActionFuture<Integer> filled = new PlainActionFuture<>();
+            cacheFile.populate(
+                ByteRange.of(0, size(3)),
+                ByteRange.of(0, size(3)),
+                (channel, pos, relativePos, len) -> len,
+                (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completion) -> {
+                    writes.incrementAndGet();
+                    SharedBytes.copyToCacheFileAligned(
+                        channel,
+                        new ByteArrayInputStream(testData, relativePos, len),
+                        channelPos,
+                        relativePos,
+                        len,
+                        progressUpdater,
+                        writeBuffer.clear()
+                    );
+                    ActionListener.completeWith(completion, () -> null);
+                },
+                "test",
+                filled
+            );
+            assertEquals((int) size(3), (int) filled.actionGet());
+            assertEquals(1, writes.get());
+            final ByteBuffer hit = ByteBuffer.allocate(100);
+            assertTrue(cacheFile.tryReadIfPresent(hit, size(1)));
+            assertArrayEquals(Arrays.copyOfRange(testData, (int) size(1), (int) size(1) + 100), hit.array());
+        }
+    }
+
+    /**
+     * {@code tryReadIfPresent} on a region evicted since its last hit: the region the cache file remembers still says the bytes are
+     * there, so the copy is made, and the eviction check after it reports a miss with the buffer as it was. The file then forgets that
+     * region, so once the range is cached again in a new region the read is served from it, with the new bytes.
+     */
+    public void testTryReadIfPresentMissesAnEvictedRegionAndForgetsIt() throws Exception {
+        final long regionSize = size(10);
+        Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), "node")
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(size(50)).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_MMAP.getKey(), randomBoolean())
+            .put("path.home", createTempDir())
+            .build();
+        final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        try (
+            NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            var cacheService = new SharedBlobCacheService<TestCacheKey>(
+                environment,
+                settings,
+                taskQueue.getThreadPool(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BlobCacheMetrics.NOOP
+            )
+        ) {
+            final TestCacheKey key = generateCacheKey();
+            final var cacheFile = cacheService.getCacheFile(
+                key,
+                regionSize,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                irrelevantTimestamp()
+            );
+            final ByteRange cached = ByteRange.of(size(4), size(7));
+            final byte[] first = randomByteArrayOfLength((int) regionSize);
+            populateFrom(cacheFile, cached, first);
+            final int offset = (int) size(5);
+            final int length = 100;
+            final ByteBuffer hit = ByteBuffer.allocate(length);
+            assertTrue(cacheFile.tryReadIfPresent(hit, offset));
+            assertArrayEquals(Arrays.copyOfRange(first, offset, offset + length), hit.array());
+
+            assertEquals(1, cacheService.forceEvict(key::equals));
+            final ByteBuffer evicted = ByteBuffer.allocate(length + 7).position(7);
+            assertFalse("the region was evicted under the read", cacheFile.tryReadIfPresent(evicted, offset));
+            assertEquals("the buffer is left as it was", 7, evicted.position());
+
+            final byte[] second = randomByteArrayOfLength((int) regionSize);
+            populateFrom(cacheFile, cached, second);
+            final ByteBuffer refilled = ByteBuffer.allocate(length);
+            assertTrue("the evicted region is not used again", cacheFile.tryReadIfPresent(refilled, offset));
+            assertArrayEquals(Arrays.copyOfRange(second, offset, offset + length), refilled.array());
+        }
+    }
+
+    /** Writes {@code range} of {@code data} into the cache file, on the calling thread. */
+    private static void populateFrom(SharedBlobCacheService<TestCacheKey>.CacheFile cacheFile, ByteRange range, byte[] data)
+        throws Exception {
+        final ByteBuffer writeBuffer = ByteBuffer.allocate(SharedBytes.PAGE_SIZE);
+        final PlainActionFuture<Integer> done = new PlainActionFuture<>();
+        cacheFile.populate(
+            range,
+            range,
+            (channel, pos, relativePos, len) -> len,
+            (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completion) -> {
+                SharedBytes.copyToCacheFileAligned(
+                    channel,
+                    new ByteArrayInputStream(data, Math.toIntExact(range.start()) + relativePos, len),
+                    channelPos,
+                    relativePos,
+                    len,
+                    progressUpdater,
+                    writeBuffer.clear()
+                );
+                ActionListener.completeWith(completion, () -> null);
+            },
+            "test",
+            done
+        );
+        assertEquals(range.length(), (long) done.actionGet());
+    }
+
     public void testBackfillTimestampIsUsedForAgeHistograms() throws Exception {
         final long regionSize = size(10);
         final long fileLength = size(randomIntBetween(5, 10));

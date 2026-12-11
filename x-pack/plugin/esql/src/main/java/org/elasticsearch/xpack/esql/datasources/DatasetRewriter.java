@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
@@ -747,8 +748,12 @@ public final class DatasetRewriter {
      * because {@code DatasetRewriter} has no access to plugin validators; making it plugin-driven
      * would require either threading a {@code Function<type, nonInheritedKeys>} through the static
      * call chain or storing the keys on {@code DataSource} in cluster state. {@code region} is
-     * the only such key today, and retiring it from the data-source vocabulary entirely is not
+     * the only such plugin key today, and retiring it from the data-source vocabulary entirely is not
      * planned, so the hardcoded strip is intentional.
+     * <p>
+     * {@code cache} is stripped from the sub-map too: whether to read through the node's disk cache is the
+     * dataset's choice, so the dataset's own value, when it has one, is carried under a framework key the
+     * storage registry reads.
      */
     private static Map<String, Object> mergeSettings(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = new HashMap<>();
@@ -764,9 +769,18 @@ public final class DatasetRewriter {
             for (Map.Entry<String, DataSourceSetting> e : parent.settings()) {
                 dsSettings.put(e.getKey(), e.getValue().secret() ? e.getValue().rawValue() : e.getValue().nonSecretValue());
             }
-            // region is a dataset-level key; a data-source-level value is never inherited.
+            // region is a dataset-level key; a data-source-level value is never inherited. Nor is cache: whether to cache is
+            // the dataset's choice, set below.
             dsSettings.remove("region");
+            dsSettings.remove(FileDataSourceValidator.CACHE_SETTING);
             merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dsSettings);
+        }
+        // Whether to read through the node's disk cache is the dataset's choice, but the storage registry is what acts on it. The
+        // choice travels under a framework key: the parser strips those from a query's options, so no query can supply it, and the
+        // format and query option checks skip them.
+        Object cache = merged.remove(FileDataSourceValidator.CACHE_SETTING);
+        if (cache != null) {
+            merged.put(FileDataSourceValidator.CACHE_CONFIG_KEY, cache);
         }
         // Attach dataset context so operators can annotate classified failures without the full path.
         // Stripped from storageConfig() before reaching any provider; never sent to the object store.

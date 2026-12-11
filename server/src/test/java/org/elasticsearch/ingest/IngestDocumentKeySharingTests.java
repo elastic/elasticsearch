@@ -139,9 +139,9 @@ public class IngestDocumentKeySharingTests extends ESTestCase {
     /** Documents of a bulk request, as the REST layer parses it, share the keys that they have in common. */
     public void testDocumentsOfABulkRequestShareKeys() throws IOException {
         List<String> names = randomFieldNames();
-        int documents = between(3, 10);
+        int count = between(3, 10);
         StringBuilder bulk = new StringBuilder();
-        for (int i = 0; i < documents; i++) {
+        for (int i = 0; i < count; i++) {
             bulk.append("{\"index\":{\"_index\":\"index\"}}\n");
             bulk.append(serialize(XContentType.JSON, source(names)).utf8ToString()).append('\n');
         }
@@ -150,16 +150,16 @@ public class IngestDocumentKeySharingTests extends ESTestCase {
         BulkRequest bulkRequest = new BulkRequest();
         bulkRequest.add(bytes, 0, bytes.length, null, XContentType.JSON);
 
-        List<IngestDocument> ingestDocuments = new ArrayList<>();
+        List<IngestDocument> documents = new ArrayList<>();
         for (DocWriteRequest<?> request : bulkRequest.requests()) {
-            ingestDocuments.add(ingestDocument((IndexRequest) request));
+            documents.add(ingestDocument((IndexRequest) request));
         }
-        assertThat(ingestDocuments.size(), equalTo(documents));
+        assertThat(documents.size(), equalTo(count));
 
         // The first document is the warm-up and is not compared, see the class comment. At least two are left, as there are three or more.
-        Map<String, Object> first = ingestDocuments.get(1).getSource();
-        for (int i = 2; i < documents; i++) {
-            assertSameKeyInstances("document " + i, first, ingestDocuments.get(i).getSource());
+        Map<String, Object> first = documents.get(1).getSource();
+        for (int i = 2; i < count; i++) {
+            assertSameKeyInstances("document " + i, first, documents.get(i).getSource());
         }
     }
 

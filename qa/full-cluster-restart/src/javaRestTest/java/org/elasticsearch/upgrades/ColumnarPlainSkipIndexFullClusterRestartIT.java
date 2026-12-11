@@ -39,10 +39,11 @@ import static org.hamcrest.Matchers.is;
 public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFullClusterRestartTestCase {
 
     private static final String DATA_STREAM = "fcr-columnar-plain-skip-index";
-    private static final int DOCS_PER_BULK = 500;
+    private static final int DOCS_PER_BULK = 2000;
     private static final int OLD_CLUSTER_BULKS = 3;
     private static final int NEW_INDEX_BULKS = 3;
     private static final Instant BASE_TIMESTAMP = Instant.parse("2024-01-01T00:00:00Z");
+    private static final String REQUEST_ID_PADDING = "x".repeat(900);
 
     @ClassRule
     public static final ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -138,7 +139,8 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
                 "mappings": {
                   "properties": {
                     "@timestamp": { "type": "date" },
-                    "trace_id": { "type": "keyword", "index": false }
+                    "trace_id": { "type": "keyword", "index": false },
+                    "request_id": { "type": "keyword", "index": false }
                   }
                 }
               }
@@ -166,7 +168,20 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
     }
 
     private static String doc(int doc) {
-        return Strings.format("{\"@timestamp\":\"%s\",\"trace_id\":\"%s\"}", BASE_TIMESTAMP.plusSeconds(doc), traceId(doc * 3L));
+        return Strings.format(
+            "{\"@timestamp\":\"%s\",\"trace_id\":\"%s\",\"request_id\":\"%s\"}",
+            BASE_TIMESTAMP.plusSeconds(doc),
+            traceId(doc * 3L),
+            requestId(doc)
+        );
+    }
+
+    /**
+     * Distinct and long, so that the column stays plain and fills enough chunks to get bounds on them. Below 1000 bytes,
+     * the longest term a {@code terms} query takes on an index of an older version.
+     */
+    private static String requestId(int doc) {
+        return Strings.format("%08d-", doc) + REQUEST_ID_PADDING;
     }
 
     private static String traceId(long number) {
@@ -205,6 +220,11 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
         }
         assertTotal(target, Strings.format("{ \"prefix\": { \"trace_id\": \"%s\" } }", prefix), withPrefix);
 
+        assertTotal(target, Strings.format("{ \"term\": { \"request_id\": \"%s\" } }", requestId(middle)), 1);
+        assertTotal(target, Strings.format("{ \"term\": { \"request_id\": \"%s\" } }", requestId(lastDoc)), 0);
+        assertTotal(target, Strings.format("{ \"terms\": { \"request_id\": [ \"%s\", \"%s\" ] } }", requestId(from), requestId(to)), 2);
+        assertTotal(target, Strings.format("{ \"prefix\": { \"request_id\": \"%s\" } }", Strings.format("%08d-", middle)), 1);
+
         Map<String, Object> top = search(target, """
             { "size": 3, "sort": [ { "trace_id": "desc" } ] }""");
         for (int hit = 0; hit < 3; hit++) {
@@ -242,7 +262,7 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
         request.addParameter("run_expensive_tasks", "true");
         Map<String, Object> response = entityAsMap(client().performRequest(request));
         assertThat(ObjectPath.evaluate(response, "_shards.failed"), equalTo(0));
-        for (String field : List.of("@timestamp", "trace_id")) {
+        for (String field : List.of("@timestamp", "trace_id", "request_id")) {
             Number docValuesBytes = ObjectPath.evaluate(response, index.replace(".", "\\.") + ".fields." + field + ".doc_values_in_bytes");
             assertThat("doc values of [" + field + "] in [" + index + "]", docValuesBytes.longValue(), greaterThan(0L));
         }

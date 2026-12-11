@@ -32,6 +32,7 @@ import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.test.ESTestCase;
 
@@ -91,27 +92,48 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
 
     private static final String PLAIN_VARIABLE_FIELD = "string_plain_variable";
     private static final String PLAIN_FIXED_FIELD = "string_plain_fixed";
+    private static final String PLAIN_CLUSTERED_FIELD = "string_plain_clustered";
+    private static final String PLAIN_RANDOM_FIELD = "string_plain_random";
     private static final String[] COLUMN_FIELDS = {
         "long_dense",
         "long_sparse",
         "string_few_terms",
         PLAIN_VARIABLE_FIELD,
-        PLAIN_FIXED_FIELD };
+        PLAIN_FIXED_FIELD,
+        PLAIN_CLUSTERED_FIELD,
+        PLAIN_RANDOM_FIELD };
 
     /**
      * Writes a segment of every kind of column, and answers the format that wrote it. The sorted plain column is large enough
-     * to take several chunks, and writes a skipper over them.
+     * to take several chunks, and writes a skipper over them. The clustered and random plain columns take small chunks, enough
+     * of them for the first to keep the bounds of its chunks and for the second to record that it rejected them.
      */
     private static ColumNARDocValuesFormat writeColumns(Directory dir) throws IOException {
         final StringColumnOptions plainWithSkipper = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withPlainSkipIndex(true);
+        final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
+        final StringColumnOptions plainWithSmallChunks = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
+            .withSizes(
+                new StringColumnOptions.Sizes(
+                    defaults.valuesPerBlock(),
+                    new ChunkBounds(1024, StringColumnOptions.DEFAULT_MAX_VALUES_PER_CHUNK),
+                    defaults.escapeChunks(),
+                    defaults.packedOrdinalBlockSize(),
+                    defaults.compressedOrdinalBlockSize(),
+                    defaults.escapeRankBlockSize(),
+                    defaults.slotCountsBlockSize(),
+                    defaults.lengthBlockSize()
+                )
+            );
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            (fieldName, type) -> fieldName.equals(PLAIN_VARIABLE_FIELD) || fieldName.equals(PLAIN_FIXED_FIELD)
-                ? plainWithSkipper
-                : StringColumnOptions.DEFAULT,
+            (fieldName, type) -> switch (fieldName) {
+                case PLAIN_VARIABLE_FIELD, PLAIN_FIXED_FIELD -> plainWithSkipper;
+                case PLAIN_CLUSTERED_FIELD, PLAIN_RANDOM_FIELD -> plainWithSmallChunks;
+                default -> StringColumnOptions.DEFAULT;
+            },
             FormatVersion.CURRENT
         );
         final FieldType type = ColumnarTestUtils.columnarBinaryFieldType();
@@ -144,6 +166,10 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                 // One value of the same length in every document, so the column has no lengths and no slot addressing.
                 final BytesRef fixed = ColumnarTestUtils.stringPayload(String.format(Locale.ROOT, "fixed-%08d", doc));
                 document.add(new Field(PLAIN_FIXED_FIELD, fixed, type));
+                final String clustered = String.format(Locale.ROOT, "clustered-%08d", doc ^ 15);
+                document.add(new Field(PLAIN_CLUSTERED_FIELD, ColumnarTestUtils.stringPayload(clustered), type));
+                final String random = String.format(Locale.ROOT, "random-%016x", randomLong());
+                document.add(new Field(PLAIN_RANDOM_FIELD, ColumnarTestUtils.stringPayload(random), type));
                 writer.addDocument(document);
             }
             writer.commit();
@@ -245,7 +271,11 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         PLAIN_VARIABLE_FIELD,
         Set.of("addressing", "data", "lengths", "metadata", "navigation", "skipper"),
         PLAIN_FIXED_FIELD,
-        Set.of("data", "metadata", "skipper")
+        Set.of("data", "metadata", "skipper"),
+        PLAIN_CLUSTERED_FIELD,
+        Set.of("data", "metadata", "navigation", "skipper"),
+        PLAIN_RANDOM_FIELD,
+        Set.of("data", "metadata", "navigation")
     );
 
     /**

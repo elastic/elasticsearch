@@ -28,24 +28,30 @@ import java.io.IOException;
  */
 interface PlainSkipKind {
 
-    /** The id recorded in column metadata. Zero is reserved for a column that has no region. */
+    /**
+     * The id recorded in column metadata. Zero is reserved for a column that records nothing, and
+     * {@link StringColumnMetadata.Plain.Skipper#REJECTED} for one that records that no region is worth having.
+     */
     byte id();
 
-    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException;
+    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options)
+        throws IOException;
 
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
+
+    /**
+     * The bytes a region of {@code entryCount} entries and {@code payloadLength} payload bytes takes in the skip-index
+     * file. Column metadata records only those two, so each kind accounts for its own header and directory.
+     */
+    long regionLength(int entryCount, long payloadLength);
 
     /** The kind that wrote a region with this id. */
     static PlainSkipKind forId(byte id) {
         return switch (id) {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
+            case ChunkRangeSkip.ID -> ChunkRangeSkip.INSTANCE;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
         };
-    }
-
-    /** The kind a column that asks for a skip region is written with. */
-    static PlainSkipKind forWriting() {
-        return SortedSeparatorsSkip.INSTANCE;
     }
 
     /** Takes the slots of a column in order, then appends the region they describe to the skip-index file. */
@@ -58,15 +64,18 @@ interface PlainSkipKind {
         void add(long address, int doc, int chunk, BytesRef value, boolean repeat) throws IOException;
 
         /**
-         * Takes a slot whose value equals the one before it, which the writer holds. It is {@link #add} with that value
-         * and {@code repeat} true, without the caller reading the value. The slot before it must hold a value, not a null.
+         * Takes a slot whose value equals the one before it. It is {@link #add} with {@code previous}, that value as the
+         * caller already holds it, and {@code repeat} true. The slot before it must hold a value, not a null.
          */
-        void addRepeat(long address, int doc, int chunk) throws IOException;
+        void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException;
 
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
 
-        /** Appends the region to {@code skipIndex} and returns where it went, or null if there is no region. */
+        /**
+         * Appends the region to {@code skipIndex} and returns where it went. Returns null if the column records
+         * nothing, or {@link StringColumnMetadata.Plain.Skipper#REJECTION} if it records that no region is worth having.
+         */
         StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
     }
 

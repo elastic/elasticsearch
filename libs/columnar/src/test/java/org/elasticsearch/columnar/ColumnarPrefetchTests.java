@@ -22,6 +22,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.AdaptivePlainSkip;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
@@ -82,7 +83,8 @@ public class ColumnarPrefetchTests extends ESTestCase {
             ),
             false,
             true,
-            false
+            false,
+            AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
         );
         Codec codec = ColumnarTestUtils.columnarCodec(
             new ColumNARDocValuesFormat(

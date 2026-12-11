@@ -470,7 +470,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         for (IndexVersion created : List.of(
             IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
             IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
-            IndexVersions.COLUMNAR_VALUES_LENGTH
+            IndexVersions.COLUMNAR_VALUES_LENGTH,
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP
         )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
@@ -502,14 +503,18 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             formatVersions.put(created, columnarFormatVersion(index));
         }
         final String both = INDEX + "-created-*";
-        assertHitCount(client().prepareSearch(both).setSize(0), 3L * values.size());
+        assertHitCount(client().prepareSearch(both).setSize(0).setTrackTotalHits(true), (long) formatVersions.size() * values.size());
         assertHitCount(
             client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
-            3
+            formatVersions.size()
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
         assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
-        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(
+            FormatVersion.VERSION_PLAIN_CHUNK_RANGES.version(),
+            (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+        );
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),

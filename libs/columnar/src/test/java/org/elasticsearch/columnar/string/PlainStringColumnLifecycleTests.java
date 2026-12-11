@@ -52,18 +52,19 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
     private static final String FIELD = "keyword";
     private static final String ID = "id";
     private static final int INTERVAL = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
+    private static final int VALUES_PER_BLOCK = 128;
     private static final DictionaryPolicy FORCED = new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE);
 
     public void testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds() throws IOException {
         final int segments = between(3, 5);
         final BytesRef[] pool = PlainSkipTestValues.sortedPool(between(8, 40));
         final BytesRef[][] docSlots = descendingColumn(segments * (INTERVAL + between(1, INTERVAL / 2)), pool);
-        final List<StringColumnOptions> perSegment = List.of(plain(true), plain(false), dictionary(), plain(true), dictionary());
+        final List<StringColumnOptions> perSegment = List.of(plain(true), adaptive(), dictionary(), plain(false), adaptive());
         final boolean[] deleted = new boolean[docSlots.length];
         for (int doc = 0; doc < deleted.length; doc++) {
             deleted[doc] = randomInt(9) == 0;
         }
-        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), dictionary())) {
+        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), adaptive(), dictionary())) {
             try (Directory dir = newDirectory()) {
                 final int[] starts = writeSegments(dir, docSlots, segments, perSegment, FormatVersion.CURRENT);
                 try (DirectoryReader reader = DirectoryReader.open(dir)) {
@@ -192,6 +193,120 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
                 assertEquals(1, merged.leaves().size());
                 checkLeaves(merged, kept, new int[] { 0 }, pool);
             }
+        }
+    }
+
+    public void testOnlyALayoutThatHoldsThemGetsTheBoundsOfChunks() throws IOException {
+        final int segments = 2;
+        final BytesRef[][] docSlots = new BytesRef[segments * 2 * INTERVAL][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(java.util.Locale.ROOT, "%08d", docSlots.length - doc)) };
+        }
+        final BytesRef[] pool = new BytesRef[32];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = docSlots[docSlots.length - 1 - i * (docSlots.length / pool.length)][0];
+        }
+        final FormatVersion older = randomFrom(FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+        try (Directory dir = newDirectory()) {
+            final int[] starts = writeSegments(dir, docSlots, segments, List.of(adaptive()), older);
+            final long empty = skipBytesPerSegment(dir).get(0);
+            assertEquals("no segment holds a region", segments * empty, skipFileBytes(dir));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, docSlots, starts, pool);
+            }
+            final BytesRef[][] kept = merge(dir, adaptive(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertThat("the merge writes one", skipFileBytes(dir), greaterThan(empty));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, kept, new int[] { 0 }, pool);
+            }
+        }
+    }
+
+    private static StringColumnOptions adaptive() {
+        return plain(false).withAdaptivePlainSkipIndex(true);
+    }
+
+    public void testSmallSegmentsGetBoundsOnTheFirstMergeAndKeepThemOnTheNext() throws IOException {
+        final int small = 2 * VALUES_PER_BLOCK;
+        final int segments = 6;
+        final BytesRef[][] docSlots = new BytesRef[(segments + 1) * small][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(java.util.Locale.ROOT, "value-%08d", docSlots.length - doc)) };
+        }
+        final BytesRef[] pool = sample(docSlots);
+        try (Directory dir = newDirectory()) {
+            final BytesRef[][] flushed = Arrays.copyOf(docSlots, segments * small);
+            final int[] starts = writeSegments(dir, flushed, segments, List.of(oneChunkPerBlock()), FormatVersion.CURRENT);
+            assertSkippers(dir, flushed, starts, pool, null);
+
+            merge(dir, oneChunkPerBlock(), flushed, new boolean[flushed.length], FormatVersion.CURRENT);
+            assertSkippers(dir, flushed, new int[] { 0 }, pool, ChunkRangeSkip.ID);
+
+            appendSegment(dir, docSlots, flushed.length, docSlots.length, oneChunkPerBlock());
+            merge(dir, oneChunkPerBlock(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertSkippers(dir, docSlots, new int[] { 0 }, pool, ChunkRangeSkip.ID);
+        }
+    }
+
+    public void testARejectionLastsThroughMergesUntilASegmentWithBoundsJoins() throws IOException {
+        final int perSegment = 16 * VALUES_PER_BLOCK;
+        final BytesRef[][] docSlots = new BytesRef[4 * perSegment][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            final int segment = doc / perSegment;
+            final int suffix = segment < 3 ? between(0, 99_999_999) : docSlots.length - doc;
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(java.util.Locale.ROOT, "%d-%08d", segment, suffix)) };
+        }
+        final BytesRef[] pool = sample(docSlots);
+        try (Directory dir = newDirectory()) {
+            final BytesRef[][] two = Arrays.copyOf(docSlots, 2 * perSegment);
+            final int[] starts = writeSegments(dir, two, 2, List.of(oneChunkPerBlock()), FormatVersion.CURRENT);
+            assertSkippers(dir, two, starts, pool, StringColumnMetadata.Plain.Skipper.REJECTED);
+
+            merge(dir, oneChunkPerBlock(), two, new boolean[two.length], FormatVersion.CURRENT);
+            assertSkippers(dir, two, new int[] { 0 }, pool, StringColumnMetadata.Plain.Skipper.REJECTED);
+
+            final BytesRef[][] three = Arrays.copyOf(docSlots, 3 * perSegment);
+            appendSegment(dir, docSlots, two.length, three.length, oneChunkPerBlock());
+            merge(dir, oneChunkPerBlock(), three, new boolean[three.length], FormatVersion.CURRENT);
+            assertSkippers(dir, three, new int[] { 0 }, pool, StringColumnMetadata.Plain.Skipper.REJECTED);
+
+            appendSegment(dir, docSlots, three.length, docSlots.length, oneChunkPerBlock());
+            merge(dir, oneChunkPerBlock(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertSkippers(dir, docSlots, new int[] { 0 }, pool, ChunkRangeSkip.ID);
+        }
+    }
+
+    private static StringColumnOptions oneChunkPerBlock() {
+        return adaptive().withSizes(PlainStringColumnSkipperTests.sizes(VALUES_PER_BLOCK, 1024));
+    }
+
+    private static BytesRef[] sample(BytesRef[][] docSlots) {
+        final BytesRef[] pool = new BytesRef[32];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = docSlots[i * (docSlots.length / pool.length)][0];
+        }
+        Arrays.sort(pool);
+        return pool;
+    }
+
+    private static void appendSegment(Directory dir, BytesRef[][] docSlots, int from, int to, StringColumnOptions options)
+        throws IOException {
+        try (IndexWriter writer = new IndexWriter(dir, config(NoMergePolicy.INSTANCE, options, FormatVersion.CURRENT))) {
+            for (int doc = from; doc < to; doc++) {
+                writer.addDocument(document(doc, docSlots[doc]));
+            }
+        }
+    }
+
+    /** Asserts that every segment records a skipper of {@code kind}, or none, and that it matches its values. */
+    private static void assertSkippers(Directory dir, BytesRef[][] docSlots, int[] starts, BytesRef[] pool, Byte kind) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+            assertEquals(starts.length, reader.leaves().size());
+            for (LeafReaderContext leaf : reader.leaves()) {
+                final StringColumnMetadata.Plain.Skipper skipper = ((PlainStringColumnReader) columnOf(leaf)).recordedSkipper();
+                assertEquals(kind, skipper == null ? null : skipper.kind());
+            }
+            checkLeaves(reader, docSlots, starts, pool);
         }
     }
 
@@ -341,7 +456,8 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
     private static StringColumnOptions plain(boolean bounded) {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(smallChunks())
-            .withPlainSkipIndex(bounded);
+            .withPlainSkipIndex(bounded)
+            .withAdaptivePlainSkipIndex(false);
     }
 
     private static StringColumnOptions dictionary() {

@@ -18,7 +18,7 @@ package org.elasticsearch.columnar;
  * branches on a named constant to read fields added in a later layout version:
  * <pre>{@code
  * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
- *     skipper = Plain.Skipper.readOptionally(in, numValues);
+ *     skipper = Plain.Skipper.readOptionally(in, numValues, formatVersion);
  * }
  * }</pre>
  *
@@ -26,9 +26,8 @@ package org.elasticsearch.columnar;
  * Bump {@link #CURRENT} on layout changes: a new field in {@code readFrom}, different block
  * framing, a different offset-table encoding. Those parse silently and return wrong values on an
  * old reader; a header bump turns that into
- * {@link org.apache.lucene.index.IndexFormatTooNewException} at segment open. Id additions do not
- * require a bump: an unknown id already throws {@code IllegalArgumentException} at first field
- * access, which is loud enough.
+ * {@link org.apache.lucene.index.IndexFormatTooNewException} at segment open. Also bump for a new id that is read
+ * from column metadata: an old reader would otherwise report the segment as corrupt.
  *
  * <h2>How to introduce the next format version</h2>
  * <ol>
@@ -64,8 +63,15 @@ public record FormatVersion(int version) {
     /** The length a reader reports for a part whose length the metadata of its format version does not record. */
     public static final long UNKNOWN_LENGTH = -1;
 
+    /**
+     * The skip region of a plain string column may hold the bounds of each chunk of a column that is not in order, and
+     * its metadata may instead record that such a region was judged not worth writing. A {@link #VERSION_VALUES_LENGTH}
+     * reader knows neither.
+     */
+    public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(3);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_VALUES_LENGTH;
+    public static final FormatVersion CURRENT = VERSION_PLAIN_CHUNK_RANGES;
 
     public FormatVersion {
         if (version < 0) {

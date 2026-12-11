@@ -28,8 +28,10 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  *                     decodes a source that is not a ColumNAR column with the target's framing
  * @param enableSkipIndex whether a dictionary column without escapes writes the smallest and largest ordinal of
  *                     each interval of documents, which a range query uses to skip intervals
- * @param enablePlainSkipIndex whether a plain column writes the bounds of the values each compressed chunk owns,
- *                     which a query uses to skip chunks
+ * @param enablePlainSkipIndex whether a plain column expected in order writes the separators of its compressed
+ *                     chunks, which a query uses to skip chunks
+ * @param adaptivePlainSkip how any other plain column records the bounds of the values each compressed chunk owns,
+ *                     where those bounds rule chunks out
  */
 public record StringColumnOptions(
     DictionaryPolicy dictionary,
@@ -38,7 +40,8 @@ public record StringColumnOptions(
     Sizes sizes,
     boolean singleValued,
     boolean enableSkipIndex,
-    boolean enablePlainSkipIndex
+    boolean enablePlainSkipIndex,
+    AdaptivePlainSkip adaptivePlainSkip
 ) {
 
     /**
@@ -205,6 +208,8 @@ public record StringColumnOptions(
 
     public static final boolean DEFAULT_ENABLE_PLAIN_SKIP_INDEX = false;
 
+    public static final boolean DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX = true;
+
     public static final StringColumnOptions DEFAULT = new StringColumnOptions(
         DEFAULT_DICTIONARY,
         DEFAULT_SUMMARY,
@@ -212,7 +217,8 @@ public record StringColumnOptions(
         DEFAULT_SIZES,
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        AdaptivePlainSkip.of(DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
     );
 
     /**
@@ -238,7 +244,8 @@ public record StringColumnOptions(
         ),
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        AdaptivePlainSkip.of(false)
     );
 
     public StringColumnOptions {
@@ -253,6 +260,9 @@ public record StringColumnOptions(
         }
         if (sizes == null) {
             throw new IllegalArgumentException("sizes are required; use StringColumnOptions.DEFAULT_SIZES for the measured ones");
+        }
+        if (adaptivePlainSkip == null) {
+            throw new IllegalArgumentException("an adaptive plain skip is required; use AdaptivePlainSkip.of(false) to record no bounds");
         }
     }
 
@@ -269,26 +279,78 @@ public record StringColumnOptions(
             sizes,
             singleValued,
             enableSkipIndex,
-            enablePlainSkipIndex
+            enablePlainSkipIndex,
+            adaptivePlainSkip
         );
     }
 
     /** These options with different sizes, for a field whose shape is not what the defaults were measured on. */
     public StringColumnOptions withSizes(Sizes other) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, other, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            other,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            adaptivePlainSkip
+        );
     }
 
     /** These options for a field whose documents each hold exactly one value, handed over as its own bytes. */
     public StringColumnOptions withSingleValued(boolean singleValued) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            adaptivePlainSkip
+        );
     }
 
     /** These options for a field whose ordinals should not be indexed. */
     public StringColumnOptions withoutSkipIndex() {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, false, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            false,
+            enablePlainSkipIndex,
+            adaptivePlainSkip
+        );
     }
 
     public StringColumnOptions withPlainSkipIndex(boolean enablePlainSkipIndex) {
-        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex);
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            adaptivePlainSkip
+        );
+    }
+
+    /** These options with plain columns that are not in order recording the bounds of their chunks, or not. */
+    public StringColumnOptions withAdaptivePlainSkipIndex(boolean enableAdaptivePlainSkipIndex) {
+        return withAdaptivePlainSkip(adaptivePlainSkip.withEnabled(enableAdaptivePlainSkipIndex));
+    }
+
+    /** These options with different settings for the bounds of the chunks of a plain column that is not in order. */
+    public StringColumnOptions withAdaptivePlainSkip(AdaptivePlainSkip other) {
+        return new StringColumnOptions(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, other);
+    }
+
+    /** Whether any plain column that is not in order may record the bounds of its chunks. */
+    public boolean enableAdaptivePlainSkipIndex() {
+        return adaptivePlainSkip.enabled();
     }
 }

@@ -46,32 +46,28 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
     }
 
     public void testWriteVersionFollowsTheIndexVersionCreated() {
-        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
-        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
-        assertEquals(
-            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
-            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
-        );
-        final IndexVersion justBeforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
-        assertEquals(
-            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeValuesLength)
-            )
-        );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH));
-        assertEquals(
-            FormatVersion.CURRENT,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_VALUES_LENGTH, IndexVersion.current())
-            )
-        );
-        assertEquals(
+        assertWriteVersion(
             FormatVersion.BASELINE,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
-            )
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
         );
+        assertWriteVersion(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH)
+        );
+        assertWriteVersion(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            IndexVersions.COLUMNAR_VALUES_LENGTH,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+        );
+        assertWriteVersion(FormatVersion.VERSION_PLAIN_CHUNK_RANGES, IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP, IndexVersion.current());
+    }
+
+    private static void assertWriteVersion(FormatVersion expected, IndexVersion first, IndexVersion last) {
+        for (IndexVersion created : List.of(first, last, IndexVersionUtils.randomVersionBetween(first, last))) {
+            assertEquals(created.toString(), expected, ColumnarDocValuesFormatSelector.writeVersion(created));
+        }
     }
 
     private static IndexVersion randomEligibleVersion() {

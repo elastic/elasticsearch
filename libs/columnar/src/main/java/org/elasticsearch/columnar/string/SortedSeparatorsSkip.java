@@ -56,12 +56,18 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     }
 
     @Override
-    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException {
+    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options)
+        throws IOException {
         return new SortedSeparatorsWriter(directory, context, dataName, numValues);
     }
 
     @Override
     public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         return new SortedSeparatorsReader(skipper, numValues, skipIndex);
+    }
+
+    @Override
+    public long regionLength(int entryCount, long payloadLength) {
+        return HEADER_BYTES + (long) ENTRY_BYTES * entryCount + payloadLength;
     }
 }

@@ -68,6 +68,12 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code mapToEscf}: the map walked straight into the batch.</li>
  * </ul>
  *
+ * <p>The ingest service serializes the map in the content type of the request, and only JSON has the simdjson walk. The
+ * methods that end in {@code Smile} and {@code Cbor} are those pieces for a request in SMILE or CBOR, which is parsed by the
+ * Jackson walk. The map walk does not depend on the content type of the request, so {@code mapToEscf} stands against
+ * all three. A binary format carries a {@code Float} as a float, so for the {@code flatLogIngestTypes} shape these build a
+ * row that holds another double for that value than the JSON methods and the map walk do: the comparison is of the cost.
+ *
  * <p>{@code shape} selects the documents: {@code flatLog} is the 100 records of {@code flat_log_batch.json}
  * (wide, shallow, string-dominated, dotted keys), {@code flatLogIngestTypes} is the same records with two values
  * that parsing JSON does not yield, as processors leave them: a {@code ZonedDateTime} and a {@code Float}.
@@ -112,6 +118,8 @@ public class EscfMapEncodeBenchmark {
     private Recycler<BytesRef> recycler;
     private List<Map<String, Object>> maps;
     private BytesReference[] bytes;
+    private BytesReference[] smileBytes;
+    private BytesReference[] cborBytes;
 
     @Setup(Level.Trial)
     public void setUp() throws IOException {
@@ -145,10 +153,14 @@ public class EscfMapEncodeBenchmark {
         };
         maps = new ArrayList<>(DOCS);
         bytes = new BytesReference[DOCS];
+        smileBytes = new BytesReference[DOCS];
+        cborBytes = new BytesReference[DOCS];
         for (int doc = 0; doc < DOCS; doc++) {
             Map<String, Object> map = distinct.get(doc % distinct.size());
             maps.add(map);
-            bytes[doc] = serialize(map);
+            bytes[doc] = serialize(map, XContentType.JSON);
+            smileBytes[doc] = serialize(map, XContentType.SMILE);
+            cborBytes[doc] = serialize(map, XContentType.CBOR);
         }
         checkSameRows();
     }
@@ -156,33 +168,67 @@ public class EscfMapEncodeBenchmark {
     @Benchmark
     @OperationsPerInvocation(DOCS)
     public void mapToBytes(Blackhole bh) throws IOException {
-        for (Map<String, Object> map : maps) {
-            bh.consume(serialize(map));
-        }
+        mapToBytes(XContentType.JSON, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void mapToBytesSmile(Blackhole bh) throws IOException {
+        mapToBytes(XContentType.SMILE, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void mapToBytesCbor(Blackhole bh) throws IOException {
+        mapToBytes(XContentType.CBOR, bh);
     }
 
     @Benchmark
     @OperationsPerInvocation(DOCS)
     public void bytesToEscfSimd(Blackhole bh) throws IOException {
-        bytesToEscf(true, bh);
+        bytesToEscf(bytes, XContentType.JSON, true, bh);
     }
 
     @Benchmark
     @OperationsPerInvocation(DOCS)
     public void bytesToEscfJackson(Blackhole bh) throws IOException {
-        bytesToEscf(false, bh);
+        bytesToEscf(bytes, XContentType.JSON, false, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void bytesToEscfSmile(Blackhole bh) throws IOException {
+        bytesToEscf(smileBytes, XContentType.SMILE, false, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void bytesToEscfCbor(Blackhole bh) throws IOException {
+        bytesToEscf(cborBytes, XContentType.CBOR, false, bh);
     }
 
     @Benchmark
     @OperationsPerInvocation(DOCS)
     public void mapToBytesToEscfSimd(Blackhole bh) throws IOException {
-        mapToBytesToEscf(true, bh);
+        mapToBytesToEscf(XContentType.JSON, true, bh);
     }
 
     @Benchmark
     @OperationsPerInvocation(DOCS)
     public void mapToBytesToEscfJackson(Blackhole bh) throws IOException {
-        mapToBytesToEscf(false, bh);
+        mapToBytesToEscf(XContentType.JSON, false, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void mapToBytesToEscfSmile(Blackhole bh) throws IOException {
+        mapToBytesToEscf(XContentType.SMILE, false, bh);
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(DOCS)
+    public void mapToBytesToEscfCbor(Blackhole bh) throws IOException {
+        mapToBytesToEscf(XContentType.CBOR, false, bh);
     }
 
     @Benchmark
@@ -199,10 +245,16 @@ public class EscfMapEncodeBenchmark {
         }
     }
 
-    private void bytesToEscf(boolean allowSimd, Blackhole bh) throws IOException {
+    private void mapToBytes(XContentType contentType, Blackhole bh) throws IOException {
+        for (Map<String, Object> map : maps) {
+            bh.consume(serialize(map, contentType));
+        }
+    }
+
+    private void bytesToEscf(BytesReference[] docs, XContentType contentType, boolean allowSimd, Blackhole bh) throws IOException {
         try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd)) {
-            for (BytesReference doc : bytes) {
-                encoder.addDocument(doc, XContentType.JSON, 0);
+            for (BytesReference doc : docs) {
+                encoder.addDocument(doc, contentType, 0);
             }
             try (EscfBatch batch = encoder.buildPartition(0)) {
                 bh.consume(batch);
@@ -210,10 +262,10 @@ public class EscfMapEncodeBenchmark {
         }
     }
 
-    private void mapToBytesToEscf(boolean allowSimd, Blackhole bh) throws IOException {
+    private void mapToBytesToEscf(XContentType contentType, boolean allowSimd, Blackhole bh) throws IOException {
         try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd)) {
             for (Map<String, Object> map : maps) {
-                encoder.addDocument(serialize(map), XContentType.JSON, 0);
+                encoder.addDocument(serialize(map, contentType), contentType, 0);
             }
             try (EscfBatch batch = encoder.buildPartition(0)) {
                 bh.consume(batch);
@@ -222,8 +274,8 @@ public class EscfMapEncodeBenchmark {
     }
 
     /** Serializes a map as the ingest service does once the pipelines of a document are done. */
-    private static BytesReference serialize(Map<String, Object> map) throws IOException {
-        XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
+    private static BytesReference serialize(Map<String, Object> map, XContentType contentType) throws IOException {
+        XContentBuilder builder = XContentFactory.contentBuilder(contentType);
         builder.map(map, false);
         return BytesReference.bytes(builder);
     }

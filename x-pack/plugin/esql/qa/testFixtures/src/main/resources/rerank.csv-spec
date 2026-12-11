@@ -248,6 +248,7 @@ FINAL WITNESS                                                              | 1.4
 
 combine
 required_capability: rerank
+required_capability: routing_function_update
 
 // tag::combine[]
 FROM books METADATA _score

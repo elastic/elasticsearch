@@ -136,9 +136,11 @@ available by default.
 For improved relevance, you can use the preconfigured
 `.jina-reranker-v3` endpoint, powered by the
 [Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md).
-`.jina-reranker-v3` is a listwise model: it scores each batch of 10 rows relative to
-each other, so scores from different batches can't be compared. Sorting more than
-10 rows by its score doesn't give a reliable ranking.
+`.jina-reranker-v3` is a listwise model: it scores the documents in each inference
+request relative to each other. `RERANK` sends each value of each `ON` field as a
+separate document, up to 10 per request, so even a few rows can span several requests.
+Scores from different requests can't be compared, so sorting by them doesn't give a
+reliable ranking.
 To use a different model, create a `rerank` inference endpoint and specify
 its ID in the `WITH` clause. Refer to
 [semantic reranking](docs-content://solutions/search/ranking/semantic-reranking.md)

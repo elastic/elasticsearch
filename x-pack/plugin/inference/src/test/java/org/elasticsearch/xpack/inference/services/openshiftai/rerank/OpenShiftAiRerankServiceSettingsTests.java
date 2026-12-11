@@ -68,6 +68,16 @@ public class OpenShiftAiRerankServiceSettingsTests extends AbstractBWCWireSerial
         );
     }
 
+    public void testFromMap_ModelIdNull_TreatedAsAbsent() {
+        var map = new HashMap<String, Object>();
+        map.put(ServiceFields.MODEL_ID, null);
+        map.put(ServiceFields.URL, TEST_URL);
+
+        var serviceSettings = OpenShiftAiRerankServiceSettings.fromMap(map, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(serviceSettings, is(new OpenShiftAiRerankServiceSettings(null, TEST_URL, new RateLimitSettings(DEFAULT_RATE_LIMIT))));
+    }
+
     public void testFromMap_OnlyMandatoryFields_CreatesInstanceSuccessfully() {
         var serviceSettings = OpenShiftAiRerankServiceSettings.fromMap(
             new HashMap<>(Map.of(ServiceFields.URL, TEST_URL)),

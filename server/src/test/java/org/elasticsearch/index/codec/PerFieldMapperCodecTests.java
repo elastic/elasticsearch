@@ -817,7 +817,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     private static final StringColumnOptions ID_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
         DictionaryPolicy.NONE,
         SummaryPolicy.NONE
-    ).withSingleValued(true);
+    ).withSingleValued(true).withAdaptivePlainSkipIndex(false);
 
     public void testColumnarUsedForIdInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {

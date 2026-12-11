@@ -39,11 +39,11 @@ public abstract class IdFieldMapper extends MetadataFieldMapper {
 
     public static final String CONTENT_TYPE = "_id";
 
-    /** Ids are unique, so a dictionary or summary would never pay off. */
+    /** Ids are unique, so a dictionary or summary would never pay off. Lookups do not read chunk bounds. */
     static final StringColumnOptions COLUMNAR_STRING_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
         DictionaryPolicy.NONE,
         SummaryPolicy.NONE
-    ).withSingleValued(true);
+    ).withSingleValued(true).withAdaptivePlainSkipIndex(false);
 
     public static final TypeParser PARSER = new ConfigurableTypeParser(mappingParserContext -> {
         var indexSettings = mappingParserContext.getIndexSettings();

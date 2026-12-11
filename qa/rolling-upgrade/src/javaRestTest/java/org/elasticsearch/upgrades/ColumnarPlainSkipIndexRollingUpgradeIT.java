@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -34,6 +35,7 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
     private static final int OLD_CLUSTER_BULKS = 3;
     private static final int NEW_INDEX_BULKS = 3;
     private static final Instant BASE_TIMESTAMP = Instant.parse("2024-01-01T00:00:00Z");
+    private static final String REQUEST_ID_PADDING = "x".repeat(4096);
 
     private final int upgradedNodes;
 
@@ -97,6 +99,7 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         verify(newBackingIndex, docs, totalDocs);
         forceMerge(newBackingIndex);
         assertWrittenByColumnarCodec(newBackingIndex);
+        assertChunkBoundsWritten(newBackingIndex);
 
         verify(oldBackingIndex, 0, firstMixedDoc);
         verify(mixedBackingIndex, firstMixedDoc, docs);
@@ -123,7 +126,8 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
                 "mappings": {
                   "properties": {
                     "@timestamp": { "type": "date" },
-                    "trace_id": { "type": "keyword", "index": false }
+                    "trace_id": { "type": "keyword", "index": false },
+                    "request_id": { "type": "keyword", "index": false }
                   }
                 }
               }
@@ -155,7 +159,17 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
     }
 
     private static String doc(int doc) {
-        return Strings.format("{\"@timestamp\":\"%s\",\"trace_id\":\"%s\"}", BASE_TIMESTAMP.plusSeconds(doc), traceId(doc * 3L));
+        return Strings.format(
+            "{\"@timestamp\":\"%s\",\"trace_id\":\"%s\",\"request_id\":\"%s\"}",
+            BASE_TIMESTAMP.plusSeconds(doc),
+            traceId(doc * 3L),
+            requestId(doc)
+        );
+    }
+
+    /** Distinct and long, so that the column stays plain and fills enough chunks to get bounds on them. */
+    private static String requestId(int doc) {
+        return Strings.format("%08d-", doc) + REQUEST_ID_PADDING;
     }
 
     private static String traceId(long number) {
@@ -192,6 +206,11 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         }
         assertTotal(target, Strings.format("{ \"prefix\": { \"trace_id\": \"%s\" } }", prefix), withPrefix);
 
+        assertTotal(target, Strings.format("{ \"term\": { \"request_id\": \"%s\" } }", requestId(middle)), 1);
+        assertTotal(target, Strings.format("{ \"term\": { \"request_id\": \"%s\" } }", requestId(lastDoc)), 0);
+        assertTotal(target, Strings.format("{ \"terms\": { \"request_id\": [ \"%s\", \"%s\" ] } }", requestId(from), requestId(to)), 2);
+        assertTotal(target, Strings.format("{ \"prefix\": { \"request_id\": \"%s\" } }", Strings.format("%08d-", middle)), 1);
+
         Map<String, Object> top = search(target, """
             { "size": 3, "sort": [ { "trace_id": "desc" } ] }""");
         for (int hit = 0; hit < 3; hit++) {
@@ -219,6 +238,15 @@ public class ColumnarPlainSkipIndexRollingUpgradeIT extends AbstractRollingUpgra
         request.addParameter("max_num_segments", "1");
         Map<String, Object> response = entityAsMap(client().performRequest(request));
         assertThat("force merge response: " + response, ObjectPath.evaluate(response, "_shards.failed"), equalTo(0));
+    }
+
+    private static void assertChunkBoundsWritten(String index) throws IOException {
+        final Request request = new Request("POST", "/" + index + "/_disk_usage");
+        request.addParameter("run_expensive_tasks", "true");
+        final Map<String, Object> response = entityAsMap(client().performRequest(request));
+        final String field = index.replace(".", "\\.") + ".fields.request_id.doc_values_skipper_in_bytes";
+        final Number skipperBytes = ObjectPath.evaluate(response, field);
+        assertThat("chunk bounds of [request_id] in [" + index + "]", skipperBytes.longValue(), greaterThan(0L));
     }
 
     private static void assertWrittenByColumnarCodec(String index) throws IOException {

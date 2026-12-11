@@ -20,6 +20,151 @@ To check for security updates, go to [Security announcements for the Elastic sta
 % ### Fixes [elasticsearch-next-fixes]
 % *
 
+## 9.5.8 [elasticsearch-9.5.8-release-notes]
+```{applies_to}
+stack: ga 9.5.8
+```
+
+### Features and enhancements [elasticsearch-9.5.8-features-enhancements]
+
+ES|QL:
+* Approximate `ts_info` [#163615](https://github.com/elastic/elasticsearch/pull/163615)
+* Emit `TS_INFO` output in bounded pages [#164940](https://github.com/elastic/elasticsearch/pull/164940)
+* Emit `TS_INFO` rows early on data nodes [#164932](https://github.com/elastic/elasticsearch/pull/164932)
+* Fix TS_INFO and METRICS_INFO memory accounting [#164470](https://github.com/elastic/elasticsearch/pull/164470)
+* Read METRICS_INFO fields from doc values [#163934](https://github.com/elastic/elasticsearch/pull/163934)
+* Use METRICS_INFO instead TS_INFO when possible [#164881](https://github.com/elastic/elasticsearch/pull/164881)
+
+Infra/Metrics:
+* Upgrade `OpenTelemetry` to 1.67.0 [#164025](https://github.com/elastic/elasticsearch/pull/164025)
+
+Machine Learning:
+* Add EuroBERT and Jina v5 ops to graph validation allowlist [#3015](https://github.com/elastic/ml-cpp/pull/3015)
+* Better error handling regarding quantiles state documents [#2894](https://github.com/elastic/ml-cpp/pull/2894)
+* Better handling of invalid JSON state documents [#2895](https://github.com/elastic/ml-cpp/pull/2895)
+* Better messaging regarding OOM process termination [#2841](https://github.com/elastic/ml-cpp/pull/2841)
+* Downgrade log severity for a batch of recoverable errors [#2889](https://github.com/elastic/ml-cpp/pull/2889)
+* Harden pytorch_inference with TorchScript model graph validation [#3008](https://github.com/elastic/ml-cpp/pull/3008) (issue: [#2890](https://github.com/elastic/ml-cpp/issues/2890))
+* Improve adherence to memory limits for the bucket gatherer [#2848](https://github.com/elastic/ml-cpp/pull/2848)
+* Report the actual memory usage of the autodetect process [#2846](https://github.com/elastic/ml-cpp/pull/2846)
+* Update the PyTorch library to version 2.7.1 [#2863](https://github.com/elastic/ml-cpp/pull/2863)
+
+Search:
+* Group fixed-width `any_of` alternatives in intervals queries to avoid expanding them into a cross product [#168246](https://github.com/elastic/elasticsearch/pull/168246)
+
+Security:
+* Bump Guava dependency [#161676](https://github.com/elastic/elasticsearch/pull/161676)
+
+TSDB:
+* Bisect the scans in synthetic `_id` lookups [#158562](https://github.com/elastic/elasticsearch/pull/158562)
+
+
+### Fixes [elasticsearch-9.5.8-fixes]
+
+Analysis:
+* Split `min_hash` param checks by definition source [#166474](https://github.com/elastic/elasticsearch/pull/166474) (issue: [#165986](https://github.com/elastic/elasticsearch/issues/165986))
+
+Authorization:
+* Authorize rollover and resize aliases. A rollover with an explicit new index now needs the create_index privilege on it. A rollover or resize with aliases in the request body now also needs alias management privileges on the aliases, on the rollover target or resize target, and on an explicit new index, and the caller must not have more permissions on an alias than on the target [#168110](https://github.com/elastic/elasticsearch/pull/168110)
+
+CCS:
+* Fix CB leak in `_msearch` local request part [#168482](https://github.com/elastic/elasticsearch/pull/168482) (issue: [#168474](https://github.com/elastic/elasticsearch/issues/168474))
+
+CRUD:
+* Don't keep the update source map during the bulk [#168207](https://github.com/elastic/elasticsearch/pull/168207)
+
+Cluster Coordination:
+* Detect re-election without no-master state [#166747](https://github.com/elastic/elasticsearch/pull/166747) (issue: [#166596](https://github.com/elastic/elasticsearch/issues/166596))
+
+Columnar:
+* Fix(flattened): fix root aggregations in columnar modes [#166205](https://github.com/elastic/elasticsearch/pull/166205) (issue: [#166199](https://github.com/elastic/elasticsearch/issues/166199))
+
+Distributed:
+* Fix `tryReadUtf8StringFromBytes` fast-path [#168657](https://github.com/elastic/elasticsearch/pull/168657)
+
+EQL:
+* Fix EQL responses dropping `fields` after search hits are released [#166958](https://github.com/elastic/elasticsearch/pull/166958)
+
+ES|QL:
+* Close evaluator when `EvalOperator` breaker trips [#166926](https://github.com/elastic/elasticsearch/pull/166926) (issue: [#166925](https://github.com/elastic/elasticsearch/issues/166925))
+* Compile the ignored source filter lazily [#168268](https://github.com/elastic/elasticsearch/pull/168268) (issue: [#166776](https://github.com/elastic/elasticsearch/issues/166776))
+* Dedup info commands' series per shard [#163965](https://github.com/elastic/elasticsearch/pull/163965)
+* Fail cancelled queries with the cancellation [#168800](https://github.com/elastic/elasticsearch/pull/168800) (issue: [#167058](https://github.com/elastic/elasticsearch/issues/167058))
+* Fix NPE in case-insensitive equals rewrite on null-folding operand [#166887](https://github.com/elastic/elasticsearch/pull/166887) (issue: [#166709](https://github.com/elastic/elasticsearch/issues/166709))
+* Fix `EMBEDDING` server error when passing non-constant arguments [#167117](https://github.com/elastic/elasticsearch/pull/167117) (issue: [#163057](https://github.com/elastic/elasticsearch/issues/163057))
+* Fix a lost wake-up in `AsyncOperator` [#166959](https://github.com/elastic/elasticsearch/pull/166959)
+* Fix index count of partially unmapped types [#167512](https://github.com/elastic/elasticsearch/pull/167512)
+* Fix multi-valued shapes in ST_SIMPLIFY and ST_BUFFER [#168753](https://github.com/elastic/elasticsearch/pull/168753)
+* Keep and validate the other arguments of TO_LONG, TO_INTEGER and TO_IP on union types [#167494](https://github.com/elastic/elasticsearch/pull/167494)
+* Keep left columns when INLINE STATS folds [#168503](https://github.com/elastic/elasticsearch/pull/168503) (issue: [#161123](https://github.com/elastic/elasticsearch/issues/161123))
+* Make delta() independent of partial-state merge order [#162471](https://github.com/elastic/elasticsearch/pull/162471) (issues: [#163280](https://github.com/elastic/elasticsearch/issues/163280), [#159710](https://github.com/elastic/elasticsearch/issues/159710), [#162319](https://github.com/elastic/elasticsearch/issues/162319), [#163279](https://github.com/elastic/elasticsearch/issues/163279))
+* Report hidden indices that a wildcard exclusion such as -* does not exclude, instead of returning an empty result [#168068](https://github.com/elastic/elasticsearch/pull/168068)
+* Reserve memory for a single-value string block before copying it [#167155](https://github.com/elastic/elasticsearch/pull/167155)
+* Resolve a reference to a repeated STATS grouping alias to the last grouping of that name, also when that grouping is an unmapped field [#166786](https://github.com/elastic/elasticsearch/pull/166786) (issue: [#165753](https://github.com/elastic/elasticsearch/issues/165753))
+* Return empty when exclusions cancel every concrete index in FROM, such as `FROM x,-x` and `FROM nomatch*,-x` [#167474](https://github.com/elastic/elasticsearch/pull/167474) (issue: [#147862](https://github.com/elastic/elasticsearch/issues/147862))
+
+Infra/Core:
+* Tighten process start entitlement checks [#166521](https://github.com/elastic/elasticsearch/pull/166521)
+
+Ingest Node:
+* Make ip_location/geoip location map mutable [#166696](https://github.com/elastic/elasticsearch/pull/166696)
+
+Machine Learning:
+* Detect level changes which coincide with detecting new seasonality [#3209](https://github.com/elastic/ml-cpp/pull/3209) (issue: [#2730](https://github.com/elastic/ml-cpp/issues/2730))
+* Fail closed on incomplete `TorchScript` pre-load state-hook scan [#3149](https://github.com/elastic/ml-cpp/pull/3149)
+* Fail gracefully when restoring a categorizer with an out-of-range token ID [#3143](https://github.com/elastic/ml-cpp/pull/3143)
+* Fix adaptive allocations stuck at 0 with min >= 1 [#166647](https://github.com/elastic/elasticsearch/pull/166647) (issue: [#166510](https://github.com/elastic/elasticsearch/issues/166510))
+* Fix flaky CIoManagerTest/testFileIoGood test [#3017](https://github.com/elastic/ml-cpp/pull/3017)
+* Fix flaky concurrent LFU cache count invariant under lock timeouts [#3090](https://github.com/elastic/ml-cpp/pull/3090)
+* Handle unwrapped stream size error when inflating models [#167847](https://github.com/elastic/elasticsearch/pull/167847) (issue: [#159563](https://github.com/elastic/elasticsearch/issues/159563))
+* Keep adaptive allocations idle time across master failover [#166673](https://github.com/elastic/elasticsearch/pull/166673) (issue: [#165057](https://github.com/elastic/elasticsearch/issues/165057))
+* Learn a linear trend at long bucket spans [#3210](https://github.com/elastic/ml-cpp/pull/3210) (issue: [#2740](https://github.com/elastic/ml-cpp/issues/2740))
+* Mark ML controller non-dumpable before accepting commands [#3081](https://github.com/elastic/ml-cpp/pull/3081)
+* Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor [#3078](https://github.com/elastic/ml-cpp/pull/3078)
+* Reject non-native ABIs in ML seccomp filter (socketcall/getuid collision) [#3080](https://github.com/elastic/ml-cpp/pull/3080)
+* Setting 3 max retry rounds for downloading models in `ModelLoaderUtils` [#167041](https://github.com/elastic/elasticsearch/pull/167041)
+* Skip index verification for datafeeds with no local indices [#166544](https://github.com/elastic/elasticsearch/pull/166544)
+* Stabilize uncertain trend forecasts [#3189](https://github.com/elastic/ml-cpp/pull/3189) (issue: [#2772](https://github.com/elastic/ml-cpp/issues/2772))
+
+Mapping:
+* Correct error message when trying to run queries against archive index points-based fields (numeric, geo_point, date) that have no `doc_values` [#166841](https://github.com/elastic/elasticsearch/pull/166841) (issue: [#166769](https://github.com/elastic/elasticsearch/issues/166769))
+
+Reindex:
+* Preserve concurrency checks for scripted deletes in update-by-query [#167709](https://github.com/elastic/elasticsearch/pull/167709) (issue: [#167384](https://github.com/elastic/elasticsearch/issues/167384))
+
+Search:
+* Avoid shard-level pruning for `SortMode.SUM` [#168131](https://github.com/elastic/elasticsearch/pull/168131)
+* Break kNN top-k score ties by internal Lucene doc ID [#166716](https://github.com/elastic/elasticsearch/pull/166716)
+* Compare normalized sort fields in `BottomSortValuesCollector` [#168051](https://github.com/elastic/elasticsearch/pull/168051)
+* Correctly match fuzzy transpositions against wildcard fields [#168451](https://github.com/elastic/elasticsearch/pull/168451)
+* Fix `t_test` losing values of sample b when used as a sub-aggregation [#166666](https://github.com/elastic/elasticsearch/pull/166666) (issue: [#164886](https://github.com/elastic/elasticsearch/issues/164886))
+* Fix final reduce when batched node responses have no aggregations [#167044](https://github.com/elastic/elasticsearch/pull/167044) (issue: [#165747](https://github.com/elastic/elasticsearch/issues/165747))
+* Preserve early termination when merging batched search results [#165874](https://github.com/elastic/elasticsearch/pull/165874)
+* Record `can_match` bytes before next search phase [#169045](https://github.com/elastic/elasticsearch/pull/169045) (issue: [#168647](https://github.com/elastic/elasticsearch/issues/168647))
+* Skip fetch-phase re-scoring in linear retriever [#166361](https://github.com/elastic/elasticsearch/pull/166361) (issue: [#164391](https://github.com/elastic/elasticsearch/issues/164391))
+
+Security:
+* Fix audit URI parsing when # precedes ? [#166774](https://github.com/elastic/elasticsearch/pull/166774)
+
+Snapshot/Restore:
+* Fail aborted shard clones after master failover [#165959](https://github.com/elastic/elasticsearch/pull/165959)
+
+TSDB:
+* Fix EARLIEST in TS queries [#166557](https://github.com/elastic/elasticsearch/pull/166557)
+* Update TSDB time series range immediately when elected master [#167005](https://github.com/elastic/elasticsearch/pull/167005)
+
+Transform:
+* Persist stop at checkpoint requests made while the transform is indexing [#167913](https://github.com/elastic/elasticsearch/pull/167913) (issues: [#153770](https://github.com/elastic/elasticsearch/issues/153770), [#161096](https://github.com/elastic/elasticsearch/issues/161096))
+* Skip index resolution when there are no local indices [#166706](https://github.com/elastic/elasticsearch/pull/166706)
+
+Vector Search:
+* Handle query vectors generated by multi-page PDFs [#168472](https://github.com/elastic/elasticsearch/pull/168472)
+* Keep best overspill score in IVF leaf dedup [#166366](https://github.com/elastic/elasticsearch/pull/166366) (issue: [#164853](https://github.com/elastic/elasticsearch/issues/164853))
+* Only prune IVF kNN candidates scoring below another segment's min competitive score [#166949](https://github.com/elastic/elasticsearch/pull/166949)
+* Propagate abort signal to DiskBBQ merges [#168133](https://github.com/elastic/elasticsearch/pull/168133) (issue: [#166472](https://github.com/elastic/elasticsearch/issues/166472))
+
+
+
 ## 9.6.0 [elasticsearch-9.6.0-release-notes]
 
 ### Highlights [elasticsearch-9.6.0-highlights]
@@ -161,8 +306,8 @@ ES|QL:
 * Allow SET settings inside view definitions [#162416](https://github.com/elastic/elasticsearch/pull/162416)
 * Allow constant expressions on `LIKE`/`RLIKE` RHS [#154290](https://github.com/elastic/elasticsearch/pull/154290) (issue: [#147671](https://github.com/elastic/elasticsearch/issues/147671))
 * Apply `error_mode` to unreadable declared columns [#161256](https://github.com/elastic/elasticsearch/pull/161256)
-* Apply the request `filter` to external datasets, dropping untranslatable clauses with a warning [#159051](https://github.com/elastic/elasticsearch/pull/159051)
 * Apply the `LIMIT` to `TS_INFO` early to speed up queries and reduce memory use [#163615](https://github.com/elastic/elasticsearch/pull/163615)
+* Apply the request `filter` to external datasets, dropping untranslatable clauses with a warning [#159051](https://github.com/elastic/elasticsearch/pull/159051)
 * Bill planning memory by hive depth [#160595](https://github.com/elastic/elasticsearch/pull/160595)
 * Bind partition columns on a concrete file [#161133](https://github.com/elastic/elasticsearch/pull/161133)
 * Bound external I/O by heap [#158653](https://github.com/elastic/elasticsearch/pull/158653)
@@ -201,7 +346,6 @@ ES|QL:
 * Expose ES|QL datasource admission stats and fail wait-with-untracked [#161740](https://github.com/elastic/elasticsearch/pull/161740)
 * External-source query CPU in APM metrics and phone-home [#161014](https://github.com/elastic/elasticsearch/pull/161014)
 * Fail fast on expired S3 tokens [#159729](https://github.com/elastic/elasticsearch/pull/159729) (issue: [#159699](https://github.com/elastic/elasticsearch/issues/159699))
-* Improve memory accounting for `TS_INFO` and `METRICS_INFO` [#164470](https://github.com/elastic/elasticsearch/pull/164470)
 * Fix parquet NOT of partial AND [#157959](https://github.com/elastic/elasticsearch/pull/157959)
 * Fold `DATE_EXTRACT` for Hive listing [#159596](https://github.com/elastic/elasticsearch/pull/159596)
 * Fold `TO_DATETIME` and `::datetime` so a date filter can prune folders [#161913](https://github.com/elastic/elasticsearch/pull/161913)
@@ -218,6 +362,7 @@ ES|QL:
 * Implement `BUCKET` for histograms [#156935](https://github.com/elastic/elasticsearch/pull/156935)
 * Improve EVALs planning [#160659](https://github.com/elastic/elasticsearch/pull/160659)
 * Improve folder pruning for time-partitioned ES|QL datasets [#161308](https://github.com/elastic/elasticsearch/pull/161308)
+* Improve memory accounting for `TS_INFO` and `METRICS_INFO` [#164470](https://github.com/elastic/elasticsearch/pull/164470)
 * Infer `similarity_function` for KNN on a runtime expression from the embedding source [#160351](https://github.com/elastic/elasticsearch/pull/160351)
 * Infer one format from dataset pattern [#159210](https://github.com/elastic/elasticsearch/pull/159210)
 * Interpolate rate across sparse buckets [#159234](https://github.com/elastic/elasticsearch/pull/159234) (issue: [#144495](https://github.com/elastic/elasticsearch/issues/144495))
@@ -271,6 +416,7 @@ ES|QL:
 * Reuse heap dest for Parquet page decompress [#157616](https://github.com/elastic/elasticsearch/pull/157616)
 * Reuse parquet page decompress buffers [#157375](https://github.com/elastic/elasticsearch/pull/157375)
 * Reuse the discovery-time Parquet footer parse in split discovery [#157144](https://github.com/elastic/elasticsearch/pull/157144)
+* Rewrite `TS_INFO` queries to use `METRICS_INFO` when possible [#164881](https://github.com/elastic/elasticsearch/pull/164881)
 * Scope the query settings `unmapped_fields`, `wildcards_match_views` and `wildcards_match_datasets` at view boundaries [#162196](https://github.com/elastic/elasticsearch/pull/162196)
 * Seed `newObject` from listing size [#158666](https://github.com/elastic/elasticsearch/pull/158666)
 * Send a warning when a query has a foldable NULL literal [#158059](https://github.com/elastic/elasticsearch/pull/158059)
@@ -317,7 +463,6 @@ ES|QL:
 * Type HTTP 206 length mismatch as EUE [#159319](https://github.com/elastic/elasticsearch/pull/159319)
 * Unmute TSV spec 64-byte breaker leak [#161704](https://github.com/elastic/elasticsearch/pull/161704)
 * Unmute mixed-cluster `WHERE` `LIKE` test [#161392](https://github.com/elastic/elasticsearch/pull/161392) (issue: [#149964](https://github.com/elastic/elasticsearch/issues/149964))
-* Rewrite `TS_INFO` queries to use `METRICS_INFO` when possible [#164881](https://github.com/elastic/elasticsearch/pull/164881)
 * Use `VarHandle` CAS for promoted block ref counts [#154482](https://github.com/elastic/elasticsearch/pull/154482)
 * Use int array count grouping aggregation [#158595](https://github.com/elastic/elasticsearch/pull/158595)
 * Use primitive paged arrays for aggregation states [#158698](https://github.com/elastic/elasticsearch/pull/158698)
@@ -628,7 +773,6 @@ ES|QL:
 * Convert `epoch_second` and `epoch_millis` dates arithmetically, and report a clear error for out-of-range values [#167564](https://github.com/elastic/elasticsearch/pull/167564)
 * Count the last partial 256 KiB of ES|QL external stream reads in bytes_read [#165778](https://github.com/elastic/elasticsearch/pull/165778) (issue: [#155414](https://github.com/elastic/elasticsearch/issues/155414))
 * Decline mixed-type dataset filter pushdown [#158906](https://github.com/elastic/elasticsearch/pull/158906)
-* Fix `TS_INFO` and `METRICS_INFO` missing time series from some shards [#163965](https://github.com/elastic/elasticsearch/pull/163965)
 * Deliver admission grants inline off the I/O pool [#161517](https://github.com/elastic/elasticsearch/pull/161517)
 * Deliver external-source cast warnings through the driver warning channel [#157699](https://github.com/elastic/elasticsearch/pull/157699)
 * Disable `ReplaceFieldWithConstantOrNull` for time-series [#156235](https://github.com/elastic/elasticsearch/pull/156235) (issue: [#155875](https://github.com/elastic/elasticsearch/issues/155875))
@@ -678,6 +822,8 @@ ES|QL:
 * Fix `MvPercentile` precision on edge cases and unmute tests [#164587](https://github.com/elastic/elasticsearch/pull/164587) (issues: [#164552](https://github.com/elastic/elasticsearch/issues/164552), [#164554](https://github.com/elastic/elasticsearch/issues/164554), [#164556](https://github.com/elastic/elasticsearch/issues/164556), [#164558](https://github.com/elastic/elasticsearch/issues/164558))
 * Fix `NOT IN` dropping rows from a negative-zero partition [#160135](https://github.com/elastic/elasticsearch/pull/160135)
 * Fix `STATS` grouping by metadata columns on external datasets [#159244](https://github.com/elastic/elasticsearch/pull/159244)
+* Fix `TO_LOWER` and `TO_UPPER` comparisons with multi-valued constants [#166985](https://github.com/elastic/elasticsearch/pull/166985) (issue: [#166897](https://github.com/elastic/elasticsearch/issues/166897))
+* Fix `TS_INFO` and `METRICS_INFO` missing time series from some shards [#163965](https://github.com/elastic/elasticsearch/pull/163965)
 * Fix `TS` queries with `TBUCKET` returning no columns instead of an error when timestamp bounds are missing [#159610](https://github.com/elastic/elasticsearch/pull/159610) (issue: [#159602](https://github.com/elastic/elasticsearch/issues/159602))
 * Fix `ViewResolver` stack overflow [#158453](https://github.com/elastic/elasticsearch/pull/158453)
 * Fix `WHERE ... OR `_score` ...` queries [#162397](https://github.com/elastic/elasticsearch/pull/162397)
@@ -686,7 +832,6 @@ ES|QL:
 * Fix a Parquet `TIMESTAMP(MICROS)` column declared `date` returning null for instants outside 1677-2262 [#162516](https://github.com/elastic/elasticsearch/pull/162516)
 * Fix a lost wake-up in `AsyncOperator` [#166959](https://github.com/elastic/elasticsearch/pull/166959)
 * Fix cache key isolation for dataset queries [#158459](https://github.com/elastic/elasticsearch/pull/158459)
-* Fix `TO_LOWER` and `TO_UPPER` comparisons with multi-valued constants [#166985](https://github.com/elastic/elasticsearch/pull/166985) (issue: [#166897](https://github.com/elastic/elasticsearch/issues/166897))
 * Fix categorize + topn pushdown [#154969](https://github.com/elastic/elasticsearch/pull/154969) (issue: [#154534](https://github.com/elastic/elasticsearch/issues/154534))
 * Fix channel misalignment in union sub plans [#158174](https://github.com/elastic/elasticsearch/pull/158174) (issue: [#158164](https://github.com/elastic/elasticsearch/issues/158164))
 * Fix dataset filters on file size, name, and modification time returning too few rows [#160256](https://github.com/elastic/elasticsearch/pull/160256)
@@ -697,7 +842,6 @@ ES|QL:
 * Fix full-text functions in `STATS ... WHERE` undercounting when grouped by a date bucket. Previously, a `MATCH`, `MATCH_PHRASE` or `:` filter in queries like `STATS COUNT(*) WHERE MATCH(message, "error") BY BUCKET(@timestamp, 1 hour)` could count too few matches, and some buckets returned 0. [#162351](https://github.com/elastic/elasticsearch/pull/162351) (issue: [#162338](https://github.com/elastic/elasticsearch/issues/162338))
 * Fix incorrect error related to LIMIT for runtime KNN [#163631](https://github.com/elastic/elasticsearch/pull/163631) (issue: [#163612](https://github.com/elastic/elasticsearch/issues/163612))
 * Fix incorrect rows and counts when filtering external datasets on metadata columns [#159070](https://github.com/elastic/elasticsearch/pull/159070)
-* Fix the index count in type conflict errors for partially unmapped fields [#167512](https://github.com/elastic/elasticsearch/pull/167512)
 * Fix inference tolerate-failures race [#157891](https://github.com/elastic/elasticsearch/pull/157891) (issue: [#157863](https://github.com/elastic/elasticsearch/issues/157863))
 * Fix integer overflow in `SwissHash` tables [#165076](https://github.com/elastic/elasticsearch/pull/165076)
 * Fix late-mat null-then-typed concat [#158160](https://github.com/elastic/elasticsearch/pull/158160)
@@ -712,6 +856,7 @@ ES|QL:
 * Fix rounding in ES|QL variance state merging [#158769](https://github.com/elastic/elasticsearch/pull/158769) (issue: [#158668](https://github.com/elastic/elasticsearch/issues/158668))
 * Fix small Parquet files being re-read from storage on every ES|QL query once their cached bytes expire [#162155](https://github.com/elastic/elasticsearch/pull/162155)
 * Fix spurious WARN for incomplete batches in BidirectionalBatchExchangeClient on failure/cancellation path [#155510](https://github.com/elastic/elasticsearch/pull/155510)
+* Fix the index count in type conflict errors for partially unmapped fields [#167512](https://github.com/elastic/elasticsearch/pull/167512)
 * Fix type-conversion push-down past aggregate in `UnionAll` [#159624](https://github.com/elastic/elasticsearch/pull/159624) (issue: [#159358](https://github.com/elastic/elasticsearch/issues/159358))
 * Fix unknown column error when the `IN` subquery is after `Fork` or `UnionAll` [#154323](https://github.com/elastic/elasticsearch/pull/154323) (issue: [#154304](https://github.com/elastic/elasticsearch/issues/154304))
 * Fix views and subqueries dropping the implicit `_timeseries` column, and caller `LOAD_ALL` rejecting commands inside views [#166046](https://github.com/elastic/elasticsearch/pull/166046)
@@ -746,9 +891,9 @@ ES|QL:
 * Load a column that a sibling subquery has from `_source` under LOAD_ALL [#164237](https://github.com/elastic/elasticsearch/pull/164237) (issues: [#162512](https://github.com/elastic/elasticsearch/issues/162512), [#164545](https://github.com/elastic/elasticsearch/issues/164545))
 * Load numeric values from stored fields [#155186](https://github.com/elastic/elasticsearch/pull/155186) (issue: [#138019](https://github.com/elastic/elasticsearch/issues/138019))
 * Log circuit breaker trips at WARN, not ERROR [#155375](https://github.com/elastic/elasticsearch/pull/155375)
-* Make `MIN` and `MAX` skip `NaN` values [#165894](https://github.com/elastic/elasticsearch/pull/165894)
-* Make `ENRICH` scope local to subqueries [#153296](https://github.com/elastic/elasticsearch/pull/153296)
 * Make `DELTA` results independent of the order in which partial results are merged [#162471](https://github.com/elastic/elasticsearch/pull/162471) (issues: [#163280](https://github.com/elastic/elasticsearch/issues/163280), [#159710](https://github.com/elastic/elasticsearch/issues/159710), [#162319](https://github.com/elastic/elasticsearch/issues/162319), [#163279](https://github.com/elastic/elasticsearch/issues/163279))
+* Make `ENRICH` scope local to subqueries [#153296](https://github.com/elastic/elasticsearch/pull/153296)
+* Make `MIN` and `MAX` skip `NaN` values [#165894](https://github.com/elastic/elasticsearch/pull/165894)
 * Make metadata-only `COUNT`, `MIN`, and `MAX` match the scan under `first_file_wins` [#158858](https://github.com/elastic/elasticsearch/pull/158858)
 * Make the Query DSL filter pushdown check the transport version of emitted functions [#159911](https://github.com/elastic/elasticsearch/pull/159911) (issue: [#159672](https://github.com/elastic/elasticsearch/issues/159672))
 * Match CSV and TSV columns by header name under `first_file_wins` [#161120](https://github.com/elastic/elasticsearch/pull/161120)
@@ -838,12 +983,12 @@ Inference:
 * Fix Amazon Bedrock streaming requests hanging on failure, and skip reasoning content deltas from models such as Claude Sonnet 5 [#162016](https://github.com/elastic/elasticsearch/pull/162016)
 * Fix Bedrock chat streaming when a response includes reasoning content [#161271](https://github.com/elastic/elasticsearch/pull/161271)
 * Fix CCE for non-object settings in inference PUT [#164075](https://github.com/elastic/elasticsearch/pull/164075)
+* Fix Vertex AI tool results being merged with user text [#166907](https://github.com/elastic/elasticsearch/pull/166907) (issue: [#166165](https://github.com/elastic/elasticsearch/issues/166165))
 * Handle null rate limit settings [#160806](https://github.com/elastic/elasticsearch/pull/160806) (issue: [#160803](https://github.com/elastic/elasticsearch/issues/160803))
 * Preserve status code for Amazon Bedrock service failures [#161874](https://github.com/elastic/elasticsearch/pull/161874)
-* [Inference API] Disable automatic retries in the outbound http client [#164841](https://github.com/elastic/elasticsearch/pull/164841)
-* Fix Vertex AI tool results being merged with user text [#166907](https://github.com/elastic/elasticsearch/pull/166907) (issue: [#166165](https://github.com/elastic/elasticsearch/issues/166165))
-* [Inference API] Force HTTP/1 in the outbound client [#164806](https://github.com/elastic/elasticsearch/pull/164806)
 * Stop retrying HTTP 413 errors for EIS document extraction [#167534](https://github.com/elastic/elasticsearch/pull/167534)
+* [Inference API] Disable automatic retries in the outbound http client [#164841](https://github.com/elastic/elasticsearch/pull/164841)
+* [Inference API] Force HTTP/1 in the outbound client [#164806](https://github.com/elastic/elasticsearch/pull/164806)
 
 Infra/Core:
 * Fix NPE for script fields without a script [#165155](https://github.com/elastic/elasticsearch/pull/165155)
@@ -888,13 +1033,13 @@ Machine Learning:
 * Fail gracefully when restoring a categorizer with an out-of-range token ID [#3143](https://github.com/elastic/ml-cpp/pull/3143)
 * Fix adaptive allocations stuck at 0 with min >= 1 [#166647](https://github.com/elastic/elasticsearch/pull/166647) (issue: [#166510](https://github.com/elastic/elasticsearch/issues/166510))
 * Fix flaky concurrent LFU cache count invariant under lock timeouts [#3090](https://github.com/elastic/ml-cpp/pull/3090)
-* Return a circuit breaker error when a model definition exceeds the maximum stream size [#167847](https://github.com/elastic/elasticsearch/pull/167847) (issue: [#159563](https://github.com/elastic/elasticsearch/issues/159563))
 * Keep adaptive allocations idle time across master failover [#166673](https://github.com/elastic/elasticsearch/pull/166673) (issue: [#165057](https://github.com/elastic/elasticsearch/issues/165057))
 * Mark ML controller non-dumpable before accepting commands [#3081](https://github.com/elastic/ml-cpp/pull/3081)
 * Register `CoordinatedInferenceAction` when NLP is disabled [#160593](https://github.com/elastic/elasticsearch/pull/160593)
 * Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor [#3078](https://github.com/elastic/ml-cpp/pull/3078)
 * Reject non-native ABIs in ML seccomp filter (socketcall/getuid collision) [#3080](https://github.com/elastic/ml-cpp/pull/3080)
 * Remove capping adaptive allocations on currently available memory [#160883](https://github.com/elastic/elasticsearch/pull/160883)
+* Return a circuit breaker error when a model definition exceeds the maximum stream size [#167847](https://github.com/elastic/elasticsearch/pull/167847) (issue: [#159563](https://github.com/elastic/elasticsearch/issues/159563))
 * Revert native RSS accounting; keep trained model stats fields [#160924](https://github.com/elastic/elasticsearch/pull/160924)
 * Skip index verification for datafeeds with no local indices [#166544](https://github.com/elastic/elasticsearch/pull/166544)
 * Stabilize uncertain trend forecasts [#3189](https://github.com/elastic/ml-cpp/pull/3189) (issue: [#2772](https://github.com/elastic/ml-cpp/issues/2772))
@@ -949,10 +1094,10 @@ Search:
 * Fix `t_test` aggregation losing values of sample B when used as a sub-aggregation [#166666](https://github.com/elastic/elasticsearch/pull/166666) (issue: [#164886](https://github.com/elastic/elasticsearch/issues/164886))
 * Fix case-insensitive queries on `wildcard` fields [#164741](https://github.com/elastic/elasticsearch/pull/164741) (issue: [#164444](https://github.com/elastic/elasticsearch/issues/164444))
 * Fix deserialization issue with `ShardFieldStats` in stateless context [#153312](https://github.com/elastic/elasticsearch/pull/153312)
-* Fix the final reduce when batched node responses have no aggregations [#167044](https://github.com/elastic/elasticsearch/pull/167044) (issue: [#165747](https://github.com/elastic/elasticsearch/issues/165747))
 * Fix hash table corruption on breaker trip [#157017](https://github.com/elastic/elasticsearch/pull/157017) (issue: [#155710](https://github.com/elastic/elasticsearch/issues/155710))
 * Fix knn filters on nested vectors that returned no hits or the wrong hits [#162962](https://github.com/elastic/elasticsearch/pull/162962) (issue: [#162694](https://github.com/elastic/elasticsearch/issues/162694))
 * Fix relocated point-in-time context leak when closed before first search [#158159](https://github.com/elastic/elasticsearch/pull/158159) (issue: [#157873](https://github.com/elastic/elasticsearch/issues/157873))
+* Fix the final reduce when batched node responses have no aggregations [#167044](https://github.com/elastic/elasticsearch/pull/167044) (issue: [#165747](https://github.com/elastic/elasticsearch/issues/165747))
 * Improve Unicode support in `VersionFieldWildcardQuery` [#153529](https://github.com/elastic/elasticsearch/pull/153529)
 * Let PITs on same commit share same `SegmentReaders` after relocation [#153944](https://github.com/elastic/elasticsearch/pull/153944) (issue: [#152965](https://github.com/elastic/elasticsearch/issues/152965))
 * Preserve ElasticSearchException status in TermVectorsService [#161894](https://github.com/elastic/elasticsearch/pull/161894) (issue: [#161273](https://github.com/elastic/elasticsearch/issues/161273))

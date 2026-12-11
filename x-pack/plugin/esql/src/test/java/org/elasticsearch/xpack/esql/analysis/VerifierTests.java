@@ -2171,6 +2171,10 @@ public class VerifierTests extends AnalyzerTestCase {
             "from test | eval t = to_text(title, {\"analyzer\": \"whitespace\"})",
             containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [title]" + reason)
         );
+        fullText().error(
+            "from test | where match(to_text(title, {\"analyzer\": \"whitespace\"}), \"x\")",
+            containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [title]" + reason)
+        );
         // also for fields the mapping declares as not analyzed: honoring the option would silently disable pushdown
         fullText().error(
             "from test | eval t = to_text(tags, {\"analyzer\": \"whitespace\"})",
@@ -6424,6 +6428,119 @@ public class VerifierTests extends AnalyzerTestCase {
                 "[:] operator cannot operate on [language_name], supplied by an index [languages_lookup] in non-STANDARD mode [lookup]"
             )
         );
+    }
+
+    public void testFullTextFunctionOnLookupFieldConsistency() {
+        String lookup = """
+            FROM test
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            """;
+        String lookupError =
+            "[MATCH] function cannot operate on [%s], supplied by an index [languages_lookup] in non-STANDARD mode [lookup]";
+
+        for (String query : List.of(lookup + """
+            | EVAL l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL a = language_name, l = a
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = TO_STRING(language_name)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | SORT l
+            | LIMIT 5
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | MV_EXPAND l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | EVAL s = SCORE(MATCH(l, "English"))
+            """)) {
+            analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "l")));
+        }
+
+        // MATCH searches the field under a conversion to a type other than TEXT, KEYWORD, or DENSE_VECTOR, and the optimizer
+        // replaces a renamed or copied column with that field, so the conversion of the alias is a search of the field too.
+        analyzerWithLanguagesLookup().error(
+            lookup + "| WHERE MATCH(TO_INTEGER(language_name), 1)",
+            containsString(Strings.format(lookupError, "TO_INTEGER(language_name)"))
+        );
+        for (String copy : List.of("RENAME language_name AS l", "EVAL l = language_name")) {
+            analyzerWithLanguagesLookup().error(
+                lookup + "| " + copy + " | WHERE MATCH(TO_INTEGER(l), 1)",
+                containsString(Strings.format(lookupError, "TO_INTEGER(l)"))
+            );
+        }
+
+        for (String query : List.of(lookup + """
+            | KEEP language_name
+            | WHERE MATCH(language_name, "English")
+            """, lookup + """
+            | STATS c = COUNT(*) WHERE MATCH(language_name, "English")
+            """)) {
+            analyzerWithLanguagesLookup().error(query, containsString(Strings.format(lookupError, "language_name")));
+        }
+
+        for (String query : List.of(lookup + """
+            | RENAME language_name AS l
+            | WHERE MATCH(TO_TEXT(l), "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | WHERE MATCH(TO_TEXT(l), "English")
+            """, lookup + """
+            | EVAL l = TO_TEXT(language_name)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | FILLNULL "none" ON language_name
+            | EVAL l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL n = TO_INTEGER(language_name)
+            | WHERE MATCH(n, 1)
+            """, lookup + """
+            | WHERE MATCH(TO_STRING(TO_STRING(language_name)), "English")
+            """, lookup + """
+            | WHERE MATCH(TO_INTEGER(TO_STRING(language_name)), 1)
+            """, lookup + """
+            | EVAL l = language_name
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | RENAME language_name AS l
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | STATS c = COUNT(*) BY l = language_name
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | FORK (RENAME language_name AS l | LIMIT 5) (RENAME language_name AS l | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """, lookup + """
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "English")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """, """
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """)) {
+            analyzerWithLanguagesLookup().addLanguages().query(query);
+        }
     }
 
     public void testHighlightAnalyzerOption() {

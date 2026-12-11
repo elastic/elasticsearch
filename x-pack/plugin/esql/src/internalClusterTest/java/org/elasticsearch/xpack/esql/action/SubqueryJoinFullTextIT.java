@@ -78,6 +78,22 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, List.of(List.of("uk"), List.of("us")));
     }
 
+    public void testSearchOnLeftFieldWithSubqueryLimitAndStats() {
+        for (String subquery : List.of(
+            "FROM lookup | LIMIT 5",
+            "FROM lookup | SORT key | LIMIT 5",
+            "FROM lookup | STATS info = MAX(info) BY key"
+        )) {
+            assertRowsForEachJoin(Strings.format("""
+                FROM data
+                | %%s JOIN (%s) ON key
+                | WHERE MATCH(country, "States") OR info == "Britain"
+                | KEEP key, info
+                | SORT key
+                """, subquery), List.of(List.of("uk", "Britain"), List.of("us", "America")));
+        }
+    }
+
     /**
      * A filter of one aggregate function only stays in the aggregation, above the join.
      */
@@ -107,33 +123,30 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    /**
-     * The optimizer replaces the copy with the column it copies, and then rejects the search.
-     */
     public void testSearchOnEvalCopyOfSubqueryColumnIsRejected() {
         assertRejectedForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | EVAL i = info
             | WHERE MATCH(i, "Britain")
-            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            """, "[MATCH] function cannot operate on [i], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
     /**
-     * The {@code LIMIT}s keep the search above the {@code FORK}, which merges the subquery's column of each branch.
+     * The {@code LIMIT}s keep the search above the {@code FORK}, so it runs as a runtime search over the merged column.
      */
-    public void testSearchOnSubqueryColumnAfterForkIsRejected() {
-        assertRejectedForEachJoin("""
+    public void testSearchOnSubqueryColumnAfterFork() {
+        assertRowsForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(info, "Britain")
-            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            | KEEP key, info
+            """, List.of(List.of("uk", "Britain")));
     }
 
     /**
-     * The optimizer would push the search into the branches of the {@code FORK}. It is rejected before that, naming the column the
-     * query searches.
+     * The optimizer pushes the search into the branches of the {@code FORK}, where post-optimization verification rejects it.
      */
     public void testSearchOnSubqueryColumnPushedIntoForkIsRejected() {
         assertRejectedForEachJoin("""
@@ -145,8 +158,7 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Each branch of the {@code FORK} outputs the copy, not the subquery column, so the search is of the values of each row, as for a
-     * copy of a field of a {@code LOOKUP JOIN}.
+     * Each branch of the {@code FORK} outputs the copy, and the {@code LIMIT}s keep the search above the merge.
      */
     public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
         assertRowsForEachJoin("""
@@ -157,6 +169,16 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             | WHERE MATCH(i, "Britain")
             | KEEP key, i
             """, List.of(List.of("uk", "Britain")));
+    }
+
+    public void testSearchOnSubqueryColumnAfterStats() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | EVAL i = info
+            | STATS c = COUNT(*) BY i
+            | WHERE MATCH(i, "Britain")
+            """, List.of(List.of(1L, "Britain")));
     }
 
     public void testSearchOnConvertedSubqueryColumn() {

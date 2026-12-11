@@ -489,6 +489,29 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
     }
 
+    public void testFullTextFunctionPushedIntoUnionAllLookupJoinBranch() {
+        for (String query : List.of("""
+            FROM
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
+              (FROM languages)
+            | WHERE MATCH(language_name, "English")
+            """, """
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
+            | WHERE MATCH(language_name, "English")
+            """)) {
+            var err = error(analyzer().addDefaultIndex().addLanguagesLookup().addLanguages().query(query));
+            assertThat(
+                err,
+                containsString(
+                    "[MATCH] function cannot operate on [language_name], supplied by an index [languages_lookup] in non-STANDARD mode"
+                        + " [lookup]"
+                )
+            );
+        }
+    }
+
     /**
      * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
      * plan the filter has been pushed down in, and the filter can't move past the LIMIT.

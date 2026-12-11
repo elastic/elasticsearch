@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -256,7 +257,8 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
      * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
      * whose command checks it.
      */
-    private String esqlCommand() {
+    @Nullable
+    public String esqlCommand() {
         return switch (kind) {
             case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
             case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";

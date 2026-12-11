@@ -285,15 +285,24 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * A {@code FORK} or {@code UNION ALL} merges the columns of its branches, so the searched column is followed into each branch, as a
-     * field of a {@code LOOKUP JOIN} is: when every branch outputs a field or a subquery column of that name, the column of the last
-     * branch decides. The {@code LIMIT}s keep the search above the merge.
+     * Above {@code FORK}, {@code UNION ALL}, or {@code STATS}, a search over a merged or grouped column runs as a runtime search
+     * over the values in the page, matching plain-index behavior (if the optimizer pushes a filter into a merge branch,
+     * post-optimization verification checks it there).
      */
-    public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
-        String expectedError = matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES);
+    public void testFullTextFunctionOnSubqueryColumnAfterMergeOrStatsIsAccepted() {
         for (String query : List.of(JOIN_LANGUAGES + """
             | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
             | WHERE MATCH(language_name, "French")
+            """, JOIN_LANGUAGES + """
+            | FORK (MV_EXPAND language_name | LIMIT 5) (MV_EXPAND language_name | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """, JOIN_LANGUAGES + """
+            | FORK (RENAME language_name AS l | LIMIT 5) (RENAME language_name AS l | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
             """, """
             FROM
               (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
@@ -308,8 +317,120 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | SORT language_code
             | LIMIT 5
             | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (ROW language_code = 1, language_name = "French")
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | RENAME language_name AS l
+            | STATS c = COUNT(*) BY l
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | STATS c = COUNT(*) BY l = language_name
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | STATS c = COUNT(*) BY language_name
+            | WHERE MATCH(language_name, "French")
             """)) {
-            analyzer().error(query, containsString(expectedError));
+            analyzer().query(query);
+        }
+    }
+
+    public void testFullTextFunctionOnEvalCopyOfSubqueryColumn() {
+        String aliasError = matchOnSubqueryColumnError("l", LEFT_JOIN_LANGUAGES);
+        for (String query : List.of(JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL a = language_name, l = a
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = TO_STRING(language_name)
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | SORT l
+            | LIMIT 5
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | MV_EXPAND l
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | EVAL s = SCORE(MATCH(l, "French"))
+            """)) {
+            analyzer().error(query, containsString(aliasError));
+        }
+
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, emp_no) ON language_code
+            | EVAL n = TO_INTEGER(emp_no)
+            | WHERE MATCH(n, 1)
+            """, containsString("[MATCH] function cannot operate on [n], supplied by a JOIN on a subquery"));
+    }
+
+    public void testFullTextFunctionOnConvertedOrFilledCopyOfSubqueryColumnIsAccepted() {
+        for (String query : List.of(JOIN_LANGUAGES + """
+            | RENAME language_name AS l
+            | WHERE MATCH(TO_TEXT(l), "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = language_name
+            | WHERE MATCH(TO_TEXT(l), "French")
+            """, JOIN_LANGUAGES + """
+            | EVAL l = TO_TEXT(language_name)
+            | WHERE MATCH(l, "French")
+            """, JOIN_LANGUAGES + """
+            | FILLNULL "none" ON language_name
+            | EVAL l = language_name
+            | WHERE MATCH(l, "French")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, gender) ON language_code
+            | WHERE MATCH(TO_TEXT(gender, {"analyzer": "whitespace"}), "F")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, gender) ON language_code
+            | EVAL l = TO_TEXT(gender, {"analyzer": "whitespace"})
+            | WHERE MATCH(l, "F")
+            """, JOIN_LANGUAGES + """
+            | EVAL n = TO_INTEGER(language_name)
+            | WHERE MATCH(n, 1)
+            """, JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_INTEGER(language_name), 1)
+            """, JOIN_LANGUAGES + """
+            | RENAME language_name AS l
+            | WHERE MATCH(TO_INTEGER(l), 1)
+            """, JOIN_LANGUAGES + """
+            | EVAL b = TO_BOOLEAN(language_name)
+            | WHERE MATCH(b, true)
+            """, JOIN_LANGUAGES + """
+            | EVAL d = TO_DATETIME(language_name)
+            | WHERE MATCH(d, "2020-01-01T00:00:00Z")
+            """, JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_STRING(TO_STRING(language_name)), "French")
+            """, JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_INTEGER(TO_STRING(language_name)), 1)
+            """)) {
+            findJoin(analyzer().query(query));
         }
     }
 
@@ -330,6 +451,7 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      */
     public void testFullTextFunctionOnSubqueryColumnByCommand() {
         String expectedError = matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES);
+        analyzer().error(JOIN_LANGUAGES + "| KEEP language_name | WHERE MATCH(language_name, \"French\")", containsString(expectedError));
         analyzer().error(JOIN_LANGUAGES + "| STATS c = COUNT(*) WHERE MATCH(language_name, \"French\")", containsString(expectedError));
         analyzer().error(JOIN_LANGUAGES + "| EVAL s = SCORE(MATCH(language_name, \"French\"))", containsString(expectedError));
         analyzer().addEnrichPolicy(

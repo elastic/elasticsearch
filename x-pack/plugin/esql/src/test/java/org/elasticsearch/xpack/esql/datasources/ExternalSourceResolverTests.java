@@ -3883,7 +3883,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     public void testOverBudgetColdCsvStatsFirstFileWinsStopsAtAnchorWithoutWave() throws Exception {
         int fileCount = 20;
         int concurrency = 8;
-        List<Attribute> schema = List.of(attr("x", DataType.LONG), attr("y", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attr("x", DataType.LONG), attr("y", DataType.KEYWORD));
         // Cache holds a single anchor entry comfortably (~1.5 KB) while 20 * entryBytes >> schemaBudget (2 KB).
         Settings cacheSettings = Settings.builder()
             .put("esql.external.cache.size", "10kb")
@@ -3892,7 +3892,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .build();
         String glob = "s3://bucket/wave/*.csv";
         List<StorageEntry> listing = new ArrayList<>(fileCount);
-        Map<String, List<Attribute>> schemas = new HashMap<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
         for (int i = 0; i < fileCount; i++) {
             String path = String.format(Locale.ROOT, "s3://bucket/wave/f%02d.csv", i);
             listing.add(entry(path, 100 + i));
@@ -4076,8 +4076,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         String f0 = "s3://bucket/warm/f0.csv";
         String f1 = "s3://bucket/warm/f1.csv";
         String f2 = "s3://bucket/warm/f2.csv";
-        List<Attribute> schema = List.of(attr("x", DataType.LONG), attr("ts", DataType.DATETIME));
-        Map<String, List<Attribute>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
+        List<DatasetField> schema = List.of(attr("x", DataType.LONG), attr("ts", DataType.DATETIME));
+        Map<String, List<DatasetField>> schemas = Map.of(f0, schema, f1, schema, f2, schema);
         List<StorageEntry> listing = List.of(entry(f0, 100), entry(f1, 200), entry(f2, 300));
         StubStorageProvider provider = new StubStorageProvider(Map.of("s3://bucket/warm/", listing), schemas);
         AtomicInteger metadataReads = new AtomicInteger();
@@ -4178,8 +4178,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
         String glob = "s3://bucket/parq/*.parquet";
-        List<Attribute> schema = List.of(attr("x", DataType.LONG));
-        Map<String, List<Attribute>> schemas = new HashMap<>();
+        List<DatasetField> schema = List.of(attr("x", DataType.LONG));
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
         Map<String, Long> rowCounts = new HashMap<>();
         List<StorageEntry> listing = new ArrayList<>();
         int fileCount = 10;
@@ -4221,11 +4221,11 @@ public class ExternalSourceResolverTests extends ESTestCase {
      * all entries are cached and the warm resolve reads zero footers.
      */
     public void testWideParquetAnchorStillCachesNarrowSiblingsForWarmResolve() throws Exception {
-        List<Attribute> wideSchema = new ArrayList<>();
+        List<DatasetField> wideSchema = new ArrayList<>();
         for (int c = 0; c < 8; c++) {
             wideSchema.add(attr("c" + c, DataType.LONG));
         }
-        List<Attribute> narrowSchema = List.of(attr("c0", DataType.LONG));
+        List<DatasetField> narrowSchema = List.of(attr("c0", DataType.LONG));
         long anchorWeight = measureParquetEntryWeight("s3://bucket/probe/wide.parquet", wideSchema);
         long siblingWeight = measureParquetEntryWeight("s3://bucket/probe/narrow.parquet", narrowSchema);
         assertThat("wide anchor must weigh more than narrow sibling", anchorWeight, greaterThan(siblingWeight));
@@ -4249,7 +4249,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
         String glob = "s3://bucket/parq/*.parquet";
-        Map<String, List<Attribute>> schemas = new HashMap<>();
+        Map<String, List<DatasetField>> schemas = new HashMap<>();
         Map<String, Long> rowCounts = new HashMap<>();
         List<StorageEntry> listing = new ArrayList<>();
         long expectedRowCount = 0;
@@ -4284,13 +4284,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
-    private long measureParquetEntryWeight(String path, List<Attribute> schema) throws Exception {
+    private long measureParquetEntryWeight(String path, List<DatasetField> schema) throws Exception {
         Settings probeCache = Settings.builder()
             .put("esql.external.cache.size", "1mb")
             .put("esql.external.cache.enabled", true)
             .put("esql.external.cache.listing.ttl", "30s")
             .build();
-        Map<String, List<Attribute>> schemas = Map.of(path, schema);
+        Map<String, List<DatasetField>> schemas = Map.of(path, schema);
         try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(probeCache)) {
             StubStorageProvider provider = new StubStorageProvider(Map.of(), schemas);
             StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, Map.of(path, 10L), new AtomicInteger());
@@ -4325,7 +4325,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     private ExternalSourceResolver csvPromiseResolver(
         StorageProvider storageProvider,
-        Map<String, List<Attribute>> schemasByPath,
+        Map<String, List<DatasetField>> schemasByPath,
         Map<String, Long> rowCountsByPath,
         ExternalSourceCacheService cacheService,
         AtomicInteger metadataReadCounter

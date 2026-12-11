@@ -77,6 +77,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -85,6 +86,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
@@ -8476,7 +8478,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(parquetData),
-                new RangeReadContext(List.of("x", "y"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                new RangeReadContext(
+                    List.of("x", "y"),
+                    10,
+                    0,
+                    parquetData.length,
+                    ExternalSchema.fieldsOf(plannerTypes),
+                    ErrorPolicy.STRICT
+                )
             )
         ) {
             Page p = it.next();
@@ -8666,7 +8675,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
             CloseableIterator<Page> it = declaredReader("vals").withPushedFilter(listPushed)
                 .readRange(
                     createStorageObject(listData),
-                    new RangeReadContext(List.of("vals", "keep"), 10, 0, listData.length, List.of(valsAttr, keepAttr), ErrorPolicy.STRICT)
+                    new RangeReadContext(
+                        List.of("vals", "keep"),
+                        10,
+                        0,
+                        listData.length,
+                        ExternalSchema.fieldsOf(List.of(valsAttr, keepAttr)),
+                        ErrorPolicy.STRICT
+                    )
                 )
         ) {
             expectThrows(InvalidArgumentException.class, () -> {
@@ -8847,7 +8863,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         try (
             CloseableIterator<Page> it = reader.readRange(
                 createStorageObject(parquetData),
-                new RangeReadContext(projection, batchSize, 0, parquetData.length, plannerTypes, policy)
+                new RangeReadContext(projection, batchSize, 0, parquetData.length, ExternalSchema.fieldsOf(plannerTypes), policy)
             )
         ) {
             while (it.hasNext()) {

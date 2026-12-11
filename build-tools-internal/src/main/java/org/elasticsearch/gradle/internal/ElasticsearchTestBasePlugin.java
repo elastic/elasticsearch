@@ -151,6 +151,12 @@ public abstract class ElasticsearchTestBasePlugin implements Plugin<Project> {
             test.getJvmArgumentProviders().add(new SimpleCommandLineArgumentProvider("-XX:HeapDumpPath=" + heapdumpDir));
             test.getJvmArgumentProviders()
                 .add(() -> List.of("-Dorg.apache.lucene.vectorization.upperJavaFeatureVersion=" + test.getJavaVersion().getMajorVersion()));
+            test.getJvmArgumentProviders()
+                .add(
+                    () -> Integer.parseInt(test.getJavaVersion().getMajorVersion()) >= 28
+                        ? List.of("-Djdk.reflect.allowNonSerializableConstruction=true")
+                        : List.<String>of()
+                );
 
             String argline = System.getProperty("tests.jvm.argline");
             if (argline != null) {

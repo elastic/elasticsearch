@@ -59,11 +59,8 @@ public class SinkModeTests extends ESTestCase {
         assertThat(SinkMode.partlyConfigured(none), is(false));
     }
 
-    /**
-     * Removing any one of the six Usage API values (unset or blank) is a partial configuration, and as long as a deployment id or a
-     * cluster id remains (the other one always does) the node looks hosted: nothing, and the store is never asked.
-     */
-    public void testAPartialConfigurationOfAHostedNodeNeverGoesToTheLocalStore() {
+    /** Removing any one of the six Usage API values (unset or blank) is a partial configuration: nothing, and the store is never asked. */
+    public void testAPartialConfigurationNeverGoesToTheLocalStore() {
         String[] keys = new String[IDENTITY_KEYS.length + 1];
         System.arraycopy(IDENTITY_KEYS, 0, keys, 0, IDENTITY_KEYS.length);
         keys[IDENTITY_KEYS.length] = UsageReportingSettings.URL.getKey();
@@ -77,7 +74,6 @@ public class SinkModeTests extends ESTestCase {
                 }
                 UsageReportingSettings partial = of(builder);
                 assertThat(key, SinkMode.partlyConfigured(partial), is(true));
-                assertThat(key, SinkMode.looksHosted(partial), is(true));
                 assertThat(
                     key,
                     SinkMode.choose(partial, () -> { throw new AssertionError("a hosted node never asks for a local store"); }),
@@ -87,24 +83,53 @@ public class SinkModeTests extends ESTestCase {
         }
     }
 
-    /** Without a deployment id or a cluster id, whatever else is set is not a Cloud marker: the local store rule applies. */
-    public void testAPartialConfigurationWithoutCloudIdsFollowsTheLocalStoreRule() {
-        for (String key : new String[] {
-            UsageReportingSettings.PROVIDER.getKey(),
-            UsageReportingSettings.REGION.getKey(),
-            UsageReportingSettings.URL.getKey() }) {
-            Settings.Builder builder = Settings.builder()
-                .put(UsageReportingSettings.ENABLED.getKey(), true)
-                .put(key, key.endsWith("url") ? "https://usage.example.com" : "x");
-            UsageReportingSettings partial = of(builder);
-            assertThat(key, SinkMode.partlyConfigured(partial), is(true));
-            assertThat(key, SinkMode.looksHosted(partial), is(false));
-            assertThat(key, SinkMode.choose(partial, () -> true), equalTo(SinkMode.LOCAL_STORE));
-            assertThat(key, SinkMode.choose(partial, () -> false), equalTo(SinkMode.NONE));
+    /**
+     * Any single Usage API setting is enough to make the node a hosted one with a broken injection, not a self-managed one: nothing,
+     * and the store is never asked. Only the absence of all of them leaves the local store.
+     */
+    public void testAnyUsageApiSettingAloneKeepsTheNodeFromTheLocalStore() {
+        Settings.Builder[] alone = new Settings.Builder[] {
+            Settings.builder().put(UsageReportingSettings.URL.getKey(), "https://usage.example.com"),
+            Settings.builder()
+                .put(UsageReportingSettings.SSL_PREFIX + ".certificate", "client.crt")
+                .put(UsageReportingSettings.SSL_PREFIX + ".key", "client.key"),
+            Settings.builder().put(UsageReportingSettings.SSL_PREFIX + ".keystore.path", "client.p12"),
+            Settings.builder().put(UsageReportingSettings.DEPLOYMENT_ID.getKey(), "d"),
+            Settings.builder().put(UsageReportingSettings.CLUSTER_ID.getKey(), "c"),
+            Settings.builder().put(UsageReportingSettings.PROVIDER.getKey(), "aws"),
+            Settings.builder().put(UsageReportingSettings.REGION.getKey(), "eu-west-1"),
+            // the pairs that the reviewers named: no Cloud id, but a provider and a region, or a url and its certificate
+            Settings.builder().put(UsageReportingSettings.PROVIDER.getKey(), "aws").put(UsageReportingSettings.REGION.getKey(), "eu"),
+            Settings.builder()
+                .put(UsageReportingSettings.URL.getKey(), "https://usage.example.com")
+                .put(UsageReportingSettings.SSL_PREFIX + ".certificate", "client.crt")
+                .put(UsageReportingSettings.SSL_PREFIX + ".key", "client.key") };
+        for (Settings.Builder builder : alone) {
+            UsageReportingSettings partial = of(builder.put(UsageReportingSettings.ENABLED.getKey(), true));
+            String label = builder.build().keySet().toString();
+            assertThat(label, SinkMode.partlyConfigured(partial), is(true));
+            assertThat(
+                label,
+                SinkMode.choose(partial, () -> { throw new AssertionError("a partial configuration never asks for a local store"); }),
+                equalTo(SinkMode.NONE)
+            );
         }
     }
 
-    public void testAMissingClientCertificateIsAPartialConfigurationOfAHostedNode() {
+    /** A blank value counts as unset, so a node whose settings are all blank is still a self-managed candidate. */
+    public void testBlankUsageApiSettingsAreNotSet() {
+        UsageReportingSettings blank = of(
+            Settings.builder()
+                .put(UsageReportingSettings.ENABLED.getKey(), true)
+                .put(UsageReportingSettings.URL.getKey(), " ")
+                .put(UsageReportingSettings.DEPLOYMENT_ID.getKey(), " ")
+                .put(UsageReportingSettings.CLUSTER_ID.getKey(), "")
+        );
+        assertThat(SinkMode.partlyConfigured(blank), is(false));
+        assertThat(SinkMode.choose(blank, () -> true), equalTo(SinkMode.LOCAL_STORE));
+    }
+
+    public void testAMissingClientCertificateIsAPartialConfiguration() {
         for (Consumer<Settings.Builder> remove : List.<Consumer<Settings.Builder>>of(
             b -> b.putNull(UsageReportingSettings.SSL_PREFIX + ".certificate"),
             b -> b.putNull(UsageReportingSettings.SSL_PREFIX + ".key")
@@ -123,20 +148,6 @@ public class SinkModeTests extends ESTestCase {
             .putNull(UsageReportingSettings.SSL_PREFIX + ".key")
             .put(UsageReportingSettings.SSL_PREFIX + ".keystore.path", "client.p12");
         assertThat(SinkMode.choose(of(builder), () -> true), equalTo(SinkMode.USAGE_API));
-    }
-
-    /** The boundary of the guard from the other side: a lone deployment id or cluster id is enough to look hosted. */
-    public void testALoneCloudIdIsEnoughToLookHosted() {
-        for (String key : new String[] { UsageReportingSettings.DEPLOYMENT_ID.getKey(), UsageReportingSettings.CLUSTER_ID.getKey() }) {
-            UsageReportingSettings settings = of(Settings.builder().put(UsageReportingSettings.ENABLED.getKey(), true).put(key, "x"));
-            assertThat(key, SinkMode.looksHosted(settings), is(true));
-            assertThat(
-                key,
-                SinkMode.choose(settings, () -> { throw new AssertionError("a hosted node never asks for a local store"); }),
-                equalTo(SinkMode.NONE)
-            );
-        }
-        assertThat(SinkMode.looksHosted(of(Settings.builder().put(UsageReportingSettings.DEPLOYMENT_ID.getKey(), " "))), is(false));
     }
 
     public void testAnUnusableUrlIsAPartialConfiguration() {

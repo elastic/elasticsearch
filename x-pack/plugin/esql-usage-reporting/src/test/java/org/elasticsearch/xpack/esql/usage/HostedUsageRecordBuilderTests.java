@@ -322,4 +322,28 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
             empty()
         );
     }
+
+    /** The label of the log lines is the deployment id when hosted and the node id when local, so a node's lines join. */
+    public void testLogLabel() {
+        assertThat(IDENTITY.logLabel(), equalTo("deployment-1"));
+        assertThat(SourceIdentity.local("node-1").logLabel(), equalTo("node-1"));
+    }
+
+    /** A local identity has no Cloud values, so a blank node id is the only thing that can be missing, and the line says so. */
+    public void testIncompleteLocalIdentityListsOnlyTheNodeId() {
+        UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
+        try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "identity incomplete",
+                    HostedUsageRecordBuilder.class.getCanonicalName(),
+                    Level.ERROR,
+                    "usage-reporting identity-incomplete: deployment=\"unknown\" missing=\"node id\" quantity_ms=\"5\" "
+                        + "detail=\"usage records are not built and the usage of this drain is lost\""
+                )
+            );
+            assertThat(builder.build(snapshot, SourceIdentity.local(" "), PERIOD, CREATION_TIME), empty());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
 }

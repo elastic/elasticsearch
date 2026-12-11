@@ -21,20 +21,20 @@ When the plugin is enabled it chooses one destination, once, at startup, after t
 
 1. **A complete Usage API configuration** (`url`, the client certificate and the four identity values): the Usage API. The local
    store is not even looked for.
-2. **Otherwise a local usage store, if the node has one** (self-managed: a plain installation, ECE and ECK): the store of the
+2. **Otherwise, with none of those settings set, a local usage store if the node has one** (self-managed: a plain installation, ECE and ECK): the store of the
    cluster. Its records carry the node id only, because the store stamps the cluster's own identity. The store has no exemption
    field, so with this sink `report_exempt` has no effect: failed and cancelled queries are never accumulated and no exempt record is built.
-3. **Otherwise nothing:** one WARN `usage-reporting no-sink:` and the plugin stays inactive.
+3. **Otherwise nothing:** one WARN `usage-reporting no-sink:` when none of the settings is set and there is no store, and the plugin
+   stays inactive.
 
-A configuration that is set in part (some of the Usage API settings, not all) logs one ERROR naming what is missing. If a
-`deployment_id` or `cluster_id` is set, only Cloud sets those, so the node is treated as hosted: the local store is never used (it
-has no compaction and the first write creates its index), the `inactive:` line with `reason="configuration"` is the ERROR, and the
-usage is not reported. Without them, rules 2 and 3 follow: `partial-configuration:` when the local store takes over, and
-`inactive:` when nothing is available. One INFO line, `usage-reporting
-sink-selected: sink="usage_api"` or `"local_store"`, says what was chosen; no line carries a setting value.
+A configuration that is set in part (some of the Usage API settings, not all) is a hosted node whose Cloud injection is broken, so the
+local store is never used there (it has no compaction and the first write creates its index): one ERROR `usage-reporting inactive:`
+with `reason="configuration"` names what is missing and the usage is not reported. Only a node with none of the Usage API settings
+is a candidate for the local store. One INFO line, `usage-reporting sink-selected: sink="usage_api"` or `"local_store"`, says what was
+chosen; no line carries a setting value.
 
 `enabled` keeps its meaning and its default (`false`): this rule changes no behaviour for a node that has not enabled the plugin.
-Known gap: a hosted node whose Cloud injection failed completely (no id, url or certificate at all) is indistinguishable from a self-managed one, so the real `LocalSinkFactory` must itself refuse to report a store on a hosted deployment.
+Known gap: a hosted node whose Cloud injection failed completely (no setting of the Usage API at all) is indistinguishable from a self-managed one, so the real `LocalSinkFactory` must itself refuse to report a store on a hosted deployment.
 
 The publisher for the store exists but is not wired yet (`LocalSinkFactory` has no real implementation), so for now no node finds a store and rule 3 applies.
 
@@ -43,7 +43,7 @@ The publisher for the store exists but is not wired yet (`LocalSinkFactory` has 
 Disabled by default: with default settings a node behaves exactly as without the plugin. Cloud enables it with
 `xpack.esql.usage_reporting.enabled: true` and the settings below. If it is enabled but `url` is missing or is not an absolute
 `https` URL without credentials, an identity value is missing, or (for an `https` url) there is no client certificate (`ssl.certificate` and `ssl.key`,
-or `ssl.keystore.path`), the node still starts and logs one ERROR listing the problems; the plugin stays inactive unless a local store takes the usage, which a node with a `deployment_id` or `cluster_id` never uses (a configuration with none of these settings at all logs the `no-sink` WARN instead): a node that does
+or `ssl.keystore.path`), the node still starts and logs one ERROR listing the problems; the plugin stays inactive (a configuration with none of these settings at all logs the `no-sink` WARN instead, or uses the local store if there is one): a node that does
 not start for a reporting reason is worse than a node that does not report. Snapshot builds also accept an `http` url, for tests.
 An invalid value of a setting that only tests change (for example a period that does not divide an hour) fails the startup.
 
@@ -113,9 +113,8 @@ and the first ten ids (then `,+N more`), never one line per record. Loss lines h
 | `schedule-failed` | ERROR | the next cycle could not be scheduled, usually a node that is shutting down | `detail` |
 | `identity-incomplete` | ERROR | the identity is missing a part, so nothing can be attributed: the usage of the drain is dropped (every drain is logged) | `missing`, `quantity_ms`, `detail` |
 | `sink-selected` | INFO | once at startup, naming the chosen sink (`usage_api` or `local_store`) | `sink`, `deployment` |
-| `partial-configuration` | ERROR | some Usage API settings are set but not all, no Cloud id among them, and a local store takes the usage: what is missing is in `detail` | `detail` |
 | `no-sink` | WARN | enabled, but there is neither a Usage API configuration nor a local store: nothing is reported | `detail` |
-| `inactive` | ERROR | enabled, some Usage API settings set but incomplete or invalid, and no local store, or a `deployment_id` or `cluster_id` is set (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
+| `inactive` | ERROR | enabled, and some Usage API settings are set but not all or invalid (`reason="configuration"`), or the plugin failed to start (`startup_failure`), or it is loaded on a stateless node, enabled or not (`stateless`: a double metering risk, not a configuration problem) | `reason`, `detail` |
 | `summary` | INFO | once an hour per enabled node, by the first cycle in a later hour of the wall clock | `node interval_s records_sent records_pending oldest_pending_age_ms records_dropped failed_cycles last_cycle usage_recorded_ms usage_sent_ms` |
 
 The refusal, the held batch and the failing line are logged **once per change**: they last until someone acts, so they are written

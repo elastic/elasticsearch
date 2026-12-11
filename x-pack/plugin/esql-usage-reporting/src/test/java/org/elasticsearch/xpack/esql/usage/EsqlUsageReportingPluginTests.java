@@ -655,7 +655,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "sink",
                     LOGGER,
                     Level.INFO,
-                    "usage-reporting sink-selected: sink=\"local_store\" deployment=\"unknown\""
+                    "usage-reporting sink-selected: sink=\"local_store\" deployment=\"*\""
                 )
             );
             mockLog.addExpectation(new MockLog.UnseenEventExpectation("no warning", LOGGER, Level.WARN, "*"));
@@ -668,6 +668,11 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
             assertThat(plugin.created.get(), equalTo(1));
             assertThat(plugin.identity.get().local(), is(true));
             assertThat(plugin.identity.get().isComplete(), is(true));
+            assertThat(
+                "the node id is the label of the local logs",
+                plugin.identity.get().logLabel(),
+                equalTo(plugin.identity.get().nodeId())
+            );
             assertThat(plugin.reportExempt(), is(false));
             assertThat(plugin.accumulator(), instanceOf(AtomicUsageAccumulator.class));
             component.start();
@@ -779,32 +784,32 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
         }
     }
 
-    /** Without Cloud ids a partly set Usage API configuration is not a hosted node: one ERROR, then the local store if there is one. */
-    public void testAPartialConfigurationWithoutCloudIdsFollowsTheLocalStoreRule() throws Exception {
-        Settings.Builder partial = noUsageApi().put(UsageReportingSettings.URL.getKey(), "https://usage.example.com")
-            .put(UsageReportingSettings.PROVIDER.getKey(), "aws");
-        try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "partial",
-                    LOGGER,
-                    Level.ERROR,
-                    "usage-reporting partial-configuration: deployment=\"unknown\" detail=\"the Usage API configuration is incomplete "
-                        + "or invalid, the usage goes to the local store: [*]\""
-                )
-            );
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation("sink", LOGGER, Level.INFO, "usage-reporting sink-selected: *local_store*")
-            );
-            mockLog.addExpectation(new MockLog.UnseenEventExpectation("no value", LOGGER, Level.ERROR, "*usage.example.com*"));
-            StorePlugin plugin = new StorePlugin(true);
-            lifecycleOf(createComponents(plugin, partial.build())).close();
-            assertThat(plugin.identity.get().local(), is(true));
-            mockLog.assertAllExpectationsMatched();
+    /**
+     * Settings that Cloud could inject without the ids (a provider and a region, or a url and its certificate) are still a partial
+     * configuration: one ERROR, the store is not asked and the plugin stays inactive, even when a store exists.
+     */
+    public void testAPartialConfigurationWithoutCloudIdsNeverAsksForTheLocalStore() throws Exception {
+        Settings[] partials = new Settings[] {
+            noUsageApi().put(UsageReportingSettings.PROVIDER.getKey(), "aws")
+                .put(UsageReportingSettings.REGION.getKey(), "eu-west-1")
+                .build(),
+            noUsageApi().put(UsageReportingSettings.URL.getKey(), "https://usage.example.com")
+                .put(UsageReportingSettings.SSL_PREFIX + ".certificate", "client.crt")
+                .put(UsageReportingSettings.SSL_PREFIX + ".key", "client.key")
+                .build() };
+        for (Settings settings : partials) {
+            try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
+                mockLog.addExpectation(new MockLog.SeenEventExpectation("error", LOGGER, Level.ERROR, "usage-reporting inactive: *"));
+                mockLog.addExpectation(new MockLog.UnseenEventExpectation("no info", LOGGER, Level.INFO, "*"));
+                mockLog.addExpectation(new MockLog.UnseenEventExpectation("no warning", LOGGER, Level.WARN, "*"));
+                mockLog.addExpectation(new MockLog.UnseenEventExpectation("no value", LOGGER, Level.ERROR, "*usage.example.com*"));
+                StorePlugin plugin = new StorePlugin(true);
+                assertThat(createComponents(plugin, settings), empty());
+                assertThat(plugin.asked.get(), equalTo(0));
+                assertThat(plugin.accumulator(), sameInstance(NoopUsageAccumulator.INSTANCE));
+                mockLog.assertAllExpectationsMatched();
+            }
         }
-        StorePlugin none = new StorePlugin(false);
-        assertThat(createComponents(none, partial.build()), empty());
-        assertThat(none.asked.get(), equalTo(1));
     }
 
     /** A disabled plugin never looks for a store, whatever else is set. */

@@ -12,8 +12,10 @@ import java.util.function.BooleanSupplier;
 /**
  * Where the usage goes, decided once at startup and never both: two destinations for one usage is the double billing error.
  * A complete Usage API configuration always wins and never asks whether a local store exists; otherwise the usage goes to the
- * local store if there is one, and nowhere if not. A node that looks hosted (a deployment id or cluster id is set) never goes to the
- * local store, even with a broken Usage API configuration. It is a pure function of the settings so that the whole matrix is a unit test.
+ * local store if there is one, and nowhere if not. Only a node with none of the Usage API settings is a candidate for the local
+ * store: a partly set configuration is a hosted node with a broken injection (the store has no compaction and its first write creates
+ * its index, so it must never be touched there), and it stays inactive. It is a pure function of the settings so that the whole
+ * matrix is a unit test.
  */
 enum SinkMode {
     /** The Elastic Usage API over mutual TLS (hosted deployments). */
@@ -35,30 +37,22 @@ enum SinkMode {
     }
 
     /**
-     * @param localAvailable asked only when the Usage API configuration is not complete and the node does not look hosted, so that
-     *                       a store is never even looked at on a node
-     *                       that reports to the Usage API
+     * @param localAvailable asked only when none of the Usage API settings is set, so that a store is never even looked at on a node
+     *                       that reports, or tries to report, to the Usage API
      */
     static SinkMode choose(UsageReportingSettings settings, BooleanSupplier localAvailable) {
         if (settings.problems().isEmpty()) {
             return USAGE_API;
         }
-        if (looksHosted(settings)) {
-            // Cloud injects the deployment or cluster id, so this is a hosted node with a broken configuration: the store must never
-            // be touched there (it has no compaction, and the first write creates its index). Usage is lost, which under-bills.
+        if (partlyConfigured(settings)) {
             return NONE;
         }
         return localAvailable.getAsBoolean() ? LOCAL_STORE : NONE;
     }
 
-    /** A deployment id or a cluster id is set: only Cloud sets them, so the node is hosted whatever else is missing. */
-    static boolean looksHosted(UsageReportingSettings settings) {
-        return isSet(settings.deploymentId()) || isSet(settings.clusterId());
-    }
-
     /**
-     * True when some of the Usage API settings are set but not all of them: a Cloud injection bug, which must be visible even if the
-     * usage is not lost because a local store takes it. Nothing set at all is not a partial configuration, only an unconfigured node.
+     * True when some of the Usage API settings are set but not all of them: a Cloud injection bug, which keeps the node
+     * inactive and is logged as an error. Nothing set at all is not a partial configuration, only an unconfigured node.
      */
     static boolean partlyConfigured(UsageReportingSettings settings) {
         if (settings.problems().isEmpty()) {

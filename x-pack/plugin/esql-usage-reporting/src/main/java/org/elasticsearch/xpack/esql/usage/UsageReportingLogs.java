@@ -24,7 +24,7 @@ import java.util.List;
  * <li>{@link #REFUSAL_STARTED}, {@link #BATCH_HELD}, {@link #REPORTING_FAILING}, WARN, each once per change, and their INFO ends
  * {@link #REFUSAL_CLEARED}, {@link #BATCH_HELD_CLEARED}, {@link #REPORTING_RECOVERED};</li>
  * <li>{@link #CYCLE_ERROR}, WARN, and {@link #SCHEDULE_FAILED}, {@link #IDENTITY_INCOMPLETE}, {@link #INACTIVE}, ERROR;</li>
- * <li>{@link #SINK_SELECTED}, INFO, once at startup; {@link #NO_SINK}, WARN, and {@link #PARTIAL_CONFIGURATION}, ERROR;</li>
+ * <li>{@link #SINK_SELECTED}, INFO, once at startup; {@link #NO_SINK}, WARN;</li>
  * <li>{@link #SUMMARY}, INFO, once an hour: its absence is the sign of a node that does not report.</li>
  * </ul>
  */
@@ -46,7 +46,6 @@ final class UsageReportingLogs {
     static final String INACTIVE = "inactive";
     static final String SINK_SELECTED = "sink-selected";
     static final String NO_SINK = "no-sink";
-    static final String PARTIAL_CONFIGURATION = "partial-configuration";
     static final String SUMMARY = "summary";
 
     /** A value is cut here: the text of an exception or of an answer is not bounded. */

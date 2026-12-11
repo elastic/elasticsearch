@@ -144,17 +144,19 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
     private void reportIncompleteIdentity(SourceIdentity identity, UsageSnapshot snapshot) {
         List<String> missing = new ArrayList<>();
         addIfMissing(missing, "node id", identity.nodeId());
-        addIfMissing(missing, "deployment id", identity.deploymentId());
-        addIfMissing(missing, "cluster id", identity.clusterId());
-        addIfMissing(missing, "provider", identity.provider());
-        addIfMissing(missing, "region", identity.region());
+        if (identity.local() == false) {
+            addIfMissing(missing, "deployment id", identity.deploymentId());
+            addIfMissing(missing, "cluster id", identity.clusterId());
+            addIfMissing(missing, "provider", identity.provider());
+            addIfMissing(missing, "region", identity.region());
+        }
         long lostMillis = snapshot.byOutcome().values().stream().mapToLong(c -> Math.max(0, c.totalNanos()) / NANOS_PER_MILLI).sum();
         logger.error(
             "{}",
             UsageReportingLogs.line(
                 UsageReportingLogs.IDENTITY_INCOMPLETE,
                 "deployment",
-                identity.deploymentId(),
+                identity.logLabel(),
                 "missing",
                 String.join(", ", missing),
                 "quantity_ms",

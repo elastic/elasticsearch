@@ -28,6 +28,14 @@ public record SourceIdentity(String nodeId, String deploymentId, String clusterI
         return new SourceIdentity(nodeId, null, null, null, null, true);
     }
 
+    /**
+     * What the log lines call the "deployment" of this reporter, so that all the lines of one node can be joined: the deployment id
+     * of a hosted node, the node id of a local one (there is no deployment id there).
+     */
+    public String logLabel() {
+        return local ? nodeId : deploymentId;
+    }
+
     /** True when every value that the flavor needs is present, which is what is needed to attribute a record. */
     public boolean isComplete() {
         if (local) {

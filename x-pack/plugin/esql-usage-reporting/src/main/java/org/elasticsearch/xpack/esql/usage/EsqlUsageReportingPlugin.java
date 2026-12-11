@@ -35,8 +35,8 @@ import java.util.List;
  * Life cycle: the {@link UsageListener} is created by ES|QL's extension loader before anything else and asks this plugin for the
  * {@link #accumulator()}, a no-op until {@link #createComponents} has built the real pieces. That happens only when the plugin
  * is enabled and a sink is chosen, once, by {@link SinkMode#choose}: a complete Usage API configuration, else a local store if there is
- * one (never on a node that looks hosted: a deployment or cluster id is set), else nothing (one WARN, or one ERROR listing what is
- * wrong when the Usage API configuration was started but not finished).
+ * one (only when none of the Usage API settings is set), else nothing (one WARN, or one ERROR listing what is wrong when the Usage API
+ * configuration was started but not finished).
  * The reporter and the publisher are returned from {@code createComponents} as one {@link UsageReportingLifecycle}, so that the
  * node, not this plugin, starts the reporter once the node starts, stops it (final flush) while the node is still running, and
  * closes the publisher.
@@ -82,29 +82,20 @@ public class EsqlUsageReportingPlugin extends Plugin {
         try {
             // A complete Usage API configuration decides without looking for a local store; only otherwise is the factory asked.
             SinkMode mode = SinkMode.choose(settings, () -> localSinkFactory().isAvailable(services));
-            List<String> problems = settings.problems();
             if (mode == SinkMode.NONE) {
-                logNoSink(settings, problems);
+                logNoSink(settings, settings.problems());
                 return List.of();
             }
             UsageReportingLifecycle lifecycle = activate(settings, mode, services);
-            if (SinkMode.partlyConfigured(settings)) {
-                // Logged only once the local store is built, so that the line is true. No usage is lost, because a local store takes it,
-                // but Cloud is expected to inject all of it or nothing.
-                logger.error(
-                    "{}",
-                    UsageReportingLogs.line(
-                        UsageReportingLogs.PARTIAL_CONFIGURATION,
-                        "deployment",
-                        settings.deploymentId(),
-                        "detail",
-                        "the Usage API configuration is incomplete or invalid, the usage goes to the local store: " + problems
-                    )
-                );
-            }
             logger.info(
                 "{}",
-                UsageReportingLogs.line(UsageReportingLogs.SINK_SELECTED, "sink", mode.label(), "deployment", settings.deploymentId())
+                UsageReportingLogs.line(
+                    UsageReportingLogs.SINK_SELECTED,
+                    "sink",
+                    mode.label(),
+                    "deployment",
+                    mode == SinkMode.LOCAL_STORE ? services.nodeEnvironment().nodeId() : settings.deploymentId()
+                )
             );
             return List.of(lifecycle);
         } catch (Exception e) {
@@ -196,7 +187,7 @@ public class EsqlUsageReportingPlugin extends Plugin {
         // The local store has no exemption field: its usage is never exempt, whatever the setting says.
         this.reportExempt = settings.reportExempt() && mode == SinkMode.USAGE_API;
         this.accumulator = newAccumulator;
-        return new UsageReportingLifecycle(newReporter, newPublisher, metrics, settings.deploymentId(), this::deactivate);
+        return new UsageReportingLifecycle(newReporter, newPublisher, metrics, identity.logLabel(), this::deactivate);
     }
 
     /** The on-prem usage store; a seam, until the real one exists the default says there is none. */

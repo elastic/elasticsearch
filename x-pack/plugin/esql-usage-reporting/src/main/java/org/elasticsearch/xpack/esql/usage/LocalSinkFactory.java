@@ -33,8 +33,8 @@ interface LocalSinkFactory {
     };
 
     /**
-     * Whether a local store exists on this node. Called only when the Usage API configuration is not complete and the node does not
-     * look hosted (no deployment or cluster id); builds nothing.
+     * Whether a local store exists on this node. Called only when the Usage API configuration is not set at all (a partly set
+     * configuration never asks); builds nothing.
      */
     boolean isAvailable(PluginServices services);
 

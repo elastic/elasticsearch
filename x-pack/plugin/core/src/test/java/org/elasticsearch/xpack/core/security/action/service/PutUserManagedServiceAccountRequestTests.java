@@ -502,7 +502,8 @@ public class PutUserManagedServiceAccountRequestTests extends AbstractWireSerial
         assertThat(
             e.validationErrors(),
             contains(
-                "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but [#ABCD] was given"
+                "a service account color must be a hex color of 3 or 6 digits after a [#], "
+                    + "such as [#ABC] or [#AABBCC], but [#ABCD] was given"
             )
         );
     }

@@ -40,6 +40,14 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps("SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
+    /** A descending sort needs the start of each segment, where the newest documents are, so it cannot read the end. */
+    public void testDescSort() throws IOException {
+        List<Doc> docs = populate(false);
+        int limit = randomIntBetween(1, 20);
+        List<Long> expected = docs.stream().map(Doc::timestamp).sorted(Comparator.<Long>reverseOrder()).limit(limit).toList();
+        assertThat(timestamps("SORT @timestamp DESC | LIMIT " + limit), equalTo(expected));
+    }
+
     /** Documents without a timestamp are at the end of a segment, but the top n are the documents that have one. */
     public void testAscSortWithManyMissingTimestamps() throws IOException {
         List<Doc> docs = populate(0.5);

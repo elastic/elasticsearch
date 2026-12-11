@@ -115,6 +115,15 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         }
     }
 
+    /** A descending sort needs the start of each segment, where the newest documents are. */
+    public void testDescendingSort() throws IOException {
+        createIndex(true);
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery())
+            .sort("@timestamp", SortOrder.DESC)
+            .size(10);
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source)));
+    }
+
     private static SearchSourceBuilder source() {
         return new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).sort("@timestamp", SortOrder.ASC).size(10);
     }

@@ -78,6 +78,22 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, List.of(List.of("uk"), List.of("us")));
     }
 
+    public void testSearchOnLeftFieldWithSubqueryLimitAndStats() {
+        for (String subquery : List.of(
+            "FROM lookup | LIMIT 5",
+            "FROM lookup | SORT key | LIMIT 5",
+            "FROM lookup | STATS info = MAX(info) BY key"
+        )) {
+            assertRowsForEachJoin(Strings.format("""
+                FROM data
+                | %%s JOIN (%s) ON key
+                | WHERE MATCH(country, "States") OR info == "Britain"
+                | KEEP key, info
+                | SORT key
+                """, subquery), List.of(List.of("uk", "Britain"), List.of("us", "America")));
+        }
+    }
+
     /**
      * A filter of one aggregate function only stays in the aggregation, above the join.
      */

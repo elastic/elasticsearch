@@ -376,6 +376,14 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             """)) {
             analyzer().error(query, containsString(aliasError));
         }
+
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, emp_no) ON language_code
+            | EVAL n = TO_INTEGER(emp_no)
+            | WHERE MATCH(n, 1)
+            """, containsString("[MATCH] function cannot operate on [n], supplied by a JOIN on a subquery"));
     }
 
     public void testFullTextFunctionOnConvertedOrFilledCopyOfSubqueryColumnIsAccepted() {
@@ -417,17 +425,13 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             """, JOIN_LANGUAGES + """
             | EVAL d = TO_DATETIME(language_name)
             | WHERE MATCH(d, "2020-01-01T00:00:00Z")
+            """, JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_STRING(TO_STRING(language_name)), "French")
+            """, JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_INTEGER(TO_STRING(language_name)), 1)
             """)) {
             findJoin(analyzer().query(query));
         }
-
-        analyzer().error("""
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM test | EVAL language_code = languages | KEEP language_code, emp_no) ON language_code
-            | EVAL n = TO_INTEGER(emp_no)
-            | WHERE MATCH(n, 1)
-            """, containsString("[MATCH] function cannot operate on [n], supplied by a JOIN on a subquery"));
     }
 
     /**

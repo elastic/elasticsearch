@@ -711,7 +711,9 @@ public abstract class FullTextFunction extends Function
             return;
         }
         if (fields.isEmpty()) {
-            if (function.isRuntimeSearch()) {
+            // ToText#postAnalysisPlanVerification reports the specific error when an explicit analyzer is declared on a mapped field;
+            // emitting the generic failure below on the same node would shadow it.
+            if (function.isRuntimeSearch() || AnalyzedTextExpression.valuesAnalyzerOf(field) != null) {
                 return;
             }
             // TODO: Can be removed. QSTR and KQL are the only functions with no runtime support, but they do not reach this method.
@@ -786,7 +788,10 @@ public abstract class FullTextFunction extends Function
      * {@code TO_STRING(col)}.
      */
     private static String targetName(Expression field) {
-        return field instanceof Attribute attr ? attr.name() : field.sourceText();
+        if (field instanceof FieldAttribute fa && fa.synthetic()) {
+            return fa.fieldName().string();
+        }
+        return field instanceof Attribute attr && attr.synthetic() == false ? attr.name() : field.sourceText();
     }
 
     /**
@@ -858,13 +863,20 @@ public abstract class FullTextFunction extends Function
         LogicalPlan originScope = plan instanceof Aggregate aggregate ? aggregate.child() : plan;
         AbstractConvertFunction conversion = valueChangingConversion(field);
         if (conversion != null) {
-            // fieldAsFieldAttribute searches the field under such a conversion, and the optimizer puts the field there in place of
-            // a rename or a copy of it. Any other column under it, like one that a JOIN on a subquery adds, is searched as converted
-            // values row by row, so the joins met on the way to a field are not collected.
-            collectSearchedOrigins(originScope, conversion.field(), conversion.dataType(), fields, new ArrayList<>());
+            // fieldAsFieldAttribute looks through one conversion on the argument itself, and the optimizer puts the field there
+            // in place of a rename or a copy of it. Any other column under it, like one that a JOIN on a subquery adds, is searched
+            // as converted values row by row, so the joins met on the way to a field are not collected.
+            if (conversion.field() instanceof Attribute attr) {
+                collectAttributeOrigins(originScope, attr, conversion.dataType(), fields, new ArrayList<>());
+            }
             return;
         }
-        collectSearchedOrigins(originScope, field, null, fields, subqueryJoins);
+        // Only one outer conversion on the argument itself is unwrapped (matching fieldAsFieldAttribute); stacked conversions
+        // written directly in the function argument stay a runtime search.
+        UnwrappedExpression unwrapped = unwrapSafeConversion(field, null, false);
+        if (unwrapped != null && unwrapped.expression() instanceof Attribute attr) {
+            collectAttributeOrigins(originScope, attr, unwrapped.conversionTarget(), fields, subqueryJoins);
+        }
     }
 
     /**
@@ -889,7 +901,7 @@ public abstract class FullTextFunction extends Function
         List<FieldAttribute> fields,
         List<Join> subqueryJoins
     ) {
-        UnwrappedExpression unwrapped = unwrapSafeConversion(field, conversionTarget);
+        UnwrappedExpression unwrapped = unwrapSafeConversion(field, conversionTarget, true);
         if (unwrapped != null && unwrapped.expression() instanceof Attribute attr) {
             collectAttributeOrigins(plan, attr, unwrapped.conversionTarget(), fields, subqueryJoins);
         }
@@ -951,15 +963,16 @@ public abstract class FullTextFunction extends Function
     private record UnwrappedExpression(Expression expression, @Nullable DataType conversionTarget) {}
 
     /**
-     * Unwraps any outer conversions that are no-ops and do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword}
+     * Unwraps outer conversions that are no-ops and do not change matching semantics (e.g., {@code TO_STRING} on a {@code keyword}
      * column, or {@code TO_INTEGER} on an {@code integer} column), recording an analysis-relevant target type ({@code TEXT},
      * {@code KEYWORD}, or {@code DENSE_VECTOR}) so it can still be checked if the inner attribute resolves to a
-     * {@link UnionTypeEsField}. Returns {@code null} if a conversion changes values or matching semantics (e.g., {@code TO_INTEGER} on a
-     * {@code keyword} column, {@code TO_TEXT} on a {@code keyword} column, or {@code TO_TEXT} with an explicit {@code analyzer} option),
-     * since the search runs over the converted values of each row rather than the underlying column.
+     * {@link UnionTypeEsField}. When {@code unwrapNested} is {@code false}, stops after a single outer conversion. Returns {@code null}
+     * if a conversion changes values or matching semantics (e.g., {@code TO_INTEGER} on a {@code keyword} column, {@code TO_TEXT} on a
+     * {@code keyword} column, or {@code TO_TEXT} with an explicit {@code analyzer} option), since the search runs over the converted
+     * values of each row rather than the underlying column.
      */
     @Nullable
-    private static UnwrappedExpression unwrapSafeConversion(Expression expr, @Nullable DataType conversionTarget) {
+    private static UnwrappedExpression unwrapSafeConversion(Expression expr, @Nullable DataType conversionTarget, boolean unwrapNested) {
         Expression current = expr;
         DataType target = conversionTarget;
         while (current instanceof ConvertFunction convertFunction) {
@@ -973,6 +986,9 @@ public abstract class FullTextFunction extends Function
                 target = dt;
             }
             current = convertFunction.field();
+            if (unwrapNested == false) {
+                break;
+            }
         }
         return new UnwrappedExpression(current, target);
     }

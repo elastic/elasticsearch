@@ -30,7 +30,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
 /**
- * Logical optimization of {@code LEFT OUTER JOIN} on a subquery that is rejected. The plans of queries that optimize are captured in
+ * Logical optimization verification tests for {@code JOIN} on a subquery. The plans of queries that optimize are captured in
  * {@link LogicalPlanOptimizerSubqueryJoinGoldenTests}.
  */
 public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOptimizerTests {
@@ -149,6 +149,23 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
                 | WHERE MATCH(first_name, "Anna") OR l == "French"
                 """);
         optimize(analyzed);
+    }
+
+    public void testLimitAndStatsInSubqueryDoNotAffectOuterFilter() {
+        assumeTrue("requires data-node hash join", minimumVersion.supports(HashJoin.ESQL_HASH_JOIN_ON_DATA_NODES));
+        for (String subquery : List.of(
+            "FROM languages | LIMIT 5",
+            "FROM languages | SORT language_code | LIMIT 5",
+            "FROM languages | STATS language_name = MAX(language_name) BY language_code"
+        )) {
+            LogicalPlan analyzed = analyzer().addEmployees("test").addLanguages().query(Strings.format("""
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (%s) ON language_code
+                | WHERE MATCH(first_name, "Anna") OR language_name == "French"
+                """, subquery));
+            optimize(analyzed);
+        }
     }
 
     /**

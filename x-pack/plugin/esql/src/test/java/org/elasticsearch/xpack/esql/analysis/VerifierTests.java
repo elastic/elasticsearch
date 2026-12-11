@@ -2168,6 +2168,10 @@ public class VerifierTests extends AnalyzerTestCase {
             "from test | eval t = to_text(title, {\"analyzer\": \"whitespace\"})",
             containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [title]" + reason)
         );
+        fullText().error(
+            "from test | where match(to_text(title, {\"analyzer\": \"whitespace\"}), \"x\")",
+            containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [title]" + reason)
+        );
         // also for fields the mapping declares as not analyzed: honoring the option would silently disable pushdown
         fullText().error(
             "from test | eval t = to_text(tags, {\"analyzer\": \"whitespace\"})",
@@ -6021,6 +6025,10 @@ public class VerifierTests extends AnalyzerTestCase {
             """, lookup + """
             | EVAL n = TO_INTEGER(language_name)
             | WHERE MATCH(n, 1)
+            """, lookup + """
+            | WHERE MATCH(TO_STRING(TO_STRING(language_name)), "English")
+            """, lookup + """
+            | WHERE MATCH(TO_INTEGER(TO_STRING(language_name)), 1)
             """, lookup + """
             | EVAL l = language_name
             | STATS c = COUNT(*) BY l

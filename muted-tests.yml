@@ -522,11 +522,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
-- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testDeleteRemovesMetadataAndPages
-  issue: https://github.com/elastic/elasticsearch/issues/168915
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -543,11 +538,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169047
-- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testLargeStreamIsDeletedInSeveralBulks
-  issue: https://github.com/elastic/elasticsearch/issues/169087
 - class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
   - :qa:smoke-test-multinode:yamlRestTest
@@ -584,11 +574,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
-- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testDeleteIsOneDeleteThenOneRoutedBulk
-  issue: https://github.com/elastic/elasticsearch/issues/169509
 - class: org.elasticsearch.xpack.esql.usage.UsageReportingSmokeTests
   tasks:
   - :x-pack:plugin:esql-usage-reporting:test
@@ -637,11 +622,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testCancelAtARandomMoment
   issue: https://github.com/elastic/elasticsearch/issues/169670
-- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testBulkFailureStopsLaterBulks
-  issue: https://github.com/elastic/elasticsearch/issues/169677
 - class: org.elasticsearch.xpack.esql.action.ExternalListingPassCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

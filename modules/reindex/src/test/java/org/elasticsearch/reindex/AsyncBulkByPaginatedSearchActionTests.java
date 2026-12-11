@@ -3126,6 +3126,78 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
+     * Assert a failure frees the bytes already reserved for the bulk being built. A script that grows a doc past the memory accounting
+     * threshold makes a reservation before the bulk is complete, and the failure comes after it.
+     */
+    public void testFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
+        final boolean breakerTrips = randomBoolean();
+        final var reservations = new AtomicInteger();
+        final var breaker = new TrackingCircuitBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                // The first reservation is for the grown doc, the second for the rest of the bulk
+                if (breakerTrips && reservations.incrementAndGet() == 2) {
+                    throw new CircuitBreakingException("test trip", bytes, 0, Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(breaker, hit -> true, (request, hit) -> {
+            if (hit.getId().equals("id-0")) {
+                return AbstractAsyncBulkByPaginatedSearchAction.wrap(
+                    new IndexRequest("test").id(hit.getId())
+                        .source(new BytesArray(new byte[ByteSizeValue.ofKb(2).bytesAsInt()]), XContentType.JSON)
+                );
+            }
+            if (breakerTrips == false && hit.getId().equals("id-1")) {
+                throw new IllegalStateException("failed on id-1");
+            }
+            return request;
+        }, false), page);
+
+        final Exception failure = awaitFailure();
+        if (breakerTrips) {
+            assertThat(ExceptionsHelper.unwrap(failure, CircuitBreakingException.class), notNullValue());
+        } else {
+            assertThat(failure.getCause().getMessage(), equalTo("failed on id-1"));
+        }
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Assert the page is freed when the job is cancelled or finishing after the page was handed over but before its first bulk is
+     * built, which is the window the throttle delay leaves.
+     */
+    public void testPageIsFreedWhenTheJobEndsBeforeItsFirstBulkIsBuilt() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var breaker = new TrackingCircuitBreaker();
+        final var page = reservedPage(10, DOC_SOURCE_BYTES);
+        final var consumable = page.consumable();
+        final var action = new PageAction(breaker);
+        if (randomBoolean()) {
+            taskManager.cancel(testTask, "cancelled before the bulk", () -> {});
+        } else {
+            action.finishHim(null);
+        }
+        // Set after finishing, which would otherwise release the current page itself
+        action.setCurrentPaginatedSearchResponseForTests(consumable);
+
+        action.prepareBulkRequest(System.nanoTime(), consumable);
+
+        assertThat(client.bulks, empty());
+        page.assertEveryHitReleasedOnce();
+        assertThat(page.chargeReleases().get(), equalTo(1));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(listener.isDone(), equalTo(true));
+    }
+
+    /**
      * Assert the job sends no bulk and frees the slice, the rest of the page and the reserved bytes when it finishes while a script is
      * still building the first bulk.
      */

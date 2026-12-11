@@ -9,23 +9,38 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Releasable;
 
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Query-scoped tally of coordinator planning I/O against external storage: received bytes and
- * request count from schema resolution, split-discovery probes, and metadata GETs that never
- * hit {@code newStream}. Not attached to node {@link ExternalSourceMetrics} (NOOP sink).
- * Distinct from the estimated {@code bytes_planned} and from the execution-time {@code bytes_scanned}.
+ * Query-scoped tally of coordinator planning I/O against external storage and streamed-refill scan
+ * accounting: received bytes and request count from schema resolution, split-discovery probes,
+ * metadata GETs that never hit {@code newStream}, and refill-time planning I/O during execution,
+ * plus post-prune pre-coalesce scan counts accumulated across appended refill pages. Not attached
+ * to node {@link ExternalSourceMetrics} (NOOP sink). Distinct from execution-time
+ * {@code bytes_scanned}.
  * <p>
- * Shared across fan-out threads via {@link #activate(ExternalPlanningIo)}; {@link LongAdder}
- * fields are the only mutable state.
+ * Shared across fan-out threads via {@link #activate(ExternalPlanningIo)}; thread-safe
+ * {@link AtomicLong} and {@link LongAdder} counters are the only mutable state.
  */
 public final class ExternalPlanningIo {
 
     private static final ThreadLocal<ExternalPlanningIo> CURRENT = new ThreadLocal<>();
 
-    private final LongAdder bytesRead = new LongAdder();
+    private final AtomicLong bytesRead = new AtomicLong();
     private final LongAdder requestCount = new LongAdder();
+    private final AtomicLong refillFilesScanned = new AtomicLong();
+    private final AtomicLong refillSplitsScanned = new AtomicLong();
+    private final AtomicLong refillBytesPlanned = new AtomicLong();
+
+    /**
+     * Post-prune, pre-coalesce external scan totals accumulated across appended refill pages.
+     * Exact on full scans (where queue claims establish happens-before with the completion fold);
+     * under early stop ({@code LIMIT}, async STOP), counts only pages appended before the
+     * fold and {@link #snapshotAndResetRefillScanStats()} may observe a torn snapshot across the
+     * three counters if a late refill races with the fold.
+     */
+    public record RefillScanStats(int filesScanned, int splitsScanned, long bytesPlanned) {}
 
     public static ExternalPlanningIo current() {
         return CURRENT.get();
@@ -69,16 +84,14 @@ public final class ExternalPlanningIo {
             return;
         }
         io.requestCount.increment();
-        if (bytes > 0) {
-            io.bytesRead.add(bytes);
-        }
+        saturatingAdd(io.bytesRead, bytes);
     }
 
     public void add(StorageObjectMetrics metrics) {
         if (metrics == null || metrics.isZero()) {
             return;
         }
-        bytesRead.add(metrics.bytesRead());
+        saturatingAdd(bytesRead, metrics.bytesRead());
         requestCount.add(metrics.requestCount());
     }
 
@@ -99,16 +112,12 @@ public final class ExternalPlanningIo {
     }
 
     void recordStreamBytes(long bytes) {
-        if (bytes > 0) {
-            bytesRead.add(bytes);
-        }
+        saturatingAdd(bytesRead, bytes);
     }
 
     void recordRequest(long bytes) {
         requestCount.increment();
-        if (bytes > 0) {
-            bytesRead.add(bytes);
-        }
+        saturatingAdd(bytesRead, bytes);
     }
 
     /**
@@ -116,11 +125,49 @@ public final class ExternalPlanningIo {
      * does not double-count.
      */
     public long[] snapshotAndReset() {
-        return new long[] { bytesRead.sumThenReset(), requestCount.sumThenReset() };
+        return new long[] { bytesRead.getAndSet(0L), requestCount.sumThenReset() };
+    }
+
+    /**
+     * Internal — called only by {@code ExternalSliceQueue} when appending a refill page. Records
+     * post-prune, pre-coalesce scan counts for that page.
+     */
+    public void addRefillScanStats(long files, long splits, long bytesPlanned) {
+        saturatingAdd(refillFilesScanned, files);
+        saturatingAdd(refillSplitsScanned, splits);
+        saturatingAdd(refillBytesPlanned, bytesPlanned);
+    }
+
+    /**
+     * Internal — called only by {@code EsqlQueryProfile} at query completion. Takes the
+     * accumulated refill scan totals and zeros the counters so repeat folds are idempotent.
+     * Saturates {@code int} counters at {@link Integer#MAX_VALUE} and {@code long} byte totals
+     * at {@link Long#MAX_VALUE} so telemetry overflow never fails or wraps a successful query.
+     */
+    public RefillScanStats snapshotAndResetRefillScanStats() {
+        return new RefillScanStats(
+            saturatingInt(refillFilesScanned.getAndSet(0L)),
+            saturatingInt(refillSplitsScanned.getAndSet(0L)),
+            refillBytesPlanned.getAndSet(0L)
+        );
+    }
+
+    private static void saturatingAdd(AtomicLong target, long delta) {
+        if (delta <= 0) {
+            return;
+        }
+        target.getAndUpdate(current -> current > Long.MAX_VALUE - delta ? Long.MAX_VALUE : current + delta);
+    }
+
+    private static int saturatingInt(long value) {
+        if (value <= 0) {
+            return 0;
+        }
+        return value >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) value;
     }
 
     public long bytesRead() {
-        return bytesRead.sum();
+        return bytesRead.get();
     }
 
     public long requestCount() {

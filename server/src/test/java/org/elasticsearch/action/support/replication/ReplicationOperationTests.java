@@ -674,43 +674,15 @@ public class ReplicationOperationTests extends ESTestCase {
     }
 
     /**
-     * Assert the operation fails retryably without reporting the replica as failed when the primary closes and cancels the in-flight
-     * replica request.
+     * Assert the operation fails retryably and reports no replica as failed when the primary is closed, whether the close cancelled the
+     * replica requests or a replica failed on its own. The operation is never acknowledged, even when some replicas succeeded.
      */
-    public void testPrimaryCloseCancellingInFlightReplicaRequestDoesNotFailReplica() throws Exception {
-        final ReplicationScenario scenario = new ReplicationScenario(between(1, 3), 1);
-        scenario.op.execute();
-        assertThat(scenario.replicasProxy.heldListeners.keySet(), equalTo(scenario.heldReplicas));
-
-        scenario.primary.closed = true;
-        scenario.primary.pendingReplicationActions.close();
-
-        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(instanceOf(IndexShardClosedException.class));
-    }
-
-    /**
-     * Assert the operation fails retryably without reporting the replica as failed when the primary's pending actions were already
-     * closed before the replica request was registered.
-     */
-    public void testPrimaryClosedBeforeReplicaRequestRegisteredDoesNotFailReplica() throws Exception {
-        final ReplicationScenario scenario = new ReplicationScenario(between(1, 3), 1);
-        // Registers the replication group so the close below sticks instead of the group being tracked afresh on execute.
-        scenario.primary.getPendingReplicationActions();
-        scenario.primary.pendingReplicationActions.close();
-        scenario.primary.closed = true;
-
-        scenario.op.execute();
-
-        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(instanceOf(IndexShardClosedException.class));
-    }
-
-    /**
-     * Assert a replica's own non-retryable failure is not reported to the master when the primary is already closed.
-     */
-    public void testReplicaFailureAfterPrimaryClosedDoesNotFailReplica() throws Exception {
-        final ReplicationScenario scenario = new ReplicationScenario(between(1, 3), 1);
-        scenario.op.execute();
-        scenario.primary.closed = true;
+    public void testClosedPrimaryFailsRetryablyWithoutFailingReplicas() throws Exception {
+        final int replicas = between(1, 4);
+        final int held = between(1, replicas);
+        final ReplicationScenario scenario = new ReplicationScenario(replicas, held);
+        final boolean cancelledByClose = randomBoolean();
+        final boolean closedBeforeExecute = cancelledByClose && randomBoolean();
         final Exception replicaFailure = randomFrom(
             new CorruptIndexException("simulated", (String) null),
             new IndexShardNotStartedException(scenario.shardId, IndexShardState.RECOVERING),
@@ -718,26 +690,29 @@ public class ReplicationOperationTests extends ESTestCase {
             new RuntimeException("simulated")
         );
 
-        scenario.replicasProxy.heldListeners.values().forEach(l -> l.onFailure(replicaFailure));
+        if (closedBeforeExecute) {
+            // Registers the replication group so the close sticks instead of the group being tracked afresh on execute.
+            scenario.primary.getPendingReplicationActions();
+            scenario.primary.pendingReplicationActions.close();
+            scenario.primary.closed = true;
+            scenario.op.execute();
+        } else {
+            scenario.op.execute();
+            assertThat(scenario.replicasProxy.heldListeners.keySet(), equalTo(scenario.heldReplicas));
+            scenario.primary.closed = true;
+            if (cancelledByClose) {
+                scenario.primary.pendingReplicationActions.close();
+            } else {
+                scenario.replicasProxy.heldListeners.values().forEach(l -> l.onFailure(replicaFailure));
+            }
+        }
 
-        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(sameInstance((Throwable) replicaFailure));
-    }
-
-    /**
-     * Assert the operation is never acknowledged when the primary closes and cancels the last of several replicas after the others
-     * succeeded.
-     */
-    public void testNoAcknowledgementWhenPrimaryClosesAfterSomeReplicasSucceeded() throws Exception {
-        final int replicas = between(2, 4);
-        final ReplicationScenario scenario = new ReplicationScenario(replicas, between(1, replicas - 1));
-        scenario.op.execute();
-        assertThat(scenario.replicasProxy.heldListeners.keySet(), equalTo(scenario.heldReplicas));
-
-        scenario.primary.closed = true;
-        scenario.primary.pendingReplicationActions.close();
-
-        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(instanceOf(IndexShardClosedException.class));
-        assertThat(scenario.replicasProxy.generatedLocalCheckpoints.size(), equalTo(replicas - scenario.heldReplicas.size()));
+        scenario.assertRetriedOnPrimaryWithoutFailingReplicas(
+            cancelledByClose ? instanceOf(IndexShardClosedException.class) : sameInstance((Throwable) replicaFailure)
+        );
+        if (closedBeforeExecute == false) {
+            assertThat(scenario.replicasProxy.generatedLocalCheckpoints.size(), equalTo(replicas - held));
+        }
     }
 
     /**

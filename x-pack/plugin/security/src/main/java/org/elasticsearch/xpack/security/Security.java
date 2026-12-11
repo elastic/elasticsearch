@@ -1273,6 +1273,7 @@ public class Security extends Plugin
             expressionResolver,
             operatorPrivilegesService.get(),
             restrictedIndices,
+            coreSystemIndices,
             authorizationDenialMessages.get(),
             linkedProjectConfigService,
             projectResolver,

@@ -43,7 +43,9 @@ import org.elasticsearch.action.admin.indices.shards.IndicesShardStoresRequest;
 import org.elasticsearch.action.admin.indices.shards.TransportIndicesShardStoresAction;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsAction;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.elasticsearch.action.admin.indices.template.delete.TransportDeleteComposableIndexTemplateAction;
 import org.elasticsearch.action.admin.indices.template.put.PutIndexTemplateRequest;
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.bulk.BulkRequest;
@@ -93,6 +95,7 @@ import org.elasticsearch.action.update.UpdateHelper;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -254,6 +257,8 @@ import static org.elasticsearch.xpack.core.security.authz.AuthorizationServiceFi
 import static org.elasticsearch.xpack.core.security.authz.AuthorizationServiceField.ORIGINATING_ACTION_VALUE;
 import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.INTERNAL_SECURITY_MAIN_INDEX_7;
 import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.RESTRICTED_INDICES;
+import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.SYSTEM_INDICES;
+import static org.elasticsearch.xpack.core.security.test.TestRestrictedIndices.UNMANAGED_SYSTEM_DATA_STREAM;
 import static org.elasticsearch.xpack.security.audit.logfile.LoggingAuditTrail.PRINCIPAL_ROLES_FIELD_NAME;
 import static org.elasticsearch.xpack.security.support.SecuritySystemIndices.SECURITY_MAIN_ALIAS;
 import static org.hamcrest.Matchers.arrayContainingInAnyOrder;
@@ -384,6 +389,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -733,6 +739,72 @@ public class AuthorizationServiceTests extends ESTestCase {
         }
 
         verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testUnmanagedSystemDataStreamTemplatesRequireDataStreamPrivileges() {
+        final String putAction = TransportPutComposableIndexTemplateAction.TYPE.name();
+        final String deleteAction = TransportDeleteComposableIndexTemplateAction.TYPE.name();
+        roleMap.put(
+            "templates_role",
+            new RoleDescriptor(
+                "templates_role",
+                new String[] { "manage_index_templates" },
+                new IndicesPrivileges[] { IndicesPrivileges.builder().indices("*").privileges("all").build() },
+                null
+            )
+        );
+        roleMap.put(
+            "system_role",
+            new RoleDescriptor(
+                "system_role",
+                new String[] { "manage_index_templates" },
+                new IndicesPrivileges[] {
+                    IndicesPrivileges.builder()
+                        .indices(UNMANAGED_SYSTEM_DATA_STREAM)
+                        .privileges("manage")
+                        .allowRestrictedIndices(true)
+                        .build() },
+                null
+            )
+        );
+        final ComposableIndexTemplate systemTemplate = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(UNMANAGED_SYSTEM_DATA_STREAM))
+            .build();
+        final ComposableIndexTemplate broadTemplate = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(UNMANAGED_SYSTEM_DATA_STREAM + "*"))
+            .build();
+        mockClusterState(ProjectMetadata.builder(projectId).put("system", systemTemplate).put("broad", broadTemplate).build());
+        final List<Tuple<String, TransportRequest>> systemTemplateRequests = List.of(
+            new Tuple<>(putAction, new TransportPutComposableIndexTemplateAction.Request("new").indexTemplate(systemTemplate)),
+            // replacing the existing template with one for another name
+            new Tuple<>(putAction, new TransportPutComposableIndexTemplateAction.Request("system").indexTemplate(broadTemplate)),
+            new Tuple<>(deleteAction, new TransportDeleteComposableIndexTemplateAction.Request("*"))
+        );
+
+        try (StoredContext ignore = threadContext.stashContext()) {
+            AuditUtil.getOrGenerateRequestId(threadContext);
+            final Authentication templatesUser = createAuthentication(new User("templates_user", "templates_role"));
+            // The data stream doesn't use broader templates, so they only need cluster privileges
+            authorize(
+                templatesUser,
+                putAction,
+                new TransportPutComposableIndexTemplateAction.Request("broad").indexTemplate(broadTemplate)
+            );
+            for (Tuple<String, TransportRequest> request : systemTemplateRequests) {
+                assertThrowsAuthorizationException(
+                    () -> authorize(templatesUser, request.v1(), request.v2()),
+                    request.v1(),
+                    "templates_user"
+                );
+            }
+        }
+        try (StoredContext ignore = threadContext.stashContext()) {
+            AuditUtil.getOrGenerateRequestId(threadContext);
+            final Authentication systemUser = createAuthentication(new User("system_user", "system_role"));
+            for (Tuple<String, TransportRequest> request : systemTemplateRequests) {
+                authorize(systemUser, request.v1(), request.v2());
+            }
+        }
     }
 
     public void testIndicesActionsForSystemUserWhichAreNotAuthorized() {
@@ -1429,6 +1501,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -1516,6 +1589,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -1573,6 +1647,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -2154,6 +2229,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -2209,6 +2285,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -3807,6 +3884,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -3972,6 +4050,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,
@@ -4324,6 +4403,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             indexNameExpressionResolver,
             operatorPrivilegesService,
             RESTRICTED_INDICES,
+            SYSTEM_INDICES,
             new AuthorizationDenialMessages.Default(),
             linkedProjectConfigService,
             projectResolver,

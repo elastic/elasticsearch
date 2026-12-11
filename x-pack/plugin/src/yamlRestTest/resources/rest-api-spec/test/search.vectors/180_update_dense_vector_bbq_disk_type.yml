@@ -1,8 +1,8 @@
 ---
 "Allowed dense vector updates on same type but different other index_options, bbq_disk":
   - requires:
-      cluster_features: "mapper.vectors.diskbbq_on_disk_rescoring"
-      reason: 'diskbbq needs to support on-disk rescoring'
+      cluster_features: "mapper.vectors.on_disk_rescore_default_true"
+      reason: 'on_disk_rescore needs to default to true'
   - requires:
       test_runner_features: [ contains ]
   - do:
@@ -54,7 +54,7 @@
               dims: 64
               index_options:
                 type: bbq_disk
-                on_disk_rescore: true
+                on_disk_rescore: false
 
   - do:
       indices.get_mapping:
@@ -62,7 +62,7 @@
 
   - match: { test_index.mappings.properties.embedding.type: dense_vector }
   - match: { test_index.mappings.properties.embedding.index_options.type: bbq_disk }
-  - match: { test_index.mappings.properties.embedding.index_options.on_disk_rescore: true }
+  - match: { test_index.mappings.properties.embedding.index_options.on_disk_rescore: false }
 
   - do:
       index:

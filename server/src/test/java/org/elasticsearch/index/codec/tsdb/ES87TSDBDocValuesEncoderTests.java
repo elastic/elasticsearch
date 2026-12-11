@@ -9,8 +9,6 @@
 
 package org.elasticsearch.index.codec.tsdb;
 
-import com.carrotsearch.randomizedtesting.annotations.Listeners;
-
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
@@ -18,7 +16,6 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.packed.PackedInts;
-import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
@@ -26,7 +23,6 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Random;
 
-@Listeners(ReproduceInfoPrinter.class)
 @LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class ES87TSDBDocValuesEncoderTests extends LuceneTestCase {

@@ -11,23 +11,28 @@ import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.geo.XYEncodingUtils;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.LinearRing;
+import org.elasticsearch.geometry.MultiPolygon;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.geometry.Rectangle;
+import org.elasticsearch.geometry.ShapeType;
 import org.elasticsearch.geometry.utils.CartesianValidator;
 import org.elasticsearch.geometry.utils.GeographyValidator;
 import org.elasticsearch.geometry.utils.GeometryValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.geometry.utils.WellKnownText;
-import org.locationtech.jts.geom.Coordinate;
-import org.locationtech.jts.geom.GeometryFactory;
-import org.locationtech.jts.geom.LinearRing;
-import org.locationtech.jts.geom.Polygon;
-import org.locationtech.jts.geom.impl.CoordinateArraySequence;
+import org.locationtech.jts.io.ByteOrderValues;
 import org.locationtech.jts.io.ParseException;
+import org.locationtech.jts.io.WKBReader;
+import org.locationtech.jts.io.WKBWriter;
 import org.locationtech.jts.io.WKTReader;
-import org.locationtech.jts.io.WKTWriter;
 
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.apache.lucene.geo.GeoEncodingUtils.encodeLatitude;
 import static org.apache.lucene.geo.GeoEncodingUtils.encodeLongitude;
@@ -158,6 +163,29 @@ public enum SpatialCoordinateTypes {
         }
     }
 
+    /**
+     * Whether JTS can read this WKB directly: a two-dimensional OGC geometry type. Geometries with Z use the ISO type
+     * codes, and circles and bounding boxes use Elasticsearch-specific types, so those take the slower WKT path.
+     */
+    private static boolean isTwoDimensionalOgcWkb(BytesRef wkb) {
+        int type = wkbType(wkb);
+        return type >= 1 && type <= GEOMETRY_COLLECTION_WKB_TYPE;
+    }
+
+    private static final int GEOMETRY_COLLECTION_WKB_TYPE = 7;
+
+    /** The geometry type code at the start of the WKB, or -1 if the WKB is too short to hold one. */
+    private static int wkbType(BytesRef wkb) {
+        if (wkb.length < 5) {
+            return -1;
+        }
+        byte[] bytes = wkb.bytes;
+        int b = wkb.offset;
+        return bytes[b] == 0
+            ? ((bytes[b + 1] & 0xFF) << 24) | ((bytes[b + 2] & 0xFF) << 16) | ((bytes[b + 3] & 0xFF) << 8) | (bytes[b + 4] & 0xFF)
+            : ((bytes[b + 4] & 0xFF) << 24) | ((bytes[b + 3] & 0xFF) << 16) | ((bytes[b + 2] & 0xFF) << 8) | (bytes[b + 1] & 0xFF);
+    }
+
     public String wkbToWkt(BytesRef wkb) {
         return WellKnownText.fromWKB(wkb.bytes, wkb.offset, wkb.length);
     }
@@ -167,23 +195,59 @@ public enum SpatialCoordinateTypes {
     }
 
     public org.locationtech.jts.geom.Geometry wkbToJtsGeometry(BytesRef wkb) throws ParseException, IllegalArgumentException {
-        String wkt = wkbToWkt(wkb);
-        if (wkt.startsWith("BBOX")) {
-            Geometry geometry = WellKnownBinary.fromWKB(GeometryValidator.NOOP, true, wkb.bytes, wkb.offset, wkb.length);
-            if (geometry instanceof Rectangle rect) {
-                var bottomLeft = new Coordinate(rect.getMinX(), rect.getMinY());
-                var bottomRight = new Coordinate(rect.getMaxX(), rect.getMinY());
-                var topRight = new Coordinate(rect.getMaxX(), rect.getMaxY());
-                var topLeft = new Coordinate(rect.getMinX(), rect.getMaxY());
-
-                var coordinates = new Coordinate[] { bottomLeft, bottomRight, topRight, topLeft, bottomLeft };
-                var geomFactory = new GeometryFactory();
-                var linearRing = new LinearRing(new CoordinateArraySequence(coordinates), geomFactory);
-                return new Polygon(linearRing, null, geomFactory);
+        if (isTwoDimensionalOgcWkb(wkb)) {
+            // Reading the binary directly avoids formatting and re-parsing every coordinate as text
+            byte[] bytes = wkb.offset == 0 && wkb.length == wkb.bytes.length
+                ? wkb.bytes
+                : Arrays.copyOfRange(wkb.bytes, wkb.offset, wkb.offset + wkb.length);
+            try {
+                return new WKBReader().read(bytes);
+            } catch (ParseException e) {
+                // A collection can hold Elasticsearch-specific types, such as bounding boxes, that JTS cannot read
+                if (wkbType(wkb) != GEOMETRY_COLLECTION_WKB_TYPE) {
+                    throw e;
+                }
             }
+        }
+        String wkt = wkbToWkt(wkb);
+        if (wkt.contains("BBOX")) {
+            Geometry geometry = WellKnownBinary.fromWKB(GeometryValidator.NOOP, true, wkb.bytes, wkb.offset, wkb.length);
+            wkt = WellKnownText.toWKT(rectanglesToPolygons(geometry));
         }
         WKTReader reader = new WKTReader();
         return reader.read(wkt);
+    }
+
+    /**
+     * Replaces bounding boxes, at the top level or inside collections, with the equivalent polygons, which JTS can read.
+     * This matches how shapes reconstructed from doc values reach the JTS-based functions.
+     */
+    private static Geometry rectanglesToPolygons(Geometry geometry) {
+        if (geometry instanceof Rectangle rectangle) {
+            if (rectangle.isEmpty()) {
+                return Polygon.EMPTY;
+            }
+            double minY = rectangle.getMinY();
+            double maxY = rectangle.getMaxY();
+            if (rectangle.getMinX() > rectangle.getMaxX()) {
+                // Only geo rectangles can have minX > maxX, which means they cross the dateline, so split them there as
+                // the geo indexer does, instead of covering the rest of the world between maxX and minX
+                return new MultiPolygon(List.of(box(rectangle.getMinX(), 180, minY, maxY), box(-180, rectangle.getMaxX(), minY, maxY)));
+            }
+            return box(rectangle.getMinX(), rectangle.getMaxX(), minY, maxY);
+        }
+        if (geometry instanceof GeometryCollection<?> collection && collection.type() == ShapeType.GEOMETRYCOLLECTION) {
+            List<Geometry> children = new ArrayList<>(collection.size());
+            for (Geometry child : collection) {
+                children.add(rectanglesToPolygons(child));
+            }
+            return new GeometryCollection<>(children);
+        }
+        return geometry;
+    }
+
+    private static Polygon box(double minX, double maxX, double minY, double maxY) {
+        return new Polygon(new LinearRing(new double[] { minX, maxX, maxX, minX, minX }, new double[] { minY, minY, maxY, maxY, minY }));
     }
 
     public BytesRef jtsGeometryToWkb(org.locationtech.jts.geom.Geometry jtsGeometry) {
@@ -192,27 +256,9 @@ public enum SpatialCoordinateTypes {
             // GeometryCollection as the canonical representation of an empty result.
             return wktToWkb("GEOMETRYCOLLECTION EMPTY");
         }
-        WKTWriter writer = new WKTWriter();
-        String wkt = writer.write(jtsGeometry);
-        // JTS writes MULTIPOINT with inner parens per point: MULTIPOINT ((x1 y1), (x2 y2))
-        // The ES WKT parser expects the flat OGC form: MULTIPOINT (x1 y1, x2 y2)
-        if (wkt.startsWith("MULTIPOINT ((")) {
-            wkt = normalizeMultiPointWkt(wkt);
-        }
-        return wktToWkb(wkt);
-    }
-
-    private static String normalizeMultiPointWkt(String jtsMultiPointWkt) {
-        // Convert MULTIPOINT ((x1 y1), (x2 y2), ...) to MULTIPOINT (x1 y1, x2 y2, ...)
-        int start = jtsMultiPointWkt.indexOf("((");
-        int end = jtsMultiPointWkt.lastIndexOf("))");
-        if (start < 0 || end < 0) {
-            return jtsMultiPointWkt;
-        }
-        String inner = jtsMultiPointWkt.substring(start + 1, end + 1);
-        // inner is now: (x1 y1), (x2 y2), ... — strip all inner parentheses
-        String flat = inner.replace("(", "").replace(")", "");
-        return jtsMultiPointWkt.substring(0, start) + "(" + flat + ")";
+        // Writing the binary directly avoids formatting and re-parsing every coordinate as text. Only two dimensions
+        // are written: results of the JTS-based functions never carry Z.
+        return new BytesRef(new WKBWriter(2, ByteOrderValues.LITTLE_ENDIAN).write(jtsGeometry));
     }
 
 }

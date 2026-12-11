@@ -117,6 +117,11 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | SORT k
             | LIMIT 100""");
         assertSameResults("| STATS mn = MIN(l), mx = MAX(l)");
+        // Fused into the block loader when the field is single-valued.
+        assertSameResults("""
+            | STATS c = COUNT(*) BY r = ROUND_TO(l, -40, -10, 0, 10, 40)
+            | SORT r
+            | LIMIT 100""");
         assertSameResults("| STATS c = COUNT(l)");
         assertSameResults("""
             | KEEP id, l

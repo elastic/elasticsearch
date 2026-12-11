@@ -26,7 +26,8 @@ import java.util.Objects;
  * ILM step that invokes the downsample action for an index using a {@link DateHistogramInterval}. The downsample
  * index name is retrieved from the lifecycle state {@link LifecycleExecutionState#downsampleIndexName()}
  * index. If a downsample index with the same name has been already successfully created, this step
- * will be skipped.
+ * will be skipped. If it exists but is not complete, the downsampling is resumed with the sampling method of the existing
+ * downsample index, which might differ from the configured one if the policy was updated in the meantime.
  */
 public class DownsampleStep extends AsyncActionStep {
     public static final String NAME = "rollup";
@@ -71,12 +72,12 @@ public class DownsampleStep extends AsyncActionStep {
         final String indexName = indexMetadata.getIndex().getName();
         final String downsampleIndexName = lifecycleState.downsampleIndexName();
         IndexMetadata downsampleIndexMetadata = currentState.metadata().index(downsampleIndexName);
-        if (downsampleIndexMetadata != null) {
+        DownsampleConfig.SamplingMethod methodInUse = samplingMethod;
+        if (downsampleIndexMetadata != null && DownsampleConfig.isTargetOfSource(downsampleIndexMetadata, indexMetadata.getIndex())) {
             IndexMetadata.DownsampleTaskStatus downsampleIndexStatus = IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(
                 downsampleIndexMetadata.getSettings()
             );
-            if (IndexMetadata.DownsampleTaskStatus.SUCCESS.equals(downsampleIndexStatus)
-                && DownsampleConfig.isTargetOfSource(downsampleIndexMetadata, indexMetadata.getIndex())) {
+            if (IndexMetadata.DownsampleTaskStatus.SUCCESS.equals(downsampleIndexStatus)) {
                 // Downsample index has already been created with the generated name for this source index and its status is "success".
                 // So we skip index downsample creation. If it belongs to another source index, we issue the request so the downsample
                 // API fails and reports the conflict.
@@ -90,16 +91,43 @@ public class DownsampleStep extends AsyncActionStep {
                 listener.onResponse(null);
                 return;
             }
+            // The target already exists, so it has to be completed with the sampling method it was created with, even if the
+            // policy has been updated since.
+            DownsampleConfig.SamplingMethod targetSamplingMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(
+                downsampleIndexMetadata
+            );
+            if (DownsampleConfig.SamplingMethod.getOrDefault(samplingMethod) != DownsampleConfig.SamplingMethod.getOrDefault(
+                targetSamplingMethod
+            )) {
+                LOGGER.info(
+                    "resuming [{}] step for index [{}] as part of policy [{}] with the sampling method [{}] of the existing downsample "
+                        + "index [{}] instead of the configured [{}]",
+                    DownsampleStep.NAME,
+                    indexName,
+                    policyName,
+                    targetSamplingMethod,
+                    downsampleIndexName,
+                    DownsampleConfig.SamplingMethod.getOrDefault(samplingMethod)
+                );
+                methodInUse = targetSamplingMethod;
+            }
         }
         performDownsampleIndex(
             currentState.projectId(),
             indexName,
             downsampleIndexName,
+            methodInUse,
             listener.delegateFailureAndWrap((l, r) -> l.onResponse(r))
         );
     }
 
-    void performDownsampleIndex(ProjectId projectId, String indexName, String downsampleIndexName, ActionListener<Void> listener) {
+    void performDownsampleIndex(
+        ProjectId projectId,
+        String indexName,
+        String downsampleIndexName,
+        DownsampleConfig.SamplingMethod samplingMethod,
+        ActionListener<Void> listener
+    ) {
         DownsampleConfig config = new DownsampleConfig(fixedInterval, samplingMethod);
         DownsampleAction.Request request = new DownsampleAction.Request(
             TimeValue.MAX_VALUE,

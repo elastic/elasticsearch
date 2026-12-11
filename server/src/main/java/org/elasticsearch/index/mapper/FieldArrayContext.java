@@ -100,14 +100,15 @@ public class FieldArrayContext {
     /**
      * Like {@link #recordNull(String)}, but also registers a fallback writer; see
      * {@link #recordOffset(String, Comparable, CheckedBiConsumer)}. Records nothing for a null that
-     * {@link MultiValuedBinaryDocValuesField#keepsNullSlot} treats as the field being absent, so that synthetic source drops it.
+     * {@link ColumnarNullPolicy#keepsNullSlot(DocumentParserContext)} treats as the field being absent, so that synthetic source
+     * drops it.
      */
     public void recordNull(
         DocumentParserContext context,
         String field,
         CheckedBiConsumer<XContentBuilder, Comparable<?>, IOException> fallbackWriter
     ) {
-        if (MultiValuedBinaryDocValuesField.keepsNullSlot(context, context.indexSettings().getMode()) == false) {
+        if (ColumnarNullPolicy.keepsNullSlot(context) == false) {
             return;
         }
         var offsets = offsetsFor(field);

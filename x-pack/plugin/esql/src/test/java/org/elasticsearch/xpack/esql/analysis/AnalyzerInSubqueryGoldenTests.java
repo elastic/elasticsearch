@@ -14,7 +14,6 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -54,10 +53,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
 
     private static final String SALARIES_INT_RESOURCE = "s3://bucket/salaries_int.parquet";
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
-
-    private static void requireExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-    }
 
     // -- basic IN subqueries --
 
@@ -899,7 +894,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     // -- IN / NOT IN (subquery) crossed with external datasets --
 
     public void testInSubqueryMainExternalDatasetSubqueryIndex() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no IN (FROM employees | KEEP emp_no)
@@ -907,7 +901,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainExternalDatasetSubqueryIndex() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no NOT IN (FROM employees | KEEP emp_no)
@@ -915,7 +908,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryMainIndexSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM employees
             | WHERE emp_no IN (FROM salaries_int | KEEP emp_no)
@@ -923,7 +915,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainIndexSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM employees
             | WHERE emp_no NOT IN (FROM salaries_int | KEEP emp_no)
@@ -931,7 +922,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testInSubqueryMainAndSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no IN (FROM salaries_long | KEEP emp_no)
@@ -939,7 +929,6 @@ public class AnalyzerInSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testNotInSubqueryMainAndSubqueryExternalDataset() {
-        requireExternalDatasetSupport();
         runExternalDatasetGoldenTest("""
             FROM salaries_int
             | WHERE emp_no NOT IN (FROM salaries_long | KEEP emp_no)

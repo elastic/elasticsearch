@@ -23,6 +23,8 @@ setup:
                 type: date
               host:
                 type: keyword
+              bytes:
+                type: long
 
   - do:
       headers:
@@ -33,6 +35,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -50,7 +53,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | KEEP @timestamp, host",
+            "esql_query": "FROM esql-feed-data | EVAL c = 1 | KEEP @timestamp, host, c",
             "delayed_data_check_config": {"enabled": false}
           }
   - match: { datafeed_id: "esql-feed-mapped" }
@@ -111,6 +114,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -224,6 +228,67 @@ setup:
   - match: { error.reason: "/doc_count/" }
 
 ---
+"Test put raw ES|QL datafeed without delayed data settings or a summary count field":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_job:
+        job_id: esql-feed-raw-job
+        body: >
+          {
+            "analysis_config": {
+              "bucket_span": "1h",
+              "detectors": [{"function": "mean", "field_name": "bytes"}]
+            },
+            "data_description": {
+              "time_field": "@timestamp"
+            }
+          }
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-raw
+        body: >
+          {
+            "job_id": "esql-feed-raw-job",
+            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes"
+          }
+  - match: { datafeed_id: "esql-feed-raw" }
+  - match: { delayed_data_check_config.enabled: true }
+
+---
+"Test put aggregated ES|QL datafeed for a job without a summary count field":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_job:
+        job_id: esql-feed-agg-job
+        body: >
+          {
+            "analysis_config": {
+              "bucket_span": "1h",
+              "detectors": [{"function": "mean", "field_name": "avg_bytes"}]
+            },
+            "data_description": {
+              "time_field": "@timestamp"
+            }
+          }
+  - do:
+      catch: bad_request
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-agg
+        body: >
+          {
+            "job_id": "esql-feed-agg-job",
+            "esql_query": "FROM esql-feed-data | STATS avg_bytes = AVG(bytes) BY @timestamp = BUCKET(@timestamp, 1 hour)",
+            "delayed_data_check_config": {"enabled": false}
+          }
+  - match: { error.reason: "/bucketed.*summary_count_field_name/" }
+
+---
 "Test put ES|QL datafeed with a time column truncated by EVAL without STATS":
   - do:
       headers:
@@ -233,7 +298,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp, host",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, host, c",
             "frequency": "30m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -265,7 +330,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c",
             "frequency": "10m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -296,7 +361,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c",
             "frequency": "30m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -331,6 +396,6 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp), c = 1 | KEEP @timestamp, c",
             "delayed_data_check_config": {"enabled": false}
           }

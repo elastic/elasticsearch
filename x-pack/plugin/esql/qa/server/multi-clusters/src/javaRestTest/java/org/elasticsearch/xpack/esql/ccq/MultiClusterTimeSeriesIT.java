@@ -234,7 +234,15 @@ public class MultiClusterTimeSeriesIT extends ESRestTestCase {
         List<String> metricsInfoCaps = List.of("ts_command_v0", "metrics_info_command");
         assumeTrue("TS or METRICS_INFO not supported", capabilitiesSupportedNewAndOld(metricsInfoCaps));
 
-        Map<String, Object> result = run("TS hosts-local,*:hosts-remote | METRICS_INFO", false);
+        // METRICS_INFO reads the most recent day unless the request has a time range, and the documents are older than that
+        var request = new RestEsqlTestCase.RequestObjectBuilder().query("TS hosts-local,*:hosts-remote | METRICS_INFO")
+            .profile(true)
+            .filter(filter -> {
+                filter.startObject("range").startObject("@timestamp");
+                filter.field("gte", "2024-04-15T00:00:00Z").field("lte", "2024-04-15T01:00:00Z");
+                filter.endObject().endObject();
+            });
+        Map<String, Object> result = runEsql(request.build());
         @SuppressWarnings("unchecked")
         List<List<Object>> values = (List<List<Object>>) result.get("values");
         assertNotNull("METRICS_INFO should return values", values);

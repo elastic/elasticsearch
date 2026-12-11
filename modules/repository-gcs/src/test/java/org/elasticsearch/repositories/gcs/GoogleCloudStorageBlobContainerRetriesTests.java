@@ -10,6 +10,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.MultipartUpload;
 
 import com.google.api.client.http.HttpExecuteInterceptor;
@@ -78,6 +79,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -168,9 +170,9 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
             @Override
-            StorageOptions createStorageOptions(
+            protected StorageOptions createStorageOptions(
                 final GoogleCloudStorageClientSettings gcsClientSettings,
                 final HttpTransportOptions httpTransportOptions
             ) {
@@ -216,6 +218,12 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
                     .build();
             }
         };
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());
@@ -334,8 +342,13 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final BlobContainer blobContainer = blobContainerBuilder().maxRetries(maxRetries).build();
         final byte[] bytes = randomBlobContent(0);
+        final boolean failIfAlreadyExists = randomBoolean();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
         httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
             assertThat(exchange.getRequestURI().getQuery(), containsString("uploadType=multipart"));
+            if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                gzippedUploads.incrementAndGet();
+            }
             if (countDown.countDown()) {
                 MultipartUpload multipartUpload = MultipartUpload.parseBody(exchange, exchange.getRequestBody());
                 assertEquals(multipartUpload.name(), blobContainer.path().buildAsString() + "write_blob_max_retries");
@@ -365,9 +378,11 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         }));
 
         try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", bytes), bytes.length)) {
-            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, false);
+            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, failIfAlreadyExists);
         }
         assertThat(countDown.isCountedDown(), is(true));
+        // small blobs must be uploaded without gzip
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testWriteBlobWithReadTimeouts() {
@@ -604,7 +619,10 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
     public void testCompareAndExchangeWhenThrottled() throws IOException {
         final Queue<ResponseInjectingHttpHandler.RequestHandler> requestHandlers = new ConcurrentLinkedQueue<>();
-        httpServer.createContext("/", new ResponseInjectingHttpHandler(requestHandlers, new GoogleCloudStorageHttpHandler("bucket")));
+        httpServer.createContext(
+            "/",
+            new ResponseInjectingHttpHandler(requestHandlers, new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED))
+        );
 
         final int maxRetries = randomIntBetween(1, 3);
         final BlobContainer container = blobContainerBuilder().maxRetries(maxRetries).build();
@@ -637,8 +655,66 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         container.delete(randomPurpose());
     }
 
+    public void testCompareAndExchangeRegisterUploadsWithoutGzip() {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED);
+        final AtomicInteger uploads = new AtomicInteger();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("POST") && exchange.getRequestURI().getPath().equals("/upload/storage/v1/b/bucket/o")) {
+                uploads.incrementAndGet();
+                if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                    gzippedUploads.incrementAndGet();
+                }
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        final String key = randomIdentifier();
+        final byte[] data = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+        final byte[] updatedData = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+
+        final OptionalBytesReference createResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, BytesArray.EMPTY, new BytesArray(data), l)
+        );
+        assertEquals(OptionalBytesReference.EMPTY, createResult);
+        final OptionalBytesReference updateResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, new BytesArray(data), new BytesArray(updatedData), l)
+        );
+        assertThat(updateResult.bytesReference(), equalBytes(new BytesArray(data)));
+
+        // registers are tiny, so gzip would only cost CPU
+        assertThat(uploads.get(), greaterThanOrEqualTo(2));
+        assertEquals(0, gzippedUploads.get());
+    }
+
+    public void testListingsOnlyAskForNameAndSize() throws IOException {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED);
+        handler.setDefaultPageLimit(1); // so that later pages are requested too
+        final Queue<String> listFields = new ConcurrentLinkedQueue<>();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("GET") && exchange.getRequestURI().getPath().equals("/storage/v1/b/bucket/o")) {
+                final var fields = RequestParams.fromQueryString(exchange.getRequestURI().getQuery()).get("fields");
+                listFields.add(Objects.requireNonNullElse(fields, "<none>"));
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        container.writeBlob(randomPurpose(), randomIdentifier(), new BytesArray(randomBytes(between(1, 100))), false);
+        container.writeBlob(randomPurpose(), "sub/" + randomIdentifier(), new BytesArray(randomBytes(between(1, 100))), false);
+        container.listBlobs(randomPurpose()); // listBlobsByPrefix
+        assertEquals(Set.of("sub"), container.children(randomPurpose()).keySet()); // listChildren, which reads the prefixes
+        container.delete(randomPurpose()); // deleteDirectory
+
+        assertThat(listFields.size(), greaterThan(3)); // at least one listing needed more than one page
+        for (String fields : listFields) {
+            assertEquals(Set.of("items/bucket", "items/name", "items/size", "nextPageToken", "prefixes"), Set.of(fields.split(",")));
+        }
+    }
+
     public void testContentsChangeWhileStreaming() throws IOException {
-        GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED);
         httpServer.createContext("/", handler);
         // The blob needs to be large enough that it won't be entirely buffered on the first request
         final int enoughBytesToNotBeEntirelyBuffered = Math.toIntExact(ByteSizeValue.ofMb(30).getBytes());

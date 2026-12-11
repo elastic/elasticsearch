@@ -743,7 +743,13 @@ public class RestEsqlIT extends RestEsqlTestCase {
             fromIndex() + " | STATS AVG(value), MAX(value), MIN(value) BY group1, group2 | SORT group1, group2 ASC | LIMIT 10"
         );
         // Lock to shard level partitioning, so we get consistent profile output
-        builder.pragmas(Settings.builder().put("data_partitioning", "shard").put("page_size", 10).build());
+        builder.pragmas(
+            Settings.builder()
+                .put("data_partitioning", "shard")
+                .put("page_size", 10)
+                .put("esql.agg.partitioning_count_threshold", 1_000_000)
+                .build()
+        );
         builder.profile(true);
         Map<String, Object> result = runEsql(builder);
         List<List<?>> expectedValues = new ArrayList<>();
@@ -1561,6 +1567,61 @@ public class RestEsqlIT extends RestEsqlTestCase {
         } finally {
             client().performRequest(new Request("DELETE", index));
         }
+    }
+
+    /**
+     * {@code DEDUP} compares a {@code _source} column by the bytes loaded for it, so documents whose JSON holds the same keys and values in
+     * a different order are not duplicates. With stored {@code _source} the keys come back in the order they were indexed, and the
+     * {@code _unmapped_fields} column of {@code LOAD_ALL} writes its keys in the order the fields are found in the document. This is a
+     * documented limitation (see the {@code DEDUP} docs), not a goal: the test pins it so that a change of this behavior is deliberate.
+     * It does not mean the behavior is desired. See https://github.com/elastic/elasticsearch/issues/167199.
+     * <p>
+     * This is a Java test and not a YAML one because the YAML runner does not keep the order of the keys of a document it indexes.
+     */
+    public void testDedupKeepsARowForEachKeyOrderOfSource() throws IOException {
+        assumeTrue("DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        String index = "dedup_key_order";
+        Request create = new Request("PUT", index);
+        create.setJsonEntity("""
+            {
+              "settings": { "index": { "number_of_shards": 1, "mapping.source.mode": "stored" } },
+              "mappings": { "dynamic": false }
+            }""");
+        client().performRequest(create);
+        try {
+            // Three documents with the same object: two spell it with a first, one with b first. Nothing is mapped, so both the keys and
+            // their order are only in _source.
+            Request bulk = new Request("POST", "/_bulk");
+            bulk.addParameter("refresh", "true");
+            bulk.addParameter("filter_path", "errors");
+            bulk.setJsonEntity(String.format(Locale.ROOT, """
+                {"create":{"_index":"%1$s","_id":"1"}}
+                {"a": 1, "b": 2}
+                {"create":{"_index":"%1$s","_id":"2"}}
+                {"b": 2, "a": 1}
+                {"create":{"_index":"%1$s","_id":"3"}}
+                {"a": 1, "b": 2}
+                """, index));
+            Response bulkResponse = client().performRequest(bulk);
+            assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
+
+            assertThat(dedupRows("FROM " + index + " METADATA _source | KEEP _source | DEDUP | LIMIT 1000"), equalTo(2));
+            // The control: the same key order is one group.
+            assertThat(
+                dedupRows("FROM " + index + " METADATA _source, _id | WHERE _id IN (\"1\", \"3\") | KEEP _source | DEDUP | LIMIT 1000"),
+                equalTo(1)
+            );
+            if (EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()
+                && EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_DEDUP_COMPARES_UNMAPPED_FIELDS.isEnabled()) {
+                assertThat(dedupRows("SET unmapped_fields=\"LOAD_ALL\"; FROM " + index + " | DEDUP | LIMIT 1000"), equalTo(2));
+            }
+        } finally {
+            client().performRequest(new Request("DELETE", index));
+        }
+    }
+
+    private int dedupRows(String query) throws IOException {
+        return ((List<?>) runEsql(requestObjectBuilder().query(query)).get("values")).size();
     }
 
     /**

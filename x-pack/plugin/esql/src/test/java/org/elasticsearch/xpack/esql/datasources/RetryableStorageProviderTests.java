@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -158,6 +159,31 @@ public class RetryableStorageProviderTests extends ESTestCase {
         assertEquals(List.of(first, second), entries);
         assertEquals("page retries must preserve the original iterator and continuation state", 1, listCalls.get());
         assertEquals("each entry must be consumed exactly once", 2, nextCalls.get());
+    }
+
+    public void testListObjectsPageRetriesOnTransientFailure() throws IOException {
+        AtomicInteger calls = new AtomicInteger();
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://bucket/prefix/file.csv"), 10, Instant.EPOCH);
+        StorageProvider delegate = new StubStorageProvider() {
+            @Override
+            public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) throws IOException {
+                if (calls.incrementAndGet() < 2) {
+                    throw new SocketTimeoutException("timeout");
+                }
+                return new ListingPage(List.of(entry), "next");
+            }
+        };
+        RetryableStorageProvider provider = new RetryableStorageProvider(delegate, new RetryPolicy(3, 1, 10));
+
+        ListingPage page = provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "file", true, null);
+        assertEquals(List.of(entry), page.entries());
+        assertEquals("next", page.nextToken());
+        assertEquals(2, calls.get());
+    }
+
+    public void testListObjectsPageForwardsNullDefault() throws IOException {
+        RetryableStorageProvider provider = new RetryableStorageProvider(new StubStorageProvider() {}, new RetryPolicy(3, 1, 10));
+        assertNull(provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "", true, null));
     }
 
     public void testExistsRetriesOnTransientFailure() throws IOException {

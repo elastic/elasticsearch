@@ -35,6 +35,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -48,6 +49,7 @@ import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.ColumnLoadOperator;
 import org.elasticsearch.compute.operator.DistinctByOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -64,12 +66,15 @@ import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.DocVectorEncoder;
+import org.elasticsearch.compute.operator.topn.NumericTopNOperator;
 import org.elasticsearch.compute.operator.topn.TopNOperator;
+import org.elasticsearch.compute.operator.topn.TopNPreFilterOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.grok.MatcherWatchdog;
@@ -92,10 +97,13 @@ import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -106,16 +114,22 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceExtractors;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
@@ -123,15 +137,27 @@ import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -142,9 +168,11 @@ import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
@@ -153,9 +181,13 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -163,13 +195,22 @@ import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.MMRExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
+import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNPreFilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
@@ -201,12 +242,16 @@ import java.util.stream.LongStream;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -494,6 +539,169 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
+     * A listing continuation on a reducing plan starts {@code task_concurrency} drivers even when
+     * page 1 holds a single split. Without this, refill feeds one thread.
+     */
+    public void testExternalSourceContinuationStartsTaskConcurrencyDrivers() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        PlannedExternalSource oneSplit = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation(),
+            PlanWrap.REDUCING
+        );
+        assertThat(maxDriverInstances(oneSplit.plan()), equalTo(taskConcurrency));
+        PlannedExternalSource zeroSplits = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            0,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation(),
+            PlanWrap.REDUCING
+        );
+        assertThat(maxDriverInstances(zeroSplits.plan()), equalTo(taskConcurrency));
+    }
+
+    /**
+     * LIMIT driver counts stay as they are when a continuation is present: one split still starts one driver.
+     */
+    public void testExternalSourceContinuationWithLimitKeepsLimitDriverCount() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, pragmas, 1, 10, null, null, listingContinuation());
+        assertThat(maxDriverInstances(planned.plan()), equalTo(1));
+    }
+
+    /**
+     * Unpushed WHERE | LIMIT has {@code pushedLimit == NO_LIMIT} (the filter blocks LIMIT pushdown)
+     * but is not a reducing plan. Driver count stays at one split / one driver, not task_concurrency.
+     */
+    public void testExternalSourceContinuationWithUnpushedWhereLimitKeepsLimitDriverCount() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation(),
+            PlanWrap.WHERE_LIMIT
+        );
+        assertThat(maxDriverInstances(planned.plan()), equalTo(1));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(0));
+    }
+
+    /**
+     * The request pragma is not a reducer stamp. Unpushed WHERE | LIMIT plus
+     * {@code external_paged_reducers} still keeps LIMIT driver count and low-water 0.
+     */
+    public void testPagedReducersPragmaDoesNotTurnUnpushedWhereLimitIntoAReducer() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency)
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                .build()
+        );
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation(),
+            PlanWrap.WHERE_LIMIT
+        );
+        assertThat(maxDriverInstances(planned.plan()), equalTo(1));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(0));
+    }
+
+    /**
+     * Scan-only fragment (no AggregateExec) still starts task_concurrency when the continuation
+     * carries the coordinator reducing stamp.
+     */
+    public void testReducingContinuationStartsTaskConcurrencyOnScanOnlyFragment() throws IOException {
+        int taskConcurrency = 8;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), taskConcurrency).build());
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            1,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            listingContinuation().withReducing(true)
+        );
+        assertThat(maxDriverInstances(planned.plan()), equalTo(taskConcurrency));
+        assertThat(planned.context().sliceQueue().lowWater(), equalTo(taskConcurrency));
+    }
+
+    /**
+     * A LIMIT pushed together with a filter cannot bound the scan, so it starts every driver the splits allow, where the
+     * same LIMIT without a filter starts fewer. Either way the reader keeps the LIMIT as its row cap.
+     */
+    public void testExternalSourceLimitWithPushedFilterStartsAllDrivers() throws IOException {
+        int splits = 8;
+        int limit = 10_000;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build());
+        PlannedExternalSource filtered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, "pushed-filter");
+        PlannedExternalSource unfiltered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null);
+
+        assertThat(filtered.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(splits));
+        assertThat(filtered.context().parallelism(), equalTo(splits));
+        assertThat(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount(), lessThan(splits));
+        assertThat(filtered.context().rowLimit(), equalTo(limit));
+        assertThat(unfiltered.context().rowLimit(), equalTo(limit));
+        // The reader ramp starts at the drivers the unfiltered LIMIT starts, not below.
+        assertThat(
+            filtered.context().filteredLimitRampStart(),
+            equalTo(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount())
+        );
+    }
+
+    /**
+     * With row-count statistics the unfiltered LIMIT starts only the drivers whose splits cover it. The filtered LIMIT still
+     * starts every driver, but its reader ramp starts at that covering-split count, not at the uncapped LIMIT driver count.
+     */
+    public void testExternalSourceLimitWithPushedFilterRampStartHonorsCoveringSplits() throws IOException {
+        int splits = 8;
+        int limit = 1_000_000;
+        long rowsPerSplit = 2L * limit;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build());
+        PlannedExternalSource withoutStats = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null, null);
+        assertThat(
+            "precondition: without stats the LIMIT starts more than one driver",
+            withoutStats.plan().driverFactories.get(0).driverParallelism().instanceCount(),
+            greaterThan(1)
+        );
+
+        PlannedExternalSource filtered = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            pragmas,
+            splits,
+            limit,
+            "pushed-filter",
+            rowsPerSplit
+        );
+        PlannedExternalSource unfiltered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null, rowsPerSplit);
+
+        int unfilteredDrivers = unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount();
+        assertThat("one split covers the LIMIT", unfilteredDrivers, equalTo(1));
+        assertThat(filtered.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(splits));
+        assertThat(filtered.context().filteredLimitRampStart(), equalTo(unfilteredDrivers));
+    }
+
+    /**
      * Empty pragmas size parse width and scan drivers from this node's {@code node.processors}, not host JVM.
      * Parse is raw P; drivers use the search formula ({@code 1.5P+1}), so {@code node.processors=1} is parse 1
      * and 2 drivers — not raw P.
@@ -536,6 +744,465 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
+     * An explicit {@code page_size} pragma becomes the batch size handed to the external source's format reader,
+     * overriding the row-size estimate, as it does for Lucene sources.
+     */
+    public void testExternalSourcePageSizePragmaSetsReaderBatchSize() throws IOException {
+        int pageSize = randomValueOtherThan(
+            LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS,
+            () -> randomIntBetween(1, 50_000)
+        );
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build()),
+            randomIntBetween(1, 8)
+        );
+        assertThat(planned.context().batchSize(), equalTo(pageSize));
+    }
+
+    /**
+     * Without the pragma a small row-size estimate cannot raise the batch size above the external-source default.
+     */
+    public void testExternalSourceBatchSizeCappedAtDefaultWithoutPagePragma() throws IOException {
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, randomIntBetween(1, 8));
+        // planExternalSourceWithSplits builds the exec with an estimated row size of 10 bytes, which alone would allow 26,214 rows.
+        assertThat(planned.context().batchSize(), equalTo(LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS));
+    }
+
+    /**
+     * A pushed LIMIT with no filter bounds the scan, so the reader decodes no more than the limit per batch.
+     */
+    public void testExternalSourceReaderBatchClampedToPushedLimit() throws IOException {
+        int limit = randomIntBetween(1, LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS - 1);
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, 1, limit, null);
+        assertThat(planned.context().batchSize(), equalTo(limit));
+        assertThat(planned.context().rowLimit(), equalTo(limit));
+    }
+
+    /**
+     * A LIMIT pushed together with a filter does not clamp the reader batch: finding N matches may take many batches.
+     */
+    public void testExternalSourceReaderBatchNotClampedWithPushedFilter() throws IOException {
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, 1, 10, "pushed-filter");
+        assertThat(planned.context().batchSize(), equalTo(LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS));
+        assertThat(planned.context().rowLimit(), equalTo(10));
+    }
+
+    /**
+     * Unfiltered LIMIT drivers are counted in rows, so the page size, pragma included, does not change them; it still
+     * sizes the per-driver buffer in pages.
+     */
+    public void testExternalSourcePagePragmaChangesBufferNotLimitDrivers() throws IOException {
+        int splits = 8;
+        int limit = 10_000;
+        Settings concurrency = Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build();
+        PlannedExternalSource byDefault = planExternalSourceWithSplits(Settings.EMPTY, new QueryPragmas(concurrency), splits, limit, null);
+        PlannedExternalSource smallPages = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(concurrency).put(QueryPragmas.PAGE_SIZE.getKey(), 100).build()),
+            splits,
+            limit,
+            null
+        );
+        int expectedDrivers = Math.ceilDiv(limit, LocalExecutionPlanner.MIN_ROWS_PER_LIMIT_DRIVER);
+        assertThat(byDefault.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(expectedDrivers));
+        assertThat(smallPages.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(expectedDrivers));
+        // 5,000 rows per driver: about two 4,096-row pages, but fifty 100-row pages.
+        assertThat(byDefault.context().maxBufferSize(), equalTo(3));
+        assertThat(smallPages.context().maxBufferSize(), equalTo(10));
+    }
+
+    /**
+     * Drivers of an unfiltered pushed LIMIT split it, so with a page as large as the whole limit each of two readers is
+     * handed its half as the batch size, rather than both decoding the full limit.
+     */
+    public void testExternalSourceReaderBatchIsPerDriverShareOfPushedLimit() throws IOException {
+        int limit = 6_000;
+        Settings pragmas = Settings.builder()
+            .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 2)
+            .put(QueryPragmas.PAGE_SIZE.getKey(), limit)
+            .build();
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, new QueryPragmas(pragmas), 2, limit, null);
+        assertThat(planned.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(2));
+        assertThat(planned.context().batchSize(), equalTo(limit / 2));
+    }
+
+    public void testExternalSourcePageSizePragmaWins() {
+        int pragma = randomIntBetween(1, LocalExecutionPlanner.MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
+        Integer estimatedRowSize = randomBoolean() ? null : randomIntBetween(0, 10_000);
+        Long readerRowBytes = randomBoolean() ? null : randomLongBetween(0, 100_000);
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(pragma, estimatedRowSize, readerRowBytes), equalTo(pragma));
+    }
+
+    public void testExternalSourcePageSizePragmaIsCapped() {
+        int pragma = randomIntBetween(LocalExecutionPlanner.MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS + 1, Integer.MAX_VALUE);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(pragma, null, null),
+            equalTo(LocalExecutionPlanner.MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS)
+        );
+    }
+
+    /**
+     * Rows up to 256 bytes fit 4,096 to the 1 MiB budget.
+     */
+    public void testExternalSourcePageSizeNarrowRowsGetDefault() {
+        long readerRowBytes = randomLongBetween(0, 256);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, randomFrom((Integer) null, 0, randomIntBetween(1, 64)), readerRowBytes),
+            equalTo(LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS)
+        );
+    }
+
+    /**
+     * Between the bounds, rows are the budget over the width, linearly, without rounding to a power of two.
+     */
+    public void testExternalSourcePageSizeWidthBoundIsLinear() {
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(0, null, 700L), equalTo(1497));
+        long readerRowBytes = randomLongBetween(257, 1048);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, null, readerRowBytes),
+            equalTo((int) (LocalExecutionPlanner.EXTERNAL_SOURCE_PAGE_BYTES_BUDGET / readerRowBytes))
+        );
+    }
+
+    /**
+     * Wide rows never get smaller pages than the 1,000 rows readers emitted before the default grew.
+     */
+    public void testExternalSourcePageSizeWideRowsFloorAtOldDefault() {
+        long readerRowBytes = randomLongBetween(1049, 10_000_000);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, null, readerRowBytes),
+            equalTo(LocalExecutionPlanner.MIN_WIDTH_BOUND_PAGE_SIZE_ROWS)
+        );
+    }
+
+    public void testExternalSourcePageSizeUnknownWidthIsOldDefault() {
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, null, null),
+            equalTo(LocalExecutionPlanner.MIN_WIDTH_BOUND_PAGE_SIZE_ROWS)
+        );
+    }
+
+    /**
+     * Wide {@code EVAL}s above the source lower the page to stay within the 256 KiB target, linearly.
+     */
+    public void testExternalSourcePageSizeLoweredByWideEval() {
+        // 256 KiB / 100 bytes = 2,621 rows
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(0, 100, 8L), equalTo(2621));
+        int estimatedRowSize = randomIntBetween(65, 8192);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, estimatedRowSize, 8L),
+            equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
+        );
+    }
+
+    public void testExternalSourcePageSizeEvalFloor() {
+        int estimatedRowSize = randomIntBetween(
+            SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE + 1,
+            Integer.MAX_VALUE
+        );
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(0, estimatedRowSize, 8L), equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
+    }
+
+    public void testExternalReaderBatchSize() {
+        int pageSize = randomIntBetween(2, 100_000);
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, FormatReader.NO_LIMIT, randomBoolean(), 1), equalTo(pageSize));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, false, 1), equalTo(pageSize - 1));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, true, 1), equalTo(pageSize));
+        assertThat(
+            LocalExecutionPlanner.externalReaderBatchSize(pageSize, randomIntBetween(pageSize, Integer.MAX_VALUE), false, 1),
+            equalTo(pageSize)
+        );
+    }
+
+    /** Readers that split a pushed LIMIT each decode no more than their share, so none decodes rows another one admits. */
+    public void testExternalReaderBatchSizeIsPerReaderShareOfLimit() {
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, false, 2), equalTo(3_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_001, false, 2), equalTo(3_001));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(4_096, 100_000, false, 4), equalTo(4_096));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, true, 2), equalTo(6_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, false, 0), equalTo(6_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 3, false, 10), equalTo(1));
+    }
+
+    /** A fixed-width column whose statistics show many values per row (an array) is as wide as the statistics say. */
+    public void testExternalReaderRowBytesFixedWidthColumnWithManyValues() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
+        builder.addColumn("values", 0, null, null, 400_000);
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "values", DataType.INTEGER));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 0, 0), equalTo(4_000L));
+    }
+
+    /**
+     * Without statistics, a fixed-width column of a sampled text schema may be an array: the sample's average width per
+     * schema column stands in, never less than the type's width and never the whole row.
+     */
+    public void testExternalReaderRowBytesFixedWidthColumnUsesSampleWidthPerColumn() {
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "values", DataType.INTEGER));
+        // 4,000 bytes per sampled row over 4 schema columns.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400_000, 100, 4), equalTo(1_000L));
+        // A narrow sample never lowers the type's width, and an unknown schema size keeps it.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400, 100, 4), equalTo(4L));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400_000, 100, 0), equalTo(4L));
+    }
+
+    /**
+     * Column statistics give each variable-width column its own width; fixed-width types count at least their fixed width even when
+     * statistics record a smaller encoded size (delta or bit-packed numbers).
+     */
+    public void testExternalReaderRowBytesFromColumnStatistics() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(1000);
+        builder.addColumn("tag", 0, null, null, 3_000);
+        builder.addColumn("message", 0, null, null, 500_000);
+        builder.addColumn("bytes", 0, null, null, 1_000);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "tag", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.TEXT),
+            new ReferenceAttribute(Source.EMPTY, null, "bytes", DataType.LONG)
+        );
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 0, 0),
+            equalTo(3L + 500L + Long.BYTES)
+        );
+    }
+
+    /** A column needing the sample fallback does not discard the wider columns already measured: the sample is a floor. */
+    public void testExternalReaderRowBytesSampleFloorKeepsMeasuredColumns() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
+        builder.addColumn("wide", 0, null, null, 80_000);
+        // Present, with no size recorded: unlike an absent column it holds values of unknown width.
+        builder.addColumn("unmeasured", 0, null, null, -1);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "wide", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "unmeasured", DataType.KEYWORD)
+        );
+        // 800 bytes measured, a 100-byte sample row: 800, not 100.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 1_000, 10), equalTo(800L));
+        // A sample row wider than the measured columns raises it.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 50_000, 10), equalTo(5_000L));
+        // With no sample the unmeasured column leaves the width unknown.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 0, 0), nullValue());
+    }
+
+    /** A split with rows but no size for a column does not count as measuring it: the column gets the sample fallback. */
+    public void testExternalReaderRowBytesColumnMissingFromOneSplitUsesSample() {
+        SplitStats.Builder narrow = new SplitStats.Builder().rowCount(100);
+        narrow.addColumn("message", 0, null, null, 10_000);
+        SplitStats rowCountOnly = new SplitStats.Builder().rowCount(100).build();
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        List<SplitStats> stats = List.of(narrow.build(), rowCountOnly);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 500_000, 100), equalTo(5_000L));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), nullValue());
+        // Every split measuring it keeps the measured width.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(narrow.build()), Map.of(), 500_000, 100), equalTo(100L));
+    }
+
+    /**
+     * UNION_BY_NAME: a column physically absent from a split is a constant null block there, so it adds no width and does
+     * not force the sample fallback; a column that is present without a size still does.
+     */
+    public void testExternalReaderRowBytesColumnAbsentFromOneSplitIsConstantNull() {
+        SplitStats.Builder withColumn = new SplitStats.Builder().rowCount(100);
+        withColumn.addColumn("id", 0, null, null, 800);
+        withColumn.addColumn("message", 0, null, null, 10_000);
+        SplitStats.Builder withoutColumn = new SplitStats.Builder().rowCount(100);
+        withoutColumn.addColumn("id", 0, null, null, 800);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD)
+        );
+        List<SplitStats> stats = List.of(withColumn.build(), withoutColumn.build());
+        // 8 bytes of id + 100 of message, with no sample to fall back on.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), equalTo(108L));
+
+        // Present in a split but with no size recorded: still unknown.
+        SplitStats.Builder presentNoSize = new SplitStats.Builder().rowCount(100);
+        presentNoSize.addColumn("id", 0, null, null, 800);
+        presentNoSize.addColumn("message", 0, null, null, -1);
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), presentNoSize.build()), Map.of(), 0, 0),
+            nullValue()
+        );
+        // A nested leaf may be present in a split whose statistics are keyed by top-level column only: never believed absent.
+        List<Attribute> nested = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "event.message", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(nested, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // The same holds for a top-level logical name declared as a rename of a nested physical path.
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withoutColumn.build()), Map.of("message", "event.message"), 0, 0),
+            nullValue()
+        );
+        // Two requested columns without sizes: the split is not otherwise fully measured, so neither is believed absent.
+        List<Attribute> twoMissing = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "other", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(twoMissing, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // A split with no statistics for any requested column is not evidence of absence.
+        SplitStats rowCountOnly = new SplitStats.Builder().rowCount(100).build();
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), rowCountOnly), Map.of(), 0, 0),
+            nullValue()
+        );
+    }
+
+    /** A variable-width column counts its widest per-split width. */
+    public void testExternalReaderRowBytesTakesWidestSplit() {
+        SplitStats.Builder narrow = new SplitStats.Builder().rowCount(1000);
+        narrow.addColumn("message", 0, null, null, 10_000);
+        SplitStats.Builder wide = new SplitStats.Builder().rowCount(100);
+        wide.addColumn("message", 0, null, null, 80_000);
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.TEXT));
+        List<SplitStats> stats = randomBoolean() ? List.of(narrow.build(), wide.build()) : List.of(wide.build(), narrow.build());
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), equalTo(800L));
+    }
+
+    /** Statistics keyed by a declared rename's physical name still size the logical column. */
+    public void testExternalReaderRowBytesFollowsRenames() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(10);
+        builder.addColumn("physical_name", 0, null, null, 1_230);
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD));
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of("name", "physical_name"), 0, 0),
+            equalTo(123L)
+        );
+    }
+
+    /**
+     * A variable-width column without statistics falls back to the schema sample's whole-row width.
+     */
+    public void testExternalReaderRowBytesFromSampleWidth() {
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 46_600, 10), equalTo(4_660L));
+    }
+
+    /**
+     * With nothing measuring a variable-width column the width is unknown, while fixed-width columns are always known.
+     */
+    public void testExternalReaderRowBytesUnknown() {
+        List<Attribute> keyword = List.of(new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(keyword, List.of(), Map.of(), 0, 0), nullValue());
+        List<Attribute> fixed = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.INTEGER),
+            new ReferenceAttribute(Source.EMPTY, null, "value", DataType.DOUBLE)
+        );
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(fixed, List.of(), Map.of(), 0, 0),
+            equalTo((long) Integer.BYTES + Double.BYTES)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(List.of(), List.of(), Map.of(), 0, 0), equalTo(0L));
+    }
+
+    /**
+     * On the exec: partition and per-file metadata columns and the synthetic all-pruned column do not count, split
+     * statistics size the rest, and a declared schema ignores the sample width.
+     */
+    public void testExternalReaderRowBytesForExec() {
+        Map<String, Object> sourceMetadata = Map.of(
+            SourceStatisticsSerializer.PARTITION_COLUMNS_KEY,
+            List.of("year"),
+            SourceMetadata.SAMPLE_BYTES_KEY,
+            50_000L,
+            SourceMetadata.SAMPLE_ROWS_KEY,
+            10
+        );
+        List<Attribute> output = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "year", DataType.KEYWORD),
+            new ExternalMetadataAttribute(Source.EMPTY, "_file", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, ProjectAwayColumns.ALL_FIELDS_PROJECTED, DataType.KEYWORD)
+        );
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sourceMetadata, null);
+
+        // No statistics for message: the inferred sample width (50,000 / 10) stands in for the row.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec), equalTo(5_000L));
+        // A declared schema has no sample to trust, so message is unmeasured.
+        DeclaredReadSpec declared = DeclaredReadSpec.of(Map.of("message", "msg"));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withDeclaredReadSpec(declared)), nullValue());
+
+        // Split statistics, keyed by the physical name, size message alone.
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
+        builder.addColumn("msg", 0, null, null, 4_200);
+        ExternalSplit split = FileSplit.withSplitStats(
+            "file",
+            StoragePath.of("s3://b/year=2024/part-0.parquet"),
+            0,
+            100,
+            ".parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            builder.build()
+        );
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(exec.withDeclaredReadSpec(declared).withSplits(List.of(split))),
+            equalTo(42L)
+        );
+    }
+
+    /** A coalesced split is sized by its widest child, not by the average of its children. */
+    public void testExternalReaderRowBytesUsesLeafSplitsOfCoalescedSplit() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        ExternalSplit narrow = fileSplitWithColumnBytes("s3://b/narrow.parquet", 100, 1_000);
+        ExternalSplit wide = fileSplitWithColumnBytes("s3://b/wide.parquet", 100, 80_000);
+        ExternalSplit coalesced = new CoalescedSplit("file", List.of(narrow, wide));
+
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withSplits(List.of(coalesced))), equalTo(800L));
+    }
+
+    /** One measured narrow child does not stand for an unmeasured sibling: the width stays unknown, or the sample's. */
+    public void testExternalReaderRowBytesWithUnmeasuredLeafIgnoresMeasuredSibling() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit narrow = fileSplitWithColumnBytes("s3://b/narrow.parquet", 100, 1_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        ExternalSplit coalesced = new CoalescedSplit("file", List.of(narrow, unmeasured));
+
+        ExternalSourceExec noSample = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(noSample.withSplits(List.of(coalesced))), nullValue());
+
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 50_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec sampled = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(sampled.withSplits(List.of(coalesced))), equalTo(5_000L));
+    }
+
+    /** An unmeasured sibling's sample fallback never lowers the width a measured leaf shows. */
+    public void testExternalReaderRowBytesUnmeasuredLeafFallbackDoesNotLowerMeasuredWidth() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit wide = fileSplitWithColumnBytes("s3://b/wide.parquet", 100, 80_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        // A 100-byte sample row, below the measured 800 bytes per row.
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 1_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withSplits(List.of(wide, unmeasured))), equalTo(800L));
+    }
+
+    /** A mix of measured and unmeasured leaves with no sample leaves the width unknown, and a wider sample raises it. */
+    public void testExternalReaderRowBytesMixedLeavesWithoutSampleOrWithWiderSample() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit measured = fileSplitWithColumnBytes("s3://b/known.parquet", 100, 8_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        ExternalSourceExec none = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(none.withSplits(List.of(measured, unmeasured))), nullValue());
+
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 20_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec wider = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(wider.withSplits(List.of(measured, unmeasured))), equalTo(2_000L));
+    }
+
+    private static ExternalSplit fileSplitWithColumnBytes(String path, long rows, long columnBytes) {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(rows);
+        builder.addColumn("message", 0, null, null, columnBytes);
+        return FileSplit.withSplitStats("file", StoragePath.of(path), 0, rows, ".parquet", Map.of(), Map.of(), null, builder.build());
+    }
+
+    /**
      * The data-node backstop: building the operator for an external source is refused on a node that does not have
      * federation, whoever planned the query. An already-rewritten {@link ExternalSourceExec} can arrive from an
      * enabled coordinator, from a remote cluster, or from a rolling restart that has not reached this node yet.
@@ -573,12 +1240,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(e.getMessage(), equalTo("external data sources are not available"));
     }
 
-    /**
-     * The credential backstop: a source with no registered dataset behind it cannot be bound to this node's definitions,
-     * and on a release build nothing honest plans one, so the operator build refuses it. The same exec passes on a
-     * snapshot build, where the inline {@code EXTERNAL} command legitimately has no dataset.
-     */
-    public void testExternalSourceWithoutDatasetRefusedOnReleaseBuild() throws IOException {
+    /** A source with no registered dataset name, as an inline definition plans one, is planned like any other. */
+    public void testExternalSourceWithoutDatasetIsPlanned() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(
             Map.of(),
@@ -599,22 +1262,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             10
         );
 
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> planner(operatorFactoryRegistry, true, null, false).plan(
-                "test",
-                FoldContext.small(),
-                PlannerSettings.DEFAULTS,
-                exec,
-                EmptyIndexedByShardId.instance(),
-                randomBoolean()
-            )
-        );
-        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), equalTo("external dataset [] is not registered on this node"));
-        assertNull("no operator must be built for a refused source", captured.get());
-
-        planner(operatorFactoryRegistry, true, null, true).plan(
+        planner(operatorFactoryRegistry, true, null).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
@@ -622,7 +1270,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             EmptyIndexedByShardId.instance(),
             randomBoolean()
         );
-        assertNotNull("a snapshot build plans the inline-EXTERNAL shape", captured.get());
+        assertNotNull(captured.get());
     }
 
     /**
@@ -795,7 +1443,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         TaskId queryId = new TaskId("test-node", 7);
         var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(queryId, (nanos, cpuNanos, finishNanos) -> {}, null);
 
-        planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+        planner(operatorFactoryRegistry, true, null, externalCompute).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
@@ -835,7 +1483,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             true,
             null,
-            true,
             new LocalExecutionPlanner.ExternalComputeContext(new TaskId("test-node", 7), (nanos, cpuNanos, finishNanos) -> {}, null)
         ).plan(
             "test",
@@ -922,7 +1569,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 (nanos, cpuNanos, finishNanos) -> ioCharged.addAndGet(nanos)
             );
 
-            planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+            planner(operatorFactoryRegistry, true, null, externalCompute).plan(
                 "test",
                 FoldContext.small(),
                 PlannerSettings.DEFAULTS,
@@ -1368,6 +2015,70 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         var fieldInfo = ((ValuesSourceReaderOperator.Factory) p.intermediateOperatorFactories.get(0)).fields().get(0);
         DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
         return fieldInfo.buildLoader().build(driverContext, 0);
+    }
+
+    /**
+     * NESTED_EXPAND sizes its pages by the rows they end up holding. A parent field read after the expansion is loaded
+     * by a {@link FieldExtractExec} above it into those pages, so it makes them smaller, as it does when loaded below.
+     */
+    public void testNestedExpandPageSizeCountsParentFieldsLoadedAfterIt() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec childOnly = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP items.sku | LIMIT 10");
+        NestedExpandExec parentAfter = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        NestedExpandExec parentBefore = nestedExpandPlan(
+            "FROM ne | EVAL x = CONCAT(id, \"-\") | NESTED_EXPAND items | KEEP id, x, items.sku | LIMIT 10"
+        );
+        assertFalse(extractsBelow(parentAfter, "id"));
+        assertTrue(extractsBelow(parentBefore, "id"));
+        int childOnlyPageSize = nestedExpandPageSize(childOnly);
+        assertThat(nestedExpandPageSize(parentAfter), lessThan(childOnlyPageSize));
+        assertThat(nestedExpandPageSize(parentBefore), lessThan(childOnlyPageSize));
+    }
+
+    public void testNestedExpandPageSizeFollowsThePageSizePragma() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec expand = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        int pageSize = randomValueOtherThan(nestedExpandPageSize(expand), () -> randomIntBetween(1, 10_000));
+        LocalExecutionPlanner planner = planner(
+            null,
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build())
+        );
+        assertThat(nestedExpandPageSize(expand, planner), equalTo(pageSize));
+    }
+
+    private NestedExpandExec nestedExpandPlan(String query) throws IOException {
+        Configuration config = config();
+        var analyzer = nestedAnalyzer(TransportVersion.current()).configuration(config).buildAnalyzer();
+        return new TestPlannerOptimizer(config, analyzer).plan(query).collect(NestedExpandExec.class).getFirst();
+    }
+
+    private static boolean extractsBelow(NestedExpandExec expand, String field) {
+        return expand.child()
+            .anyMatch(
+                p -> p instanceof FieldExtractExec extract && extract.attributesToExtract().stream().anyMatch(a -> a.name().equals(field))
+            );
+    }
+
+    private int nestedExpandPageSize(NestedExpandExec expand) throws IOException {
+        return nestedExpandPageSize(expand, planner());
+    }
+
+    private int nestedExpandPageSize(NestedExpandExec expand, LocalExecutionPlanner planner) throws IOException {
+        LocalExecutionPlanner.LocalExecutionPlan local = planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            expand,
+            EmptyIndexedByShardId.instance(),
+            false
+        );
+        return local.driverFactories.stream()
+            .flatMap(d -> d.driverSupplier().physicalOperation().intermediateOperatorFactories.stream())
+            .filter(f -> f instanceof NestedExpandOperator.Factory)
+            .map(f -> ((NestedExpandOperator.Factory) f).pageSize())
+            .findFirst()
+            .orElseThrow();
     }
 
     private int randomEstimatedRowSize(boolean huge) {
@@ -1917,7 +2628,10 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         Page input = new Page(blockFactory.newLongArrayVector(new long[] { 1, 2, 3 }, 3).asBlock());
 
         var operation = planEval(List.of(x), input, aliases);
-        assertThat(operation.intermediateOperatorFactories, hasSize(aliases.size()));
+        // Independent aliases are batched into one operator; a new one starts each time an alias reads an earlier one in
+        // the same EVAL. Here the runs are [a], [b, c], [d], [copy], [shadow] (b reads a, d reads b and c, copy reads d,
+        // shadow reads copy), so five operators rather than one per alias.
+        assertThat(operation.intermediateOperatorFactories, hasSize(5));
         assertThat(operation.layout().numberOfChannels(), equalTo(1 + aliases.size()));
         assertThat(operation.layout().get(x.id()).channel(), equalTo(0));
         for (int i = 0; i < aliases.size(); i++) {
@@ -1955,7 +2669,9 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         }
 
         var operation = planEval(inputs, new Page(blocks), aliases);
-        assertThat(operation.intermediateOperatorFactories, hasSize(columns));
+        // Every alias reads only its own input column, so they are all mutually independent and batch into a single
+        // operator (this is the FILLNULL <value> ON * shape the batching targets).
+        assertThat(operation.intermediateOperatorFactories, hasSize(1));
         // EVAL never overwrites a channel; it always adds a new one, and the old column is only hidden later by a projection
         // thus the twice the number of channels here at this point
         assertThat(operation.layout().numberOfChannels(), equalTo(2 * columns));
@@ -2293,7 +3009,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> planner(operatorFactoryRegistry, true, null, randomBoolean()).plan(
+            () -> planner(operatorFactoryRegistry, true, null).plan(
                 "test",
                 FoldContext.small(),
                 PlannerSettings.DEFAULTS,
@@ -2521,23 +3237,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         boolean federationEnabled,
         InferenceService inferenceService
     ) throws IOException {
-        // Most tests here plan a bare ExternalSourceExec with no dataset behind it, which only a snapshot build allows.
-        return planner(operatorFactoryRegistry, federationEnabled, inferenceService, true);
-    }
-
-    private LocalExecutionPlanner planner(
-        OperatorFactoryRegistry operatorFactoryRegistry,
-        boolean federationEnabled,
-        InferenceService inferenceService,
-        boolean snapshotBuild
-    ) throws IOException {
-        return planner(
-            operatorFactoryRegistry,
-            federationEnabled,
-            inferenceService,
-            snapshotBuild,
-            LocalExecutionPlanner.ExternalComputeContext.NONE
-        );
+        return planner(operatorFactoryRegistry, federationEnabled, inferenceService, LocalExecutionPlanner.ExternalComputeContext.NONE);
     }
 
     private LocalExecutionPlanner planner(
@@ -2549,12 +3249,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             true,
             null,
-            true,
             null,
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             extraNodeSettings,
-            config(queryPragmas)
+            config(queryPragmas),
+            null
         );
     }
 
@@ -2562,19 +3262,18 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         OperatorFactoryRegistry operatorFactoryRegistry,
         boolean federationEnabled,
         InferenceService inferenceService,
-        boolean snapshotBuild,
         LocalExecutionPlanner.ExternalComputeContext externalCompute
     ) throws IOException {
         return planner(
             operatorFactoryRegistry,
             federationEnabled,
             inferenceService,
-            snapshotBuild,
             null,
             FetchOperatorProvider.UNSUPPORTED,
             externalCompute,
             Settings.EMPTY,
-            config()
+            config(),
+            null
         );
     }
 
@@ -2607,12 +3306,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             federationEnabled,
             inferenceService,
-            true,
             exchangeSourceSupplier,
             fetchOperators,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             Settings.EMPTY,
-            config()
+            config(),
+            null
         );
     }
 
@@ -2620,12 +3319,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         OperatorFactoryRegistry operatorFactoryRegistry,
         boolean federationEnabled,
         InferenceService inferenceService,
-        boolean snapshotBuild,
         Supplier<ExchangeSource> exchangeSourceSupplier,
         FetchOperatorProvider fetchOperators,
         LocalExecutionPlanner.ExternalComputeContext externalCompute,
         Settings extraNodeSettings,
-        Configuration configuration
+        Configuration configuration,
+        EsqlExecutionInfo executionInfo
     ) throws IOException {
         List<EsPhysicalOperationProviders.ShardContext> shardContexts = createShardContexts();
         return new LocalExecutionPlanner(
@@ -2653,7 +3352,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             ProjectMetadata.builder(randomProjectIdOrDefault()).build(),
             esPhysicalOperationProviders(shardContexts),
             operatorFactoryRegistry,
-            snapshotBuild,
             fetchOperators,
             null, // parallelWorkerExecutor - not needed for these tests
             0,    // esqlWorkerPoolSize - not needed for these tests
@@ -2663,7 +3361,653 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             externalCompute,
             null, // escfBulkService - not needed for these tests
             () -> false,
-            null  // executionInfo - not needed for these tests
+            executionInfo
+        );
+    }
+
+    public void testEqlSourceLeavesOutTheRemoteClustersSkippedWhilePlanning() throws IOException {
+        EsqlExecutionInfo executionInfo = eqlExecutionInfo("remote1", "remote2");
+        skipCluster(executionInfo, "remote1");
+        EqlSourceOperator.Factory factory = planEqlSource("logs,remote*:logs", executionInfo, Settings.EMPTY);
+        assertThat(factory.request().indices(), arrayContaining("logs", "remote*:logs", "-remote1:*"));
+        assertThat(factory.request().originalIndices(), arrayContaining("logs", "remote*:logs", "-remote1:*"));
+        assertThat(factory.searchedClusters(), equalTo(Set.of("", "remote2")));
+
+        skipCluster(executionInfo, "remote2");
+        EqlSourceOperator.Factory nothingLeft = planEqlSource("remote*:logs", executionInfo, Settings.EMPTY);
+        assertThat(nothingLeft.request(), nullValue());
+        assertThat(nothingLeft.searchedClusters(), empty());
+
+        Settings crossProject = Settings.builder().put("serverless.cross_project.enabled", true).build();
+        EqlSourceOperator.Factory notNarrowed = planEqlSource("remote*:logs", executionInfo, crossProject);
+        assertThat(notNarrowed.request().indices(), arrayContaining("remote*:logs"));
+        assertThat(notNarrowed.searchedClusters(), empty());
+    }
+
+    public void testExternalTopNDisablesThresholdWhenSortColumnHasReconciliationCast() throws IOException {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        LocalExecutionPlanner testPlanner = planner(registry, true, null);
+
+        Attribute tsUnified = new FieldAttribute(
+            Source.EMPTY,
+            "ts",
+            new EsField("ts", DataType.DATE_NANOS, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute tsFileDatetime = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        Attribute tsFileDateNanos = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS);
+        Attribute id = new FieldAttribute(
+            Source.EMPTY,
+            "id",
+            new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute rowPos = SyntheticColumns.newRowPositionMetadataAttribute(Source.EMPTY);
+
+        // Mixed DATETIME + DATE_NANOS splits: ts undergoes a UNION_BY_NAME cast, so neither multi-key
+        // TopNOperator nor single-key NumericTopNOperator may install a threshold side-channel.
+        List<ExternalSplit> mixedSplits = List.of(
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/a.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                List.of(tsFileDatetime, id)
+            ),
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/b.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                List.of(tsFileDateNanos, id)
+            )
+        );
+
+        ExternalSourceExec mixedMultiSource = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/*.parquet",
+            "file",
+            List.of(tsUnified, id),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(mixedSplits);
+        TopNExec mixedMultiTopN = new TopNExec(
+            Source.EMPTY,
+            mixedMultiSource,
+            List.of(
+                new Order(Source.EMPTY, tsUnified, Order.OrderDirection.DESC, Order.NullsPosition.LAST),
+                new Order(Source.EMPTY, id, Order.OrderDirection.ASC, Order.NullsPosition.LAST)
+            ),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            64
+        );
+        TopNOperator.TopNOperatorFactory mixedMultiFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                mixedMultiTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(mixedMultiFactory.minCompetitive(), nullValue());
+
+        ExternalSourceExec mixedSingleSource = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/*.parquet",
+            "file",
+            List.of(tsUnified, rowPos),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(mixedSplits);
+        TopNExec mixedSingleTopN = new TopNExec(
+            Source.EMPTY,
+            mixedSingleSource,
+            List.of(new Order(Source.EMPTY, tsUnified, Order.OrderDirection.DESC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            64
+        );
+        NumericTopNOperator.NumericTopNOperatorFactory mixedSingleFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                mixedSingleTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            NumericTopNOperator.NumericTopNOperatorFactory.class
+        );
+        assertThat(mixedSingleFactory.thresholdSupplier(), nullValue());
+
+        // Uniform DATE_NANOS splits: no reconciliation cast on ts, so both paths install their threshold.
+        List<ExternalSplit> uniformSplits = List.of(
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/a.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                List.of(tsFileDateNanos, id)
+            ),
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/b.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                List.of(tsFileDateNanos, id)
+            )
+        );
+        TopNOperator.TopNOperatorFactory uniformMultiFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                new TopNExec(Source.EMPTY, mixedMultiSource.withSplits(uniformSplits), mixedMultiTopN.order(), mixedMultiTopN.limit(), 64),
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(uniformMultiFactory.minCompetitive(), notNullValue());
+
+        NumericTopNOperator.NumericTopNOperatorFactory uniformSingleFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                new TopNExec(
+                    Source.EMPTY,
+                    mixedSingleSource.withSplits(uniformSplits),
+                    mixedSingleTopN.order(),
+                    mixedSingleTopN.limit(),
+                    64
+                ),
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            NumericTopNOperator.NumericTopNOperatorFactory.class
+        );
+        assertThat(uniformSingleFactory.thresholdSupplier(), notNullValue());
+    }
+
+    public void testExternalTopNPreFilterInstallsMinCompetitiveAndOuterTopNDoesNotOverwrite() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // Collapsed single-split shape produced by ComputeService.collapseExternalSourceExchanges:
+        // TopN -> Agg(FINAL) -> Agg(INITIAL) -> TopNPreFilter -> Filter -> ExternalSource
+        FilterExec filter = new FilterExec(Source.EMPTY, externalSource, new IsNotNull(Source.EMPTY, grp));
+        TopNPreFilterExec preFilter = preFilter(filter, id, false);
+        var countAlias = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        List<Attribute> groupings = List.of(id, grp);
+        List<org.elasticsearch.xpack.esql.core.expression.NamedExpression> aggregates = List.of(countAlias, id, grp);
+        List<Attribute> intermediateAttrs = AbstractPhysicalOperationProviders.intermediateAttributes(aggregates, groupings);
+        AggregateExec initialAgg = new AggregateExec(
+            Source.EMPTY,
+            preFilter,
+            groupings,
+            aggregates,
+            AggregatorMode.INITIAL,
+            intermediateAttrs,
+            64
+        );
+        AggregateExec finalAgg = new AggregateExec(
+            Source.EMPTY,
+            initialAgg,
+            groupings,
+            aggregates,
+            AggregatorMode.FINAL,
+            intermediateAttrs,
+            64
+        );
+        TopNExec outerTopN = ascTopN(finalAgg, id, 10);
+
+        List<Operator.OperatorFactory> collapsedOps = planSingleDriverOperators(testPlanner, outerTopN);
+        assertThat(findOperatorFactory(collapsedOps, TopNPreFilterOperator.Factory.class).minCompetitive(), notNullValue());
+        assertThat(findOperatorFactory(collapsedOps, TopNOperator.TopNOperatorFactory.class).minCompetitive(), nullValue());
+
+        // Pass-through source column across EvalExec still installs SharedMinCompetitive.
+        Alias extraEval = new Alias(
+            Source.EMPTY,
+            "next_id",
+            new Add(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+        );
+        EvalExec eval = new EvalExec(Source.EMPTY, externalSource, List.of(extraEval));
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(eval, id, false), TopNPreFilterOperator.Factory.class).minCompetitive(),
+            notNullValue()
+        );
+
+        // Generic TopN pruning continues to walk through streaming row-preserving operators
+        // such as MvExpandExec and compound EVAL nodes (UriPartsExec).
+        MvExpandExec mvExpand = new MvExpandExec(Source.EMPTY, externalSource, grp, keywordField("grp_expanded"));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mvExpand, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+        UriPartsExec uriParts = new UriPartsExec(Source.EMPTY, externalSource, grp, List.of("scheme"), List.of(keywordField("url_scheme")));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(uriParts, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+    }
+
+    public void testExternalTopNPreFilterSkipsUnsupportedShapes() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // 1. Computed LONG key from EvalExec (not in externalSource.output()).
+        Alias computedAlias = new Alias(
+            Source.EMPTY,
+            "computed_id",
+            new Add(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+        );
+        EvalExec eval = new EvalExec(Source.EMPTY, externalSource, List.of(computedAlias));
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(eval, computedAlias.toAttribute(), false), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+
+        // 2. UNION_BY_NAME reconciliation cast: mixed INTEGER + LONG splits for id.
+        Attribute idInt = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        Attribute idLong = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        List<ExternalSplit> mixedSplits = List.of(
+            fileSplit("s3://bucket/a.parquet", List.of(idInt, grp)),
+            fileSplit("s3://bucket/b.parquet", List.of(idLong, grp))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                preFilter(externalSource.withSplits(mixedSplits), id, false),
+                TopNPreFilterOperator.Factory.class
+            ).minCompetitive(),
+            nullValue()
+        );
+
+        // 3. nullsFirst == true.
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(externalSource, id, true), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+
+        // 4. Disallowed intervening operator: TopNPreFilterExec -> LimitExec -> ExternalSourceExec.
+        LimitExec limit = new LimitExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(limit, id, false), TopNPreFilterOperator.Factory.class).minCompetitive(),
+            nullValue()
+        );
+
+        // 5. Reverse-order competing threshold: AggregateExec -> TopNPreFilterExec -> TopNExec -> ExternalSourceExec.
+        var countAlias = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        AggregateExec reverseAgg = new AggregateExec(
+            Source.EMPTY,
+            preFilter(ascTopN(externalSource, id, 100), id, false),
+            List.of(id, grp),
+            List.of(countAlias, id, grp),
+            AggregatorMode.SINGLE,
+            List.of(),
+            64
+        );
+        List<Operator.OperatorFactory> reverseOps = planSingleDriverOperators(testPlanner, reverseAgg);
+        assertThat(findOperatorFactory(reverseOps, TopNPreFilterOperator.Factory.class).minCompetitive(), nullValue());
+        assertThat(findOperatorFactory(reverseOps, TopNOperator.TopNOperatorFactory.class).minCompetitive(), notNullValue());
+
+        // 6. pushedTopN != null.
+        ExternalSourceExec withPushedTopN = externalSource.withPushedTopN(
+            new BlockHash.TopNDef(List.of(new BlockHash.SortKey(0, true, false)), 7)
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(withPushedTopN, id, false), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+    }
+
+    public void testExternalTopNStopsAtLimitingAndStatefulUnaryNodes() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // Positive control on the same externalSource and id: pruning works through MvExpandExec.
+        MvExpandExec mvExpand = new MvExpandExec(Source.EMPTY, externalSource, grp, keywordField("grp_expanded"));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mvExpand, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+
+        LimitExec limit = new LimitExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(limit, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        SampleExec sample = new SampleExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 0.5d, DataType.DOUBLE));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(sample, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        LimitByExec limitBy = new LimitByExec(
+            Source.EMPTY,
+            externalSource,
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            List.of(grp),
+            64
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(limitBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        TopNByExec topNBy = new TopNByExec(
+            Source.EMPTY,
+            externalSource,
+            List.of(new Order(Source.EMPTY, grp, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            List.of(grp),
+            64
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(topNBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        FieldAttribute distinctKey = new FieldAttribute(
+            Source.EMPTY,
+            "distinct_key",
+            new EsField("distinct_key", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec distinctSource = externalParquetSource(
+            List.of(id, grp, distinctKey),
+            List.of(fileSplit("s3://bucket/distinct.parquet", List.of(id, grp, distinctKey)))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                ascTopN(new MvExpandExec(Source.EMPTY, distinctSource, grp, keywordField("grp_expanded")), id, 10),
+                TopNOperator.TopNOperatorFactory.class
+            ).minCompetitive(),
+            notNullValue()
+        );
+        DistinctByExec distinctBy = new DistinctByExec(Source.EMPTY, distinctSource, distinctKey, false);
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(distinctBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        FieldAttribute vec = new FieldAttribute(
+            Source.EMPTY,
+            "vec",
+            new EsField("vec", DataType.DENSE_VECTOR, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec vecSource = externalParquetSource(
+            List.of(id, grp, vec),
+            List.of(fileSplit("s3://bucket/vec.parquet", List.of(id, grp, vec)))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                ascTopN(new MvExpandExec(Source.EMPTY, vecSource, grp, keywordField("grp_expanded")), id, 10),
+                TopNOperator.TopNOperatorFactory.class
+            ).minCompetitive(),
+            notNullValue()
+        );
+        MMRExec mmr = new MMRExec(
+            Source.EMPTY,
+            vecSource,
+            vec,
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            new Literal(Source.EMPTY, List.of(1.0f, 0.0f), DataType.DENSE_VECTOR),
+            null
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mmr, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        // Exchange boundaries cannot be planned directly via planNode, so assert findExternalSourceBelow stops at them
+        // while continuing across MvExpandExec on the same source.
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(mvExpand), sameInstance(externalSource));
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(new ExchangeExec(Source.EMPTY, externalSource)), nullValue());
+        assertThat(
+            LocalExecutionPlanner.findExternalSourceBelow(new ExchangeSinkExec(Source.EMPTY, List.of(id, grp), false, externalSource)),
+            nullValue()
+        );
+    }
+
+    private LocalExecutionPlanner externalTestPlanner() throws IOException {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        return planner(registry, true, null);
+    }
+
+    private static FieldAttribute longField(String name) {
+        return new FieldAttribute(Source.EMPTY, name, new EsField(name, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    private static FieldAttribute keywordField(String name) {
+        return new FieldAttribute(
+            Source.EMPTY,
+            name,
+            new EsField(name, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+    }
+
+    private static FileSplit fileSplit(String uri, List<Attribute> readSchema) {
+        return FileSplit.withReadSchema("file", StoragePath.of(uri), 0, 100, ".parquet", Map.of(), Map.of(), null, readSchema);
+    }
+
+    private static ExternalSourceExec externalParquetSource(List<Attribute> output, List<ExternalSplit> splits) {
+        return new ExternalSourceExec(Source.EMPTY, "s3://bucket/*.parquet", "file", output, Map.of(), Map.of(), null, 10).withSplits(
+            splits
+        );
+    }
+
+    private static TopNPreFilterExec preFilter(PhysicalPlan child, Attribute key, boolean nullsFirst) {
+        return new TopNPreFilterExec(Source.EMPTY, child, key, new Literal(Source.EMPTY, 10, DataType.INTEGER), true, nullsFirst);
+    }
+
+    private static TopNExec ascTopN(PhysicalPlan child, Attribute sortKey, int limit) {
+        return new TopNExec(
+            Source.EMPTY,
+            child,
+            List.of(new Order(Source.EMPTY, sortKey, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, limit, DataType.INTEGER),
+            64
+        );
+    }
+
+    private static List<Operator.OperatorFactory> planSingleDriverOperators(LocalExecutionPlanner testPlanner, PhysicalPlan plan) {
+        return testPlanner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            plan,
+            EmptyIndexedByShardId.instance(),
+            false
+        ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories;
+    }
+
+    private static <T extends Operator.OperatorFactory> T planSingleDriverOperator(
+        LocalExecutionPlanner testPlanner,
+        PhysicalPlan plan,
+        Class<T> type
+    ) {
+        return findOperatorFactory(planSingleDriverOperators(testPlanner, plan), type);
+    }
+
+    private static <T extends Operator.OperatorFactory> T findOperatorFactory(List<Operator.OperatorFactory> factories, Class<T> type) {
+        for (Operator.OperatorFactory factory : factories) {
+            if (type.isInstance(factory)) {
+                return type.cast(factory);
+            }
+        }
+        throw new AssertionError("Expected operator factory of type [" + type.getSimpleName() + "] in " + factories);
+    }
+
+    private static final class NoopStorageProvider implements StorageProvider {
+        @Override
+        public StorageChildren listChildren(StoragePath prefix, int limit) {
+            return null;
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean exists(StoragePath path) {
+            return true;
+        }
+
+        @Override
+        public List<String> supportedSchemes() {
+            return List.of("s3");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private static final class NoopFormatReader implements NoConfigFormatReader {
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String formatName() {
+            return "parquet";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private EqlSourceOperator.Factory planEqlSource(String indices, EsqlExecutionInfo executionInfo, Settings nodeSettings)
+        throws IOException {
+        EqlSourceExec eql = new EqlSourceExec(
+            Source.EMPTY,
+            "any where true",
+            indices,
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            List.of(),
+            null,
+            null,
+            null
+        );
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner(
+            null,
+            true,
+            null,
+            null,
+            FetchOperatorProvider.UNSUPPORTED,
+            LocalExecutionPlanner.ExternalComputeContext.NONE,
+            nodeSettings,
+            config(),
+            executionInfo
+        ).plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, eql, EmptyIndexedByShardId.instance(), randomBoolean());
+        return (EqlSourceOperator.Factory) plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;
+    }
+
+    private static EsqlExecutionInfo eqlExecutionInfo(String... remotes) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY);
+        executionInfo.initCluster("", EsqlExecutionInfo.LOCAL_CLUSTER_NAME_REPRESENTATION, "logs");
+        for (String remote : remotes) {
+            executionInfo.initCluster(remote, EsqlExecutionInfo.LOCAL_CLUSTER_NAME_REPRESENTATION, "logs");
+        }
+        return executionInfo;
+    }
+
+    private static void skipCluster(EsqlExecutionInfo executionInfo, String cluster) {
+        executionInfo.swapCluster(
+            cluster,
+            (alias, info) -> new EsqlExecutionInfo.Cluster.Builder(info).setStatus(EsqlExecutionInfo.Cluster.Status.SKIPPED).build()
         );
     }
 
@@ -2700,7 +4044,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             10
         ).withDeferredExtraction();
         ExternalFieldExtractExec extract = new ExternalFieldExtractExec(Source.EMPTY, source, List.of(wide), rowPos);
-        var plan = planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+        var plan = planner(operatorFactoryRegistry, true, null, externalCompute).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
@@ -2786,6 +4130,84 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     private PlannedExternalSource planExternalSourceWithSplits(Settings extraNodeSettings, QueryPragmas queryPragmas, int splitCount)
         throws IOException {
+        return planExternalSourceWithSplits(extraNodeSettings, queryPragmas, splitCount, FormatReader.NO_LIMIT, null);
+    }
+
+    /**
+     * Plans an external source over {@code splitCount} statistics-free splits, with {@code pushedLimit} pushed into it
+     * ({@link FormatReader#NO_LIMIT} for none) and, when non-null, an opaque {@code pushedFilter} pushed with it.
+     */
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter
+    ) throws IOException {
+        return planExternalSourceWithSplits(extraNodeSettings, queryPragmas, splitCount, pushedLimit, pushedFilter, null);
+    }
+
+    /**
+     * Plans an external source over {@code splitCount} splits, with {@code pushedLimit} pushed into it
+     * ({@link FormatReader#NO_LIMIT} for none) and, when non-null, an opaque {@code pushedFilter} pushed with it. Each split
+     * carries {@code rowsPerSplit} row-count statistics, or none when it is null.
+     */
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter,
+        @Nullable Long rowsPerSplit
+    ) throws IOException {
+        return planExternalSourceWithSplits(extraNodeSettings, queryPragmas, splitCount, pushedLimit, pushedFilter, rowsPerSplit, null);
+    }
+
+    private enum PlanWrap {
+        NONE,
+        REDUCING,
+        WHERE_LIMIT
+    }
+
+    private static int maxDriverInstances(LocalExecutionPlanner.LocalExecutionPlan plan) {
+        int max = 0;
+        for (var factory : plan.driverFactories) {
+            max = Math.max(max, factory.driverParallelism().instanceCount());
+        }
+        return max;
+    }
+
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter,
+        @Nullable Long rowsPerSplit,
+        @Nullable ListingContinuation listingContinuation
+    ) throws IOException {
+        return planExternalSourceWithSplits(
+            extraNodeSettings,
+            queryPragmas,
+            splitCount,
+            pushedLimit,
+            pushedFilter,
+            rowsPerSplit,
+            listingContinuation,
+            PlanWrap.NONE
+        );
+    }
+
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter,
+        @Nullable Long rowsPerSplit,
+        @Nullable ListingContinuation listingContinuation,
+        PlanWrap wrap
+    ) throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         SourceOperatorFactoryProvider provider = capturingProvider(captured);
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
@@ -2794,8 +4216,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         List<ExternalSplit> splits = new ArrayList<>(splitCount);
         for (int i = 0; i < splitCount; i++) {
+            StoragePath path = StoragePath.of("s3://test-bucket/data/part-" + i + ".csv");
             splits.add(
-                new FileSplit("file", StoragePath.of("s3://test-bucket/data/part-" + i + ".csv"), 0, 10, ".csv", Map.of(), Map.of())
+                rowsPerSplit == null
+                    ? new FileSplit("file", path, 0, 10, ".csv", Map.of(), Map.of())
+                    : FileSplit.withSplitStats(
+                        "file",
+                        path,
+                        0,
+                        10,
+                        ".csv",
+                        Map.of(),
+                        Map.of(),
+                        null,
+                        new SplitStats.Builder().rowCount(rowsPerSplit).build()
+                    )
             );
         }
         ExternalSourceExec exec = new ExternalSourceExec(
@@ -2808,17 +4243,54 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             null,
             10
         ).withSplits(splits);
-        assertThat(exec.pushedLimit(), equalTo(FormatReader.NO_LIMIT));
+        if (pushedLimit != FormatReader.NO_LIMIT) {
+            exec = exec.withPushedLimit(pushedLimit);
+        }
+        if (pushedFilter != null) {
+            exec = exec.withPushedFilter(pushedFilter);
+        }
+        if (listingContinuation != null) {
+            exec = exec.withListingContinuation(listingContinuation);
+        }
+        PhysicalPlan tree = switch (wrap) {
+            case NONE -> exec;
+            case REDUCING -> new AggregateExec(
+                Source.EMPTY,
+                exec,
+                List.of(),
+                List.of(new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")))),
+                AggregatorMode.SINGLE,
+                List.of(),
+                10
+            );
+            case WHERE_LIMIT -> new LimitExec(
+                Source.EMPTY,
+                new FilterExec(Source.EMPTY, exec, new IsNotNull(Source.EMPTY, exec.output().getFirst())),
+                new Literal(Source.EMPTY, 10, DataType.INTEGER),
+                null
+            );
+        };
         LocalExecutionPlanner.LocalExecutionPlan plan = planner(operatorFactoryRegistry, extraNodeSettings, queryPragmas).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
-            exec,
+            tree,
             EmptyIndexedByShardId.instance(),
             randomBoolean()
         );
         assertThat(captured.get(), notNullValue());
         return new PlannedExternalSource(captured.get(), plan);
+    }
+
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://test-bucket/data/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
     }
 
     private Configuration config() {

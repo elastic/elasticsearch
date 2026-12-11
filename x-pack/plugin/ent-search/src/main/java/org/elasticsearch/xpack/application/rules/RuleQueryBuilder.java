@@ -167,7 +167,7 @@ public class RuleQueryBuilder extends LeafQueryBuilder<RuleQueryBuilder> {
     @Override
     protected void doXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(NAME.getPreferredName());
-        builder.field(ORGANIC_QUERY_FIELD.getPreferredName(), organicQuery);
+        builder.field(ORGANIC_QUERY_FIELD.getPreferredName(), organicQuery, params);
         builder.startObject(MATCH_CRITERIA_FIELD.getPreferredName());
         builder.mapContents(matchCriteria);
         builder.endObject();

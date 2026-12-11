@@ -13,6 +13,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable.Reader;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.test.AbstractXContentSerializingTestCase;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -51,7 +52,24 @@ public class CollectorResultTests extends AbstractXContentSerializingTestCase<Co
 
     @Override
     protected CollectorResult mutateInstance(CollectorResult instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String name = instance.getName();
+        String reason = instance.getReason();
+        long time = instance.getTime();
+        List<CollectorResult> children = new ArrayList<>(instance.getChildrenResults());
+        switch (between(0, 3)) {
+            case 0 -> name = randomValueOtherThan(name, () -> randomAlphaOfLengthBetween(5, 10));
+            case 1 -> reason = randomValueOtherThan(reason, () -> randomAlphaOfLengthBetween(5, 10));
+            case 2 -> time = randomValueOtherThan(time, ESTestCase::randomNonNegativeLong);
+            case 3 -> {
+                if (children.isEmpty() || randomBoolean()) {
+                    children.add(createTestItem(0));
+                } else {
+                    children.remove(randomIntBetween(0, children.size() - 1));
+                }
+            }
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        return new CollectorResult(name, reason, time, children);
     }
 
     @Override

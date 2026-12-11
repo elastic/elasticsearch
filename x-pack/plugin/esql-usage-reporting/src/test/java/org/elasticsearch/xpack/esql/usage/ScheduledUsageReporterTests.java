@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.usage;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.test.ESTestCase;
@@ -22,9 +23,11 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static org.hamcrest.Matchers.contains;
@@ -199,6 +202,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
     private final ScriptedBuilder builder = new ScriptedBuilder();
     private final ScriptedPublisher publisher = new ScriptedPublisher();
     private final UnboundedPendingStore store = new UnboundedPendingStore();
+    private final RecordedMetrics recorded = new RecordedMetrics(clock);
 
     private ScheduledUsageReporter reporter(int batchSize) {
         return reporter(batchSize, "1s");
@@ -234,7 +238,8 @@ public class ScheduledUsageReporterTests extends ESTestCase {
             taskQueue.getThreadPool(),
             clock,
             // The deadline of the final flush follows the task queue, so that a test moves it without real time.
-            () -> TimeUnit.MILLISECONDS.toNanos(taskQueue.getCurrentTimeMillis())
+            () -> TimeUnit.MILLISECONDS.toNanos(taskQueue.getCurrentTimeMillis()),
+            recorded.metrics
         );
     }
 
@@ -345,8 +350,9 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                 new MockLog.SeenEventExpectation(
                     "add failed",
                     ScheduledUsageReporter.class.getCanonicalName(),
-                    Level.WARN,
-                    "failed to keep [1] usage records: they are lost"
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "store_failure\" records=\"1\" quantity_ms=\"2\" window=\"*\" ids=\"*\" detail=\"*add failed\""
                 )
             );
             reporter.tick(at("2026-11-23T10:05:00Z"));
@@ -622,8 +628,9 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                 new MockLog.SeenEventExpectation(
                     "build failure",
                     ScheduledUsageReporter.class.getCanonicalName(),
-                    Level.WARN,
-                    "failed to build the usage records of the period ending at [2026-11-23T10:10:00Z]"
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "build_failed\" records=\"0\" quantity_ms=\"*\" window=\"*\" ids=\"none\" detail=\"*\""
                 )
             );
             runUntil("2026-11-23T10:10:00Z");
@@ -768,8 +775,10 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                 new MockLog.SeenEventExpectation(
                     "usage may be lost",
                     ScheduledUsageReporter.class.getCanonicalName(),
-                    Level.WARN,
-                    "usage may be lost: [2] records are still pending after the final flush"
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "shutdown_pending\" records=\"2\" quantity_ms=\"*\" window=\"*\" ids=\"*\" "
+                        + "detail=\"records are still pending after the final flush\""
                 )
             );
             reporter.close();
@@ -814,7 +823,7 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     "auth",
                     ScheduledUsageReporter.class.getCanonicalName(),
                     Level.WARN,
-                    "the Usage API refused the usage records, which stay pending: failed"
+                    "usage-reporting refusal-started: deployment=\"deployment\" detail=\"failed\""
                 )
             );
             reporter.tick(at("2026-11-23T10:05:00Z"));
@@ -862,8 +871,10 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                     new MockLog.SeenEventExpectation(
                         "flush did not run",
                         ScheduledUsageReporter.class.getCanonicalName(),
-                        Level.WARN,
-                        "usage may be lost: the cycle that was running did not finish, so the final flush did not run"
+                        Level.ERROR,
+                        "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                            + "flush_timeout\" records=\"*\" quantity_ms=\"*\" window=\"*\" ids=\"*\" "
+                            + "detail=\"the cycle that was running did not finish, so the final flush did not run\""
                     )
                 );
                 reporter.close();
@@ -899,12 +910,506 @@ public class ScheduledUsageReporterTests extends ESTestCase {
                 new MockLog.SeenEventExpectation(
                     "usage may be lost",
                     ScheduledUsageReporter.class.getCanonicalName(),
-                    Level.WARN,
-                    "usage may be lost: [1] records are still pending after the final flush"
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "shutdown_pending\" records=\"1\" quantity_ms=\"2\" window=\"*\" ids=\"*\" "
+                        + "detail=\"records are still pending after the final flush\""
                 )
             );
             reporter.close();
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    private long cycles(String result) {
+        return recorded.counter(UsageReportingMetrics.CYCLES_TOTAL, Map.of(UsageReportingMetrics.RESULT_ATTRIBUTE, result));
+    }
+
+    public void testCyclesAreCountedByResult() {
+        ScheduledUsageReporter reporter = reporter(10);
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+        assertThat(cycles("ok"), equalTo(1L));
+
+        publisher.script.add(records -> failed(PublishResult.FailureClass.RETRYABLE, Set.of()));
+        reporter.tick(at("2026-11-23T10:10:00Z"));
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        reporter.tick(at("2026-11-23T10:15:00Z"));
+        accumulator.failure = new IllegalStateException("drain failed");
+        reporter.tick(at("2026-11-23T10:20:00Z"));
+        accumulator.failure = null;
+        builder.failure = new IllegalStateException("build failed");
+        reporter.tick(at("2026-11-23T10:25:00Z"));
+        builder.failure = null;
+        publisher.failure = new IllegalStateException("publish failed");
+        reporter.tick(at("2026-11-23T10:30:00Z"));
+
+        assertThat(cycles("ok"), equalTo(1L));
+        assertThat(cycles("failed"), equalTo(5L));
+        assertThat(cycles("skipped"), equalTo(0L));
+    }
+
+    public void testASkippedCycleIsCounted() {
+        ScheduledUsageReporter reporter = reporter(10);
+        publisher.script.add(records -> {
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            return accepted(records);
+        });
+
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+
+        assertThat(cycles("skipped"), equalTo(1L));
+        assertThat(cycles("ok"), equalTo(1L));
+    }
+
+    public void testTheFinalFlushIsACycle() {
+        ScheduledUsageReporter reporter = reporter(10);
+        reporter.close();
+        assertThat(cycles("ok"), equalTo(1L));
+    }
+
+    public void testAcceptedRecordsAreCountedWithTheirQuantity() {
+        builder.recordsPerSnapshot = 3;
+        ScheduledUsageReporter reporter = reporter(2);
+        // The first record of the first batch is rejected for good: only what was accepted is sent.
+        publisher.script.add(
+            records -> new PublishResult(
+                Set.of(records.get(1).id()),
+                List.of(new PublishResult.Failure(Set.of(records.get(0).id()), PublishResult.FailureClass.INVALID, "bad"))
+            )
+        );
+
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+
+        assertThat(reporter.recordsSent(), equalTo(2L));
+        assertThat(recorded.counter(UsageReportingMetrics.RECORDS_SENT_TOTAL), equalTo(2L));
+        // The scripted builder gives each record a quantity of 2 ms.
+        assertThat(
+            recorded.counter(UsageReportingMetrics.USAGE_SENT_MILLIS_TOTAL, Map.of(UsageReportingMetrics.OUTCOME_ATTRIBUTE, "success")),
+            equalTo(4L)
+        );
+    }
+
+    public void testAStoreThatFailsToAddCountsTheLostRecords() {
+        FailingAddStore failing = new FailingAddStore();
+        failing.failAdd = true;
+        builder.recordsPerSnapshot = 2;
+        ScheduledUsageReporter reporter = reporter(10, "1s", failing);
+
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+
+        assertThat(
+            recorded.counter(UsageReportingMetrics.RECORDS_DROPPED_TOTAL, Map.of(UsageReportingMetrics.REASON_ATTRIBUTE, "store_failure")),
+            equalTo(2L)
+        );
+        assertThat(cycles("failed"), equalTo(1L));
+    }
+
+    public void testARefusalThatLastsIsLoggedOnceAndTheEndOfItIsLoggedOnce() {
+        ScheduledUsageReporter reporter = reporter(10);
+        String logger = ScheduledUsageReporter.class.getCanonicalName();
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "first refusal",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting refusal-started: deployment=\"deployment\" detail=\"failed\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("repeated refusal", logger, Level.WARN, "usage-reporting refusal-started*")
+            );
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            reporter.tick(at("2026-11-23T10:15:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "end of the refusal",
+                    logger,
+                    Level.INFO,
+                    "usage-reporting refusal-cleared: deployment=\"deployment\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:20:00Z"));
+            reporter.tick(at("2026-11-23T10:25:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "refused again",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting refusal-started: deployment=\"deployment\" detail=\"failed\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:30:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testTheFinalFlushLogsOneLineForTheRecordsThatAreLost() {
+        ScheduledUsageReporter reporter = reporter(10);
+        accumulator.hasUsage = false;
+        addPending(2);
+        publisher.failure = new IllegalStateException("down");
+        String logger = ScheduledUsageReporter.class.getCanonicalName();
+        List<String> ids = store.next(10).stream().map(UsageRecord::id).toList();
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "one line for both records",
+                    logger,
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "shutdown_pending\" records=\"2\" quantity_ms=\"4\" window=\"2026-11-23T10:00:00Z/2026-11-23T10:05:00Z\" ids=\""
+                        + String.join(",", ids)
+                        + "\" detail=\"records are still pending after the final flush\""
+                )
+            );
+            for (String id : ids) {
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation("no line for " + id, logger, Level.ERROR, "*ids=\"" + id + "\"*")
+                );
+            }
+            reporter.close();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testAFailedDrainIsLoggedWithTheDeploymentAndNothingIsLost() {
+        ScheduledUsageReporter reporter = reporter(10);
+        accumulator.failure = new IllegalStateException("boom");
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "drain failed",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.WARN,
+                    "usage-reporting cycle-error: deployment=\"deployment\" stage=\"drain\" detail=\"nothing is "
+                        + "lost, the next cycle covers "
+                        + "both windows: java.lang.IllegalStateException: boom\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testALostPeriodIsLoggedWithTheWindowAndTheUsageThatWasDrained() {
+        ScheduledUsageReporter reporter = reporter(10);
+        accumulator.nextUsage = Map.of(Outcome.SUCCESS, new CpuComponents(1, 2, 3, 4));
+        builder.failure = new IllegalStateException("boom");
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "build failed",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.ERROR,
+                    "usage-reporting usage-lost: deployment=\"deployment\" type=\"es_esql_external_sources_cpu\" reason=\""
+                        + "build_failed\" records=\"0\" quantity_ms=\"0\" "
+                        + "window=\"2026-11-23T10:03:20Z/2026-11-23T10:05:00Z\" ids=\"none\" "
+                        + "detail=\"drained nanoseconds by outcome {SUCCESS=10}: java.lang.IllegalStateException: boom\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Counts the events of a level that start with a text: {@link MockLog} says that an event was seen, not how often. */
+    private static class LineCounter implements MockLog.LoggingExpectation {
+        private final AtomicInteger count = new AtomicInteger();
+        private final Level level;
+        private final String prefix;
+        private final int expected;
+
+        LineCounter(Level level, String prefix, int expected) {
+            this.level = level;
+            this.prefix = prefix;
+            this.expected = expected;
+        }
+
+        @Override
+        public void match(LogEvent event) {
+            if (event.getLevel() == level && event.getMessage().getFormattedMessage().startsWith(prefix)) {
+                count.incrementAndGet();
+            }
+        }
+
+        @Override
+        public void assertMatched() {
+            assertThat("lines starting with [" + prefix + "]", count.get(), equalTo(expected));
+        }
+    }
+
+    private static final String SUMMARY_PREFIX = "usage-reporting summary: ";
+
+    /** One summary per hour of the wall clock, by the first cycle of the hour, with the exact text that a rule matches; none in between. */
+    public void testTheSummaryIsLoggedOncePerHourAndNotInBetween() {
+        ScheduledUsageReporter reporter = reporter(10); // created at 10:03:20
+        String logger = ScheduledUsageReporter.class.getCanonicalName();
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, SUMMARY_PREFIX, 0));
+            for (int minute = 5; minute <= 55; minute += 5) {
+                reporter.tick(at(String.format(Locale.ROOT, "2026-11-23T10:%02d:00Z", minute)));
+            }
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, SUMMARY_PREFIX, 1));
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "first summary",
+                    logger,
+                    Level.INFO,
+                    "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
+                        + "records_sent=\"12\" records_pending=\"0\" "
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"24\""
+                )
+            );
+            reporter.tick(at("2026-11-23T11:00:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        // The counts of records are since the previous summary, the interval is the time since it.
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, SUMMARY_PREFIX, 1));
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "second summary",
+                    logger,
+                    Level.INFO,
+                    "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3600\" "
+                        + "records_sent=\"12\" records_pending=\"0\" "
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"48\""
+                )
+            );
+            for (int minute = 5; minute <= 55; minute += 5) {
+                reporter.tick(at(String.format(Locale.ROOT, "2026-11-23T11:%02d:00Z", minute)));
+            }
+            reporter.tick(at("2026-11-23T12:00:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** A node with nothing to report still writes its summary: it is how a quiet node is told from a node that does not report. */
+    public void testASummaryWithNothingToReportHasZerosAndStillLogs() {
+        accumulator.hasUsage = false;
+        ScheduledUsageReporter reporter = reporter(10);
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, SUMMARY_PREFIX, 1));
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "empty summary",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.INFO,
+                    "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
+                        + "records_sent=\"0\" records_pending=\"0\" "
+                        + "oldest_pending_age_ms=\"0\" records_dropped=\"0\" failed_cycles=\"0\" last_cycle=\"ok\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"0\""
+                )
+            );
+            for (int minute = 5; minute <= 55; minute += 5) {
+                reporter.tick(at(String.format(Locale.ROOT, "2026-11-23T10:%02d:00Z", minute)));
+            }
+            reporter.tick(at("2026-11-23T11:00:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Pending records show in the summary, with the age of the oldest read from the clock. */
+    public void testTheSummaryShowsPendingRecordsAndTheirAge() {
+        ScheduledUsageReporter reporter = reporter(10);
+        publisher.failure = new IllegalStateException("down");
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "summary with pending records",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.INFO,
+                    "usage-reporting summary: deployment=\"deployment\" node=\"node\" interval_s=\"3400\" "
+                        + "records_sent=\"0\" records_pending=\"12\" "
+                        + "oldest_pending_age_ms=\"*\" records_dropped=\"0\" failed_cycles=\"12\" last_cycle=\"failed\" "
+                        + "usage_recorded_ms=\"0\" usage_sent_ms=\"0\""
+                )
+            );
+            for (int minute = 5; minute <= 55; minute += 5) {
+                reporter.tick(at(String.format(Locale.ROOT, "2026-11-23T10:%02d:00Z", minute)));
+            }
+            reporter.tick(at("2026-11-23T11:00:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Failing is logged once, at the third whole cycle that fails in a row, and its end once, whatever the number of cycles. */
+    public void testReportingFailingIsLoggedOnceAndTheRecoveryOnce() {
+        ScheduledUsageReporter reporter = reporter(10);
+        String logger = ScheduledUsageReporter.class.getCanonicalName();
+        publisher.failure = new IllegalStateException("down");
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.WARN, "usage-reporting reporting-failing: ", 0));
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.WARN, "usage-reporting reporting-failing: ", 1));
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "failing",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting reporting-failing: deployment=\"deployment\" cycles=\"3\" detail=\"*down*\""
+                )
+            );
+            for (String minute : List.of("10:15", "10:20", "10:25", "10:30")) {
+                reporter.tick(at("2026-11-23T" + minute + ":00Z"));
+            }
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        publisher.failure = null;
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, "usage-reporting reporting-recovered: ", 1));
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "recovered",
+                    logger,
+                    Level.INFO,
+                    "usage-reporting reporting-recovered: deployment=\"deployment\" failed_cycles=\"6\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:35:00Z"));
+            reporter.tick(at("2026-11-23T10:40:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Two failed cycles and a good one are not news: the failing line needs three in a row, and the count starts again. */
+    public void testNoFailingLineWhenTheFailuresAreNotInARow() {
+        ScheduledUsageReporter reporter = reporter(10);
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.WARN, "usage-reporting reporting-failing: ", 0));
+            mockLog.addExpectation(new LineCounter(Level.INFO, "usage-reporting reporting-recovered: ", 0));
+            String[] minutes = { "05", "10", "15", "20", "25", "30" };
+            for (int i = 0; i < minutes.length; i++) {
+                publisher.failure = i % 3 == 2 ? null : new IllegalStateException("down");
+                reporter.tick(at("2026-11-23T10:" + minutes[i] + ":00Z"));
+            }
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** A clock that steps back by hours must not silence the summary until it catches up: that would look like a stalled node. */
+    public void testTheSummaryFollowsAClockThatStepsBack() {
+        ScheduledUsageReporter reporter = reporter(10); // created at 10:03:20
+        reporter.tick(at("2026-11-23T11:00:00Z"));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, SUMMARY_PREFIX, 1));
+            reporter.tick(at("2026-11-23T08:00:00Z")); // stepped back: no summary, the hour is followed
+            reporter.tick(at("2026-11-23T08:05:00Z"));
+            reporter.tick(at("2026-11-23T09:00:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** A retryable failure after a refusal says nothing about it: it is not logged as cleared. */
+    public void testARetryableFailureAfterARefusalDoesNotClearIt() {
+        ScheduledUsageReporter reporter = reporter(10);
+        String logger = ScheduledUsageReporter.class.getCanonicalName();
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+
+        publisher.script.add(records -> failed(PublishResult.FailureClass.RETRYABLE, Set.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("not cleared", logger, Level.INFO, "usage-reporting refusal-cleared*")
+            );
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+        // The refusal is still the one that is open, so another one is not logged as a new start either.
+        publisher.script.add(records -> failed(PublishResult.FailureClass.AUTH, Set.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(new LineCounter(Level.WARN, "usage-reporting refusal-started: ", 0));
+            reporter.tick(at("2026-11-23T10:15:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** With nothing pending a flush that did not run is a warning without a zero loss: an alert on losses must not fire on it. */
+    public void testAFlushThatDidNotRunWithNothingPendingIsNotALossLine() {
+        accumulator.hasUsage = false;
+        ScheduledUsageReporter reporter = reporter(10, "1ms");
+        publisher.script.add(records -> {
+            // The batch is accepted while the close waits for the cycle, so nothing is pending when the close reports.
+            store.acknowledge(Set.copyOf(records.stream().map(UsageRecord::id).toList()));
+            try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+                mockLog.addExpectation(new LineCounter(Level.ERROR, "usage-reporting usage-lost: ", 0));
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "warning",
+                        ScheduledUsageReporter.class.getCanonicalName(),
+                        Level.WARN,
+                        "usage-reporting usage-lost: deployment=\"deployment\" type=\"unknown\" reason=\"flush_timeout\" records=\"0\" "
+                            + "quantity_ms=\"0\" window=\"n/a\" ids=\"none\" detail=\"the cycle that was running did not finish, so the "
+                            + "final flush did not run; the usage of the open window may be lost\""
+                    )
+                );
+                reporter.close();
+                mockLog.assertAllExpectationsMatched();
+            }
+            return accepted(records);
+        });
+        addPending(1);
+        reporter.tick(at("2026-11-23T10:05:00Z"));
+    }
+
+    /** A publisher that accepts nothing and says nothing leaves the batch pending: that cycle is a failure, not a success. */
+    public void testACycleThatMakesNoProgressWithoutAFailureIsNotASuccess() {
+        ScheduledUsageReporter reporter = reporter(10);
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        publisher.script.add(records -> new PublishResult(Set.of(), List.of()));
+        try (MockLog mockLog = MockLog.capture(ScheduledUsageReporter.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "failing",
+                    ScheduledUsageReporter.class.getCanonicalName(),
+                    Level.WARN,
+                    "usage-reporting reporting-failing: deployment=\"deployment\" cycles=\"3\" detail=\"the Usage API accepted none of the "
+                        + "records and reported no failure\""
+                )
+            );
+            reporter.tick(at("2026-11-23T10:05:00Z"));
+            reporter.tick(at("2026-11-23T10:10:00Z"));
+            reporter.tick(at("2026-11-23T10:15:00Z"));
+            mockLog.assertAllExpectationsMatched();
+        }
+        assertThat(cycles("failed"), equalTo(3L));
+        assertThat(cycles("ok"), equalTo(0L));
     }
 }

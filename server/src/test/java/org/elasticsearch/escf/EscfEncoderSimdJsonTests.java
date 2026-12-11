@@ -1253,9 +1253,26 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             {"items":[{"msg":"hello\\nworld"}]}""");
     }
 
+    public void testObjectInArrayWithLongEscapedStringValue() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("{\"items\":[{\"msg\":\"" + "line\\n".repeat(64) + "\"}]}");
+            walker.assertMatchesJackson();
+        }
+    }
+
     public void testObjectInArrayWithEscapedKey() throws IOException {
         assertSameOutputAllSourceShapes("""
             {"items":[{"line\\none":42}]}""");
+    }
+
+    public void testObjectsInArrayInsideObjectInArray() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("""
+                {"a":[{"b":[{"c":"one"},{"d":2}],"e":"after"},{"b":[{"c":"three"}]}]}""");
+            walker.assertMatchesJackson();
+        }
     }
 
     public void testObjectInArrayWithArray() throws IOException {

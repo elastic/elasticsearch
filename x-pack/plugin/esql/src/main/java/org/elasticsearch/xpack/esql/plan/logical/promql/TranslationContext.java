@@ -382,6 +382,8 @@ public record TranslationContext(
                 + "]";
 
         var source = cmd.source();
+        // The columns of the result, by label: the value, the step and the labels the command outputs.
+        Set<String> declared = Set.copyOf(mapFinite(cmd.output()));
         var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
         var columnNamesByLabel = new HashMap<String, String>();
         // The packings a branch derives from its _timeseries, which already keys the series. Named by its schema, not by the
@@ -403,7 +405,16 @@ public record TranslationContext(
             // consumer assumes their layout matches output() exactly. An Eval below (e.g. the value double-cast)
             // can name-shadow an existing column: the shadowed attribute leaves output() but its channel stays
             // in the page. An explicit projection pins the page layout to the branch output (see #158164).
-            branchPlans.add(new Project(source, tagged, tagged.output()));
+            // It keeps the columns of the result and the branch tag. A branch may carry more, as the values of the operands
+            // of a binary operator between two aggregates or the labels a topk partitions by. They are no part of a series:
+            // kept, they would key the dedup below, null in every other branch, and no row would meet one of another branch.
+            List<Attribute> columns = new ArrayList<>();
+            for (Attribute attribute : tagged.output()) {
+                if (attribute.id().equals(branchTagExpression.id()) || declared.contains(mapFinite(attribute))) {
+                    columns.add(attribute);
+                }
+            }
+            branchPlans.add(new Project(source, tagged, columns));
         }
 
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,

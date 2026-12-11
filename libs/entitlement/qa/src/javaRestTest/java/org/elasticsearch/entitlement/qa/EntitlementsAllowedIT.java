@@ -20,13 +20,13 @@ public class EntitlementsAllowedIT extends AbstractEntitlementsIT {
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(true, ALLOWED_TEST_ENTITLEMENTS);
 
-    public EntitlementsAllowedIT(@Name("actionName") String actionName) {
-        super(actionName, true);
+    public EntitlementsAllowedIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getCheckActionsAllowedInPlugins().stream().map(action -> new Object[] { action }).toList();
+        return parameters(RestEntitlementsCheckAction.ALLOWED_IN_PLUGINS);
     }
 
     @Override

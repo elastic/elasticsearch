@@ -165,7 +165,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         boolean floatElementsFromMapping,
         Batch... scenarios
     ) throws IOException {
-        assertColumnarMatchesXContent(mapping, indexSettings, encoder, floatElementsFromMapping, List.of(), scenarios);
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, floatElementsFromMapping, List.of(), false, scenarios);
     }
 
     // Parity check for batches that are one shard's part of a bulk. The documents of otherShardSources go to another shard of the
@@ -176,7 +176,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         List<String> otherShardSources,
         Batch... scenarios
     ) throws IOException {
-        assertColumnarMatchesXContent(mapping, indexSettings, SourceEncoder.SIMD, randomBoolean(), otherShardSources, scenarios);
+        assertColumnarMatchesXContent(mapping, indexSettings, SourceEncoder.SIMD, randomBoolean(), otherShardSources, false, scenarios);
     }
 
     private void assertColumnarMatchesXContent(
@@ -185,17 +185,18 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         boolean floatElementsFromMapping,
         List<String> otherShardSources,
+        boolean rowPathReference,
         Batch... scenarios
     ) throws IOException {
         final MapperService mapperService = createMapperService(indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, encoder, floatElementsFromMapping, otherShardSources);
+            assertScenario(mapperService, scenario, encoder, floatElementsFromMapping, otherShardSources, rowPathReference);
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, encoder, floatElementsFromMapping, otherShardSources);
+                assertScenario(columnarStoredService, scenario, encoder, floatElementsFromMapping, otherShardSources, rowPathReference);
             }
         }
     }
@@ -213,19 +214,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         final boolean floatElementsFromMapping = randomBoolean();
         final MapperService mapperService = createMapperService(indexVersion, indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
+            assertScenario(mapperService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of(), false);
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(indexVersion, columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
+                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of(), false);
             }
         }
     }
-
-    /** Whether {@link #assertScenario} parses the reference from the batch's rows, as the row path does, rather than from the JSON. */
-    private boolean rowPathReference;
 
     /**
      * Like {@link #assertColumnarMatchesXContent(XContentBuilder, Settings, SourceEncoder, Batch...)}, but the reference is parsed as
@@ -240,12 +238,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         Batch... scenarios
     ) throws IOException {
-        rowPathReference = true;
-        try {
-            assertColumnarMatchesXContent(mapping, indexSettings, encoder, scenarios);
-        } finally {
-            rowPathReference = false;
-        }
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, randomBoolean(), List.of(), true, scenarios);
     }
 
     /** As {@link #assertColumnarMatchesRowPath(XContentBuilder, Settings, SourceEncoder, Batch...)}, with the default encoder. */
@@ -371,7 +364,8 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         Batch scenario,
         SourceEncoder encoder,
         boolean floatElementsFromMapping,
-        List<String> otherShardSources
+        List<String> otherShardSources,
+        boolean rowPathReference
     ) throws IOException {
         final List<Doc> docs = scenario.docs();
         final int docCount = docs.size();
@@ -458,8 +452,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     // When the doc carries a coordinator-computed tsid (time-series path), pass it to
                     // SourceToParse so the row-path DocumentParser reads the same tsid bytes via
                     // SourceToParse#tsid() rather than re-building it from source dimensions.
-                    final SourceToParse sourceToParse = rowPathReference
-                        ? new SourceToParse(
+                    final SourceToParse sourceToParse;
+                    if (rowPathReference) {
+                        sourceToParse = new SourceToParse(
                             doc.id(),
                             new RowSource(SourceRowXContentParser.buildSchemaTree(escfBatch.schema()), escfBatch.row(i), XContentType.JSON),
                             doc.routing(),
@@ -467,18 +462,20 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             Map.of(),
                             XContentMeteringParserDecorator.NOOP,
                             doc.tsid()
-                        )
-                        : doc.tsid() != null
-                            ? new SourceToParse(
-                                doc.id(),
-                                new BytesSource(sourceBytesArray[i], XContentType.JSON, true),
-                                doc.routing(),
-                                Map.of(),
-                                Map.of(),
-                                XContentMeteringParserDecorator.NOOP,
-                                doc.tsid()
-                            )
-                        : new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
+                        );
+                    } else if (doc.tsid() != null) {
+                        sourceToParse = new SourceToParse(
+                            doc.id(),
+                            new BytesSource(sourceBytesArray[i], XContentType.JSON, true),
+                            doc.routing(),
+                            Map.of(),
+                            Map.of(),
+                            XContentMeteringParserDecorator.NOOP,
+                            doc.tsid()
+                        );
+                    } else {
+                        sourceToParse = new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
+                    }
                     final ParsedDocument pd = mapperService.documentMapper().parse(sourceToParse);
                     if (rowPathReference) {
                         useJsonSourceSize(pd, sourceBytesArray[i].length());

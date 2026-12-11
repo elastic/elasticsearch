@@ -98,6 +98,7 @@ public class DesiredBalanceComputer {
      * <p>
      * It is registered only by the stateless plugin, so that it is not exposed in stateful distributions.
      */
+    // TODO: Remove this once we default to true https://github.com/elastic/elasticsearch-team/issues/5978
     public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
         "cluster.routing.allocation.desired_balance.simulation.start_shards_inline",
         false,

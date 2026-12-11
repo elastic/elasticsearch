@@ -391,6 +391,14 @@ public final class DatasetByteCache implements Releasable {
         return streamHeap.get();
     }
 
+    /**
+     * Whether bytes are on their way into the cache file now: chunks streams have handed to the fill pool, or async fills holding
+     * fetched bytes. A blocking range read's fill, which writes on the reader's own thread, is not counted.
+     */
+    boolean writesInFlight() {
+        return streamHeap.get() > 0 || fillHeap.get() > 0;
+    }
+
     /** A chunk of {@link #STREAM_CHUNK_SIZE} bytes, pooled: a cold stream hands one to the fill pool every chunk it reads. */
     byte[] acquireStreamChunk() {
         byte[] pooled = streamChunks.poll();

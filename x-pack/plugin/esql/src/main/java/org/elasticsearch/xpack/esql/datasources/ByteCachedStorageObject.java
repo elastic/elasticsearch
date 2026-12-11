@@ -716,15 +716,15 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
      * reads back what it fetched and never waits for cache work or for another reader's fill; a write that cannot be done is dropped,
      * and the reader carries on with its request.
      *
-     * <p>The stream starts in cache mode and switches to store mode once, when not even the page holding the next byte is cached, and
-     * never back: after the switch the cache is not consulted again, so an eviction or a failed fill cannot make it open a second
-     * request. The cache file takes whole pages only, so the request starts at the page holding the first byte it serves and ends at the
-     * page holding the end of the span: the partial page before the reader's first byte is read before it, and the partial page after
-     * the last byte the reader takes is read when the reader reaches the end of the span or the stream is closed between reads, on
-     * whichever thread, at most {@code 2 * (PAGE_SIZE - 1)} bytes more than an uncached stream reads and never another request. A stream
-     * that is aborted ({@link #abortStream}, or this object closed), closed while its reader is inside a read, or whose request failed
-     * reads no page after its last byte. Two readers cold on the same bytes at once each make their request, as they would without the
-     * cache.
+     * <p>The stream starts in cache mode and switches to store mode once, when not even the page holding the next byte is cached, or the
+     * next chunk is not cached whole while the cache file is being written ({@link #readFromCache}), and never back: after the switch the
+     * cache is not consulted again, so an eviction or a failed fill cannot make it open a second request. The cache file takes whole pages
+     * only, so the request starts at the page holding the first byte it serves and ends at the page holding the end of the span: the
+     * partial page before the reader's first byte is read before it, and the partial page after the last byte the reader takes is read when
+     * the reader reaches the end of the span or the stream is closed between reads, on whichever thread, at most
+     * {@code 2 * (PAGE_SIZE - 1)} bytes more than an uncached stream reads and never another request. A stream that is aborted
+     * ({@link #abortStream}, or this object closed), closed while its reader is inside a read, or whose request failed reads no page after
+     * its last byte. Two readers cold on the same bytes at once each make their request, as they would without the cache.
      *
      * <p>{@link #chunk} belongs to the thread that reads; a full chunk passes to its write task, which returns it to the pool. The last
      * chunk is written by whichever of the reader and a closing thread finds the other outside a read: {@link #busy} and
@@ -856,7 +856,16 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
          * early last time, say) is served up to where they end. Nothing is claimed, allocated or waited for: bytes that are absent, or
          * that another reader is filling, are a miss.
          *
-         * @return false when not even the page holding {@link #position} is there, and the stream switches to store mode at it
+         * <p>While bytes are on their way into the cache file ({@link DatasetByteCache#writesInFlight}) only a whole chunk is read. A
+         * read of the cache file can queue behind the writes the fill pool is making: on XFS a buffered read and a buffered write of the
+         * file both take its inode lock, and reads were measured waiting there. A whole chunk is worth that wait, as it may save the
+         * stream its request; a shorter run is followed by a gap the stream reads from storage anyway, unless its reader stops inside
+         * the run. A cold split is the common case: its first pages were cached by the probe that found its start moments before, and
+         * serving them made the splits of a cold query wait on the cache's writes. The stream reads those pages in its request instead,
+         * which an uncached stream reads too.
+         *
+         * @return false when not even the page holding {@link #position} is there, or bytes are being written and the chunk is not
+         *         there whole, and the stream switches to store mode at it
          */
         private boolean readFromCache() {
             long regionEnd = (position / regionSize + 1) * regionSize;
@@ -875,7 +884,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     cache.counters().readBytes.add(length);
                     return true;
                 }
-                if (readEnd <= firstPageEnd) {
+                if (readEnd <= firstPageEnd || cache.writesInFlight()) {
                     return false;
                 }
                 long half = BlobCacheUtils.roundDownToAlignedSize(position + (readEnd - position) / 2, SharedBytes.PAGE_SIZE);

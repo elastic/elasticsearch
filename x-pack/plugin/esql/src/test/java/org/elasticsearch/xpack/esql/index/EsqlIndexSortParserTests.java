@@ -41,6 +41,7 @@ import org.junit.BeforeClass;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongUnaryOperator;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -67,6 +68,16 @@ public class EsqlIndexSortParserTests extends ESTestCase {
     @BeforeClass
     public static void initParser() {
         IndexSortParser.init(PARSER);
+    }
+
+    public void testNonDecreasingKey() {
+        LongUnaryOperator hour = PARSER.nonDecreasingKey("DATE_TRUNC(1 hour, @timestamp)", "@timestamp", FIELDS::get);
+        assertNotNull(hour);
+        long value = 1_700_000_123_456L;
+        assertThat(hour.applyAsLong(value), equalTo(value - value % 3_600_000));
+        assertNull(PARSER.nonDecreasingKey("DATE_TRUNC(1 hour, @timestamp)", "count", FIELDS::get));
+        assertNull(PARSER.nonDecreasingKey("count * 2", "count", FIELDS::get));
+        assertNull(PARSER.nonDecreasingKey("-count", "count", FIELDS::get));
     }
 
     public void testFieldKeys() {

@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NonDecreasing;
 import org.elasticsearch.xpack.esql.core.expression.Reproducible;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -45,6 +46,7 @@ import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongUnaryOperator;
 
 import static org.elasticsearch.common.Rounding.RoundingConvention.UP;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
@@ -53,7 +55,7 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
 
-public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNull, Reproducible {
+public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNull, Reproducible, NonDecreasing {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "DateTrunc",
@@ -392,6 +394,28 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
             );
         }
         return evaluator(dataType(), source(), fieldEvaluator, createRounding(foldedInterval, zoneId(), null, null));
+    }
+
+    @Override
+    public Expression nonDecreasingArgument() {
+        return field();
+    }
+
+    @Override
+    public LongUnaryOperator nonDecreasingFunction(FoldContext ctx) {
+        if (interval().foldable() == false) {
+            return null;
+        }
+        Object interval = interval().fold(ctx);
+        if (interval instanceof Period == false && interval instanceof Duration == false) {
+            return null;
+        }
+        Rounding.Prepared rounding = createRounding(interval, zoneId(), null, null);
+        if (field().dataType() == DATE_NANOS) {
+            // The first date_nanos values truncate to null when their bucket starts before 1970
+            return rounding.round(0) < 0 ? null : v -> processDateNanos(v, rounding);
+        }
+        return field().dataType() == DATETIME ? v -> processDatetime(v, rounding) : null;
     }
 
     public static ExpressionEvaluator.Factory evaluator(

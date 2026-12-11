@@ -150,6 +150,22 @@ public class QueryCaptureSinkTests extends ESTestCase {
         assertThat(captured.size(), equalTo(1));
     }
 
+    public void testOnlyASearchThatIsHandedOnCountsAsCaptured() {
+        QueryCaptureSink sink = sink(true, 1.0, captured::add);
+
+        search(sink, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID, SearchResponseUtils.response().timedOut(true).build());
+        assertThat("a partial answer is dropped", sink.captured(), equalTo(0L));
+
+        search(sink, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
+        assertThat(sink.captured(), equalTo(1L));
+        assertThat(sink.knnSearches(), equalTo(2L));
+
+        QueryCaptureSink failing = sink(true, 1.0, search -> { throw new IllegalStateException("full"); });
+        search(failing, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
+        assertThat("a search the consumer failed to take is not counted", failing.captured(), equalTo(0L));
+        assertThat(failing.knnSearches(), equalTo(1L));
+    }
+
     private static QueryCaptureSink sink(boolean enabled, double rate, Consumer<CapturedSearch> consumer) {
         return new QueryCaptureSink(clusterSettings(enabled, rate), consumer, () -> 0L);
     }

@@ -131,7 +131,6 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         if (random.get().nextDouble() >= rate) {
             return;
         }
-        captured.increment();
         // a failure or a partial answer (shards that failed, a timeout, a search that stopped early) would count as a low recall
         SearchResponse response = context.getResponse();
         if (response == null || isComplete(response) == false) {
@@ -139,6 +138,8 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         }
         try {
             consumer.accept(captureResults(capture(context, request, knn), response, rate));
+            // counted once it is handed on, so a search that was dropped is not counted as captured
+            captured.increment();
         } catch (Exception e) {
             warn("failed to capture kNN search", e);
         }

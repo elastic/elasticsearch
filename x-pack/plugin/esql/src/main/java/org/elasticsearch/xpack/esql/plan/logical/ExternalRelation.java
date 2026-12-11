@@ -11,9 +11,9 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -306,12 +306,12 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         }
         List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
         for (DatasetField field : metadata.schema()) {
-            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            ReferenceAttribute built = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
             Attribute same = outputByName.get(field.name());
-            if (same instanceof ReferenceAttribute && same.dataType() == field.dataType() && same.nullable() == nullability) {
+            if (same instanceof ReferenceAttribute && same.dataType() == built.dataType() && same.nullable() == built.nullable()) {
                 attributes.add(same);
             } else {
-                attributes.add(new ReferenceAttribute(Source.EMPTY, null, field.name(), field.dataType(), nullability, null, false));
+                attributes.add(built);
             }
         }
         return attributes;

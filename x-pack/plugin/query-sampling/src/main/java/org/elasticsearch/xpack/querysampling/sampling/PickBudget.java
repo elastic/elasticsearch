@@ -49,10 +49,13 @@ public final class PickBudget {
         return tokens >= 1;
     }
 
-    public synchronized void take() {
+    /**
+     * @param picks what to take, which can be a fraction of a pick: the sampler takes the pick a draw is expected to make
+     */
+    public synchronized void take(double picks) {
         if (tokensPerSecond > 0) {
             refill();
-            tokens = Math.max(0, tokens - 1);
+            tokens = Math.max(0, tokens - picks);
         }
     }
 

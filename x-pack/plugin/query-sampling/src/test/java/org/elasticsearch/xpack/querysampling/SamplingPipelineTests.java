@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.querysampling;
 
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.querysampling.capture.CapturedQuery;
 import org.elasticsearch.xpack.querysampling.capture.CapturedSearch;
@@ -56,7 +57,19 @@ public class SamplingPipelineTests extends ESTestCase {
     }
 
     private static CapturedSearch search(float[] vector) {
-        CapturedQuery query = new CapturedQuery(new String[] { "idx" }, "vec", vector, 10, 100, null, null, List.of(), null);
+        CapturedQuery query = new CapturedQuery(
+            new String[] { "idx" },
+            SearchRequest.DEFAULT_INDICES_OPTIONS,
+            "vec",
+            vector,
+            10,
+            10,
+            100,
+            null,
+            null,
+            List.of(),
+            null
+        );
         return new CapturedSearch(query, List.of(), 1, 1.0);
     }
 }

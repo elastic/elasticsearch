@@ -34,8 +34,8 @@ import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
-import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -47,6 +47,7 @@ import java.util.function.Supplier;
  * searched (routing, any preference, PIT, scroll) or which hits come back or how they are ranked (an offset, no hits,
  * {@code search_after}, {@code terminate_after}, a minimum score, a post filter, collapsing, rescoring, boosts of indices,
  * a similarity threshold, a sort by a field, which leaves the hits without a score, or a sort by the lowest score first),
+ * no fields that the request defines itself ({@code runtime_mappings}), which a filter could use but the capture does not keep,
  * and no remote indices, whose hits would not tell the clusters apart. Searches from another cluster are skipped, and so are
  * answers that are partial: a timeout, a search that stopped early or shards that failed would count as a low recall.
  * Vectors with more dimensions than a dense_vector field can have are skipped too. What is not looked at yet is document level
@@ -65,7 +66,7 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private static final long NEVER = Long.MIN_VALUE;
     private static final long WARN_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(1);
 
-    private final Consumer<CapturedSearch> consumer;
+    private final Predicate<CapturedSearch> handoff;
     private final Supplier<Random> random;
     private volatile boolean enabled;
     private volatile double captureRate;
@@ -76,21 +77,22 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private final LongAdder captured = new LongAdder();
 
     /**
-     * @param millis a clock in milliseconds, to log a failure to capture at most once a minute
+     * @param handoff takes a capture and says whether it took it: it may drop one, for example when its queue is full
+     * @param millis  a clock in milliseconds, to log a failure to capture at most once a minute
      */
-    public QueryCaptureSink(ClusterSettings clusterSettings, Consumer<CapturedSearch> consumer, LongSupplier millis) {
-        this(clusterSettings, consumer, millis, Randomness::get);
+    public QueryCaptureSink(ClusterSettings clusterSettings, Predicate<CapturedSearch> handoff, LongSupplier millis) {
+        this(clusterSettings, handoff, millis, Randomness::get);
     }
 
     /** {@code random} is for the benchmark: {@link Randomness#get()} does not work in a JVM that has the test framework but no test. */
     public QueryCaptureSink(
         ClusterSettings clusterSettings,
-        Consumer<CapturedSearch> consumer,
+        Predicate<CapturedSearch> handoff,
         LongSupplier millis,
         Supplier<Random> random
     ) {
         super(() -> "query sampling capture");
-        this.consumer = consumer;
+        this.handoff = handoff;
         this.random = random;
         this.millis = millis;
         clusterSettings.initializeAndWatch(QuerySamplingSettings.ENABLED, value -> this.enabled = value);
@@ -137,9 +139,10 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
             return;
         }
         try {
-            consumer.accept(captureResults(capture(context, request, knn), response, rate));
-            // counted once it is handed on, so a search that was dropped is not counted as captured
-            captured.increment();
+            // counted only once it is handed on: a search that the handoff drops, or fails to take, is not captured
+            if (handoff.test(captureResults(capture(context, request, knn), response, rate))) {
+                captured.increment();
+            }
         } catch (Exception e) {
             warn("failed to capture kNN search", e);
         }
@@ -182,6 +185,11 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
         SearchSourceBuilder source = request.source();
         // a query alongside knn returns a mix that the knn section alone cannot replay
         if (source == null || source.knnSearch().size() != 1 || source.query() != null) {
+            return null;
+        }
+        // a filter can use a field that the request defines; the capture does not keep those definitions, so two searches with
+        // the same filter on another definition would count as one query, and neither could be searched again
+        if (source.runtimeMappings().isEmpty() == false) {
             return null;
         }
         if (searchesOtherDocumentsThanTheIndicesHold(request)
@@ -257,8 +265,10 @@ public final class QueryCaptureSink extends QuerySink<QueryCaptureContext> {
     private static CapturedQuery capture(SearchCaptureContext context, SearchRequest request, KnnSearchBuilder knn) {
         return new CapturedQuery(
             request.indices().clone(),
+            request.indicesOptions(),
             knn.getField(),
             knn.getQueryVector().floatVector().clone(),
+            knn.k(),
             hitsReturned(request.source(), knn),
             knn.getNumCands(),
             knn.getVisitPercentage(),

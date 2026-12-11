@@ -27,7 +27,7 @@ public class PickBudgetTests extends ESTestCase {
     private int picksAvailable(int atMost) {
         int picks = 0;
         while (picks < atMost && budget.available()) {
-            budget.take();
+            budget.take(1);
             picks++;
         }
         return picks;
@@ -81,7 +81,7 @@ public class PickBudgetTests extends ESTestCase {
     public void testChangingTheLimitKeepsThePicksThatAreLeftUpToTheNewMinute() {
         budget.perHour(3600);
         for (int i = 0; i < 10; i++) {
-            budget.take();
+            budget.take(1);
         }
 
         budget.perHour(7200); // a minute is 120 now, but the budget does not refill because of it
@@ -91,6 +91,15 @@ public class PickBudgetTests extends ESTestCase {
         passSeconds(3600);
         budget.perHour(60); // a minute holds one pick now
         assertThat(picksAvailable(1000), equalTo(1));
+    }
+
+    public void testFractionsOfAPickAddUp() {
+        budget.perHour(3600);
+        for (int i = 0; i < 100; i++) {
+            budget.take(0.5);
+        }
+
+        assertThat("50 of the 60 were taken in halves", picksAvailable(1000), equalTo(10));
     }
 
     public void testALimitSetAfterNoneStartsFull() {

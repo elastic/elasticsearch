@@ -75,24 +75,23 @@ public final class QuerySampler {
         double probability = 1.0;
         if (head == false) {
             probability = Math.min(1.0, uncappedAcceptance(multiplicity, 1.0 / weights.captureRate()));
-        }
-        if (head == false && budget.available() == false) {
-            // limit reached: the chance is cut, not taken away, so every query keeps one and estimates stay unbiased; a few
-            // picks may pass the limit. Head queries are exempt. A query that is picked already is cut as well, also when its
-            // own pick used the limit up, on purpose: the limit is shared, so without that pick another query would have used
-            // it, and what the chance would have been is not known. Replaying recorded traffic, weights made this way add up
-            // to 100.2% of the searches, and leaving the picked queries out of the cut gave 85%
-            probability *= LIMITED_FACTOR;
-            starved.increment();
+            if (budget.available() == false) {
+                // limit reached: the chance is cut, not taken away, so every query keeps one; a few picks may pass the limit
+                probability *= LIMITED_FACTOR;
+                starved.increment();
+            }
+            // The limit is charged the pick this draw is expected to make, what it adds to the chance that the query is picked,
+            // whether or not the coin picks it. Charged for the actual picks, a later chance would depend on earlier coin flips,
+            // also the query's own, and the product of the recorded chances would not be the chance of a pick: a query that
+            // used the limit up with its own pick would record a smaller one than it had. This way every chance depends only on
+            // the arrivals, and the recorded inclusion probability is exact. Head queries are exempt.
+            budget.take((1.0 - weights.inclusionProbability()) * probability);
         }
         query.recordDraw(probability);
         if (query.isSampled() || random.get().nextDouble() >= probability) {
             return false;
         }
         query.markSampled();
-        if (head == false) {
-            budget.take();
-        }
         return true;
     }
 }

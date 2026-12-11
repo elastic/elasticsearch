@@ -119,7 +119,10 @@ public class QueryCaptureSinkBenchmark {
             .build();
         sink = new QueryCaptureSink(
             new ClusterSettings(settings, Set.of(QuerySamplingSettings.ENABLED, QuerySamplingSettings.CAPTURE_RATE)),
-            captured -> CAPTURED.get().consume(captured),
+            captured -> {
+                CAPTURED.get().consume(captured);
+                return true;
+            },
             () -> 0L, // only read to log a failure at most once a minute
             ThreadLocalRandom::current // Randomness.get() fails in this JVM, which has the test framework but no test
         );

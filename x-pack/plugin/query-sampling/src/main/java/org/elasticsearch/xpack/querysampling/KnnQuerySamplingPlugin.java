@@ -98,7 +98,7 @@ public class KnnQuerySamplingPlugin extends Plugin {
             pipeline,
             services.threadPool()::relativeTimeInMillis
         );
-        captureSink.set(new QueryCaptureSink(clusterSettings, handoff, services.threadPool()::relativeTimeInMillis));
+        captureSink.set(new QueryCaptureSink(clusterSettings, handoff::offer, services.threadPool()::relativeTimeInMillis));
         return List.of();
     }
 

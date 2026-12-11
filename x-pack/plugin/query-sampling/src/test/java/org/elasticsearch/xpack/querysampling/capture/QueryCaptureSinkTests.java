@@ -39,7 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
@@ -62,11 +62,23 @@ public class QueryCaptureSinkTests extends ESTestCase {
         assertThat(query.field(), equalTo("vec"));
         assertArrayEquals(vector, query.queryVector(), 0f);
         assertThat("the vector must be copied out of the request", query.queryVector(), not(sameInstance(vector)));
+        assertThat(query.indicesOptions(), equalTo(request.indicesOptions()));
         assertThat(query.k(), equalTo(10));
+        assertThat("the default size, as big as k", query.size(), equalTo(10));
         assertThat(query.numCandidates(), equalTo(100));
         assertThat(query.oversample(), equalTo(2f));
         assertThat(query.filters(), equalTo(List.of(Strings.toString(QueryBuilders.termQuery("category", 3)))));
         assertThat(query.opaqueId(), equalTo("q7"));
+    }
+
+    public void testTheKOfTheSearchIsKeptApartFromTheHitsItReturns() {
+        QueryCaptureSink sink = sink(true, 1.0, captured::add);
+        KnnSearchBuilder knn = new KnnSearchBuilder("vec", randomVector(8), 50, 100, null, null, null);
+
+        search(sink, new SearchRequest("idx").source(new SearchSourceBuilder().knnSearch(List.of(knn))), TaskId.EMPTY_TASK_ID);
+
+        assertThat("it decides how many candidates are kept and rescored", captured.get(0).query().k(), equalTo(50));
+        assertThat("the default size: recall is measured on the 10 hits returned", captured.get(0).query().size(), equalTo(10));
     }
 
     public void testAChangeToTheFiltersOfTheRequestAfterTheSearchDoesNotReachTheCapture() {
@@ -100,6 +112,8 @@ public class QueryCaptureSinkTests extends ESTestCase {
         notComparable.add(knnSearch(randomVector(8)).source(knnSource().terminateAfter(5)));
         notComparable.add(knnSearch(randomVector(8)).source(knnSource().indexBoost("idx", 2f)));
         notComparable.add(knnSearch(randomVector(8)).source(knnSource().size(0)));
+        // a filter could use the field the request defines, and the capture does not keep its definition
+        notComparable.add(knnSearch(randomVector(8)).source(knnSource().runtimeMappings(Map.of("x", Map.of("type", "long")))));
         for (SearchRequest request : notComparable) {
             search(sink, request, TaskId.EMPTY_TASK_ID);
         }
@@ -160,14 +174,19 @@ public class QueryCaptureSinkTests extends ESTestCase {
         assertThat(sink.captured(), equalTo(1L));
         assertThat(sink.knnSearches(), equalTo(2L));
 
-        QueryCaptureSink failing = sink(true, 1.0, search -> { throw new IllegalStateException("full"); });
+        QueryCaptureSink full = sink(true, 1.0, search -> false);
+        search(full, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
+        assertThat("a search the handoff dropped, its queue being full, is not counted", full.captured(), equalTo(0L));
+        assertThat(full.knnSearches(), equalTo(1L));
+
+        QueryCaptureSink failing = sink(true, 1.0, search -> { throw new IllegalStateException("broken"); });
         search(failing, knnSearch(randomVector(8)), TaskId.EMPTY_TASK_ID);
-        assertThat("a search the consumer failed to take is not counted", failing.captured(), equalTo(0L));
+        assertThat("a search the handoff failed to take is not counted", failing.captured(), equalTo(0L));
         assertThat(failing.knnSearches(), equalTo(1L));
     }
 
-    private static QueryCaptureSink sink(boolean enabled, double rate, Consumer<CapturedSearch> consumer) {
-        return new QueryCaptureSink(clusterSettings(enabled, rate), consumer, () -> 0L);
+    private static QueryCaptureSink sink(boolean enabled, double rate, Predicate<CapturedSearch> handoff) {
+        return new QueryCaptureSink(clusterSettings(enabled, rate), handoff, () -> 0L);
     }
 
     private static ClusterSettings clusterSettings(boolean enabled, double rate) {

@@ -23,7 +23,7 @@ import java.util.function.LongSupplier;
  * Hands captures to an executor; if its bounded queue is full the capture is dropped, never blocking the search. A capture whose
  * processing fails is counted and logged, at most once a minute, and the thread of the executor goes on with the next one.
  */
-public final class CaptureHandoff implements Consumer<CapturedSearch> {
+public final class CaptureHandoff {
 
     private static final Logger logger = LogManager.getLogger(CaptureHandoff.class);
     private static final long NEVER = Long.MIN_VALUE;
@@ -42,28 +42,44 @@ public final class CaptureHandoff implements Consumer<CapturedSearch> {
         this.millis = millis;
     }
 
-    @Override
-    public void accept(CapturedSearch captured) {
+    /**
+     * @return whether the capture was taken, and not dropped because the queue was full
+     */
+    public boolean offer(CapturedSearch captured) {
+        Task task = new Task(captured);
         try {
-            executor.execute(new AbstractRunnable() {
-                @Override
-                protected void doRun() {
-                    downstream.accept(captured);
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    failed.increment();
-                    warn(e);
-                }
-
-                @Override
-                public void onRejection(Exception e) {
-                    dropped.increment();
-                }
-            });
+            executor.execute(task);
         } catch (RejectedExecutionException e) {
-            dropped.increment(); // an executor that rejects by throwing, rather than through onRejection
+            task.onRejection(e); // an executor that rejects by throwing, rather than through onRejection
+        }
+        return task.rejected == false;
+    }
+
+    private final class Task extends AbstractRunnable {
+        private final CapturedSearch captured;
+        // an executor that rejects a task calls onRejection before execute returns, on the thread that hands the task over, which
+        // is the only thread that reads this
+        private boolean rejected;
+
+        Task(CapturedSearch captured) {
+            this.captured = captured;
+        }
+
+        @Override
+        protected void doRun() {
+            downstream.accept(captured);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            failed.increment();
+            warn(e);
+        }
+
+        @Override
+        public void onRejection(Exception e) {
+            rejected = true;
+            dropped.increment();
         }
     }
 

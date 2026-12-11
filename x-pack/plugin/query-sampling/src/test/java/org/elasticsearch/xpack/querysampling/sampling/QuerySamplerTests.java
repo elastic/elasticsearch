@@ -51,25 +51,55 @@ public class QuerySamplerTests extends ESTestCase {
         assertTrue("a pick is back", sampler.offer(tracker.record(new QueryFingerprint(4, 4))));
     }
 
-    public void testAQueryThatIsPickedKeepsRecordingItsChancesAgainstTheLimitAsItIs() {
+    public void testTheChancesUnderTheLimitDoNotDependOnWhetherTheCoinPickedTheQuery() {
+        double[] picked = recordedInclusionProbabilities(0.0);
+        double notPicked = recordedInclusionProbabilities(0.99)[1];
+
+        double first = Math.log(2); // γ·ln((1 + 1) / (1 + 1 − 1))
+        // γ·ln((1 + 2) / (1 + 2 − 1)), cut as the first draw was expected to make ln 2 of a pick, which left less than one
+        double second = QuerySampler.LIMITED_FACTOR * Math.log(1.5);
+        assertThat(picked[1], closeTo(1 - (1 - first) * (1 - second), 1e-12));
+        assertThat("the same chances whether the first draw picked it or not", notPicked, closeTo(picked[1], 1e-12));
+        assertThat(picked[0], closeTo(first, 1e-12));
+    }
+
+    /** One query searched twice under a limit of a single pick, with a coin that always draws {@code draw}. */
+    private static double[] recordedInclusionProbabilities(double draw) {
         AtomicLong clock = new AtomicLong();
         PickBudget limit = new PickBudget(clock::get);
         limit.perHour(60); // a single pick
-        QuerySampler sampler = new QuerySampler(1.0, 1000, supplying(alwaysDrawing(0.0)), limit);
+        QuerySampler sampler = new QuerySampler(1.0, 1000, supplying(alwaysDrawing(draw)), limit);
         MultiplicityTracker tracker = new MultiplicityTracker(10);
+        TrackedQuery query = tracker.record(FINGERPRINT);
+        sampler.offer(query);
+        double afterFirst = query.weights().inclusionProbability();
+        sampler.offer(tracker.record(FINGERPRINT));
+        return new double[] { afterFirst, query.weights().inclusionProbability() };
+    }
 
-        assertTrue("picked, which uses the only pick up", sampler.offer(tracker.record(FINGERPRINT)));
-        TrackedQuery again = tracker.record(FINGERPRINT);
-        assertFalse("it is picked already", sampler.offer(again));
-
-        double first = Math.log(2); // γ·ln((1 + 1) / (1 + 1 − 1))
-        double second = QuerySampler.LIMITED_FACTOR * Math.log(1.5); // γ·ln((1 + 2) / (1 + 2 − 1)), cut as the limit is used up
-        assertThat(
-            "the limit is shared, so a query is cut when it is used up, also by the pick of the query itself",
-            again.weights().inclusionProbability(),
-            closeTo(1 - (1 - first) * (1 - second), 1e-12)
-        );
-        assertThat(sampler.starved(), equalTo(1L));
+    public void testInclusionProbabilityMatchesHowOftenQueriesAreSampledUnderTheLimit() {
+        Random random = seededRandom();
+        int trials = 20_000;
+        int sampled = 0;
+        double inclusionProbability = Double.NaN;
+        for (int trial = 0; trial < trials; trial++) {
+            // a limit of a single pick, which the query uses up if its first arrival picks it
+            PickBudget limit = new PickBudget(() -> 0L);
+            limit.perHour(60);
+            QuerySampler sampler = new QuerySampler(1.0, 1000, supplying(random), limit);
+            MultiplicityTracker tracker = new MultiplicityTracker(1);
+            TrackedQuery query = tracker.record(FINGERPRINT);
+            sampler.offer(query);
+            sampler.offer(tracker.record(FINGERPRINT));
+            sampled += query.isSampled() ? 1 : 0;
+            double recorded = query.weights().inclusionProbability();
+            if (trial > 0) {
+                assertThat("the same in every trial, whatever the coin did", recorded, closeTo(inclusionProbability, 1e-12));
+            }
+            inclusionProbability = recorded;
+        }
+        double fiveSigma = 5 * Math.sqrt(inclusionProbability * (1 - inclusionProbability) / trials);
+        assertThat((double) sampled / trials, closeTo(inclusionProbability, fiveSigma));
     }
 
     public void testInclusionProbabilityMatchesHowOftenQueriesAreSampled() {

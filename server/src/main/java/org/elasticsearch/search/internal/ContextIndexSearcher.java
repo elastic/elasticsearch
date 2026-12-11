@@ -237,7 +237,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
         void charge(LeafReaderContext ctx, long bytes, String label);
 
-        /** Reserves {@code source.bytesToCharge()} more for {@code ctx} under {@code label}; see {@link #charge(LeafReaderContext, long, String)}. */
+        /** Reserves {@code source.bytesToCharge()} more for {@code ctx} under {@code label}. */
         default void charge(LeafReaderContext ctx, BytesChargeable source, String label) {
             charge(ctx, source.bytesToCharge(), label);
         }

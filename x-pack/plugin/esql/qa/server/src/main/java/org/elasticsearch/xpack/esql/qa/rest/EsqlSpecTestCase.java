@@ -27,6 +27,7 @@ import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.test.rest.TestFeatureService;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.AssertWarnings;
 import org.elasticsearch.xpack.esql.CsvAssert;
 import org.elasticsearch.xpack.esql.CsvSpecReader;
 import org.elasticsearch.xpack.esql.CsvSpecReader.CsvTestCase;
@@ -54,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -109,7 +111,14 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     private final Integer lineNumber;
     protected final CsvTestCase testCase;
     protected final String instructions;
-    protected final Mode mode;
+
+    protected enum QueryMode {
+        SYNC,
+        ASYNC,
+        STREAMING
+    }
+
+    protected final QueryMode queryMode;
     protected static Boolean supportsTook;
     protected static Boolean supportsViews;
 
@@ -152,7 +161,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         this.lineNumber = lineNumber;
         this.testCase = testCase;
         this.instructions = instructions;
-        this.mode = randomFrom(Mode.values());
+        this.queryMode = randomFrom(QueryMode.values());
     }
 
     private static class Protected {
@@ -518,12 +527,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         if (mayDropWarnings()) {
             testCase.makeWarningsOptional();
         }
-        Map<String, Object> answer = RestEsqlTestCase.runEsql(
-            builder.query(query),
-            testCase.assertWarnings(deduplicateExactWarnings()),
-            profileLogger,
-            mode
-        );
+        Map<String, Object> answer = executeQuery(builder, query);
 
         assertNotPartial(answer);
         if (fetchPhaseFallsBack) {
@@ -561,6 +565,47 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             int prevTookHisto = ((Number) prevTooks.remove(tookKey(took))).intValue();
             assertMap(tooks(), matchesMap(prevTooks).entry(tookKey(took), prevTookHisto + 1));
         }
+    }
+
+    protected Map<String, Object> executeQuery(RequestObjectBuilder builder, String query) throws Exception {
+        AssertWarnings assertWarnings = testCase.assertWarnings(deduplicateExactWarnings());
+        if (queryMode == QueryMode.STREAMING && streamingIncompatibility(query) == null) {
+            return executeQueryStreaming(builder, query, assertWarnings);
+        }
+        return RestEsqlTestCase.runEsql(builder.query(query), assertWarnings, profileLogger, restMode());
+    }
+
+    /**
+     * The sync/async REST mode to run a query in. A test in {@link QueryMode#STREAMING} that cannot stream falls back to a random one.
+     */
+    protected Mode restMode() {
+        return switch (queryMode) {
+            case SYNC -> Mode.SYNC;
+            case ASYNC -> Mode.ASYNC;
+            case STREAMING -> randomFrom(Mode.values());
+        };
+    }
+
+    private Map<String, Object> executeQueryStreaming(RequestObjectBuilder builder, String query, AssertWarnings assertWarnings)
+        throws Exception {
+        boolean dropNullColumns = randomBoolean();
+        LOGGER.info("running query through streaming: drop_null_columns={}", dropNullColumns);
+        return RestEsqlTestCase.runEsqlStreaming(builder.query(query), assertWarnings, dropNullColumns);
+    }
+
+    private static final Pattern UNMAPPED_FIELDS_LOAD_ALL = Pattern.compile(
+        "unmapped_fields\\s*=\\s*\"load_all\"",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    protected String streamingIncompatibility(String query) {
+        if (clusterHasCapability(EsqlCapabilities.Cap.STREAMING_V2) == false) {
+            return "streaming is not supported by the cluster under test";
+        }
+        if (UNMAPPED_FIELDS_LOAD_ALL.matcher(query).find()) {
+            return "streaming rejects unmapped_fields=LOAD_ALL";
+        }
+        return null;
     }
 
     /**

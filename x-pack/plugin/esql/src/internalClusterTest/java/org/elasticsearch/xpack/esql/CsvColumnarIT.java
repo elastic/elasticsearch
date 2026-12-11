@@ -546,8 +546,8 @@ public class CsvColumnarIT extends CsvIT {
     protected static Settings modeSettings() {
         Settings.Builder settings = Settings.builder().put(INDEX_MODE_SETTING, "columnar");
         if (BatchIndexingEnabled.FEATURE_FLAG.isEnabled()) {
-            // TODO: remove once ESCF preserves the original text of floating point numbers in a column that holds both
-            // single values and arrays.
+            // TODO: remove once ESCF preserves the original text of floating point numbers
+            // (https://github.com/elastic/elasticsearch/issues/163401).
             settings.put(IndexSettings.BATCH_INDEXING.getKey(), false);
         }
         return settings.build();

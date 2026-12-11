@@ -46,6 +46,7 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -56,6 +57,7 @@ import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -66,7 +68,10 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.LeakTracker;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
+import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -89,6 +94,14 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * Reads a batch of pages of a stored result straight from the shard holding it. The pages are returned as they were stored and are
  * decoded by the caller. Their bytes are charged to the request breaker until the response is released. Stateless clusters read from the
  * indexing shard, others from any copy.
+ * <p>
+ * The stream index is not refreshed while a stream runs, so the pages of a running stream are not visible to a search. When a read
+ * finds no page and the result has not ended, the shard is refreshed and read again. If that read is still empty, a request with a
+ * wait timeout waits for a write of the stream and refreshes again, see {@link WaitingPageReader}.
+ * <p>
+ * A page read must follow a consistent (realtime) read of the stream metadata, see
+ * {@code SystemIndexStreamReader#getStreamMetadata}. Without it a read cannot tell a missing stream, a running stream and a finished
+ * stream apart, as all of them look like a read without pages.
  */
 public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     TransportReadStreamPagesAction.Request,
@@ -102,6 +115,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     private final IndicesService indicesService;
     private final CircuitBreaker breaker;
     private final boolean stateless;
+    private final WaitingPageReader waitingReader;
 
     @Inject
     public TransportReadStreamPagesAction(
@@ -112,7 +126,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         ThreadPool threadPool,
         ActionFilters actionFilters,
         ProjectResolver projectResolver,
-        IndexNameExpressionResolver indexNameExpressionResolver
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        StreamWriteNotifier notifier,
+        ShardRefresher refresher
     ) {
         super(
             NAME,
@@ -128,6 +144,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         this.indicesService = indicesService;
         this.breaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
         this.stateless = DiscoveryNode.isStateless(clusterService.getSettings());
+        this.waitingReader = new WaitingPageReader(threadPool, notifier, refresher, threadPool.executor(ThreadPool.Names.GET));
     }
 
     @Override
@@ -170,6 +187,19 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         // any copy holds the acknowledged pages; stick to one copy per result. The prefix keeps an id starting with '_' from
         // being read as a named preference.
         return clusterService.operationRouting().getShards(project, request.concreteIndex(), shard, "result:" + streamId);
+    }
+
+    @Override
+    protected void asyncShardOperation(Request request, ShardId shardId, ActionListener<Response> listener) {
+        IndexShard shard = indicesService.indexServiceSafe(shardId.getIndex()).getShard(shardId.id());
+        waitingReader.read(
+            shardId,
+            request.streamId,
+            request.waitTimeout,
+            () -> shard.state() == IndexShardState.CLOSED,
+            () -> shardOperation(request, shardId),
+            listener
+        );
     }
 
     /**
@@ -528,33 +558,34 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
      * A read of the pages of a result from a given page or from the page that holds a row, up to a number of rows and bytes.
      */
     public static class Request extends SingleShardRequest<Request> {
+        /**
+         * A wait is not cancelled when the client disconnects, so it is bounded.
+         */
+        public static final TimeValue MAX_WAIT_TIMEOUT = GetStreamResultRequest.MAX_WAIT_TIMEOUT;
+
         private final String streamId;
         private final int fromSeq;
         private final long fromRow;
         private final int maxRows;
         private final long maxBytes;
+        private final TimeValue waitTimeout;
 
-        /**
-         * Reads from a page, at most {@code maxRows} rows and {@code maxBytes} bytes. The reader of a stored result takes them from
-         * {@link TransportEsqlStreamGetResultsAction#STREAM_MAX_BATCH_ROWS_SETTING} and
-         * {@link TransportEsqlStreamGetResultsAction#STREAM_MAX_BATCH_BYTES_SETTING}.
-         */
         public static Request fromSeq(String streamId, int fromSeq, int maxRows, long maxBytes) {
-            return new Request(streamId, fromSeq, -1, maxRows, maxBytes);
+            return new Request(streamId, fromSeq, -1, maxRows, maxBytes, TimeValue.ZERO);
         }
 
-        /** Reads from the page that holds a row, at most {@code maxRows} rows and {@code maxBytes} bytes. */
-        public static Request fromRow(String streamId, long fromRow, int maxRows, long maxBytes) {
-            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes);
+        public static Request fromRow(String streamId, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
+            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes, waitTimeout);
         }
 
-        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes) {
+        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;
             this.fromSeq = fromSeq;
             this.fromRow = fromRow;
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
+            this.waitTimeout = waitTimeout;
         }
 
         Request(StreamInput in) throws IOException {
@@ -564,6 +595,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.fromRow = in.readZLong();
             this.maxRows = in.readVInt();
             this.maxBytes = in.readVLong();
+            this.waitTimeout = in.readTimeValue();
         }
 
         @Override
@@ -574,6 +606,11 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeZLong(fromRow);
             out.writeVInt(maxRows);
             out.writeVLong(maxBytes);
+            out.writeTimeValue(waitTimeout);
+        }
+
+        TimeValue waitTimeout() {
+            return waitTimeout;
         }
 
         String streamId() {
@@ -613,6 +650,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             }
             if (maxBytes < 1) {
                 e = addValidationError("[maxBytes] must be at least 1, got [" + maxBytes + "]", e);
+            }
+            if (waitTimeout.millis() < 0 || waitTimeout.compareTo(MAX_WAIT_TIMEOUT) > 0) {
+                e = addValidationError("[waitTimeout] must be between 0 and [" + MAX_WAIT_TIMEOUT + "], got [" + waitTimeout + "]", e);
             }
             return e;
         }

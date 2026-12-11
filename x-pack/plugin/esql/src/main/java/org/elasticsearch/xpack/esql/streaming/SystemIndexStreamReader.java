@@ -48,6 +48,13 @@ public class SystemIndexStreamReader {
         }));
     }
 
+    /**
+     * Reads pages of a stream, refreshing the stream index if the stream is still running, see
+     * {@link TransportReadStreamPagesAction}.
+     * <p>
+     * Call this after {@link #getStreamMetadata}, which is a realtime read. Without it a page read cannot tell a missing stream, a
+     * running stream and a finished stream apart, as all of them look like a read without pages.
+     */
     public void getStreamPages(
         TransportReadStreamPagesAction.Request request,
         ActionListener<TransportReadStreamPagesAction.Response> listener

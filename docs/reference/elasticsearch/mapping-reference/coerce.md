@@ -14,6 +14,7 @@ Coercion attempts to clean up dirty values to fit the data type of a field. For 
 
 * Strings will be coerced to numbers.
 * Floating points will be truncated for integer values.
+* Empty strings in numeric fields are indexed as missing values, or as the field's `null_value` if one is set, instead of rejecting the document.
 
 For instance:
 

@@ -159,7 +159,11 @@ public final class AllocationEstimators {
      * readable from here, so every dot is charged. A field that exists costs nothing, even when it is empty.
      */
     static long missingPathBytes(SourceMapField receiver) {
-        String path = receiver == null || receiver.exists() ? null : receiver.getName();
+        // No field means the real call fails by itself. A field that exists already has its parents.
+        if (receiver == null || receiver.exists()) {
+            return 0;
+        }
+        String path = receiver.getName();
         if (path == null) {
             return 0;
         }

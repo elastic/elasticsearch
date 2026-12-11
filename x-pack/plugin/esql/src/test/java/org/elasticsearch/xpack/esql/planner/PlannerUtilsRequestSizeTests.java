@@ -254,20 +254,12 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
      * one that bounds the rows read from the shard, whatever the limits above it are.
      */
     public void testSeveralLimitsInTheSameFragment() {
-        LogicalPlan inner =
-            new Limit(Source.EMPTY, of(200),
-              new Filter(Source.EMPTY, relation(), Literal.TRUE));
-        LogicalPlan plan =
-            new Limit(Source.EMPTY, of(100),
-              new Filter(Source.EMPTY, inner, Literal.TRUE));
+        LogicalPlan inner = new Limit(Source.EMPTY, of(200), new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        LogicalPlan plan = new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, inner, Literal.TRUE));
         assertThat(wrapInExchangeSinkAndGetRequestSize(plan), equalTo(200));
 
-        LogicalPlan smallerInner =
-            new Limit(Source.EMPTY, of(50),
-              new Filter(Source.EMPTY, relation(), Literal.TRUE));
-        plan =
-            new Limit(Source.EMPTY, of(100),
-                new Filter(Source.EMPTY, smallerInner, Literal.TRUE));
+        LogicalPlan smallerInner = new Limit(Source.EMPTY, of(50), new Filter(Source.EMPTY, relation(), Literal.TRUE));
+        plan = new Limit(Source.EMPTY, of(100), new Filter(Source.EMPTY, smallerInner, Literal.TRUE));
         assertThat(wrapInExchangeSinkAndGetRequestSize(plan), equalTo(50));
     }
 
@@ -285,7 +277,10 @@ public class PlannerUtilsRequestSizeTests extends ESTestCase {
         LogicalPlan limitBy = new LimitBy(Source.EMPTY, of(3), relation, List.of());
         assertThat(wrapInExchangeSinkAndGetRequestSize(limitBy), nullValue());
         assertThat(wrapInExchangeSinkAndGetRequestSize(new Limit(Source.EMPTY, of(20), limitBy)), nullValue());
-        assertThat(wrapInExchangeSinkAndGetRequestSize(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())), equalTo(20));
+        assertThat(
+            wrapInExchangeSinkAndGetRequestSize(new LimitBy(Source.EMPTY, of(3), new Limit(Source.EMPTY, of(20), relation), List.of())),
+            equalTo(20)
+        );
     }
 
     public void testLimitThatIsNotAnIntegerLiteral() {

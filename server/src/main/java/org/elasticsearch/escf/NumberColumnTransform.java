@@ -522,7 +522,8 @@ public final class NumberColumnTransform {
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                builder.setLong(doc, NumericUtils.sortableDoubleBits(cursor.longValue()));
+                // Canonicalizes NaN like the row path's doubleToSortableLong; the raw bits may hold a non-canonical NaN.
+                builder.setLong(doc, NumericUtils.doubleToSortableLong(Double.longBitsToDouble(cursor.longValue())));
             }
             return builder.finish(source.docCount());
         }

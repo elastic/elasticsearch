@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Setting;
@@ -17,9 +18,15 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnData;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.script.BooleanFieldScript;
 import org.elasticsearch.script.DateFieldScript;
@@ -29,6 +36,7 @@ import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptContext;
 import org.elasticsearch.script.StringFieldScript;
 import org.elasticsearch.sourcebatch.MappedColumns;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -160,8 +168,37 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /** Runs on the last version before {@code ignore_above} became a no-op in columnar indices, so oversized values are ignored. */
     public void testKeywordScriptColumnWithIgnoreAbove() throws IOException {
-        assertScriptColumnMatchesRowPath("keyword", b -> b.field("ignore_above", 3));
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR);
+        CheckedConsumer<XContentBuilder, IOException> params = b -> b.field("ignore_above", 3);
+        MapperService mapperService = createMapperService(
+            version,
+            modeSettings(IndexMode.COLUMNAR),
+            mapping(IndexMode.COLUMNAR, "keyword", params)
+        );
+        FieldMapper out = (FieldMapper) mapperService.mappingLookup().getMapper("out");
+        assertTrue(out.supportsColumnarScript(mapperService.getIndexSettings()));
+        List<List<String>> values = List.of(List.of("\"a\"", "\"toolong\""), List.of("\"xyzw\""), List.of("\"bb\""), List.of());
+        Set<String> names = assertScriptColumnMatchesRowPath("keyword", mapperService, values);
+        assertThat(names, hasItem(IgnoredFieldMapper.NAME));
+        assertThat(names, hasItem(((KeywordFieldMapper) out).fieldType().syntheticSourceFallbackFieldName()));
+    }
+
+    /** A script's NaN with a non-canonical payload is indexed as the canonical NaN, as the row path does. */
+    public void testDoubleScriptColumnCanonicalizesNaN() throws IOException {
+        MapperService mapperService = createMapperService(modeSettings(IndexMode.COLUMNAR), mapping(IndexMode.COLUMNAR, "double", b -> {}));
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+        EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
+        builder.beginArray(0);
+        builder.appendFixedBits(EscfColumnKind.DOUBLE, 0xfff8000000000001L);
+        builder.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(2.0));
+        builder.endArray();
+        try (EscfColumnData data = builder.finish(1)) {
+            List<List<String>> actual = mapColumn(mapperService, 1, EscfColumn.from(data), "out", true, new HashSet<>());
+            assertThat(actual.get(0), hasItem("out SORTED_NUMERIC " + NumericUtils.doubleToSortableLong(Double.NaN)));
+            assertThat(actual.get(0), hasItem("out SORTED_NUMERIC " + NumericUtils.doubleToSortableLong(2.0)));
+        }
     }
 
     /** A script's {@code ""} is indexed even with {@code empty_keyword_string_as_null}; no row-path comparison, as {@code src} drops it. */
@@ -219,6 +256,12 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
         for (int i = between(0, 8); i > 0; i--) {
             values.add(randomBoolean() ? List.of() : Stream.generate(() -> randomValue(type)).limit(between(1, 3)).toList());
         }
+        assertScriptColumnMatchesRowPath(type, mapperService, values);
+    }
+
+    /** Returns the names of the fields that the batch path wrote. */
+    private Set<String> assertScriptColumnMatchesRowPath(String type, MapperService mapperService, List<List<String>> values)
+        throws IOException {
         // The row path reads documents as written, but a script column holds all documents with values as arrays once any has several.
         List<String> rowDocs = values.stream().map(v -> sourceOf(v, v.size() > 1)).toList();
         List<String> columnDocs = values.stream().map(v -> sourceOf(v, true)).toList();
@@ -232,6 +275,7 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
             assertEquals(type + " doc [" + i + "] " + rowDocs.get(i), expected, actual.get(i));
         }
         assertThat(type, names, not(hasItem("out.offsets")));
+        return names;
     }
 
     private static String sourceOf(List<String> values, boolean asArray) {
@@ -253,7 +297,6 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
      */
     private List<List<String>> mappedFields(MapperService mapperService, List<String> docs, String field, boolean script, Set<String> names)
         throws IOException {
-        FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(field);
         IndexRequest[] requests = new IndexRequest[docs.size()];
         BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
         try (EscfEncoder encoder = new EscfEncoder(recycler)) {
@@ -261,30 +304,60 @@ public class IndexTimeScriptColumnarMapperTests extends MapperServiceTestCase {
                 requests[i] = new IndexRequest("test-index").id("d" + i).source(docs.get(i), XContentType.JSON);
                 encoder.addDocument(new BytesArray(docs.get(i)), XContentType.JSON, 0);
             }
-            try (
-                EscfBatch batch = encoder.buildPartition(0);
-                BatchMappingContext ctx = new BatchMappingContext(
-                    EngineTestCase.initFromRequests(requests),
-                    mapperService.mappingLookup(),
-                    mapperService.getIndexSettings(),
-                    recycler
-                )
-            ) {
+            try (EscfBatch batch = encoder.buildPartition(0)) {
                 assertEquals("src", batch.schema().getLeafName(0));
-                if (script) {
-                    mapper.mapScriptColumnBatch(ctx, batch.column(0));
-                } else {
-                    mapper.mapColumnBatch(ctx, batch.column(0));
-                }
-                List<List<String>> perDoc = new ArrayList<>();
-                MappedColumns.RowCursor cursor = ctx.rowCursor(c -> true);
-                for (int i = 0; i < docs.size(); i++) {
-                    cursor.advance();
-                    cursor.fields().forEach(f -> names.add(f.name()));
-                    perDoc.add(fieldSummaries(cursor.fields(), field));
-                }
-                return perDoc;
+                return mapColumn(mapperService, requests, batch.column(0), field, script, names);
             }
+        }
+    }
+
+    private List<List<String>> mapColumn(
+        MapperService mapperService,
+        int docCount,
+        EscfColumn column,
+        String field,
+        boolean script,
+        Set<String> names
+    ) throws IOException {
+        IndexRequest[] requests = new IndexRequest[docCount];
+        for (int i = 0; i < docCount; i++) {
+            requests[i] = new IndexRequest("test-index").id("d" + i).source("{}", XContentType.JSON);
+        }
+        return mapColumn(mapperService, requests, column, field, script, names);
+    }
+
+    private List<List<String>> mapColumn(
+        MapperService mapperService,
+        IndexRequest[] requests,
+        EscfColumn column,
+        String field,
+        boolean script,
+        Set<String> names
+    ) throws IOException {
+        FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(field);
+        BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+        try (
+            BatchMappingContext ctx = new BatchMappingContext(
+                EngineTestCase.initFromRequests(requests),
+                mapperService.mappingLookup(),
+                mapperService.getIndexSettings(),
+                recycler
+            )
+        ) {
+            if (script) {
+                mapper.mapScriptColumnBatch(ctx, column);
+            } else {
+                mapper.mapColumnBatch(ctx, column);
+            }
+            mapperService.documentMapper().mapping().getMetadataMapperByClass(IgnoredFieldMapper.class).postColumnarParse(ctx);
+            List<List<String>> perDoc = new ArrayList<>();
+            MappedColumns.RowCursor cursor = ctx.rowCursor(c -> true);
+            for (int i = 0; i < requests.length; i++) {
+                cursor.advance();
+                cursor.fields().forEach(f -> names.add(f.name()));
+                perDoc.add(fieldSummaries(cursor.fields(), field));
+            }
+            return perDoc;
         }
     }
 

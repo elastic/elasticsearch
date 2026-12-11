@@ -321,9 +321,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     /**
      * Whether a node that shuts down gracefully stops admitting the exchanges of new shard-bound data node work once its shards can be
-     * served elsewhere, and waits for those it admitted, see {@link #startDrainOnShutdown()}. Read when the drain starts; changing it
-     * later has no effect on a drain in progress. Set to false, the node refuses nothing and does not drain: it only waits for its
-     * awaited tasks. An escape hatch for operators.
+     * served elsewhere, and of new work over external splits, and waits for those it admitted, see {@link #startDrainOnShutdown()}.
+     * Read when the drain starts; changing it later has no effect on a drain in progress. Set to false, the node refuses nothing and
+     * does not drain: it only waits for its awaited tasks. An escape hatch for operators.
      */
     public static final Setting<Boolean> SHUTDOWN_ADMISSION_GATE_ENABLED = Setting.boolSetting(
         "esql.shutdown.admission_gate.enabled",
@@ -752,6 +752,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             )
         );
+        new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get());
         return List.of(
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
@@ -979,10 +980,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     }
 
     /**
-     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work, and completes once those already
-     * admitted have finished. Such an exchange is opened by one request and used by the data node request that follows; until the
-     * latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in between. A
-     * coordinator whose open is refused resolves the shards again and retries them on another node. Any data node request that is
+     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work or for external splits, and completes
+     * once those already admitted have finished. Such an exchange is opened by one request and used by the data node request that
+     * follows; until the latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in
+     * between. A coordinator whose open is refused resolves the shards again and retries them on another node, or hands the external
+     * splits to another worker. Any data node request that is
      * still running when the exchanges have finished is covered by the task wait that follows. Exchanges opened without a kind are
      * still admitted and not waited for.
      * <p>

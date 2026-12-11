@@ -79,9 +79,11 @@ import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -114,10 +116,13 @@ import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.anyOf;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
@@ -632,6 +637,401 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         );
 
         assertDesiredAssignments(desiredBalance, Map.of());
+    }
+
+    /**
+     * The simulation starts every shard as soon as the allocator initializes it, so the allocator makes many moves in a call. However many
+     * it makes before it is stopped, a drain must end with the drained node empty, every shard assigned, and the rest evenly balanced.
+     */
+    public void testDrainWithShardsStartedInline() {
+        final int dataNodes = between(3, 6);
+        final int shards = between(20, 100);
+        final var input = drainInput(dataNodes, shards);
+
+        final var allocateCalls = new AtomicInteger();
+        final int callsWithOneChangeEach;
+        {
+            assertDrained(computeWithShardsStartedInline(input, false, allocateCalls), shards, dataNodes);
+            callsWithOneChangeEach = allocateCalls.getAndSet(0);
+        }
+        assertDrained(computeWithShardsStartedInline(input, true, allocateCalls), shards, dataNodes);
+        // the shards on node-0 are drained in batches
+        assertThat(allocateCalls.get(), lessThan(callsWithOneChangeEach));
+    }
+
+    /**
+     * Not-preferred shards are moved one per node in a pass, each decided again after the previous move, and the drain still ends with
+     * the node empty and every shard assigned.
+     */
+    public void testNotPreferredDrainWithShardsStartedInline() {
+        final int dataNodes = between(3, 6);
+        final int shards = between(20, 100);
+        final var input = drainInput(dataNodes, shards, Decision.NOT_PREFERRED);
+
+        for (boolean startShardsInline : new boolean[] { false, true }) {
+            final var desiredBalance = computeWithShardsStartedInline(input, startShardsInline, new AtomicInteger());
+            assertThat(desiredBalance.assignments().size(), equalTo(shards));
+            for (var assignment : desiredBalance.assignments().values()) {
+                assertThat(assignment.unassigned(), equalTo(0));
+                assertThat(assignment.nodeIds().contains("node-0"), equalTo(false));
+            }
+        }
+    }
+
+    /**
+     * However many moves the allocator makes per call, the simulated disk space and write load of every node at the end of a drain are
+     * those of the final placement: the polled values, with each shard's size and write load taken off the node it left and added to the
+     * node it reached, so that nothing drifts over the many simulated moves.
+     */
+    public void testSimulatedClusterInfoMatchesThePlacementAfterADrain() {
+        final int dataNodes = between(3, 6);
+        final int shards = between(20, 100);
+        final int writeThreads = 8;
+        final long diskSize = 1_000_000L;
+        final var sizes = new HashMap<ShardId, Long>();
+        final var writeLoads = new HashMap<ShardId, Double>();
+        final Function<ClusterState, ClusterInfo> clusterInfo = state -> {
+            final var usedBytes = new HashMap<String, Long>();
+            final var writeLoad = new HashMap<String, Double>();
+            final var shardSizes = new HashMap<String, Long>();
+            final var dataPath = new HashMap<NodeAndShard, String>();
+            for (RoutingNode routingNode : state.getRoutingNodes()) {
+                for (ShardRouting shard : routingNode) {
+                    final long size = sizes.computeIfAbsent(shard.shardId(), ignored -> randomLongBetween(1, 1_000));
+                    final double load = writeLoads.computeIfAbsent(shard.shardId(), ignored -> randomIntBetween(0, 8) * 0.25);
+                    usedBytes.merge(routingNode.nodeId(), size, Long::sum);
+                    writeLoad.merge(routingNode.nodeId(), load, Double::sum);
+                    shardSizes.put(shardIdentifierFromRouting(shard), size);
+                    dataPath.put(NodeAndShard.from(shard), "/data");
+                }
+            }
+            final var disk = new HashMap<String, DiskUsage>();
+            final var threadPools = new HashMap<String, NodeUsageStatsForThreadPools>();
+            for (RoutingNode routingNode : state.getRoutingNodes()) {
+                final String nodeId = routingNode.nodeId();
+                disk.put(nodeId, new DiskUsage(nodeId, nodeId, "/data", diskSize, diskSize - usedBytes.getOrDefault(nodeId, 0L)));
+                threadPools.put(
+                    nodeId,
+                    new NodeUsageStatsForThreadPools(
+                        nodeId,
+                        Map.of(
+                            ThreadPool.Names.WRITE,
+                            new NodeUsageStatsForThreadPools.ThreadPoolUsageStats(
+                                writeThreads,
+                                (float) (writeLoad.getOrDefault(nodeId, 0.0) / writeThreads),
+                                0L
+                            )
+                        )
+                    )
+                );
+            }
+            return ClusterInfo.builder()
+                .leastAvailableSpaceUsage(disk)
+                .mostAvailableSpaceUsage(disk)
+                .shardSizes(shardSizes)
+                .dataPath(dataPath)
+                .shardWriteLoads(writeLoads)
+                .nodeUsageStatsForThreadPools(threadPools)
+                .build();
+        };
+        final var clusterState = drainClusterState(dataNodes, shards, shards, false);
+        // Once the shards are started inline, the simulated cluster info a decider sees after a move, and before the next one in the same
+        // call of the allocator, matches the placement of the shards then.
+        final var checkAfterEachMove = new AtomicBoolean();
+        final var input = DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+                @Override
+                public Decision canRemain(
+                    IndexMetadata indexMetadata,
+                    ShardRouting shardRouting,
+                    RoutingNode node,
+                    RoutingAllocation allocation
+                ) {
+                    assertSimulatedClusterInfoMatchesPlacement(allocation);
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    assertSimulatedClusterInfoMatchesPlacement(allocation);
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+
+                private void assertSimulatedClusterInfoMatchesPlacement(RoutingAllocation allocation) {
+                    if (checkAfterEachMove.get()) {
+                        final var usedBytes = new HashMap<String, Long>();
+                        final var writeLoad = new HashMap<String, Double>();
+                        for (RoutingNode routingNode : allocation.routingNodes()) {
+                            for (ShardRouting shard : routingNode) {
+                                usedBytes.merge(routingNode.nodeId(), sizes.get(shard.shardId()), Long::sum);
+                                writeLoad.merge(routingNode.nodeId(), writeLoads.get(shard.shardId()), Double::sum);
+                            }
+                        }
+                        assertSimulatedClusterInfo(allocation.clusterInfo(), dataNodes, diskSize, writeThreads, usedBytes, writeLoad);
+                    }
+                }
+            }).clusterInfo(clusterInfo.apply(clusterState)).build()
+        );
+
+        for (boolean startShardsInline : new boolean[] { false, true }) {
+            checkAfterEachMove.set(startShardsInline);
+            final var simulated = new AtomicReference<ClusterInfo>();
+            final var desiredBalance = computeDrain(
+                input,
+                Settings.builder().put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), startShardsInline).build(),
+                TimeProviderUtils.create(() -> 0L),
+                new AtomicInteger(),
+                allocation -> simulated.set(allocation.clusterInfo())
+            );
+            assertDrained(desiredBalance, shards, dataNodes);
+
+            final var expectedUsedBytes = new HashMap<String, Long>();
+            final var expectedWriteLoad = new HashMap<String, Double>();
+            for (var entry : desiredBalance.assignments().entrySet()) {
+                for (String nodeId : entry.getValue().nodeIds()) {
+                    expectedUsedBytes.merge(nodeId, sizes.get(entry.getKey()), Long::sum);
+                    expectedWriteLoad.merge(nodeId, writeLoads.get(entry.getKey()), Double::sum);
+                }
+            }
+            assertSimulatedClusterInfo(simulated.get(), dataNodes, diskSize, writeThreads, expectedUsedBytes, expectedWriteLoad);
+        }
+    }
+
+    private static void assertSimulatedClusterInfo(
+        ClusterInfo clusterInfo,
+        int dataNodes,
+        long diskSize,
+        int writeThreads,
+        Map<String, Long> expectedUsedBytes,
+        Map<String, Double> expectedWriteLoad
+    ) {
+        for (int node = 0; node < dataNodes; node++) {
+            final String nodeId = "node-" + node;
+            assertThat(
+                "free disk on " + nodeId,
+                clusterInfo.getNodeMostAvailableDiskUsages().get(nodeId).freeBytes(),
+                equalTo(diskSize - expectedUsedBytes.getOrDefault(nodeId, 0L))
+            );
+            assertThat(
+                "write utilization on " + nodeId,
+                (double) clusterInfo.getNodeUsageStatsForThreadPools()
+                    .get(nodeId)
+                    .threadPoolUsageStatsMap()
+                    .get(ThreadPool.Names.WRITE)
+                    .averageThreadPoolUtilization(),
+                closeTo(expectedWriteLoad.getOrDefault(nodeId, 0.0) / writeThreads, 1e-6)
+            );
+        }
+    }
+
+    /** Everything starts on node-0 or node-1, and node-0 is then drained. */
+    private static DesiredBalanceInput drainInput(int dataNodes, int shards) {
+        return drainInput(dataNodes, shards, Decision.NO);
+    }
+
+    private static DesiredBalanceInput drainInput(int dataNodes, int shards, Decision canRemainOnDrainedNode) {
+        return drainInput(dataNodes, shards, shards, canRemainOnDrainedNode);
+    }
+
+    /** As {@link #drainInput(int, int)}, but only the first {@code startedShards} shards are started, the rest are new and unassigned. */
+    private static DesiredBalanceInput drainInput(int dataNodes, int shards, int startedShards, Decision canRemainOnDrainedNode) {
+        return drainInput(dataNodes, shards, startedShards, canRemainOnDrainedNode, state -> ClusterInfo.EMPTY);
+    }
+
+    private static DesiredBalanceInput drainInput(
+        int dataNodes,
+        int shards,
+        int startedShards,
+        Decision canRemainOnDrainedNode,
+        Function<ClusterState, ClusterInfo> clusterInfo
+    ) {
+        return drainInput(dataNodes, shards, startedShards, canRemainOnDrainedNode, clusterInfo, false);
+    }
+
+    /** @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1 */
+    private static DesiredBalanceInput drainInput(
+        int dataNodes,
+        int shards,
+        int startedShards,
+        Decision canRemainOnDrainedNode,
+        Function<ClusterState, ClusterInfo> clusterInfo,
+        boolean allOnDrainedNode
+    ) {
+        final var clusterState = drainClusterState(dataNodes, shards, startedShards, allOnDrainedNode);
+
+        return DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+                @Override
+                public Decision canRemain(
+                    IndexMetadata indexMetadata,
+                    ShardRouting shardRouting,
+                    RoutingNode node,
+                    RoutingAllocation allocation
+                ) {
+                    return node.nodeId().equals("node-0") ? canRemainOnDrainedNode : Decision.YES;
+                }
+
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+            }).clusterInfo(clusterInfo.apply(clusterState)).build()
+        );
+    }
+
+    /**
+     * @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1 (the first
+     *                         two started shards are always on node-0); the shards that are not started are unassigned
+     */
+    private static ClusterState drainClusterState(int dataNodes, int shards, int startedShards, boolean allOnDrainedNode) {
+        // the first two started shards are pinned to node-0, so require more than two to keep some of them random
+        assertThat(startedShards, greaterThan(2));
+        assertThat(startedShards, lessThanOrEqualTo(shards));
+        var clusterState = createInitialClusterState(dataNodes, shards, 0);
+
+        final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
+        final var routingNodes = clusterState.mutableRoutingNodes();
+        int started = 0;
+        for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext() && started < startedShards;) {
+            iterator.next();
+            // the first two shards are always on node-0 so that there is always more than one shard to drain
+            final String node = allOnDrainedNode || started < 2 ? "node-0" : randomFrom("node-0", "node-1");
+            routingNodes.startShard(iterator.initialize(node, null, 0L, changes), changes, 0L);
+            started++;
+        }
+        return rebuildRoutingTable(clusterState, routingNodes);
+    }
+
+    private static void assertDrained(DesiredBalance desiredBalance, int shards, int dataNodes) {
+        assertThat(desiredBalance.assignments().size(), equalTo(shards));
+        final var shardsPerNode = new HashMap<String, Integer>();
+        for (var assignment : desiredBalance.assignments().values()) {
+            assertThat(assignment.unassigned(), equalTo(0));
+            for (var nodeId : assignment.nodeIds()) {
+                shardsPerNode.merge(nodeId, 1, Integer::sum);
+            }
+        }
+        assertThat(shardsPerNode.containsKey("node-0"), equalTo(false));
+        assertThat(shardsPerNode.size(), equalTo(dataNodes - 1));
+        final var counts = shardsPerNode.values();
+        assertThat(Collections.max(counts) - Collections.min(counts), lessThanOrEqualTo(1));
+    }
+
+    /**
+     * A shard that cannot be allocated, and becomes allocatable because of a move made part-way through a batch, is allocated once the
+     * batch ends rather than between the moves. The desired balance is then not necessarily the one a single move per iteration gives,
+     * but it is complete and still has nothing left on the drained node.
+     */
+    public void testShardsMadeAllocatableDuringABatchAreAllocatedAfterIt() {
+        final int shards = between(20, 60);
+        var clusterState = createInitialClusterState(between(3, 6), shards, 1);
+
+        final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
+        final var routingNodes = clusterState.mutableRoutingNodes();
+        for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext();) {
+            final var shardRouting = iterator.next();
+            if (shardRouting.primary()) {
+                routingNodes.startShard(iterator.initialize(randomFrom("node-0", "node-1"), null, 0L, changes), changes, 0L);
+            }
+        }
+        clusterState = rebuildRoutingTable(clusterState, routingNodes);
+
+        final var input = DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState)
+                .allocationDeciders(new SameShardAllocationDecider(createBuiltInClusterSettings()), new AllocationDecider() {
+                    @Override
+                    public Decision canRemain(
+                        IndexMetadata indexMetadata,
+                        ShardRouting shardRouting,
+                        RoutingNode node,
+                        RoutingAllocation allocation
+                    ) {
+                        return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                    }
+
+                    @Override
+                    public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                        if (node.nodeId().equals("node-0")) {
+                            return Decision.NO;
+                        }
+                        // replicas have to wait until node-0 is half drained
+                        return shardRouting.primary() || allocation.routingNodes().node("node-0").size() <= shards / 4
+                            ? Decision.YES
+                            : Decision.NO;
+                    }
+                })
+                .build()
+        );
+
+        for (boolean startShardsInline : new boolean[] { false, true }) {
+            final var desiredBalance = computeWithShardsStartedInline(input, startShardsInline, new AtomicInteger());
+            assertThat(desiredBalance.assignments().size(), equalTo(shards));
+            for (var assignment : desiredBalance.assignments().values()) {
+                assertThat(assignment.nodeIds().contains("node-0"), equalTo(false));
+                assertThat(assignment.unassigned(), equalTo(0));
+                assertThat(assignment.nodeIds().size(), equalTo(2));
+            }
+        }
+    }
+
+    private static DesiredBalance computeWithShardsStartedInline(
+        DesiredBalanceInput input,
+        boolean startShardsInline,
+        AtomicInteger allocateCalls
+    ) {
+        return computeDrain(
+            input,
+            Settings.builder().put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), startShardsInline).build(),
+            TimeProviderUtils.create(() -> 0L),
+            allocateCalls
+        );
+    }
+
+    private static DesiredBalance computeDrain(
+        DesiredBalanceInput input,
+        Settings settings,
+        TimeProvider timeProvider,
+        AtomicInteger allocateCalls
+    ) {
+        return computeDrain(input, settings, timeProvider, allocateCalls, ignored -> {});
+    }
+
+    /** @param afterAllocate sees the allocation, with the simulated cluster info, each time the allocator returns */
+    private static DesiredBalance computeDrain(
+        DesiredBalanceInput input,
+        Settings settings,
+        TimeProvider timeProvider,
+        AtomicInteger allocateCalls,
+        Consumer<RoutingAllocation> afterAllocate
+    ) {
+        return computeDrain(input, settings, timeProvider, allocateCalls, afterAllocate, ignored -> true);
+    }
+
+    private static DesiredBalance computeDrain(
+        DesiredBalanceInput input,
+        Settings settings,
+        TimeProvider timeProvider,
+        AtomicInteger allocateCalls,
+        Consumer<RoutingAllocation> afterAllocate,
+        Predicate<DesiredBalanceInput> isFresh
+    ) {
+        final var allocator = new BalancedShardsAllocator(settings);
+        return new DesiredBalanceComputer(createBuiltInClusterSettings(settings), timeProvider, new ShardsAllocator() {
+            @Override
+            public void allocate(RoutingAllocation allocation) {
+                allocateCalls.incrementAndGet();
+                allocator.allocate(allocation);
+                afterAllocate.accept(allocation);
+            }
+
+            @Override
+            public ShardAllocationDecision explainShardAllocation(ShardRouting shard, RoutingAllocation allocation) {
+                throw new AssertionError("only used for allocation explain");
+            }
+        }, TEST_ONLY_EXPLAINER).compute(DesiredBalance.BECOME_MASTER_INITIAL, input, new LinkedList<>(), isFresh);
     }
 
     public void testAppliesMoveCommands() {

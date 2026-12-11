@@ -307,8 +307,9 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
         if (newLength <= 0) throw new EOFException("read past EOF: " + this);
 
         if (buffer == EMPTY_BYTEBUFFER) {
-            buffer = ByteBuffer.allocate(bufferSize).order(ByteOrder.LITTLE_ENDIAN); // allocate buffer lazily
+            // seek before allocating, so that a failed seek leaves the buffer empty rather than looking filled with unread bytes
             seekInternal(bufferStart);
+            buffer = ByteBuffer.allocate(bufferSize).order(ByteOrder.LITTLE_ENDIAN); // allocate buffer lazily
         }
         buffer.position(0);
         buffer.limit(newLength);

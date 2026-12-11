@@ -22,6 +22,7 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
+import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -41,13 +42,19 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-/**
- * Transport action used to do a consistent cluster state read against the currently elected master.
- * This action relies on the blob store term lease to ensure that the reading node is still member of the cluster,
- * waiting to re-join otherwise. Once the blob store term lease (term, node-left-generation) are aligned the action
- * tries to read the current (term, version) from the latest known elected master. Knowing the elected master (term, version)
- * the local waits until the locally applied cluster state is at least on the (term, version).
- */
+/// Transport action used to do a consistent cluster state read against the currently elected master.
+///
+/// This action relies on the blob store term lease to ensure that the reading node is still member of the cluster,
+/// waiting to re-join otherwise. Once the blob store term lease (term, node-left-generation) are aligned the action
+/// tries to read the last committed (term, version) from the latest known elected master. Knowing the elected master (term, version)
+/// the local waits until the locally applied cluster state is at least on the (term, version).
+///
+/// We read the master-committed rather than master-applied CS because this action aims to prevent a case where one node
+/// is applying or applied a CS, and another node is currently unaware of it and is attempting to ensure it doesn't perform an invalid
+/// action with stale information. E.g. deleting "dangling" objects in the object store, if master-applied CS was returned, a new CS
+/// could've been committed and sent out to one node which started uploading files, and another node with older CS spots those files,
+/// asks master whether the CS it has applied is newer, it isn't, therefore it considers those files as dangling and deletes them
+/// incorrectly.
 public final class TransportConsistentClusterStateReadAction extends TransportAction<
     TransportConsistentClusterStateReadAction.Request,
     TransportConsistentClusterStateReadAction.Response> {
@@ -64,13 +71,15 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
     private final Executor executor;
     private final StatelessClusterConsistencyService consistencyService;
     private final ThreadPool threadPool;
+    private final Coordinator coordinator;
 
     @Inject
     public TransportConsistentClusterStateReadAction(
         TransportService transportService,
         ActionFilters actionFilters,
         ClusterService clusterService,
-        StatelessClusterConsistencyService consistencyService
+        StatelessClusterConsistencyService consistencyService,
+        Coordinator coordinator
     ) {
         super(NAME, actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.clusterService = clusterService;
@@ -78,6 +87,7 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
         this.executor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
         this.consistencyService = consistencyService;
         this.threadPool = clusterService.threadPool();
+        this.coordinator = coordinator;
         transportService.registerRequestHandler(
             MASTER_NODE_ACTION,
             executor,
@@ -171,14 +181,14 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
                 return;
             }
 
-            var state = clusterService.state();
-            var blockException = state.blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
+            var blockException = clusterService.state().blocks().globalBlockedException(ClusterBlockLevel.METADATA_READ);
             if (blockException != null) {
                 listener.onFailure(blockException);
                 return;
             }
 
-            listener.onResponse(new ReadMasterTermAndVersionResponse(state.term(), state.version()));
+            var committed = coordinator.getLastCommittedAsMaster();
+            listener.onResponse(new ReadMasterTermAndVersionResponse(committed.term(), committed.version()));
         } finally {
             request.decRef();
         }

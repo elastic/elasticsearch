@@ -159,6 +159,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
     final Object mutex = new Object(); // package-private to allow tests to call methods that assert that the mutex is held
     private final SetOnce<CoordinationState> coordinationState = new SetOnce<>(); // initialized on start-up (see doStart)
     private volatile ClusterState applierState; // the state that should be exposed to the cluster state applier
+    private volatile TermAndVersion lastCommittedAsMaster = new TermAndVersion(0, 0);
 
     private final PeerFinder peerFinder;
     private final PreVoteCollector preVoteCollector;
@@ -1585,6 +1586,23 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    public record TermAndVersion(long term, long version) {
+        public TermAndVersion {
+            assert term >= 0 : "term: " + term;
+            assert version >= 0 : "version: " + version;
+        }
+
+        boolean isNewerThan(TermAndVersion other) {
+            return term > other.term || (term == other.term && version > other.version);
+        }
+    }
+
+    /// Term and version of the last state this node committed as master, `(0,0)` if none. Other nodes may apply that state before
+    /// this node does. Never updated by another master's states, so only meaningful on the current master.
+    public TermAndVersion getLastCommittedAsMaster() {
+        return lastCommittedAsMaster;
+    }
+
     private void getLatestStoredStateAfterWinningAnElection(ActionListener<ClusterState> listener, long joiningTerm) {
         // using a SubscribableListener to stay on the current thread if (and only if) nothing async happened
         final var latestStoredStateListener = new SubscribableListener<ClusterState>();
@@ -2218,6 +2236,19 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             }
         }
 
+        private TermAndVersion publishedTermAndVersion() {
+            return new TermAndVersion(publishRequest.getAcceptedState().term(), publishRequest.getAcceptedState().version());
+        }
+
+        /// Called once the commit check passes, before any node is told to apply the state.
+        private void onCommitted() {
+            synchronized (mutex) {
+                // publications run one at a time, each newer than the last, so this never moves backwards
+                assert currentPublication.isPresent() && currentPublication.get() == this : currentPublication + " vs " + this;
+                lastCommittedAsMaster = publishedTermAndVersion();
+            }
+        }
+
         @Override
         protected boolean isPublishQuorum(VoteCollection votes) {
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
@@ -2233,7 +2264,10 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             assert getCurrentTerm() >= publishResponse.getTerm();
             return coordinationState.get().handlePublishResponse(sourceNode, publishResponse).map(applyCommitRequest -> {
                 final var future = new SubscribableListener<ApplyCommitRequest>();
-                beforeCommit(applyCommitRequest.getTerm(), applyCommitRequest.getVersion(), future.map(ignored -> applyCommitRequest));
+                beforeCommit(applyCommitRequest.getTerm(), applyCommitRequest.getVersion(), future.map(ignored -> {
+                    onCommitted();
+                    return applyCommitRequest;
+                }));
                 future.addListener(new ActionListener<>() {
                     @Override
                     public void onResponse(ApplyCommitRequest applyCommitRequest) {}
@@ -2302,6 +2336,8 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         ) {
             assert transportService.getThreadPool().getThreadContext().isSystemContext();
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            assert publishedTermAndVersion().isNewerThan(lastCommittedAsMaster) == false
+                : publishedTermAndVersion() + " vs " + lastCommittedAsMaster;
             try {
                 transportService.sendRequest(
                     destination,

@@ -85,6 +85,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
@@ -102,11 +103,13 @@ import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 public class StoreTests extends ESTestCase {
 
@@ -1260,5 +1263,50 @@ public class StoreTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /// A shard lock that records the details it is given, for tests that check how the close of a store updates them.
+    private static class RecordingShardLock extends DummyShardLock {
+        final List<String> details = new CopyOnWriteArrayList<>();
+
+        RecordingShardLock(ShardId id) {
+            super(id);
+        }
+
+        @Override
+        public void setDetails(String details) {
+            this.details.add(details);
+        }
+
+        String lastDetails() {
+            return details.get(details.size() - 1);
+        }
+    }
+
+    public void testCloseEventsUpdateTheShardLockDetails() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var lock = new RecordingShardLock(shardId);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), lock);
+        store.incRef(); // held by something else, so that closing the store does not release the shard lock
+
+        store.recordCloseEvent("not a close yet");
+        assertThat("events before the close began are ignored", lock.details, empty());
+
+        store.beforeClose();
+        assertThat(lock.lastDetails(), equalTo("closing shard"));
+
+        store.recordCloseEvent("engine close queued");
+        assertThat(
+            lock.lastDetails(),
+            allOf(startsWith("closing shard: engine close queued, 2 store reference(s) held, "), endsWith(" after the close began"))
+        );
+
+        store.close();
+        assertThat(lock.lastDetails(), startsWith("closing shard: store closed by the shard closer, 1 store reference(s) held, "));
+
+        final int updates = lock.details.size();
+        store.decRef(); // the last reference, which releases the shard lock
+        store.recordCloseEvent("too late");
+        assertThat("the shard lock is not updated once it was released", lock.details, hasSize(updates));
     }
 }

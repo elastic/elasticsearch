@@ -178,6 +178,14 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     private final OnClose onClose;
 
     private final AbstractRefCounted refCounter = AbstractRefCounted.of(this::closeInternal); // close us once we are done
+
+    /// Guards the state below. The shard lock must only be updated by its holder, so [#recordCloseEvent] only updates it while
+    /// `shardLockReleased` is false, and [#closeInternal()] sets that before it releases the lock, under the same monitor.
+    private final Object closeEventsMutex = new Object();
+    private long closeStartedNanos; // guarded by closeEventsMutex, zero until beforeClose
+    private boolean closeStarted; // guarded by closeEventsMutex
+    private boolean shardLockReleased; // guarded by closeEventsMutex
+
     private boolean hasIndexSort;
 
     public Store(ShardId shardId, IndexSettings indexSettings, Directory directory, ShardLock shardLock) {
@@ -475,6 +483,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         if (isClosed.compareAndSet(false, true)) {
             // only do this once!
             decRef();
+            recordCloseEvent("store closed by the shard closer");
             logger.debug("store reference count on close: {}", refCounter.refCount());
         }
     }
@@ -489,6 +498,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     private void closeInternal() {
+        markShardLockReleased();
         // Leverage try-with-resources to close the shard lock for us
         try (Closeable c = shardLock) {
             try {
@@ -791,7 +801,53 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     public void beforeClose() {
-        shardLock.setDetails("closing shard");
+        synchronized (closeEventsMutex) {
+            if (closeStarted == false) {
+                closeStarted = true;
+                closeStartedNanos = System.nanoTime();
+            }
+            shardLock.setDetails("closing shard");
+        }
+    }
+
+    /// Records progress of closing the shard that owns this store, for diagnosing a close that keeps the shard lock for a long time.
+    /// Updates the details of the shard lock, which are included in the message of a [ShardLockObtainFailedException] when another
+    /// copy of the shard cannot get the lock, so that it says how far the close got and how many references to this store are still held.
+    ///
+    /// The age that [ShardLockObtainFailedException] reports is the time since the last update, so the time since [#beforeClose()] is
+    /// included in the details.
+    ///
+    /// Does nothing unless [#beforeClose()] has been called, and after the shard lock was released. Never throws.
+    ///
+    /// @param event a short description of what has just happened, for example `"engine close queued"`
+    public void recordCloseEvent(String event) {
+        try {
+            synchronized (closeEventsMutex) {
+                if (closeStarted == false || shardLockReleased) {
+                    return;
+                }
+                final int refCount = refCounter.refCount();
+                final long now = System.nanoTime();
+                shardLock.setDetails(
+                    Strings.format(
+                        "closing shard: %s, %d store reference(s) held, %s after the close began",
+                        event,
+                        refCount,
+                        TimeValue.timeValueNanos(now - closeStartedNanos)
+                    )
+                );
+            }
+        } catch (Exception e) {
+            assert false : e;
+            logger.debug("failed to record close event [" + event + "]", e);
+        }
+    }
+
+    /// Called when the last reference is released, just before the shard lock is. Stops [#recordCloseEvent] from touching the lock.
+    private void markShardLockReleased() {
+        synchronized (closeEventsMutex) {
+            shardLockReleased = true;
+        }
     }
 
     static final class StoreDirectory extends ByteSizeDirectory {

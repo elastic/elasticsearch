@@ -486,6 +486,19 @@ public class NumberColumnTransformTests extends ESTestCase {
         }
     }
 
+    public void testDoubleToDouble_overflow_throws() throws IOException {
+        for (String f : List.of("1e309", "-1e309", "[1e309]", "[1e309, 0.1]", "[0.1, -1e309]")) {
+            try (EscfBatch batch = encode("{\"f\": " + f + "}")) {
+                EscfColumn src = column(batch, "f");
+                IllegalArgumentException ex = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> NumberColumnTransform.toSortableLongColumn(src, NumberType.DOUBLE, false, BytesRefRecycler.NON_RECYCLING_INSTANCE)
+                );
+                assertTrue(f + ": " + ex.getMessage(), ex.getMessage().contains("finite values"));
+            }
+        }
+    }
+
     /**
      * For negative doubles, {@code sortableDoubleBits(rawBits)} must equal
      * {@code doubleToSortableLong(d)} (the branch-free bit-op must handle the sign-flip correctly).

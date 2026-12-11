@@ -219,7 +219,10 @@ public final class NumberColumnTransform {
         return (float) d;
     }
 
-    /** A union row can hold a non-finite double that JSON cannot; the row path rejects it, so reject it to fall back to it. */
+    /**
+     * A JSON number too large for a double, such as {@code 1e309}, parses to infinity, and a binary format can hold any non-finite
+     * double. The row path rejects them, so reject them to fall back to it.
+     */
     private static double finite(double d) {
         if (Double.isFinite(d) == false) {
             throw new IllegalArgumentException("[double] supports only finite values, but got [" + d + "]");
@@ -522,7 +525,9 @@ public final class NumberColumnTransform {
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                builder.setLong(doc, NumericUtils.sortableDoubleBits(cursor.longValue()));
+                final long bits = cursor.longValue();
+                finite(Double.longBitsToDouble(bits));
+                builder.setLong(doc, NumericUtils.sortableDoubleBits(bits));
             }
             return builder.finish(source.docCount());
         }

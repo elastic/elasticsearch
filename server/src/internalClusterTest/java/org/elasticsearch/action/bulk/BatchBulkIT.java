@@ -1752,6 +1752,32 @@ public class BatchBulkIT extends ESIntegTestCase {
         assertThat(items[2].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
     }
 
+    public void testDoubleOverflowInAnArrayFailsOnlyThatItem() {
+        String index = "test-batch-double-overflow";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping("""
+                    {"properties":{"f":{"type":"double"}}}""")
+        );
+        ensureGreen(index);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String f : List.of("[0.1,0.2]", "[1e309,0.1]")) {
+            bulkRequest.add(new IndexRequest(index).opType(DocWriteRequest.OpType.CREATE).source("{\"f\":" + f + "}", XContentType.JSON));
+        }
+        BulkItemResponse[] items = client(findCoordinatingNode()).bulk(bulkRequest).actionGet().getItems();
+        assertFalse(items[0].getFailureMessage(), items[0].isFailed());
+        assertTrue("[1e309,0.1] was indexed into a double field", items[1].isFailed());
+        assertThat(items[1].getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(items[1].getFailureMessage(), containsString("failed to parse field [f] of type [double]"));
+    }
+
     public void testBatchModeWithParseFailures() throws IOException {
         String index = "test-batch-failures";
         createBatchIndex(index, 2, 1);

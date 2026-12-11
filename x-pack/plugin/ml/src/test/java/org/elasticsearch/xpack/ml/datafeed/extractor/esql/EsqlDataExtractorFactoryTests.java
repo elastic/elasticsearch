@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
@@ -16,6 +17,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
@@ -235,6 +237,62 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         );
 
         assertFalse(factory.projection().isActive());
+    }
+
+    public void testCreateShouldLogAtInfoWhenANeededColumnIsMissingFromTheOutput() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        MockLog.assertThatLogger(() -> {
+            assertFalse(
+                createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", "host.name"))
+                    .projection()
+                    .isActive()
+            );
+        },
+            EsqlDataExtractorFactory.class,
+            new MockLog.SeenEventExpectation(
+                "unprojected fallback",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "without a KEEP projection"
+            ),
+            new MockLog.SeenEventExpectation(
+                "missing column name",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "host.name"
+            )
+        );
+    }
+
+    public void testCreateShouldNotLogUnprojectedFallbackWhenProjectionIsActive() {
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null),
+                row("bytes", "long", "numeric", "bytes", "mapped", null),
+                row("host.name", "keyword", "attribute", "host.name", "mapped", null),
+                row("message", "keyword", "attribute", "message", "mapped", null)
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> assertTrue(
+                createFactory(runner, buildDatafeed("datafeed-1", "job-1", null, null), buildJobWithFields("job-1", "bytes", "host.name"))
+                    .projection()
+                    .isActive()
+            ),
+            EsqlDataExtractorFactory.class,
+            new MockLog.UnseenEventExpectation(
+                "unprojected fallback",
+                EsqlDataExtractorFactory.class.getCanonicalName(),
+                Level.INFO,
+                "without a KEEP projection"
+            )
+        );
     }
 
     public void testCreateShouldTakeBucketLengthFromTheIntervalOfTheTimeColumn() {

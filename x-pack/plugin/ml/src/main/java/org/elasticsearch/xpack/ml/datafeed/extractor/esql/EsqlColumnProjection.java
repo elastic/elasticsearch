@@ -23,10 +23,9 @@ import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.E
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.VALUE;
 
 /**
- * The columns of the user query that an extraction query keeps. {@link #NONE} leaves the user query unprojected.
- * <p>
- * Every name is a separate param, because an array param matches nothing in {@code IN} and fails in {@code KEEP}. An identifier
- * param keeps a name with dots, spaces, backticks or {@code *} literal.
+ * Columns kept by appended {@code KEEP}; {@link #NONE} leaves the user query unprojected. One identifier param per column name.
+ * {@link #of} appends {@code KEEP} only when task-start output has every needed column and at least one extra; {@code KEEP} on a
+ * missing name fails with {@code Unknown column}, so absent needed columns run unprojected (see {@link #of}).
  */
 record EsqlColumnProjection(List<String> columns) {
 
@@ -51,15 +50,19 @@ record EsqlColumnProjection(List<String> columns) {
     }
 
     /**
-     * Projects to {@code needed} only when the output has columns beyond them. When a needed column is missing from the output, a
-     * projection would drop it for the whole task even if a later mapping adds it, so the query runs unprojected.
-     *
-     * @param describedColumns the output column names that {@link #describeQuery} returned
+     * {@code KEEP} when every needed column is present and output has extras; else {@link #NONE}.
+     * Missing at start: unprojected; gone after start: {@code KEEP} fails until restart.
+     * @param describedColumns column names from {@link #describeQuery}
      */
     static EsqlColumnProjection of(List<String> needed, Collection<String> describedColumns) {
-        boolean everyNeededColumnPresent = describedColumns.containsAll(needed);
+        boolean everyNeededColumnPresent = missingColumns(needed, describedColumns).isEmpty();
         boolean outputHasOtherColumns = needed.containsAll(describedColumns) == false;
         return everyNeededColumnPresent && outputHasOtherColumns ? new EsqlColumnProjection(needed) : NONE;
+    }
+
+    /** Needed column names that are absent from the described query output. */
+    static List<String> missingColumns(List<String> needed, Collection<String> describedColumns) {
+        return needed.stream().filter(column -> describedColumns.contains(column) == false).toList();
     }
 
     /**

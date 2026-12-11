@@ -70,6 +70,15 @@ public class EsqlColumnProjectionTests extends ESTestCase {
         assertFalse(EsqlColumnProjection.of(List.of(TIME, "bytes"), Set.of(TIME, "message", "host.name")).isActive());
     }
 
+    public void testMissingColumnsShouldListOnlyAbsentNeededNames() {
+        assertThat(EsqlColumnProjection.missingColumns(List.of(TIME, "bytes"), Set.of(TIME, "bytes", "message")), equalTo(List.of()));
+        assertThat(
+            EsqlColumnProjection.missingColumns(List.of(TIME, "bytes", "host.name"), Set.of(TIME, "message")),
+            equalTo(List.of("bytes", "host.name"))
+        );
+        assertThat(EsqlColumnProjection.missingColumns(List.of(TIME), Set.of("message")), equalTo(List.of(TIME)));
+    }
+
     public void testNoneShouldHaveNoColumnsAndNoParams() {
         assertFalse(EsqlColumnProjection.NONE.isActive());
         assertThat(EsqlColumnProjection.NONE.keepParams(), equalTo(List.of()));

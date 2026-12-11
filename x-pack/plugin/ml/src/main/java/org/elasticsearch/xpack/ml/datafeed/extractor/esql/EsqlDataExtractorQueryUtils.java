@@ -58,7 +58,7 @@ final class EsqlDataExtractorQueryUtils {
     }
 
     /**
-     * Appends the {@code projection} {@code KEEP} when it is active, then {@code SORT} on the time field, then
+     * Appends {@code KEEP} when active (fixed at task start; {@link EsqlColumnProjection#of}), then {@code SORT} on the time field, then
      * {@link #INJECTED_ROW_LIMIT}. A smaller user {@code LIMIT} still wins, because
      * it comes earlier in the pipeline; a larger one is capped so truncation is detectable. Capped chunks keep the earliest rows.
      * <p>

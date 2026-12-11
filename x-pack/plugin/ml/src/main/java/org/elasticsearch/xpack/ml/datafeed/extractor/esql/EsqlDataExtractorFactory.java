@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.core.Nullable;
@@ -35,6 +37,8 @@ public record EsqlDataExtractorFactory(
     @Nullable QueryBuilder extraFilters,
     EsqlColumnProjection projection
 ) implements DataExtractorFactory {
+
+    private static final Logger LOGGER = LogManager.getLogger(EsqlDataExtractorFactory.class);
 
     /**
      * Runs the master's {@code DESCRIBE} checks again and keeps the time column it reports, for {@link #timeColumn}, and the columns
@@ -80,10 +84,16 @@ public record EsqlDataExtractorFactory(
                     datafeed.getFrequency(),
                     datafeed.getId()
                 );
-                EsqlColumnProjection projection = EsqlColumnProjection.of(
-                    neededColumns,
-                    EsqlQueryDescription.from(response.response()).columnTypes().keySet()
-                );
+                var describedColumns = EsqlQueryDescription.from(response.response()).columnTypes().keySet();
+                List<String> missingColumns = EsqlColumnProjection.missingColumns(neededColumns, describedColumns);
+                if (missingColumns.isEmpty() == false) {
+                    LOGGER.info(
+                        "[{}] ES|QL query output lacks column(s) {}; extracting without a KEEP projection",
+                        datafeed.getId(),
+                        missingColumns
+                    );
+                }
+                EsqlColumnProjection projection = EsqlColumnProjection.of(neededColumns, describedColumns);
                 handler.onResponse(
                     new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, projection)
                 );

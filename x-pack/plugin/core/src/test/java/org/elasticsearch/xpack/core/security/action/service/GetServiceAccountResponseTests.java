@@ -60,6 +60,7 @@ public class GetServiceAccountResponseTests extends AbstractWireSerializingTestC
                     null,
                     "AlertZero",
                     "AZ",
+                    "#E7664C",
                     null,
                     null,
                     null,
@@ -79,14 +80,29 @@ public class GetServiceAccountResponseTests extends AbstractWireSerializingTestC
                 Map.of("type", "user_managed", "roles", List.of("role-a", "role-b"), "enabled", false, "description", "Worker for my-team")
             )
         );
-        // An account without a description, full name or initials does not report those fields at all.
+        // An account without a description, full name, initials or color does not report those fields at all.
         assertThat(
             fragment(responseMap, "my-team/quiet_worker"),
             equalTo(Map.of("type", "user_managed", "roles", List.of(), "enabled", true))
         );
         assertThat(
             fragment(responseMap, "soc/alert_zero"),
-            equalTo(Map.of("type", "user_managed", "roles", List.of("viewer"), "enabled", true, "full_name", "AlertZero", "initials", "AZ"))
+            equalTo(
+                Map.of(
+                    "type",
+                    "user_managed",
+                    "roles",
+                    List.of("viewer"),
+                    "enabled",
+                    true,
+                    "full_name",
+                    "AlertZero",
+                    "initials",
+                    "AZ",
+                    "color",
+                    "#E7664C"
+                )
+            )
         );
     }
 
@@ -103,6 +119,7 @@ public class GetServiceAccountResponseTests extends AbstractWireSerializingTestC
                     "Triages alerts",
                     "AlertZero",
                     "AZ",
+                    null,
                     null,
                     null,
                     null,
@@ -138,6 +155,7 @@ public class GetServiceAccountResponseTests extends AbstractWireSerializingTestC
                 randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
                 randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
                 randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2),
+                randomBoolean() ? null : randomFrom("#ABC", "#E7664C"),
                 null,
                 null,
                 null,

@@ -604,3 +604,69 @@ teardown:
           }
   - match: { error.type: illegal_argument_exception }
   - match: { error.reason: "sorting is not supported for field [full_name]" }
+
+---
+"Test query by color":
+  - do:
+      security.put_user_managed_service_account:
+        namespace: apps
+        service: worker_1
+        body: >
+          {
+            "roles": ["query_sa_monitor"],
+            "color": "#E7664C"
+          }
+  - match: { created: false }
+
+  - do:
+      security.put_user_managed_service_account:
+        namespace: batch
+        service: nightly_job
+        body: >
+          {
+            "roles": ["query_sa_api_key"],
+            "color": "#54B399"
+          }
+  - match: { created: false }
+
+  - do:
+      security.query_service_accounts:
+        body: >
+          {
+            "query": { "term": { "color": "#E7664C" } }
+          }
+  - match: { total: 1 }
+  - match: { service_accounts.0.username: "apps/worker_1" }
+  - match: { service_accounts.0.color: "#E7664C" }
+
+  # The color is stored as given, so a term query only matches the spelling it was written with.
+  - do:
+      security.query_service_accounts:
+        body: >
+          {
+            "query": { "term": { "color": "#e7664c" } }
+          }
+  - match: { total: 0 }
+
+  # Accounts without one do not report it.
+  - do:
+      security.query_service_accounts:
+        body: >
+          {
+            "query": { "term": { "username": "apps/worker_2" } }
+          }
+  - match: { total: 1 }
+  - is_false: service_accounts.0.color
+
+  # The color is a keyword, so it can be sorted on.
+  - do:
+      security.query_service_accounts:
+        body: >
+          {
+            "query": { "terms": { "username": ["apps/worker_1", "batch/nightly_job"] } },
+            "sort": [ { "color": { "order": "asc" } } ]
+          }
+  - match: { total: 2 }
+  - match: { service_accounts.0.username: "batch/nightly_job" }
+  - match: { service_accounts.0._sort: ["#54B399"] }
+  - match: { service_accounts.1.username: "apps/worker_1" }

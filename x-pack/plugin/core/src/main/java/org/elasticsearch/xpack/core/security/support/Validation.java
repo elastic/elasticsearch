@@ -296,6 +296,7 @@ public final class Validation {
         public static final int MAX_INITIALS_UTF16_LENGTH = 32;
 
         private static final Pattern VALID_COMPONENT = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_-]*$");
+        private static final Pattern VALID_COLOR = Pattern.compile("#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})");
 
         private UserManagedServiceAccounts() {}
 
@@ -393,6 +394,23 @@ public final class Validation {
                 );
             }
             return null;
+        }
+
+        /**
+         * Checks the account's optional color: a hex RGB color of three or six digits after a {@code #}, in either case.
+         * This is what Kibana's avatar component accepts, and that component fails to render on any other value, so a
+         * color that a CSS parser would take, such as one with an alpha channel or a named color, is still refused.
+         * The value is stored as given rather than normalized, so it reads back exactly as it was written.
+         */
+        public static Error validateColor(@Nullable String color) {
+            if (color == null || VALID_COLOR.matcher(color).matches()) {
+                return null;
+            }
+            return new Error(
+                "a service account color must be a hex color of 3 or 6 digits after a [#], such as [#ABC] or [#AABBCC], but ["
+                    + color
+                    + "] was given"
+            );
         }
 
         private static int countGraphemeClusters(String value) {

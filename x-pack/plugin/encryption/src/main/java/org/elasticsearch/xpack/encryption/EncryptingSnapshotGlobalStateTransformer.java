@@ -10,6 +10,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -24,6 +25,8 @@ import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.encryption.spi.EncryptionServiceRegistry;
 
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import javax.crypto.SecretKey;
@@ -71,9 +74,9 @@ public final class EncryptingSnapshotGlobalStateTransformer implements SnapshotG
     }
 
     @Override
-    public Metadata transformForRestore(ProjectId projectId, Metadata metadata, @Nullable SecureString password) {
+    public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, @Nullable SecureString password) {
         if (containsEncryptedData(projectId, metadata) == false) {
-            return metadata;
+            return RestoreTransformation.unchanged(metadata);
         }
         final EncryptedDataHandlerRegistry registry = EncryptedDataHandlerRegistry.getInstance();
         assert registry != null;
@@ -81,13 +84,14 @@ public final class EncryptingSnapshotGlobalStateTransformer implements SnapshotG
         final ProjectMetadata project = metadata.getProject(projectId);
 
         if (password == null) {
-            return dropEncryptedData(metadata, project, registry);
+            return RestoreTransformation.unchanged(dropEncryptedData(metadata, project, registry));
         }
 
         final EncryptionService encryptionService = EncryptionServiceRegistry.getEncryptionService();
         // create wraps every value in a snapshot under one salt, so PBKDF2 runs once
         final SecretKey[] kek = new SecretKey[1];
-        return applyToSnapshotCustoms(metadata, project, registry, existing -> {
+        final Set<String> keyIds = new HashSet<>();
+        final Metadata restored = applyToSnapshotCustoms(metadata, project, registry, existing -> {
             if (SNAPSHOT_PASSWORD_KEY_ID.equals(existing.keyId()) == false) {
                 throw new IllegalArgumentException(
                     "unexpected key id ["
@@ -113,11 +117,32 @@ public final class EncryptingSnapshotGlobalStateTransformer implements SnapshotG
                 throw new IllegalArgumentException("the encrypted_data password is incorrect", e);
             }
             try {
-                return encryptionService.encrypt(plaintext);
+                final EncryptedData reEncrypted = encryptionService.encrypt(plaintext);
+                keyIds.add(reEncrypted.keyId());
+                return reEncrypted;
             } finally {
                 Arrays.fill(plaintext, (byte) 0);
             }
         });
+        return new RestoreTransformation(restored, currentState -> ensureKeysAcceptLateWrite(projectId, keyIds, currentState));
+    }
+
+    /**
+     * The values were re-encrypted before the cluster state update that applies them. A key rotated twice or reset since then no longer
+     * covers them, and applying them would leave them unreadable.
+     */
+    private static void ensureKeysAcceptLateWrite(ProjectId projectId, Set<String> keyIds, ClusterState currentState) {
+        final ProjectEncryptionKeyMetadata keys = currentState.metadata().getProject(projectId).custom(ProjectEncryptionKeyMetadata.TYPE);
+        for (String keyId : keyIds) {
+            if (keys == null || keys.acceptsLateWrite(keyId) == false) {
+                throw new ElasticsearchStatusException(
+                    "project encryption key [{}] was rotated or reset while the restore was in progress, "
+                        + "so nothing was restored and the restore can be retried",
+                    RestStatus.SERVICE_UNAVAILABLE,
+                    keyId
+                );
+            }
+        }
     }
 
     @Override

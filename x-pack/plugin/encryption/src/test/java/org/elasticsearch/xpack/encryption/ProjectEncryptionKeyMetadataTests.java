@@ -306,6 +306,21 @@ public class ProjectEncryptionKeyMetadataTests extends ChunkedToXContentDiffable
         assertTrue(metadata.findRetireableKeyIds(Long.MAX_VALUE).isEmpty());
     }
 
+    public void testAcceptsLateWriteUnderActiveAndMostRecentlyDeactivatedKey() {
+        ProjectEncryptionKeyMetadata metadata = new ProjectEncryptionKeyMetadata(
+            Map.of("k1", entry(50L), "k2", entry(75L), "k3", entry(100L)),
+            "k3",
+            PASSWORD_ID,
+            Map.of(),
+            NO_OP_ENCRYPTION
+        );
+        assertTrue(metadata.acceptsLateWrite("k3"));
+        assertTrue(metadata.acceptsLateWrite("k2"));
+        assertFalse(metadata.acceptsLateWrite("k1"));
+        assertFalse(metadata.acceptsLateWrite("retired"));
+        assertTrue(metadata.findRetireableKeyIds(Long.MAX_VALUE).stream().noneMatch(metadata::acceptsLateWrite));
+    }
+
     public void testWrappedKeyCacheInvalidatedWhenActivePasswordChanges() throws IOException {
         AtomicInteger wrapCount = new AtomicInteger();
         AtomicReference<String> activeId = new AtomicReference<>("v1");

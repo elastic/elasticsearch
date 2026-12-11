@@ -2509,12 +2509,13 @@ public class RestoreServiceTests extends ESTestCase {
             : null;
 
         assertThat(
-            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, encryptedData, metadata),
+            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, encryptedData, metadata).metadata(),
             sameInstance(metadata)
         );
 
         assertThat(
-            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, passwordEncryptedData(), metadata),
+            RestoreService.restoreEncryptedData(failingTransformer(), ProjectId.DEFAULT, snapshotInfo, passwordEncryptedData(), metadata)
+                .metadata(),
             sameInstance(metadata)
         );
         assertWarnings("snapshot [" + snapshotInfo.snapshot() + "] contains no encrypted data, ignoring [encrypted_data]");
@@ -2587,6 +2588,36 @@ public class RestoreServiceTests extends ESTestCase {
         assertThat(e.getCause(), sameInstance(cause));
     }
 
+    public void testRestoreEncryptedDataValidatorFailureNamesSnapshot() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final ElasticsearchStatusException cause = new ElasticsearchStatusException("key was rotated", RestStatus.SERVICE_UNAVAILABLE);
+        final Metadata metadata = Metadata.builder().build();
+        final SnapshotGlobalStateTransformer transformer = new SnapshotGlobalStateTransformer() {
+            @Override
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+                return new RestoreTransformation(metadata, state -> { throw cause; });
+            }
+        };
+        final SnapshotGlobalStateTransformer.RestoreTransformation transformation = RestoreService.restoreEncryptedData(
+            transformer,
+            ProjectId.DEFAULT,
+            snapshotInfoWithEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD),
+            passwordEncryptedData(),
+            metadata
+        );
+        assertThat(transformation.metadata(), sameInstance(metadata));
+
+        final ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> transformation.validator().accept(ClusterState.EMPTY_STATE)
+        );
+        assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        assertThat(e.getMessage(), containsString("cannot restore the encrypted data in snapshot ["));
+        assertThat(e.getMessage(), containsString(":repo:snap/"));
+        assertThat(e.getMessage(), endsWith("]: key was rotated"));
+        assertThat(e.getCause(), sameInstance(cause));
+    }
+
     private static SnapshotInfo snapshotInfoWithEncryptedData(String encryptedDataType) {
         return new SnapshotInfo(
             new Snapshot(ProjectId.DEFAULT, "repo", new SnapshotId("snap", UUIDs.randomBase64UUID())),
@@ -2617,7 +2648,7 @@ public class RestoreServiceTests extends ESTestCase {
     private static SnapshotGlobalStateTransformer failingTransformer() {
         return new SnapshotGlobalStateTransformer() {
             @Override
-            public Metadata transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
                 throw new AssertionError("must not be called");
             }
         };
@@ -2626,7 +2657,7 @@ public class RestoreServiceTests extends ESTestCase {
     private static SnapshotGlobalStateTransformer throwingTransformer(RuntimeException e) {
         return new SnapshotGlobalStateTransformer() {
             @Override
-            public Metadata transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
+            public RestoreTransformation transformForRestore(ProjectId projectId, Metadata metadata, SecureString password) {
                 throw e;
             }
         };

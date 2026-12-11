@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.encryption;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.AbstractNamedDiffable;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.NamedDiff;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -34,9 +36,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 import javax.crypto.SecretKey;
@@ -212,7 +216,7 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
         Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
 
-        Metadata restored = t.transformForRestore(PROJECT_ID, snapshotted, password());
+        Metadata restored = t.transformForRestore(PROJECT_ID, snapshotted, password()).metadata();
 
         TestBlob blob = (TestBlob) restored.getProject(PROJECT_ID).custom(TestBlob.TYPE);
         assertThat(blob.blob.keyId(), equalTo("k1"));
@@ -236,7 +240,7 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
         Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
 
-        assertNull(t.transformForRestore(PROJECT_ID, snapshotted, null).getProject(PROJECT_ID).custom(TestBlob.TYPE));
+        assertNull(t.transformForRestore(PROJECT_ID, snapshotted, null).metadata().getProject(PROJECT_ID).custom(TestBlob.TYPE));
     }
 
     public void testRestoreOfUnsupportedFormatIsNotReportedAsWrongPassword() {
@@ -312,7 +316,7 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         );
         assertThat(e.getMessage(), containsString("unexpected key id [k1]"));
 
-        assertNull(t.transformForRestore(PROJECT_ID, s.metadata(), null).getProject(PROJECT_ID).custom(TestBlob.TYPE));
+        assertNull(t.transformForRestore(PROJECT_ID, s.metadata(), null).metadata().getProject(PROJECT_ID).custom(TestBlob.TYPE));
     }
 
     public void testRestoreWithoutUsableKeyIsNotReportedAsWrongPassword() {
@@ -342,6 +346,58 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
         );
     }
 
+    public void testRestoreValidatorAcceptsActiveAndPreviousKey() {
+        Consumer<ClusterState> validator = restoreValidator(password());
+
+        validator.accept(stateWithKeys(Map.of("k1", 100L), "k1"));
+        validator.accept(stateWithKeys(Map.of("k1", 100L, "k2", 200L), "k2"));
+    }
+
+    /**
+     * The restored value is under k1. With two newer keys nothing re-encrypts it before k1 is retired, and after a retirement or a reset
+     * k1 is gone.
+     */
+    public void testRestoreValidatorRejectsKeyRotatedTwiceOrReset() {
+        Consumer<ClusterState> validator = restoreValidator(password());
+        ClusterState state = randomFrom(
+            stateWithKeys(Map.of("k1", 100L, "k2", 200L, "k3", 300L), "k3"),
+            stateWithKeys(Map.of("k2", 200L, "k3", 300L), "k3"),
+            stateWithKeys(Map.of("k4", 400L), "k4"),
+            stateWithKeys(Map.of(), null)
+        );
+
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> validator.accept(state));
+        assertThat(e.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        assertThat(e.getMessage(), containsString("project encryption key [k1] was rotated or reset while the restore was in progress"));
+        assertThat(e.getMessage(), containsString("nothing was restored and the restore can be retried"));
+    }
+
+    public void testRestoreValidatorIgnoresKeysWhenEncryptedDataIsDropped() {
+        restoreValidator(null).accept(stateWithKeys(Map.of(), null));
+    }
+
+    private Consumer<ClusterState> restoreValidator(SecureString restorePassword) {
+        Setup s = buildSetup();
+        EncryptingSnapshotGlobalStateTransformer t = new EncryptingSnapshotGlobalStateTransformer();
+        Metadata snapshotted = t.transformForSnapshot(PROJECT_ID, s.metadata(), password());
+        return t.transformForRestore(PROJECT_ID, snapshotted, restorePassword).validator();
+    }
+
+    private static ClusterState stateWithKeys(Map<String, Long> generatedAtByKeyId, String activeKeyId) {
+        ProjectMetadata.Builder project = ProjectMetadata.builder(PROJECT_ID);
+        if (activeKeyId != null) {
+            Map<String, ProjectEncryptionKeyMetadata.KeyEntry> keys = new HashMap<>();
+            generatedAtByKeyId.forEach(
+                (id, generatedAt) -> keys.put(id, new ProjectEncryptionKeyMetadata.KeyEntry(randomByteArrayOfLength(32), generatedAt))
+            );
+            project.putCustom(
+                ProjectEncryptionKeyMetadata.TYPE,
+                new ProjectEncryptionKeyMetadata(keys, activeKeyId, "password-id", Map.of(), TestPekEncryption.NO_OP)
+            );
+        }
+        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(project)).build();
+    }
+
     public void testNoHandlersIsNoOp() {
         Setup s = buildSetup();
         EncryptedDataHandlerRegistry.setInstance(randomBoolean() ? null : new EncryptedDataHandlerRegistry(List.of()));
@@ -349,7 +405,7 @@ public class EncryptingSnapshotGlobalStateTransformerTests extends ESTestCase {
 
         assertThat(t.transformForSnapshot(PROJECT_ID, s.metadata(), password()), sameInstance(s.metadata()));
         assertThat(t.transformForSnapshot(PROJECT_ID, s.metadata(), null), sameInstance(s.metadata()));
-        assertThat(t.transformForRestore(PROJECT_ID, s.metadata(), password()), sameInstance(s.metadata()));
+        assertThat(t.transformForRestore(PROJECT_ID, s.metadata(), password()).metadata(), sameInstance(s.metadata()));
         assertFalse(t.containsEncryptedData(PROJECT_ID, s.metadata()));
     }
 

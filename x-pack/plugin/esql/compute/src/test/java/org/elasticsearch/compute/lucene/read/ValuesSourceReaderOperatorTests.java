@@ -121,6 +121,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -1854,6 +1855,77 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
         assertThat(status.sourceFieldReads(), equalTo((long) docCount));
         assertThat(status.sourceBytesLoaded(), greaterThan(0L));
         assertDriverContext(runner.context());
+    }
+
+    public void testZeroJumboSizeStillLoadsEveryDoc() throws IOException {
+        testZeroJumboSizeStillLoadsEveryDoc(false);
+    }
+
+    public void testZeroJumboSizeDocSequenceStillLoadsEveryDoc() throws IOException {
+        testZeroJumboSizeStillLoadsEveryDoc(true);
+    }
+
+    private void testZeroJumboSizeStillLoadsEveryDoc(boolean docSequence) throws IOException {
+        int docCount = between(2, 50);
+        int commitEvery = docSequence ? docCount / 2 : docCount;
+        DriverContext context = driverContext();
+        List<Page> source = CannedSourceOperator.collectPages(simpleInput(context, docCount, commitEvery, docCount));
+        Page input;
+        if (docSequence) {
+            assertThat(reader.leaves(), hasSize(greaterThan(1)));
+            input = CannedSourceOperator.mergePages(source);
+            assertFalse(input.<DocBlock>getBlock(0).asVector().singleSegment());
+        } else {
+            assertThat(source, hasSize(1));
+            input = source.get(0);
+            assertTrue(input.<DocBlock>getBlock(0).asVector().singleSegmentNonDecreasing());
+        }
+        Checks checks = new Checks(Block.MvOrdering.UNORDERED, Block.MvOrdering.UNORDERED);
+        boolean[] seen = new boolean[docCount];
+        int calls = 0;
+        try (
+            Operator operator = new ValuesSourceReaderOperator.Factory(
+                ByteSizeValue.ZERO,
+                List.of(
+                    fieldInfo(mapperService.fieldType("key"), ElementType.INT),
+                    fieldInfo(storedKeywordField("stored_kwd"), ElementType.BYTES_REF)
+                ),
+                new IndexedByShardIdFromSingleton<>(
+                    new ValuesSourceReaderOperator.ShardContext(
+                        reader,
+                        (sourcePaths) -> SourceLoader.FROM_STORED_SOURCE,
+                        STORED_FIELDS_SEQUENTIAL_PROPORTIONS
+                    )
+                ),
+                randomBoolean(),
+                0,
+                randomDoubleBetween(0.1, 10.0, true),
+                docSequence ? 1 : docSequenceBytesRefFieldThreshold(),
+                () -> 0L
+            ).get(context)
+        ) {
+            operator.addInput(input);
+            while (operator.canProduceMoreDataWithoutExtraInput() && calls < 10 * docCount) {
+                calls++;
+                Page out = operator.getOutput();
+                assertThat(out, not(nullValue()));
+                try {
+                    assertThat(out.getPositionCount(), equalTo(1));
+                    int key = out.<IntBlock>getBlock(1).asVector().getInt(0);
+                    assertFalse("duplicate doc key " + key, seen[key]);
+                    seen[key] = true;
+                    checks.strings(out.getBlock(2), 0, key);
+                } finally {
+                    out.releaseBlocks();
+                }
+            }
+            assertThat(operator.canProduceMoreDataWithoutExtraInput(), is(false));
+        }
+        assertThat(calls, equalTo(docCount));
+        for (int d = 0; d < docCount; d++) {
+            assertTrue("missing doc key " + d, seen[d]);
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     private void testSequentialStoredFields(boolean sequential, int docCount) throws IOException {

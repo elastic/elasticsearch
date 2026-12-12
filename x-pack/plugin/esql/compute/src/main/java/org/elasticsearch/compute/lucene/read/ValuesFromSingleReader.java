@@ -233,7 +233,8 @@ class ValuesFromSingleReader extends ValuesReader {
         }
         int p = offset;
         long estimated = 0;
-        while (p < docs.count() && estimated < jumboBytes) {
+        // Always load at least one doc per call, like ValuesFromDocSequence, so a budget <= 0 still makes progress.
+        while (p < docs.count() && (p == offset || estimated < jumboBytes)) {
             int doc = docs.get(p++);
             storedFields.advanceTo(doc);
             for (RowStrideReaderWork work : rowStrideReaders) {

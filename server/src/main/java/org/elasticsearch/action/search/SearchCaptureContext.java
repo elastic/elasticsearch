@@ -14,6 +14,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xcontent.ToXContent;
 
@@ -62,6 +63,22 @@ public class SearchCaptureContext extends QueryCaptureContext {
         Exception error
     ) {
         this(task, namedWriteableRegistry, request, null, tookInNanos, error);
+    }
+
+    /**
+     * The request as it was received, before it was rewritten.
+     */
+    public SearchRequest getRequest() {
+        return request;
+    }
+
+    /**
+     * The response, or {@code null} if the search failed. It is ref-counted and may be released once the sinks have handled
+     * the context, so whatever a sink needs of it is copied while handling it.
+     */
+    @Nullable
+    public SearchResponse getResponse() {
+        return response;
     }
 
     /** The query rendered with {@code params}, which select how float vectors are written. */
@@ -125,6 +142,17 @@ public class SearchCaptureContext extends QueryCaptureContext {
             return null;
         }
         return response.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
+    }
+
+    /**
+     * The peak memory of the search, or {@code null} if it reported none.
+     */
+    @Nullable
+    SearchMemoryMetrics getSearchMemory() {
+        if (response == null) {
+            return null;
+        }
+        return response.getDirectoryMetrics().metrics(SearchMemoryMetrics.NAME) instanceof SearchMemoryMetrics metrics ? metrics : null;
     }
 
     @Override

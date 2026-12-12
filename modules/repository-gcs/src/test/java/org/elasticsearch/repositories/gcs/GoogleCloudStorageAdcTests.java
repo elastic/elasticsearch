@@ -21,6 +21,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 
@@ -143,6 +144,7 @@ public class GoogleCloudStorageAdcTests extends ESTestCase {
         var clientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             clientBuilder,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
         );
         final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
@@ -152,12 +154,13 @@ public class GoogleCloudStorageAdcTests extends ESTestCase {
             .build();
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
 
-        final var storage = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector());
-        assertThat(storage.getOptions().getCredentials(), notNullValue());
-        assertTrue(
-            "GCP metadata server should have been contacted to obtain Application Default Credentials",
-            metadataServerContacted.get()
-        );
+        try (var clientRef = service.client(projectIdForClusterClient(), "default", "repo", new GcsRepositoryStatsCollector())) {
+            assertThat(clientRef.storage().getOptions().getCredentials(), notNullValue());
+            assertTrue(
+                "GCP metadata server should have been contacted to obtain Application Default Credentials",
+                metadataServerContacted.get()
+            );
+        }
     }
 
     private ProjectId projectIdForClusterClient() {

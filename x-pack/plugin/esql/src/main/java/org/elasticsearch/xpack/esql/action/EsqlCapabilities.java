@@ -1247,6 +1247,12 @@ public class EsqlCapabilities {
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -5393,6 +5399,18 @@ public class EsqlCapabilities {
          * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
          */
         APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

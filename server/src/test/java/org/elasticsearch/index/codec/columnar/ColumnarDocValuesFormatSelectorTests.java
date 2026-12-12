@@ -16,6 +16,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
@@ -59,6 +60,11 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         assertWriteVersion(
             FormatVersion.VERSION_VALUES_LENGTH,
             IndexVersions.COLUMNAR_VALUES_LENGTH,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS)
+        );
+        assertWriteVersion(
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
         );
         assertWriteVersion(FormatVersion.VERSION_PLAIN_CHUNK_RANGES, IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP, IndexVersion.current());
@@ -68,6 +74,16 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         for (IndexVersion created : List.of(first, last, IndexVersionUtils.randomVersionBetween(first, last))) {
             assertEquals(created.toString(), expected, ColumnarDocValuesFormatSelector.writeVersion(created));
         }
+    }
+
+    /** An index written without null slots has mappers that drop every null, so none reaches the codec. */
+    public void testAnIndexWrittenWithoutNullSlotsDropsNulls() {
+        final IndexVersion created = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+        );
+        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS, ColumnarDocValuesFormatSelector.writeVersion(created));
+        assertTrue(ColumnarNullPolicy.dropsNulls(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), created));
     }
 
     private static IndexVersion randomEligibleVersion() {

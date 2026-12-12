@@ -37,7 +37,8 @@ package org.elasticsearch.columnar;
  *       {@code readFrom} methods.
  *   <li>Register the new id in the relevant registry (field types, numeric transforms and terminals,
  *       block-byte codecs, skip-index codecs).
- *   <li>Add BASELINE fixtures to a BWC fixture test class before the bump merges.
+ *   <li>Extend the documents of {@code ColumnarFormatVersionRoundTripTests}, which writes and reads back every version, to
+ *       cover what the new version changes.
  * </ol>
  */
 public record FormatVersion(int version) {
@@ -60,15 +61,22 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_VALUES_LENGTH = new FormatVersion(2);
 
-    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
-    public static final long UNKNOWN_LENGTH = -1;
+    /**
+     * The integration drops nulls before they reach the codec, so a string column holds no null slot and its metadata records
+     * no null count. An index writes all of its segments in one version, so a merge into this version never meets a null slot,
+     * and writing one throws.
+     */
+    public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
 
     /**
      * The skip region of a plain string column may hold the bounds of each chunk of a column that is not in order, and
-     * its metadata may instead record that such a region was judged not worth writing. A {@link #VERSION_VALUES_LENGTH}
+     * its metadata may instead record that such a region was judged not worth writing. A {@link #VERSION_NO_NULL_SLOTS}
      * reader knows neither.
      */
-    public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(3);
+    public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(4);
+
+    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
+    public static final long UNKNOWN_LENGTH = -1;
 
     /** The layout a new segment is written in. */
     public static final FormatVersion CURRENT = VERSION_PLAIN_CHUNK_RANGES;

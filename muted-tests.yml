@@ -527,11 +527,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteRemovesMetadataAndPages
   issue: https://github.com/elastic/elasticsearch/issues/168915
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testSourceIsReleasedWhenShardFailsAfterCharging
-  issue: https://github.com/elastic/elasticsearch/issues/168997
 - class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -554,16 +549,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169144
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDocumentFromTranslogWithoutRoomInBreakerFailsAlone
-  issue: https://github.com/elastic/elasticsearch/issues/169181
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDocumentWithoutRoomInBreakerFailsAlone
-  issue: https://github.com/elastic/elasticsearch/issues/169026
 - class: org.elasticsearch.datastreams.TSDBSyntheticIdsIT
   tasks:
   - :modules:data-streams:internalClusterTest
@@ -662,3 +647,28 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTrailingSlashWithoutFormatIsNotAFolder
   issue: https://github.com/elastic/elasticsearch/issues/169714
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testPageFailuresDoNotStopLaterBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169861
+- class: org.elasticsearch.xpack.esql.action.ExternalWorkerLossIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testWaitForAWorkerEndsWhenTheQueryNeedsNoMore
+  issue: https://github.com/elastic/elasticsearch/issues/169867
+- class: org.elasticsearch.xpack.esql.optimizer.rules.RuleUtilsFoldableRefsTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testLeftHashJoinBuildSideIsNotFoldable
+  issue: https://github.com/elastic/elasticsearch/issues/169870
+- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
+  tasks:
+  - :x-pack:plugin:esql:qa:testFixtures:test
+  method: testCsvTestsDataLoaderExecution
+  issue: https://github.com/elastic/elasticsearch/issues/169903
+- class: org.elasticsearch.xpack.ilm.CCRIndexLifecycleIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testTsdbLeaderIndexRolloverAndSyncAfterWaitUntilEndTime {targetCluster=FOLLOWER}
+  issue: https://github.com/elastic/elasticsearch/issues/169915

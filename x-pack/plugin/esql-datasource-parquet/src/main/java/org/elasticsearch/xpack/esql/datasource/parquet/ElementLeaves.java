@@ -95,8 +95,8 @@ final class ElementLeaves {
      * @return {@code null} when the file does not have the column, so no row has elements
      * @throws IllegalArgumentException when the file has the column but cannot answer the request: it is not a list of
      *                                  objects, it sits inside another repeated field, two of its element fields flatten
-     *                                  to one name, a requested field has another type, or no field is read and its
-     *                                  element has no fields
+     *                                  to one name, a requested field has another type or is a decimal or float16, or
+     *                                  no field is read and its element has no fields
      * @throws IllegalStateException    when a field is requested twice, which no schema produces
      */
     @Nullable
@@ -159,6 +159,18 @@ final class ElementLeaves {
         if (wanted == DataType.UNSUPPORTED || wanted == DataType.NULL) {
             return new Field(name, FieldKind.UNREAD, null);
         }
+        if (terminal.typed() && isDecimalOrFloat16(terminal.type())) {
+            // Inference types both as DOUBLE, but the element decode has no path for either encoding.
+            throw new IllegalArgumentException(
+                "Cannot read element field ["
+                    + column
+                    + "."
+                    + name
+                    + "] in ["
+                    + fileLocation
+                    + "]: decimal and float16 fields are not supported"
+            );
+        }
         DataType fileType = terminal.typed() ? ParquetFormatReader.convertParquetTypeToEsql(terminal.type()) : DataType.UNSUPPORTED;
         DataType readAs;
         if (fileType == wanted || (DataType.isString(fileType) && DataType.isString(wanted))) {
@@ -186,6 +198,12 @@ final class ElementLeaves {
             FieldKind.VALUES,
             leafInfo(fileSchema.getColumnDescription(append(elementPath, terminal.pathBelowElement())), readAs)
         );
+    }
+
+    private static boolean isDecimalOrFloat16(Type type) {
+        LogicalTypeAnnotation logical = type.getLogicalTypeAnnotation();
+        return logical instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
     }
 
     /**

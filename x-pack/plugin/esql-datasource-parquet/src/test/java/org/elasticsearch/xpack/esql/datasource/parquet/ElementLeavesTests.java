@@ -269,6 +269,39 @@ public class ElementLeavesTests extends ESTestCase {
         );
     }
 
+    /**
+     * Decimal and float16 fields infer as DOUBLE but the element decode reads neither, so a request for one is refused
+     * before any I/O, whatever the decimal's physical type.
+     */
+    public void testDecimalAndFloat16FieldsAreRefused() {
+        String text = collection(
+            "standard",
+            "optional int32 d32 (DECIMAL(9,2)); optional int64 d64 (DECIMAL(18,2)); optional binary db (DECIMAL(20,2)); "
+                + "optional fixed_len_byte_array(16) df (DECIMAL(30,2)); optional fixed_len_byte_array(2) h (FLOAT16); "
+                + "optional double ok;",
+            false
+        );
+        for (String name : List.of("d32", "d64", "db", "df", "h")) {
+            String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "items", value(name, DataType.DOUBLE)))
+                .getMessage();
+            assertEquals(
+                "Cannot read element field [items." + name + "] in [" + FILE + "]: decimal and float16 fields are not supported",
+                message
+            );
+            assertNoInternalNames(message);
+        }
+        assertEquals(FieldKind.VALUES, resolve(text, "items", value("ok", DataType.DOUBLE)).fields().get(0).kind());
+    }
+
+    /** A decimal field nobody reads stays out of the way: unread when requested as unsupported, and a valid count leaf. */
+    public void testUnrequestedDecimalFieldResolves() {
+        String text = collection("standard", "optional int32 d (DECIMAL(9,2));", false);
+        Plan unread = resolve(text, "items", value("d", DataType.UNSUPPORTED));
+        assertEquals(FieldKind.UNREAD, unread.fields().get(0).kind());
+        assertEquals(Set.of("items.list.element.d"), unread.leafPaths());
+        assertCountLeaf(text, "items.list.element.d", 1);
+    }
+
     private static void assertMismatch(String text, DatasetField field, String expected) {
         String message = expectThrows(IllegalArgumentException.class, () -> resolve(text, "items", field)).getMessage();
         assertEquals("Cannot read element field " + expected, message);

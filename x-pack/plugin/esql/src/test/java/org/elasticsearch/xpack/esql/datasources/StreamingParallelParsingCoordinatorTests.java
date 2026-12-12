@@ -5098,8 +5098,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
     /**
      * A header wider than can be read is the user's to fix, so capturing it under a settled schema fails the read with
-     * that 400 and warns the operator about nothing. Logging it would put a file only the user can change in the
-     * operator's log.
+     * that 400 and warns the operator about nothing.
      */
     @TestLogging(
         value = "org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator:WARN",

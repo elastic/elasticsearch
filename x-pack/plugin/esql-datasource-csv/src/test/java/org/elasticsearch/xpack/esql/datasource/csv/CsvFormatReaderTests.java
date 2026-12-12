@@ -1654,7 +1654,7 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * {@code withBlockFactory} (every split after the per-query factory) and {@code withReadConfig}
-     * (every file) copy the reader with the same {@code WITH} options. Rebuilding {@code CsvMapper}
+     * (every file) copy the reader with the same format options. Rebuilding {@code CsvMapper}
      * there is wasted work; the copy must keep the receiver's mapper.
      */
     public void testWithBlockFactoryReusesSharedCsvMapper() {

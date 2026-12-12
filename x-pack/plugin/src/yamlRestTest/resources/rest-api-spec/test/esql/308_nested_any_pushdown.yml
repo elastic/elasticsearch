@@ -461,7 +461,15 @@ setup:
   - match: { values: [["n1", false]] }
 
 ---
-"a runtime field under a nested path reads the parent document, so the predicate is not pushed":
+"a runtime field under a nested path is a column of the parent document":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: na_runtime
@@ -494,24 +502,31 @@ setup:
       esql.query:
         allow_partial_results: false
         body:
-          query: 'FROM na_runtime | WHERE NESTED_ANY(items.calculated == 5) | KEEP id | SORT id | LIMIT 10'
-  - match: { values: [["a"]] }
-  - match: { documents_found: 2 }
-  - do:
-      esql.query:
-        allow_partial_results: false
-        body:
-          query: 'FROM na_runtime | EVAL h = NESTED_ANY(items.calculated == 5) | KEEP id, h | SORT id | LIMIT 10'
+          query: 'FROM na_runtime | EVAL h = items.calculated == 5, any = NESTED_ANY(items.qty + 0 >= 0) | KEEP id, h | SORT id | LIMIT 10'
   - match: { values: [["a", true], ["b", false]] }
   - do:
       esql.query:
         allow_partial_results: false
         body:
-          query: 'FROM na_runtime | WHERE NESTED_ANY(items.calculated == 5 AND items.qty + 0 >= 0) | KEEP id | SORT id | LIMIT 10'
+          query: 'FROM na_runtime | WHERE items.calculated == 5 AND NESTED_ANY(items.qty + 0 >= 0) | KEEP id | SORT id | LIMIT 10'
   - match: { values: [["a"]] }
+  - do:
+      catch: /Field \[items\.calculated\] is outside the nested scope/
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime | WHERE NESTED_ANY(items.calculated == 5) | KEEP id | LIMIT 10'
 
 ---
-"a child mapped in one index and a runtime field in another is read per index, not pushed":
+"a name that is a child in one index and a runtime field in another cannot be read":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: na_runtime_mixed_a
@@ -558,13 +573,39 @@ setup:
           - { "id": "b1", "parent_value": 5, "items": [ { "qty": 1 } ] }
           - { "index": { "_index": "na_runtime_mixed_b", "_id": "b2" } }
           - { "id": "b2", "parent_value": 6, "items": [ { "qty": 1 } ] }
+          - { "index": { "_index": "na_runtime_mixed_a", "_id": "a3" } }
+          - { "id": "a3", "parent_value": 5, "items": [] }
+          - { "index": { "_index": "na_runtime_mixed_b", "_id": "b3" } }
+          - { "id": "b3", "parent_value": 5, "items": [] }
   - match: { errors: false }
   - do:
+      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is a runtime field in some indices/'
       esql.query:
         allow_partial_results: false
         body:
           query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.calculated == 5) | KEEP id | SORT id | LIMIT 10'
-  # Whether a node pushes the predicate is decided from the shards it holds, so how many documents are found depends on which
-  # nodes the two indices land on. Only the rows are the same everywhere.
-  - match: { values: [["a1"], ["b1"]] }
+  - do:
+      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is a runtime field in some indices/'
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_* | EVAL h = NESTED_ANY(items.calculated == 5) | KEEP id, h | SORT id | LIMIT 10'
+  - do:
+      catch: '/NESTED_ANY cannot read \[items.calculated\]: it is a runtime field in some indices/'
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.calculated IS NULL) | KEEP id | LIMIT 10'
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.qty == 1) | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["a1"], ["a2"], ["b1"], ["b2"]] }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_a | WHERE NESTED_ANY(items.calculated == 5) | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["a1"]] }
 

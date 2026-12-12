@@ -27,9 +27,11 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -47,8 +49,9 @@ import java.util.Set;
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
-     * Rewrites nested names inside {@code NESTED_ANY} onto the private schema. Leaves every other name unresolved. A column of the
-     * query with the same name replaces the child, as a later definition does everywhere else, so that is an error.
+     * Rewrites nested names inside {@code NESTED_ANY} onto the private schema. Leaves every other name unresolved. A column the
+     * query defines with the same name replaces the child, as a later definition does everywhere else, so that is an error. The
+     * parent column of a runtime field that shares the child's name does not: some indices own the name one way and some the other.
      */
     public static LogicalPlan scope(LogicalPlan plan, List<Attribute> childrenOutput) {
         if (plan instanceof Eval eval) {
@@ -120,9 +123,77 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
+        rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
         return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+    }
+
+    /**
+     * A name that one index maps as a child and another defines as a runtime field is not a nested field in every index. The
+     * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it.
+     */
+    private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
+        for (Attribute attribute : reads.children().values()) {
+            String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
+            if (isRuntimeFieldOfTheRows(input, name)) {
+                throw error(
+                    nested,
+                    "NESTED_ANY cannot read ["
+                        + name
+                        + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
+                );
+            }
+        }
+    }
+
+    /**
+     * Whether an index whose documents are the rows read defines {@code name} as a runtime field. This looks at the indices
+     * rather than at the columns that reach the predicate, so dropping or renaming the runtime field's column does not hide it.
+     * A LOOKUP JOIN index is resolved without the nested fields, so it never has one. The right side of an independent subquery
+     * join gives values to compare, not rows, so its indices are not looked at.
+     */
+    private static boolean isRuntimeFieldOfTheRows(LogicalPlan plan, String name) {
+        if (plan instanceof EsRelation relation) {
+            return namesAParentRuntimeField(relation.output(), name);
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
+            if (isRuntimeFieldOfTheRows(child, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether a nested collection in {@code output} has a runtime field of its parent documents named {@code name}. */
+    private static boolean namesAParentRuntimeField(List<Attribute> output, String name) {
+        for (Attribute attribute : output) {
+            if (attribute instanceof FieldAttribute field
+                && field.field() instanceof NestedScopeField scope
+                && scope.parentRuntimeFields().contains(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a column the query defined has this name. The column of a runtime field of the parent documents that shares the
+     * child's name is not one: it is beside the child, not a replacement of it.
+     */
+    private static boolean queryColumnReplaces(List<Attribute> output, String name) {
+        for (Attribute column : output) {
+            if (column.synthetic() || column.name().equals(name) == false) {
+                continue;
+            }
+            if (column instanceof FieldAttribute field
+                && field.field() instanceof NestedScopeField == false
+                && namesAParentRuntimeField(output, name)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
     }
 
     /** The private nested schema in the plan's output, by name, and the paths of the nested objects it describes. */
@@ -248,7 +319,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (candidate instanceof FieldAttribute field
                 && field.name().equals(scopedName)
                 && field.field() instanceof NestedScopeField scope) {
-                if (assigned.contains(attribute.name()) || replacedByColumn(output, attribute.name())) {
+                if (assigned.contains(attribute.name()) || queryColumnReplaces(output, attribute.name())) {
                     throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {

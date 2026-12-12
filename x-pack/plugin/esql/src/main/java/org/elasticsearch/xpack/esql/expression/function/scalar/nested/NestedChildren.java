@@ -135,13 +135,16 @@ public final class NestedChildren implements Releasable {
                 if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
                     return keyChild(context, driverContext, name, type, union, settings, configuration);
                 }
+                if (fieldType instanceof AbstractScriptFieldType) {
+                    // A script field type, such as a runtime field, runs on the parent documents, so this shard has no such child
+                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+                }
                 BlockLoader loader = context.nestedChildBlockLoader(
                     name,
                     new BlockLoaderWarnings(driverContext, Source.EMPTY),
                     settings.blockLoaderSizeOrdinals(),
                     settings.blockLoaderSizeScript()
                 );
-                BitSetProducer parents = shards.get(shard).parents();
                 if (loader instanceof FallbackSyntheticSourceBlockLoader fallback) {
                     // The child's own _ignored_source misses the values the nested object or an object above it keeps whole, so
                     // they are read from the _source. It holds them under the paths of the field, not of an alias to it, and
@@ -149,15 +152,7 @@ public final class NestedChildren implements Releasable {
                     Set<String> sourcePaths = context.executionContext().sourcePath(fieldType.name());
                     loader = new NestedChildSourceBlockLoader(fallback, sourcePaths.isEmpty() ? Set.of(fieldType.name()) : sourcePaths);
                 }
-                if (fieldType instanceof AbstractScriptFieldType && parents != null) {
-                    // This shard maps the name as a runtime field, which runs on the parent rather than on the child
-                    loader = new NestedParentBlockLoader(
-                        loader,
-                        parents,
-                        context::newSourceLoader,
-                        NestedParentBlockLoader.valueBlockFactory(driverContext.blockFactory())
-                    );
-                } else if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
+                if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
                     driverContext.addWarning(
                         Strings.format(
                             "Field [%s] cannot be retrieved from the filtered _source of index [%s]; returning null",
@@ -642,8 +637,7 @@ public final class NestedChildren implements Releasable {
         /**
          * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
          * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
-         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
-         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
+         * the batch holding its last children ends with it, so it never shares a batch with another parent.
          */
         private void fill() {
             boolean resumed = entered;

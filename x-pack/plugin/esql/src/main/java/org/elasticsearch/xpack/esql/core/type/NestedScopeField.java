@@ -26,8 +26,8 @@ import java.util.TreeMap;
 
 /**
  * Analysis-only schema for fields under a mapped {@code nested} object. It is requested only by a query that uses
- * {@code NESTED_EXPAND}, and it stays out of ordinary field resolution so a query without that command still hides
- * nested fields.
+ * {@code NESTED_EXPAND} or {@code NESTED_ANY}, and it stays out of ordinary field resolution so a query without them still
+ * hides nested fields.
  */
 public final class NestedScopeField extends EsField {
     public static final String NAMESPACE = "$$nested_scope";
@@ -60,6 +60,7 @@ public final class NestedScopeField extends EsField {
     private final String conflict;
     @Nullable
     private final EsField leaf;
+    private final Set<String> parentRuntimeFields;
 
     /**
      * @param conflict how the indices disagree on the nested mapping of this field, or {@code null} if they agree. Only a
@@ -76,11 +77,29 @@ public final class NestedScopeField extends EsField {
         @Nullable String conflict,
         @Nullable EsField leaf
     ) {
+        this(name, type, properties, path, kind, conflict, leaf, Set.of());
+    }
+
+    /**
+     * @param parentRuntimeFields for a {@link Kind#COLLECTION}, the names under it that some index defines as runtime fields, which
+     *                            are fields of the parent documents rather than children; empty for the other kinds
+     */
+    private NestedScopeField(
+        String name,
+        DataType type,
+        Map<String, EsField> properties,
+        String path,
+        Kind kind,
+        @Nullable String conflict,
+        @Nullable EsField leaf,
+        Set<String> parentRuntimeFields
+    ) {
         super(name, type, properties, false, TimeSeriesFieldType.NONE);
         this.path = path;
         this.kind = kind;
         this.conflict = conflict;
         this.leaf = leaf;
+        this.parentRuntimeFields = Set.copyOf(parentRuntimeFields);
     }
 
     public String path() {
@@ -102,9 +121,17 @@ public final class NestedScopeField extends EsField {
         return leaf;
     }
 
+    /**
+     * The names under this collection that some index defines as runtime fields. A runtime field is defined at the root of the
+     * mapping, so in the indices that define it the name is a column of the parent documents, not a child.
+     */
+    public Set<String> parentRuntimeFields() {
+        return parentRuntimeFields;
+    }
+
     @Override
     public EsField withProperties(Map<String, EsField> properties) {
-        return new NestedScopeField(getName(), getDataType(), properties, path, kind, conflict, leaf);
+        return new NestedScopeField(getName(), getDataType(), properties, path, kind, conflict, leaf, parentRuntimeFields);
     }
 
     @Override
@@ -118,7 +145,8 @@ public final class NestedScopeField extends EsField {
                 path,
                 kind,
                 conflict,
-                leaf == null ? null : leaf.withDataType(esDataType)
+                leaf == null ? null : leaf.withDataType(esDataType),
+                parentRuntimeFields
             );
     }
 
@@ -136,20 +164,21 @@ public final class NestedScopeField extends EsField {
         return path.equals(other.path)
             && kind == other.kind
             && Objects.equals(conflict, other.conflict)
-            && Objects.equals(leaf, other.leaf);
+            && Objects.equals(leaf, other.leaf)
+            && parentRuntimeFields.equals(other.parentRuntimeFields);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, kind, conflict, leaf);
+        return Objects.hash(super.hashCode(), path, kind, conflict, leaf, parentRuntimeFields);
     }
 
     /**
-     * Whether {@code field} belongs to the private nested scope rather than to ordinary resolution.
-     * Each shard decides how to read a child it maps as a runtime field.
+     * Whether {@code field} belongs to the private nested scope rather than to ordinary resolution. A runtime field is defined at
+     * the root of the mapping whatever its name, so one named under a nested object is an ordinary field of the parent documents.
      */
     public static boolean inNestedScope(IndexFieldCapabilities field, Map<String, IndexFieldCapabilities> fields) {
-        return pathFor(field.name(), fields) != null;
+        return field.isRuntimeField() == false && pathFor(field.name(), fields) != null;
     }
 
     /** The nested collection that owns {@code name} in this index, or {@code null} when none does. */
@@ -259,6 +288,8 @@ public final class NestedScopeField extends EsField {
 
     /** What the indices map, before any of it is judged. */
     private static final class MappingFacts {
+        /** For each nested path, the runtime fields that some index names under it. */
+        final Map<String, Set<String>> parentRuntimeFields = new HashMap<>();
         /** Every field under a nested object in some index, by full name. */
         final Map<String, ScopedMapping> scoped = new TreeMap<>();
         /** For each nested path, the first index that maps it as something other than {@code nested}. */
@@ -271,6 +302,10 @@ public final class NestedScopeField extends EsField {
                 for (var fc : fields.values()) {
                     String path = pathFor(fc.name(), fields);
                     if (path == null) {
+                        continue;
+                    }
+                    if (fc.isRuntimeField()) {
+                        facts.parentRuntimeFields.computeIfAbsent(path, k -> new HashSet<>()).add(fc.name());
                         continue;
                     }
                     ScopedMapping mapping = facts.scoped.computeIfAbsent(fc.name(), k -> new ScopedMapping(path, response.getIndexName()));
@@ -334,8 +369,13 @@ public final class NestedScopeField extends EsField {
         Kind kind,
         String path,
         @Nullable String conflict,
-        @Nullable EsField leaf
-    ) {}
+        @Nullable EsField leaf,
+        Set<String> parentRuntimeFields
+    ) {
+        ResolvedField(String fullName, DataType type, Kind kind, String path, @Nullable String conflict, @Nullable EsField leaf) {
+            this(fullName, type, kind, path, conflict, leaf, Set.of());
+        }
+    }
 
     private static List<ResolvedField> resolve(MappingFacts facts, LeafMerger merger) {
         List<ResolvedField> resolved = new ArrayList<>(facts.scoped.size());
@@ -347,7 +387,17 @@ public final class NestedScopeField extends EsField {
             if (anyCollection) {
                 boolean allCollection = mapping.caps.stream().allMatch(fc -> fc.type().equals("nested"));
                 if (allCollection) {
-                    resolved.add(new ResolvedField(fullName, DataType.SOURCE, Kind.COLLECTION, mapping.firstPath, conflict, null));
+                    resolved.add(
+                        new ResolvedField(
+                            fullName,
+                            DataType.SOURCE,
+                            Kind.COLLECTION,
+                            mapping.firstPath,
+                            conflict,
+                            null,
+                            facts.parentRuntimeFields.getOrDefault(fullName, Set.of())
+                        )
+                    );
                 } else {
                     EsField unsupported = new UnsupportedEsField(fullName.substring(fullName.lastIndexOf('.') + 1), List.of("nested"));
                     resolved.add(new ResolvedField(fullName, DataType.UNSUPPORTED, Kind.VALUE, mapping.firstPath, conflict, unsupported));
@@ -404,7 +454,16 @@ public final class NestedScopeField extends EsField {
             Map<String, EsField> properties = parent.containsKey(name) ? parent.get(name).getProperties() : new TreeMap<>();
             parent.put(
                 name,
-                new NestedScopeField(name, field.type(), properties, field.path(), field.kind(), field.conflict(), field.leaf())
+                new NestedScopeField(
+                    name,
+                    field.type(),
+                    properties,
+                    field.path(),
+                    field.kind(),
+                    field.conflict(),
+                    field.leaf(),
+                    field.parentRuntimeFields()
+                )
             );
         }
         return new EsField(NAMESPACE, DataType.OBJECT, roots, false, TimeSeriesFieldType.NONE);

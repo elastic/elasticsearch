@@ -26,10 +26,12 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.aMapWithSize;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * The nested fields of a mapping are read into their private schema only for a query that asked field caps for them. Without that
@@ -147,12 +149,117 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(((NestedScopeField) nested.withWidenedSmallNumeric()).leaf().getDataType(), equalTo(DataType.INTEGER));
     }
 
+    public void testRuntimeFieldNamedUnderANestedFieldIsAnOrdinaryColumnAndNoChild() {
+        Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"));
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(mapping.get(NestedScopeField.NAMESPACE).getProperties().get("items").getProperties(), aMapWithSize(1));
+        assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(collection(mapping, "items").parentRuntimeFields(), equalTo(Set.of("items.calc")));
+    }
+
+    public void testNestedChildNamedLikeARuntimeFieldOfAnotherIndexIsAChildAndTheRuntimeFieldTheOrdinaryColumn() {
+        Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"), childIndex("mp"));
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(ordinary(mapping, "items", "calc"), not(instanceOf(TypeConflictedField.class)));
+        assertThat(((NestedScopeField) nestedLeaf(mapping, "items", "calc")).conflict(), nullValue());
+        assertThat(collection(mapping, "items").parentRuntimeFields(), equalTo(Set.of("items.calc")));
+    }
+
+    public void testTheOrdinaryColumnTakesItsTypeFromTheRuntimeIndicesOnly() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("rt", field("items", "nested"), field("items.sku", "keyword"), runtimeField("items.calc", "long")),
+            index("mp", field("items", "nested"), field("items.sku", "keyword"), field("items.calc", "keyword"))
+        );
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.KEYWORD));
+    }
+
+    public void testTheOwnerOfANameCanDifferInEveryIndex() {
+        Map<String, EsField> mapping = resolve(true, runtimeIndex("a"), childIndex("b"), runtimeIndex("c"));
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(((NestedScopeField) nestedLeaf(mapping, "items", "calc")).conflict(), nullValue());
+    }
+
+    public void testFieldFromANodeThatDoesNotReportRuntimeFieldsStaysAChild() {
+        Map<String, EsField> mapping = resolve(true, childIndex("old"));
+        assertThat(mapping, not(hasKey("items")));
+        assertThat(nestedLeaf(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+        assertThat(collection(mapping, "items").parentRuntimeFields(), equalTo(Set.of()));
+    }
+
+    private static FieldCapabilitiesIndexResponse runtimeIndex(String name) {
+        return index(
+            name,
+            field("id", "keyword"),
+            field("items", "nested"),
+            field("items.sku", "keyword"),
+            runtimeField("items.calc", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse childIndex(String name) {
+        return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.calc", "long"));
+    }
+
+    private static IndexFieldCapabilities runtimeField(String name, String type) {
+        return new IndexFieldCapabilitiesBuilder(name, type).isRuntimeField(true).build();
+    }
+
+    private static NestedScopeField collection(Map<String, EsField> mapping, String collection) {
+        return (NestedScopeField) mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection);
+    }
+
+    private static EsField ordinary(Map<String, EsField> mapping, String object, String name) {
+        return mapping.get(object).getProperties().get(name);
+    }
+
+    public void testARuntimeFieldOfOneIndexHidesAKeyOfANestedFlattenedFieldOfAnother() {
+        FieldCapabilitiesIndexResponse runtime = index(
+            "runtime",
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.attrs.color", "keyword").isRuntimeField(true).build()
+        );
+        FieldCapabilitiesIndexResponse flattened = index("flattened", field("items", "nested"), field("items.attrs", "flattened"));
+        IndexResolver.NamedFields named = new IndexResolver.NamedFields(Set.of("items.attrs.color"), Set.of());
+        Map<String, EsField> mapping = resolve(named, true, runtime, flattened);
+        assertThat(nestedLeaf(mapping, "items", "attrs").getProperties(), anEmptyMap());
+        assertThat(ordinary(mapping, "items", "attrs").getProperties().get("color").getDataType(), equalTo(DataType.KEYWORD));
+    }
+
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {
         return mapping.get(NestedScopeField.NAMESPACE).getProperties().get(collection).getProperties().get(name);
     }
 
     private static FieldCapabilitiesIndexResponse nestedIndex(String name) {
         return index(name, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"), field("items.qty", "long"));
+    }
+
+    private static Map<String, EsField> resolve(
+        IndexResolver.NamedFields namedFields,
+        boolean nestedScope,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        return IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                namedFields,
+                nestedScope
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        ).get().mapping();
     }
 
     private static Map<String, EsField> resolve(boolean nestedScope, FieldCapabilitiesIndexResponse... indices) {

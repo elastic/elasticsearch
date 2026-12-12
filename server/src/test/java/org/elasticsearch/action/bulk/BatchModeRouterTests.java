@@ -17,6 +17,8 @@ import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
+import org.elasticsearch.cluster.metadata.IndexReshardingState;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
@@ -45,6 +47,7 @@ import org.junit.After;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -759,6 +762,79 @@ public class BatchModeRouterTests extends ESTestCase {
             assertThat(indexRequest.index(), indexRequest.indexSource().hasSourceRow(), equalTo(indexRequest.index().equals("enabled")));
         }
         BatchModeRouter.validateBatchAlignment(requestsByShard, batches);
+        router.close();
+    }
+
+    public void testInlineEncodersRouteAnIndexBeingSplitByTheStateOfItsTarget() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        IndexMetadata unsplit = plainMetadata("splitting", 1, true);
+        ShardId sourceShard = new ShardId(unsplit.getIndex(), 0);
+        ShardId targetShard = new ShardId(unsplit.getIndex(), 1);
+        IndexReshardingState.Split.TargetShardState targetState = randomFrom(
+            IndexReshardingState.Split.TargetShardState.CLONE,
+            IndexReshardingState.Split.TargetShardState.HANDOFF,
+            IndexReshardingState.Split.TargetShardState.SPLIT
+        );
+        IndexReshardingMetadata resharding = IndexReshardingMetadata.newSplitByMultiple(1, 2);
+        if (targetState != IndexReshardingState.Split.TargetShardState.CLONE) {
+            resharding = resharding.transitionSplitTargetToNewState(targetShard, IndexReshardingState.Split.TargetShardState.HANDOFF);
+        }
+        if (targetState == IndexReshardingState.Split.TargetShardState.SPLIT) {
+            resharding = resharding.transitionSplitTargetToNewState(targetShard, IndexReshardingState.Split.TargetShardState.SPLIT);
+        }
+        IndexMetadata splitting = IndexMetadata.builder(unsplit)
+            .reshardingMetadata(resharding)
+            .reshardAddShards(2)
+            .setRoutingNumShards(2)
+            .build();
+
+        // The shard that each document is for once the target shard has the handoff, as an index of two shards routes it
+        IndexRouting routingOfTwoShards = IndexRouting.fromIndexMetadata(plainMetadata("splitting", 2));
+        Map<String, Integer> shardForId = new HashMap<>();
+        List<String> ids = new ArrayList<>();
+        for (int shard = 0; shard < 2; shard++) {
+            for (int i = randomIntBetween(3, 15); i > 0; i--) {
+                String id;
+                do {
+                    id = randomAlphaOfLength(10);
+                } while (shardForId.containsKey(id) || routingOfTwoShards.indexShard(new IndexRequest().id(id)) != shard);
+                shardForId.put(id, shard);
+                ids.add(id);
+            }
+        }
+        Collections.shuffle(ids, random());
+        BulkRequest bulkRequest = new BulkRequest();
+        for (String id : ids) {
+            bulkRequest.add(new IndexRequest("splitting").id(id).source("{\"id\":\"" + id + "\"}", XContentType.JSON));
+        }
+
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        assertThat(router, notNullValue());
+        var requestsByShard = routeAll(router, bulkRequest, project(splitting));
+        Map<ShardId, SourceBatch> batches = takeShardBatches(router);
+
+        Set<ShardId> shardsWithItems = targetState == IndexReshardingState.Split.TargetShardState.CLONE
+            ? Set.of(sourceShard)
+            : Set.of(sourceShard, targetShard);
+        assertThat(requestsByShard.keySet(), equalTo(shardsWithItems));
+        assertThat(batches.keySet(), equalTo(shardsWithItems));
+        assertShardsAligned(requestsByShard, batches);
+        for (Map.Entry<ShardId, List<BulkItemRequest>> entry : requestsByShard.entrySet()) {
+            for (BulkItemRequest item : entry.getValue()) {
+                IndexRequest indexRequest = (IndexRequest) item.request();
+                int expectedShard = targetState == IndexReshardingState.Split.TargetShardState.CLONE
+                    ? 0
+                    : shardForId.get(indexRequest.id());
+                assertThat(
+                    "shard of " + indexRequest.id() + " with the target in " + targetState,
+                    entry.getKey().id(),
+                    equalTo(expectedShard)
+                );
+                // The row of the item is the document of the item, not that of another item that its shard's batch has
+                indexRequest.indexSource().ensureInlineSource();
+                assertThat(asMap(indexRequest.source()), equalTo(Map.of("id", indexRequest.id())));
+            }
+        }
         router.close();
     }
 

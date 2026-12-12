@@ -40,8 +40,11 @@ import java.util.List;
  * sum(negative.counts)}. Multivalued columns are encoded as a list of structs.
  */
 class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
+    private final ScalarArrowFormatters.AsFloat64 doubleFormatter;
+
     ExponentialHistogramArrowFormatter(ArrowResponseState state, DataType esqlType) {
         super(state, esqlType, Types.MinorType.STRUCT);
+        this.doubleFormatter = new ScalarArrowFormatters.AsFloat64(state, DataType.DOUBLE);
     }
 
     @Override
@@ -164,13 +167,6 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
             releasables.add(negativeCounts);
         }
 
-        DoubleBlock sumBlock = block.getSumBlock();
-        DoubleBlock minBlock = block.getMinBlock();
-        DoubleBlock maxBlock = block.getMaxBlock();
-        int sumAbsent = absentCount(block, asList, sumBlock);
-        int minAbsent = absentCount(block, asList, minBlock);
-        int maxAbsent = absentCount(block, asList, maxBlock);
-
         addSimpleFieldNodes(block, asList, nodes);
         if (asList) {
             addListOffsets(bufs, bufWriters, block);
@@ -180,14 +176,9 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         nodes.add(new ArrowFieldNode(items, 0)); // scale
         addIntChild(bufs, bufWriters, scales);
 
-        nodes.add(new ArrowFieldNode(items, sumAbsent)); // sum
-        addDoubleSubBlockChild(bufs, bufWriters, block, asList, sumBlock, sumAbsent);
-
-        nodes.add(new ArrowFieldNode(items, minAbsent)); // min
-        addDoubleSubBlockChild(bufs, bufWriters, block, asList, minBlock, minAbsent);
-
-        nodes.add(new ArrowFieldNode(items, maxAbsent)); // max
-        addDoubleSubBlockChild(bufs, bufWriters, block, asList, maxBlock, maxAbsent);
+        addDoubleSubBlockChild(block, block.getSumBlock(), asList, items, nodes, bufs, bufWriters, releasables);
+        addDoubleSubBlockChild(block, block.getMinBlock(), asList, items, nodes, bufs, bufWriters, releasables);
+        addDoubleSubBlockChild(block, block.getMaxBlock(), asList, items, nodes, bufs, bufWriters, releasables);
 
         nodes.add(new ArrowFieldNode(items, 0)); // zero
         nodes.add(new ArrowFieldNode(items, 0)); // zero.count
@@ -233,34 +224,29 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         addNonNullableListBuffers(bufs, bufWriters, offsets, Long.BYTES, out -> writeLongs(out, counts));
     }
 
-    private static int absentCount(Block block, boolean asList, DoubleBlock subBlock) {
-        if (subBlock.mayHaveNulls() == false) {
-            return 0;
-        }
-        int items = arrowValueCount(block, asList);
-        if (subBlock.areAllValuesNull()) {
-            return items;
-        }
-        int count = 0;
-        Items cursor = new Items(block, asList);
-        while (cursor.next()) {
-            int index = cursor.valueIndex();
-            if (index < 0 || subBlock.isNull(index)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
     private void addDoubleSubBlockChild(
+        ExponentialHistogramBlock parentBlock,
+        DoubleBlock subBlock,
+        boolean asList,
+        int items,
+        List<ArrowFieldNode> nodes,
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
-        Block block,
-        boolean asList,
-        DoubleBlock subBlock,
-        int absentCount
+        List<Releasable> releasables
     ) {
-        int items = arrowValueCount(block, asList);
+        if (asList == false) {
+            // Single-valued blocks (and ConstantNullBlock) align 1:1 with sub-block positions.
+            assert subBlock.getPositionCount() == parentBlock.getPositionCount()
+                : "Expected sub-block with [" + parentBlock.getPositionCount() + "] positions, got [" + subBlock.getPositionCount() + "]";
+            doubleFormatter.convert(subBlock, false, nodes, bufs, bufWriters, releasables);
+            return;
+        }
+        // In list mode, null parent positions are omitted from the struct items. Each null parent position contributes one null
+        // entry to `subBlock`, and each non-null empty histogram contributes one null entry, so the difference is exact.
+        int absentCount = subBlock.nullValuesCount() - parentBlock.nullValuesCount();
+        assert absentCount >= 0 && absentCount <= items
+            : "Unexpected absent count [" + absentCount + "] for [" + items + "] histogram items";
+        nodes.add(new ArrowFieldNode(items, absentCount));
         if (absentCount == 0) {
             addEmptyValidity(bufs, bufWriters);
         } else {
@@ -270,10 +256,9 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
                     return writeAllFalseValidity(out, items);
                 }
                 BitPacker valid = new BitPacker(out);
-                Items cursor = new Items(block, asList);
+                Items cursor = new Items(parentBlock, true);
                 while (cursor.next()) {
-                    int index = cursor.valueIndex();
-                    valid.add(index >= 0 && subBlock.isNull(index) == false);
+                    valid.add(subBlock.isNull(cursor.valueIndex()) == false);
                 }
                 return valid.finish();
             });
@@ -284,10 +269,10 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
             if (subBlock.areAllValuesNull()) {
                 return writeZeroes(out, bytes);
             }
-            Items cursor = new Items(block, asList);
+            Items cursor = new Items(parentBlock, true);
             while (cursor.next()) {
                 int index = cursor.valueIndex();
-                if (index < 0 || subBlock.isNull(index)) {
+                if (subBlock.isNull(index)) {
                     out.writeDoubleLE(0);
                 } else {
                     out.writeDoubleLE(subBlock.getDouble(subBlock.getFirstValueIndex(index)));

@@ -143,6 +143,14 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     }
 
     /**
+     * Whether the query returns every row it produces, with no default limit added and no cap on an explicit one. Only a request that
+     * streams its pages out without holding them asks for this, so it is never set from a request body or sent to another node.
+     */
+    public boolean unlimitedResults() {
+        return false;
+    }
+
+    /**
      * Copies {@code source}, except that the copy is synchronous or asynchronous as given.
      */
     EsqlQueryRequest(EsqlQueryRequest source, boolean async) {

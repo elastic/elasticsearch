@@ -76,6 +76,7 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_QUERY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_CPU;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_LOAD;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESOURCES_WAIT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_RESULT_COUNT;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
@@ -184,6 +185,8 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
                 lessThanOrEqualTo(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_LOAD)))
             );
             assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_WAIT)), greaterThanOrEqualTo(0L));
+            // and the memory the shards held for it
+            assertThat(Long.valueOf(message.get(QUERY_FIELD_RESOURCES_PEAK_MEMORY)), greaterThan(0L));
             assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThanOrEqualTo(1));
             assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), greaterThanOrEqualTo(0));
             assertThat(message.getOrDefault(QUERY_FIELD_SHARDS + "failed", "0"), equalTo("0"));

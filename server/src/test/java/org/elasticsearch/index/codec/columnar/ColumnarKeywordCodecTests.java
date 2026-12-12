@@ -467,7 +467,11 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         }
         final Map<IndexVersion, Long> bytes = new LinkedHashMap<>();
         final Map<IndexVersion, Integer> formatVersions = new LinkedHashMap<>();
-        for (IndexVersion created : List.of(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)) {
+        for (IndexVersion created : List.of(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
+            IndexVersions.COLUMNAR_VALUES_LENGTH
+        )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
                 .put(columnarSettings(IndexMode.COLUMNAR, true))
@@ -498,18 +502,60 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             formatVersions.put(created, columnarFormatVersion(index));
         }
         final String both = INDEX + "-created-*";
-        assertHitCount(client().prepareSearch(both).setSize(0), 2L * values.size());
+        assertHitCount(client().prepareSearch(both).setSize(0), 3L * values.size());
         assertHitCount(
             client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
-            2
+            3
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
-        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
             greaterThan(bytes.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG))
         );
+    }
+
+    /**
+     * An index created on or after {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} writes {@link FormatVersion#VERSION_NO_NULL_SLOTS}. One
+     * created before it keeps its older format, whether it drops nulls or keeps a document of only nulls.
+     */
+    public void testAnIndexThatDropsNullsWritesNoNullSlots() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        final List<String> docs = List.of("[null]", "[\"a\", null]", "\"\"", "[]", "[null, null]", "\"b\"");
+        final Map<IndexVersion, FormatVersion> formats = Map.of(
+            IndexVersion.current(),
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS),
+            FormatVersion.VERSION_VALUES_LENGTH,
+            legacyNullsVersion(),
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN
+        );
+        for (IndexVersion created : formats.keySet()) {
+            final String index = INDEX + "-created-" + created.id();
+            final Settings settings = Settings.builder().put(codecSettings(mode, created)).put("index.compound_format", false).build();
+            createIndex(index, settings, "@timestamp", "type=date", "kw", "type=keyword");
+            for (int i = 0; i < docs.size(); i++) {
+                prepareIndex(index).setId(Integer.toString(i))
+                    .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + i + "Z\",\"kw\":" + docs.get(i) + "}", XContentType.JSON)
+                    .get();
+                // One segment per document gives the force merge inputs.
+                indicesAdmin().prepareFlush(index).get();
+            }
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(mode, created);
+            // Documents 0 and 4 hold only nulls.
+            final List<String> withValue = dropsNulls ? List.of("1", "2", "5") : List.of("0", "1", "2", "4", "5");
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            assertEquals("flushed " + created, withValue, hits(index, QueryBuilders.existsQuery("kw")));
+
+            // Flushes write compound files, which hide the format version. The merge writes separate files, so read it after.
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertEquals("merged " + created, formats.get(created).version(), columnarFormatVersion(index));
+            assertEquals("merged " + created, withValue, hits(index, QueryBuilders.existsQuery("kw")));
+        }
     }
 
     private int columnarFormatVersion(String index) throws IOException {

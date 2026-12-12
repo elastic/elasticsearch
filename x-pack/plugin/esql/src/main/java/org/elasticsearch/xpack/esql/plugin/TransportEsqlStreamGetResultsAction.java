@@ -16,6 +16,9 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
@@ -34,6 +37,8 @@ import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
 
+import java.util.List;
+
 /**
  * Reads a stored stream result on the node that receives the request, the counterpart of {@code TransportEsqlAsyncGetResultsAction}.
  * Unlike the async action it never forwards the request to another node: the result is read from the stream index, not from the memory of
@@ -46,16 +51,48 @@ import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
  * <p>
  * Streams are stored behind a feature flag: on a node that has it off, every stream is not found.
  * <p>
- * TODO (follow-up): on a cluster with security the request does not get here. {@code RBACEngine} does not know the action as one that
- *  carries no indices, as it knows the async GET, and fails the request. The action has to be added to
- *  {@code RBACEngine#isAsyncRelatedAction}.
+ * On a cluster with security the request carries no indices for {@code RBACEngine} to authorize. The engine only checks that the caller
+ * has the privilege for the action on some index, see {@code RBACEngine#isStreamRelatedAction}, and the check above decides whether
+ * the caller may read this stream.
  */
 public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStreamResultRequest, ActionResponse.Empty> {
+
+    /** Cluster-wide cap on the number of rows in one batch of pages read from a stored result. */
+    public static final Setting<Integer> STREAM_MAX_BATCH_ROWS_SETTING = Setting.intSetting(
+        "esql.stream.max_batch_rows",
+        1000,
+        1,
+        10_000,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /** Cluster-wide cap on the bytes in one batch of pages read from a stored result. */
+    public static final Setting<ByteSizeValue> STREAM_MAX_BATCH_BYTES_SETTING = Setting.byteSizeSetting(
+        "esql.stream.max_batch_bytes",
+        ByteSizeValue.ofMb(1),
+        ByteSizeValue.ofBytes(1),
+        ByteSizeValue.ofMb(16),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /** Gate the settings behind {@link EsqlStreamResultsIndexDescriptor#FEATURE_FLAG} */
+    public static List<Setting<?>> settings() {
+        return settings(EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
+    }
+
+    static List<Setting<?>> settings(boolean resultsStored) {
+        return resultsStored ? List.of(STREAM_MAX_BATCH_ROWS_SETTING, STREAM_MAX_BATCH_BYTES_SETTING) : List.of();
+    }
 
     private final Client client;
     private final ProjectResolver projectResolver;
     private final BlockFactory blockFactory;
     private final StreamSearchSecurity security;
+    /** The current values of the batch settings. A change applies to the reads that start after it. */
+    private volatile int maxBatchRows;
+    private volatile long maxBatchBytes;
 
     @Inject
     public TransportEsqlStreamGetResultsAction(
@@ -72,6 +109,9 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         this.projectResolver = projectResolver;
         this.blockFactory = blockFactoryProvider.blockFactory();
         this.security = new StreamSearchSecurity(new SecurityContext(clusterService.getSettings(), threadPool.getThreadContext()), client);
+        ClusterSettings clusterSettings = clusterService.getClusterSettings();
+        clusterSettings.initializeAndWatchIfRegistered(STREAM_MAX_BATCH_ROWS_SETTING, v -> maxBatchRows = v);
+        clusterSettings.initializeAndWatchIfRegistered(STREAM_MAX_BATCH_BYTES_SETTING, v -> maxBatchBytes = v.getBytes());
     }
 
     @Override
@@ -86,8 +126,10 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
             EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId())
         );
+        // the limits only apply to reads of data pages, not to the lookup of the stream: they are fixed once the producer is created
         findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
-            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l).start();
+            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l, maxBatchRows, maxBatchBytes)
+                .start();
         }));
     }
 

@@ -34,10 +34,6 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
@@ -51,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -107,6 +104,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.zip.GZIPOutputStream;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
@@ -256,9 +255,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         int parallelism
     ) throws Exception {
         InputStream stream = new ByteArrayInputStream(buildContent(500).getBytes(StandardCharsets.UTF_8));
-        List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
         ExecutorService executor = Executors.newFixedThreadPool(6);
         try (
             CloseableIterator<Page> iter = StreamingParallelParsingCoordinator.parallelRead(
@@ -2015,9 +2012,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private static final long MTIME = 1_700_000_000_000L;
 
-        private static final List<Attribute> SCHEMA = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
         private final LineFormatReader delegate;
         private final String path;
@@ -4642,20 +4637,19 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Production drain: {@code waitForReady} then {@link ExternalSourceDrainUtils#tryAdvanceOrPark}.
      * Does not call {@code hasNext}. Does not close {@code iterator}. {@code onPark} runs on the
-     * consumer thread when the drain parks, with the iterator's chunk cursor after POISON skips.
+     * consumer thread when the drain parks on either wait, with the iterator's chunk cursor after
+     * POISON skips. {@code waitForReady} can skip a POISON and park at the next chunk.
      */
     private static List<String> drainLinesViaTryAdvanceOrPark(CloseableIterator<Page> iterator, @Nullable IntConsumer onPark)
         throws Exception {
         List<String> lines = new ArrayList<>();
         BytesRef scratch = new BytesRef();
         while (true) {
-            awaitReady(iterator);
+            awaitReady(iterator, onPark);
             Holder<SubscribableListener<Void>> blockedOn = new Holder<>();
             Page page = ExternalSourceDrainUtils.tryAdvanceOrPark(iterator, blockedOn);
             if (blockedOn.get() != null) {
-                if (onPark != null && iterator instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
-                    onPark.accept(streaming.consumerChunkIndex());
-                }
+                notifyPark(iterator, onPark);
                 awaitListener(blockedOn.get());
                 continue;
             }
@@ -4670,10 +4664,17 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
-    private static void awaitReady(CloseableIterator<Page> pages) throws Exception {
+    private static void awaitReady(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) throws Exception {
         SubscribableListener<Void> ready = pages.waitForReady();
         if (ready.isDone() == false) {
+            notifyPark(pages, onPark);
             awaitListener(ready);
+        }
+    }
+
+    private static void notifyPark(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) {
+        if (onPark != null && pages instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
+            onPark.accept(streaming.consumerChunkIndex());
         }
     }
 
@@ -5107,7 +5108,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
+            List.of(datasetColumn("line", DataType.KEYWORD, true)),
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -6116,7 +6117,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
         final AtomicInteger metadataCalls;
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
@@ -6139,7 +6140,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private LineFormatReader(
             long minSegment,
-            List<Attribute> resolvedSchema,
+            List<DatasetField> resolvedSchema,
             AtomicInteger metadataCalls,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
@@ -6166,14 +6167,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             LineFormatReader bound = new LineFormatReader(
                 minSegment,
                 schema,
@@ -6330,7 +6329,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new GatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gatedChunkIndex, gate, gatedReached);
         }
 
@@ -6402,7 +6401,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new AllChunksGatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gate, parsersAtGate);
         }
 
@@ -6483,9 +6482,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = new ArrayList<>(columns);
+            List<DatasetField> schema = new ArrayList<>(columns);
             for (int c = 0; c < columns; c++) {
-                schema.add(new ReferenceAttribute(Source.EMPTY, null, name(c), DataType.KEYWORD, Nullability.TRUE, null, false));
+                schema.add(datasetColumn(name(c), DataType.KEYWORD, true));
             }
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
@@ -6505,7 +6504,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new WideHeaderLineFormatReader((LineFormatReader) delegate.withSchema(schema), columns);
         }
 
@@ -6574,14 +6573,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return this;
         }
 
@@ -6668,7 +6665,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             // Streaming coordinator swaps `reader` for the result; keep the publishing wrapper so
             // post-inference chunk reads still record under `path`.
             LineFormatReader bound = (LineFormatReader) delegate.withSchema(schema);
@@ -6770,11 +6767,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             // Return a non-null schema so the coordinator's first-chunk inference does not
             // mask the injected parser failure being tested here.
-            return new SimpleSourceMetadata(
-                List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
-                formatName(),
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("line", DataType.KEYWORD, true)), formatName(), object.path().toString());
         }
 
         @Override
@@ -6840,13 +6833,13 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
 
         QuoteAwareLineFormatReader(long minSegment) {
             this(minSegment, null);
         }
 
-        private QuoteAwareLineFormatReader(long minSegment, List<Attribute> resolvedSchema) {
+        private QuoteAwareLineFormatReader(long minSegment, List<DatasetField> resolvedSchema) {
             this.minSegment = minSegment;
             this.resolvedSchema = resolvedSchema;
         }
@@ -6863,14 +6856,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new QuoteAwareLineFormatReader(minSegment, schema);
         }
 

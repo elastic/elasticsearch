@@ -7,6 +7,7 @@
 package org.elasticsearch.repositories.blobstore.testkit.analyze;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import org.elasticsearch.common.settings.Settings;
@@ -26,7 +27,12 @@ import static org.hamcrest.Matchers.not;
 public class GCSRepositoryAnalysisRestIT extends AbstractRepositoryAnalysisRestTestCase {
     private static final boolean USE_FIXTURE = Booleans.parseBoolean(System.getProperty("test.google.fixture", "true"));
 
-    private static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(USE_FIXTURE, "bucket", "o/oauth2/token");
+    private static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
+        USE_FIXTURE,
+        "bucket",
+        "o/oauth2/token",
+        ListFieldsMode.REQUIRED
+    );
 
     private static ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .module("repository-gcs")

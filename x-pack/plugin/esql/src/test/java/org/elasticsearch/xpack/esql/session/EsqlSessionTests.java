@@ -115,6 +115,7 @@ import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -167,13 +168,13 @@ public class EsqlSessionTests extends ESTestCase {
             new ReferenceAttribute(EMPTY, "y", DataType.INTEGER),
             new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)
         );
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(ExternalSchema.fieldsOf(schema));
         Map<String, Object> config = Map.of("schema_resolution", "first_file_wins");
         AtomicInteger sourcePathReads = new AtomicInteger();
         ExternalRelation relation = new ExternalRelation(
             EMPTY,
             resource,
-            new SimpleSourceMetadata(schema, "parquet", resource, null, null, Map.of(), config),
+            new SimpleSourceMetadata(ExternalSchema.fieldsOf(schema), "parquet", resource, null, null, Map.of(), config),
             schema,
             GlobExpander.fileListOf(
                 List.of(
@@ -258,7 +259,7 @@ public class EsqlSessionTests extends ESTestCase {
             cache.putSchema(
                 key,
                 SchemaCacheEntry.from(
-                    List.of(new ReferenceAttribute(EMPTY, "x", DataType.LONG), new ReferenceAttribute(EMPTY, "z", DataType.INTEGER)),
+                    List.of(datasetColumn("x", DataType.LONG, false), datasetColumn("z", DataType.INTEGER, false)),
                     "parquet",
                     drift,
                     nativeStats,
@@ -333,7 +334,7 @@ public class EsqlSessionTests extends ESTestCase {
             );
             cache.putSchema(
                 key,
-                SchemaCacheEntry.from(List.of(new ReferenceAttribute(EMPTY, "val", DataType.LONG)), "parquet", path, nativeStats, config)
+                SchemaCacheEntry.from(List.of(datasetColumn("val", DataType.LONG, false)), "parquet", path, nativeStats, config)
             );
             cache.reconcileSourceStatsFromContributions(stripped);
 
@@ -387,12 +388,12 @@ public class EsqlSessionTests extends ESTestCase {
 
     private static ExternalRelation unionByNamePinnedRelation(String path) {
         List<Attribute> schema = List.of(new ReferenceAttribute(EMPTY, "val", DataType.DOUBLE));
-        ExternalSchema readSchema = new ExternalSchema(schema);
+        ExternalSchema readSchema = new ExternalSchema(ExternalSchema.fieldsOf(schema));
         Map<String, Object> config = Map.of("schema_resolution", "union_by_name");
         return new ExternalRelation(
             EMPTY,
             path,
-            new SimpleSourceMetadata(schema, "parquet", path, null, null, Map.of(), config),
+            new SimpleSourceMetadata(ExternalSchema.fieldsOf(schema), "parquet", path, null, null, Map.of(), config),
             schema,
             GlobExpander.fileListOf(List.of(new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH)), path),
             Map.of(StoragePath.of(path), new SchemaReconciliation.FileSchemaInfo(readSchema, null, null, Map.of("val", DataType.LONG)))

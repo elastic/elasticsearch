@@ -12,7 +12,6 @@ package org.elasticsearch.index.snapshots.blobstore;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
-import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
@@ -31,6 +30,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -317,10 +318,16 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         if (token == null) { // New parser
             token = parser.nextToken();
         }
-        // list of tuples of snapshot name and file ids in the snapshot
-        List<Tuple<String, List<String>>> snapshotsAndFiles = new ArrayList<>();
+        record SnapshotFileNames(String snapshotName, List<String> fileNames) {}
+        List<SnapshotFileNames> snapshotsAndFiles = new ArrayList<>();
         Map<String, String> historyUUIDs = new HashMap<>();
         Map<String, FileInfo> files = new HashMap<>();
+
+        // every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard,
+        // so we deduplicate the names to avoid having separate copies of the same `String` file name
+        final Map<String, String> internedFileNames = new HashMap<>();
+        final UnaryOperator<String> fileNameDeduplicator = name -> internedFileNames.computeIfAbsent(name, Function.identity());
+
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
         while ((currentFieldName = parser.nextFieldName()) != null) {
@@ -332,7 +339,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     }
                     while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
                         FileInfo fileInfo = FileInfo.fromXContent(parser);
-                        files.put(fileInfo.name(), fileInfo);
+                        files.put(fileNameDeduplicator.apply(fileInfo.name()), fileInfo);
                     }
                 }
                 case START_OBJECT -> {
@@ -347,7 +354,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                             if (Fields.FILES.equals(currentFieldName)) {
                                 if (token == XContentParser.Token.START_ARRAY) {
                                     snapshotsAndFiles.add(
-                                        Tuple.tuple(snapshot, XContentParserUtils.parseList(parser, XContentParser::text))
+                                        new SnapshotFileNames(
+                                            snapshot,
+                                            XContentParserUtils.parseList(parser, p -> fileNameDeduplicator.apply(p.text()))
+                                        )
                                     );
                                 }
                             } else if (Fields.SHARD_STATE_ID.equals(currentFieldName)) {
@@ -361,9 +371,9 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         }
 
         List<SnapshotFiles> snapshots = new ArrayList<>(snapshotsAndFiles.size());
-        for (Tuple<String, List<String>> entry : snapshotsAndFiles) {
+        for (SnapshotFileNames entry : snapshotsAndFiles) {
             List<FileInfo> fileInfosBuilder = new ArrayList<>();
-            for (String file : entry.v2()) {
+            for (String file : entry.fileNames()) {
                 FileInfo fileInfo = files.get(file);
                 if (fileInfo == null) {
                     // could happen in production if the repo contents are corrupted
@@ -371,9 +381,17 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     assert INTEGRITY_ASSERTIONS_ENABLED == false : exception;
                     throw exception;
                 }
+                // all snapshots that list a file share the same `String` for its name
+                assert file == internedFileNames.get(file) : "file name [" + file + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }
-            snapshots.add(new SnapshotFiles(entry.v1(), Collections.unmodifiableList(fileInfosBuilder), historyUUIDs.get(entry.v1())));
+            snapshots.add(
+                new SnapshotFiles(
+                    entry.snapshotName(),
+                    Collections.unmodifiableList(fileInfosBuilder),
+                    historyUUIDs.get(entry.snapshotName())
+                )
+            );
         }
         return new BlobStoreIndexShardSnapshots(files, snapshots);
     }

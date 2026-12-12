@@ -23,7 +23,9 @@ import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -35,11 +37,9 @@ import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -61,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.ObjIntConsumer;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -487,6 +488,134 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
         assertTrue("the threshold rail mis-pruned an INT32 sort column:\n  " + String.join("\n  ", broken), broken.isEmpty());
     }
 
+    public void testNumericSharedMinCompetitivePrunesAndPreservesTiesAcrossRowGroups() throws Exception {
+        // 400 rows across many tiny row groups: ids 0..399, with ties at id=9 across row groups
+        byte[] data = writeLongParquet(REQUIRED_LONG_SCHEMA, 1L, 2 * 1024 * 1024, 400, i -> (long) (i / 10));
+
+        // Multi-key [id ASC, name DESC] with bound id=9: row groups with min>9 are skipped,
+        // while ALL rows with id==9 (the tie boundary) survive!
+        SharedMinCompetitive.KeyConfig key0 = new SharedMinCompetitive.KeyConfig(
+            ElementType.LONG,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive.KeyConfig key1 = new SharedMinCompetitive.KeyConfig(ElementType.BYTES_REF, TopNEncoder.UTF8, false, false);
+        SharedMinCompetitive channel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(key0, key1)).get();
+        TopNEncoder defaultSortable = TopNEncoder.DEFAULT_SORTABLE;
+        TopNEncoder utf8 = TopNEncoder.UTF8;
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "mk")) {
+            buf.append((byte) 0x01); // nullsLast -> nonNul = SMALL_NULL (0x01)
+            defaultSortable.toSortable(true).encodeLong(9L, buf);
+            buf.append((byte) 0x01);
+            utf8.toSortable(false).encodeBytesRef(new BytesRef("tie"), buf);
+            channel.offer(buf.bytesRefView());
+        }
+        List<Long> rows = readIdsWithThreshold(data, new DynamicThreshold("id", ElementType.LONG, true, false, channel));
+        assertThat(rows.size(), lessThan(400));
+        assertThat(rows.stream().filter(v -> v == 9L).count(), equalTo(10L));
+        assertFalse(rows.contains(35L));
+    }
+
+    public void testNumericSharedMinCompetitiveSupportsIntDoubleBoolean() throws Exception {
+        TopNEncoder defaultSortable = TopNEncoder.DEFAULT_SORTABLE;
+        // INT via SharedMinCompetitive (ASC, bound=9)
+        byte[] intData = writeIntParquet(INT32_SCHEMA, 1L, 2 * 1024 * 1024, 300, i -> i);
+        SharedMinCompetitive.KeyConfig intKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.INT,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive intChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(intKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "int")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(true).encodeInt(9, buf);
+            intChannel.offer(buf.bytesRefView());
+        }
+        List<Integer> intRows = readDeclaredIntegerIdsWithThreshold(
+            intData,
+            new DynamicThreshold("id", ElementType.INT, true, false, intChannel)
+        );
+        assertThat(intRows.size(), lessThan(300));
+        assertTrue(intRows.contains(0));
+        assertTrue(intRows.contains(9));
+        assertFalse(intRows.contains(250));
+
+        // DOUBLE via SharedMinCompetitive (DESC, bound=290.0)
+        MessageType doubleSchema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.DOUBLE).named("id").named("t");
+        byte[] doubleData = writeParquet(doubleSchema, 1L, 2 * 1024 * 1024, 300, (g, i) -> g.add("id", (double) i));
+        SharedMinCompetitive.KeyConfig doubleKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.DOUBLE,
+            TopNEncoder.DEFAULT_SORTABLE,
+            false,
+            false
+        );
+        SharedMinCompetitive doubleChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(doubleKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "dbl")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(false).encodeDouble(290.0d, buf);
+            doubleChannel.offer(buf.bytesRefView());
+        }
+        List<Double> doubleRows = new ArrayList<>();
+        try (
+            DynamicThreshold t = new DynamicThreshold("id", ElementType.DOUBLE, false, false, doubleChannel);
+            CloseableIterator<Page> it = reader(t).read(storageObject(doubleData), FormatReadContext.of(List.of("id"), 128))
+        ) {
+            while (it.hasNext()) {
+                Page p = it.next();
+                try {
+                    DoubleBlock blk = p.getBlock(0);
+                    for (int i = 0; i < blk.getPositionCount(); i++) {
+                        doubleRows.add(blk.getDouble(blk.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    p.releaseBlocks();
+                }
+            }
+        }
+        assertThat(doubleRows.size(), lessThan(300));
+        assertTrue(doubleRows.contains(299.0d));
+        assertTrue(doubleRows.contains(290.0d));
+        assertFalse(doubleRows.contains(0.0d));
+
+        // BOOLEAN via SharedMinCompetitive (ASC, bound=false -> skips all-true row groups)
+        MessageType boolSchema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("id").named("t");
+        byte[] boolData = writeParquet(boolSchema, 1L, 2 * 1024 * 1024, 200, (g, i) -> g.add("id", i >= 100));
+        SharedMinCompetitive.KeyConfig boolKey = new SharedMinCompetitive.KeyConfig(
+            ElementType.BOOLEAN,
+            TopNEncoder.DEFAULT_SORTABLE,
+            true,
+            false
+        );
+        SharedMinCompetitive boolChannel = new SharedMinCompetitive.Supplier(blockFactory.breaker(), List.of(boolKey)).get();
+        try (BreakingBytesRefBuilder buf = new BreakingBytesRefBuilder(blockFactory.breaker(), "bool")) {
+            buf.append((byte) 0x01);
+            defaultSortable.toSortable(true).encodeBoolean(false, buf);
+            boolChannel.offer(buf.bytesRefView());
+        }
+        List<Boolean> boolRows = new ArrayList<>();
+        try (
+            DynamicThreshold t = new DynamicThreshold("id", ElementType.BOOLEAN, true, false, boolChannel);
+            CloseableIterator<Page> it = reader(t).read(storageObject(boolData), FormatReadContext.of(List.of("id"), 128))
+        ) {
+            while (it.hasNext()) {
+                Page p = it.next();
+                try {
+                    BooleanBlock blk = p.getBlock(0);
+                    for (int i = 0; i < blk.getPositionCount(); i++) {
+                        boolRows.add(blk.getBoolean(blk.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    p.releaseBlocks();
+                }
+            }
+        }
+        assertThat(boolRows.size(), lessThan(200));
+        assertTrue(boolRows.contains(false));
+        assertFalse(boolRows.contains(true));
+    }
+
     /** An INT64 carrying a timestamp annotation, so the decode's unit differs from the file's raw values. */
     private static MessageType annotatedLong(LogicalTypeAnnotation.TimeUnit unit) {
         return Types.buildMessage()
@@ -584,7 +713,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     }
 
     private List<Long> readDeclaredUnsignedLongIdsWithThreshold(byte[] data, DynamicThreshold threshold) throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.UNSIGNED_LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.UNSIGNED_LONG, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)
@@ -820,7 +949,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
 
     private List<Integer> readDeclaredIntegerIdsWithThreshold(byte[] data, DynamicThreshold threshold, ErrorPolicy errorPolicy)
         throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.INTEGER, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)

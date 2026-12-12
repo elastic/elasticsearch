@@ -621,6 +621,7 @@ public class Cache<K, V> {
         } catch (ExecutionException e) {
             // ok
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
         }
     }

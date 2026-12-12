@@ -231,7 +231,10 @@ public class ReadinessService extends AbstractLifecycleComponent implements Clus
                 this.serverChannel.close();
                 listenerThreadLatch.await();
             }
-        } catch (InterruptedException | IOException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.warn("error closing readiness service channel", e);
+        } catch (IOException e) {
             logger.warn("error closing readiness service channel", e);
         } finally {
             this.serverChannel = null;

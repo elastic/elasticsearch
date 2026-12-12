@@ -1,0 +1,4 @@
+pr: 169909
+summary: Restore interrupt status in InterruptedException catch blocks
+area: Infra/Core
+type: bug

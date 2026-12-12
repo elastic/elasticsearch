@@ -14,10 +14,12 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -35,6 +37,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Capture-on-close gate for CSV. The close hook publishes a flat {@code _stats.*} contribution to the
@@ -228,10 +232,10 @@ public class CsvStatsCaptureTests extends ESTestCase {
         // File a: untyped header, 3 valid integer col values. Reconciled/anchor schema col:INTEGER pushed as readSchema.
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 1.0, false);
         StorageObject fileA = obj("id,col,note\n1,123,alpha\n2,456,gamma\n3,789,delta\n");
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> readSchema = List.of(
-            attr("id", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("col", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("note", org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            attr("id", DataType.INTEGER),
+            attr("col", DataType.INTEGER),
+            attr("note", DataType.KEYWORD)
         );
         FormatReadContext ctx = FormatReadContext.builder()
             .batchSize(10)
@@ -284,15 +288,8 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
     }
 
-    private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
-        String name,
-        org.elasticsearch.xpack.esql.core.type.DataType type
-    ) {
-        return new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-            org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-            name,
-            type
-        );
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     /** Binds a capture sink, drains the reader to EOF, returns the single contribution for the path (or null). */

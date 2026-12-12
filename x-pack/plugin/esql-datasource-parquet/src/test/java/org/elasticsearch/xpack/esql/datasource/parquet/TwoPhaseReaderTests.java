@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -2666,7 +2667,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     ) {
         FormatReadContext.Builder b = FormatReadContext.builder()
             .projectedColumns(schema.stream().map(Attribute::name).toList())
-            .readSchema(schema)
+            .readSchema(ExternalSchema.fieldsOf(schema))
             .batchSize(batchSize);
         if (policy != null) {
             b.errorPolicy(policy);
@@ -2904,7 +2905,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
     ) {
         return FormatReadContext.builder()
             .batchSize(1024)
-            .readSchema(readSchema)
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
             .errorPolicy(errorPolicy)
             .informationalWarningSink(warningSink)
             .build();
@@ -3025,7 +3026,11 @@ public class TwoPhaseReaderTests extends ESTestCase {
     ) throws IOException {
         FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(filters);
         assertTrue(pushResult.hasPushedFilter());
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
+        FormatReadContext ctx = FormatReadContext.builder()
+            .batchSize(2)
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
             pushResult.pushedFilter()
         ).withDeclaredTypeColumns(declaredCols);
@@ -3434,7 +3439,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
         FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(bEq, mvIp));
         assertTrue(pushResult.hasPushedFilter());
         List<OptimizedParquetColumnIterator.EvalStage> guardStages = OptimizedParquetColumnIterator.buildEvalStages(
-            List.of(bAttr, ipsAttr),
+            ExternalSchema.fieldsOf(List.of(bAttr, ipsAttr)),
             new ColumnInfo[] { testColumnInfo("b", DataType.IP, false, true), testColumnInfo("ips", DataType.IP, true, true) },
             new boolean[] { true, true },
             (ParquetPushedExpressions) pushResult.pushedFilter()
@@ -3480,9 +3485,10 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 conjuncts.add(randomPushableConjunct(attributes, isListCol));
             }
             ParquetPushedExpressions pushed = new ParquetPushedExpressions(conjuncts);
-            boolean[] isPredicateCol = OptimizedParquetColumnIterator.classifyPredicateColumns(attributes, columnInfos, pushed);
+            var fields = ExternalSchema.fieldsOf(attributes);
+            boolean[] isPredicateCol = OptimizedParquetColumnIterator.classifyPredicateColumns(fields, columnInfos, pushed);
             List<OptimizedParquetColumnIterator.EvalStage> stages = OptimizedParquetColumnIterator.buildEvalStages(
-                attributes,
+                fields,
                 columnInfos,
                 isPredicateCol,
                 pushed
@@ -3622,7 +3628,11 @@ public class TwoPhaseReaderTests extends ESTestCase {
         List<Expression> parentExprs
     ) {
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(parentExprs);
-        boolean[] isPred = OptimizedParquetColumnIterator.classifyPredicateColumns(attributes, columnInfos, pushed);
+        boolean[] isPred = OptimizedParquetColumnIterator.classifyPredicateColumns(
+            ExternalSchema.fieldsOf(attributes),
+            columnInfos,
+            pushed
+        );
         Set<Integer> eagerCols = new HashSet<>();
         boolean anyScalarCast = false;
         for (int col = 0; col < columnInfos.length; col++) {

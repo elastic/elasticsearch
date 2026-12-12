@@ -22,7 +22,7 @@ import java.util.function.Supplier;
  * observed above an unpushed filter and, in the file factory, a LIMIT pushed behind a pushed filter.
  * Starts one producer (or, for the pushed case, the producers the same LIMIT would start without the
  * filter, see {@link #setInitialCap}), then doubles the cap when a unit EOFs or after
- * {@link #PROGRESS_PAGES} driver-processed pages while the LIMIT still has remaining rows. Pages are
+ * {@code progressPages} processed pages while the LIMIT still has remaining rows. Pages are
  * the progress signal rather than elapsed time because I/O latency is too noisy to pick a stable
  * delay. Two widening points in a row that accept no new limiter hits start every parked producer
  * instead. A hit resets that count, so a limit that is filling still doubles, and
@@ -33,9 +33,11 @@ import java.util.function.Supplier;
  * Unread pages in sibling buffers, or a polled page held above LimitOperator by sink backpressure, can
  * still count as a miss. That costs extra reads, never extra rows: the limiter stops them once full.
  * <p>
- * {@link #PROGRESS_PAGES} is provisional. Measure K=1/4/16 with a local uncommitted override of
- * this constant (never a committed sysprop or pragma), pin the smallest K that keeps a dense
- * first page at cap 1, then drop this note.
+ * One interval is {@link #PROGRESS_ROWS} rows, counted in pages of the reader's batch
+ * ({@link #progressPagesForBatch}), and never more than {@link #PROGRESS_PAGES} pages.
+ * A 4,096-row page widens after one, a 1,000-row page waits four, and a smaller batch stays at
+ * four instead of stretching those rows across more pages. Callers that do not know the batch
+ * keep {@link #PROGRESS_PAGES}.
  * <p>
  * Page-progress start/skip lists are dispatched on the factory executor. If that executor
  * drops the task without throwing (node shutdown), parked producers strand. Same as the
@@ -43,7 +45,29 @@ import java.util.function.Supplier;
  */
 final class FilteredLimitReaderRamp<T> {
 
+    /**
+     * Pages between widenings when the caller does not know the batch, and the most pages a known
+     * batch waits. Four, matching {@link #progressPagesForBatch} on a 1,000-row page.
+     */
     static final int PROGRESS_PAGES = 4;
+
+    /**
+     * Rows one reader may emit between widenings. Four pages of the 1,000-row pages this interval
+     * was chosen for.
+     */
+    static final int PROGRESS_ROWS = 4 * 1_000;
+
+    /**
+     * Pages per widening interval for a reader that emits {@code batchRows} per page. At least one
+     * page, so a batch larger than {@link #PROGRESS_ROWS} still widens on the next page. At most
+     * {@link #PROGRESS_PAGES}, so a smaller batch does not wait more pages than a 1,000-row one.
+     */
+    static int progressPagesForBatch(int batchRows) {
+        if (batchRows < 1) {
+            throw new IllegalArgumentException("filtered limit ramp batch must be at least 1 row, got: " + batchRows);
+        }
+        return Math.min(PROGRESS_PAGES, Math.ceilDiv(PROGRESS_ROWS, batchRows));
+    }
 
     /**
      * Widening points that accept no new hits before every parked producer starts. One miss still

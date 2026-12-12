@@ -246,8 +246,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * filter, or a LIMIT pushed behind a pushed filter. Driver count is already
      * {@code task_concurrency}; this ramps start inside {@link #startSliceQueueRead}. A
      * match on the first split must not open one reader per driver. The cap doubles when a
-     * unit finishes or after {@link FilteredLimitReaderRamp#PROGRESS_PAGES} processed pages,
-     * while the LIMIT (observed or pushed) still has remaining rows. Two widenings that accept
+     * unit finishes or after {@link FilteredLimitReaderRamp#progressPagesForBatch} pages of this
+     * reader's batch, while the LIMIT (observed or pushed) still has remaining rows. Two widenings that accept
      * no new hits start the parked producers together, so a needle is not scanned in doubling
      * waves. A hit keeps the doubling. A pushed LIMIT behind a pushed filter starts
      * at the readers the same LIMIT would start without the filter (see
@@ -539,6 +539,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (limitBehindPushedFilter && rowLimit != FormatReader.NO_LIMIT) {
             readerRamp.setInitialCap(Math.max(FILTERED_LIMIT_READER_RAMP, filteredLimitRampStart));
         }
+        readerRamp.setProgressPages(FilteredLimitReaderRamp.progressPagesForBatch(batchSize));
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
         if (deferredExtraction && onClose != null) {
             // Hold one ref on behalf of the factory; released when operatorRefCount enters OPERATOR_CLOSED.

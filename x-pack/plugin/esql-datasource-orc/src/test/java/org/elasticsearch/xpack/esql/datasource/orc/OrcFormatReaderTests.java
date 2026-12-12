@@ -50,6 +50,7 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -71,6 +72,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.junit.After;
@@ -3822,5 +3826,133 @@ public class OrcFormatReaderTests extends ESTestCase {
                 return StoragePath.of("memory://test.orc");
             }
         };
+    }
+
+    /**
+     * A read that needs no data column (a bare {@code COUNT(*)}) reads no data column: an empty projection is not a
+     * missing one. Read as "every column" it decoded {@code flag}, which no query asked for and which this file cannot
+     * supply as its declared {@code boolean}, so {@code fail_fast} failed a query that reads nothing from the file. Both
+     * entry points.
+     */
+    public void testEmptyProjectionReadsNoDataColumn() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("flag", TypeDescription.createInt())
+            .addField("id", TypeDescription.createInt());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 3;
+            LongColumnVector flag = (LongColumnVector) batch.cols[0];
+            LongColumnVector id = (LongColumnVector) batch.cols[1];
+            for (int i = 0; i < 3; i++) {
+                flag.vector[i] = i;
+                id.vector[i] = i;
+            }
+        });
+        OrcFormatReader reader = declaredReader("flag");
+        List<DatasetField> plannerSchema = List.of(
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
+        );
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(orcData),
+                new RangeReadContext(List.of(), 10, 0, orcData.length, plannerSchema, ErrorPolicy.STRICT)
+            )
+        ) {
+            assertEquals(3, countRowsReadingNoBlock(it));
+        }
+
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(plannerSchema)
+            .projectedColumns(List.of())
+            .batchSize(10)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(orcData), ctx)) {
+            assertEquals(3, countRowsReadingNoBlock(it));
+        }
+    }
+
+    private static int countRowsReadingNoBlock(CloseableIterator<Page> it) {
+        int rows = 0;
+        while (it.hasNext()) {
+            Page page = it.next();
+            try {
+                assertEquals("no data column is materialised", 0, page.getBlockCount());
+                rows += page.getPositionCount();
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * A {@code long} file column read as {@code boolean}, or as {@code keyword} without a declaration, reads null in
+     * every row: nothing converts the first pair, and only a declared column is converted to text. The stripe's stored
+     * null count is 0, so an {@code IS NULL} pushed to it pruned the stripe and lost every row that matches. The same
+     * holds for {@code NOT (x IS NOT NULL)}, which reaches ORC as the same {@code isNull} leaf. A declared
+     * {@code keyword} renders both values, so no cell is null.
+     */
+    public void testIsNullDoesNotPruneWhenTheReadNullsTheColumn() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("x", TypeDescription.createLong());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            LongColumnVector x = (LongColumnVector) batch.cols[0];
+            x.vector[0] = 1;
+            x.vector[1] = 2;
+        });
+        for (DataType queryType : List.of(DataType.BOOLEAN, DataType.KEYWORD)) {
+            ReferenceAttribute x = new ReferenceAttribute(Source.EMPTY, "x", queryType);
+            List<DatasetField> plannerSchema = List.of(datasetColumn("x", queryType, true));
+            for (Expression filter : List.of(new IsNull(Source.EMPTY, x), new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, x)))) {
+                for (boolean declared : new boolean[] { true, false }) {
+                    OrcFormatReader base = declared ? declaredReader("x") : new OrcFormatReader(blockFactory);
+                    OrcFormatReader reader = (OrcFormatReader) base.withPushedFilter(new OrcPushedExpressions(List.of(filter)));
+                    int nulls = 0;
+                    try (
+                        CloseableIterator<Page> it = reader.readRange(
+                            createStorageObject(orcData),
+                            new RangeReadContext(List.of("x"), 10, 0, orcData.length, plannerSchema, ErrorPolicy.PERMISSIVE)
+                        )
+                    ) {
+                        while (it.hasNext()) {
+                            Page page = it.next();
+                            try {
+                                for (int p = 0; p < page.getPositionCount(); p++) {
+                                    if (page.getBlock(0).isNull(p)) {
+                                        nulls++;
+                                    }
+                                }
+                            } finally {
+                                page.releaseBlocks();
+                            }
+                        }
+                    }
+                    int expected = queryType == DataType.KEYWORD && declared ? 0 : 2;
+                    assertEquals(queryType + " declared=" + declared + " filter=" + filter.nodeString(), expected, nulls);
+                }
+            }
+        }
+    }
+
+    /**
+     * Which null checks the read declines to push follows the type pair, not the declaration: a declared {@code long}
+     * over an ORC {@code int} widens and reads every value, so its {@code IS NULL} still prunes on the stripe
+     * statistics, while a declared {@code integer} over a {@code long} narrows and can null a value.
+     */
+    public void testConversionCanNullFollowsTheTypePair() {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("widened", TypeDescription.createInt())
+            .addField("narrowed", TypeDescription.createLong());
+        ReferenceAttribute widened = new ReferenceAttribute(Source.EMPTY, "widened", DataType.LONG);
+        ReferenceAttribute narrowed = new ReferenceAttribute(Source.EMPTY, "narrowed", DataType.INTEGER);
+        OrcFormatReader reader = (OrcFormatReader) declaredReader("widened", "narrowed").withPushedFilter(
+            new OrcPushedExpressions(List.of(new IsNull(Source.EMPTY, widened), new IsNull(Source.EMPTY, narrowed)))
+        );
+        List<DatasetField> attributes = List.of(
+            datasetColumn("widened", DataType.LONG, true),
+            datasetColumn("narrowed", DataType.INTEGER, true)
+        );
+        assertEquals(Set.of("narrowed"), reader.conversionCanNull(schema, attributes));
     }
 }

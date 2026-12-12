@@ -481,6 +481,11 @@ final class ParquetPushedExpressions {
             return null;
         }
         if (expr instanceof Not not) {
+            // NOT(IS NOT NULL) is IS NULL, and parquet-mr rewrites it to one: translate it as IS NULL so it meets the same
+            // decline when the read can turn a stored value into a null.
+            if (not.field() instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
+                return buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.EQ, schema, formats);
+            }
             // Negation flips the looser/stricter polarity of any silent drop in the inner
             // expression: an inner AND that silently dropped an untranslatable arm produces a
             // looser inner predicate; NOT of looser is STRICTER, which prunes rows the
@@ -570,6 +575,17 @@ final class ParquetPushedExpressions {
         // FilterExec's MV-safe evaluator answers instead of a false footer null_count.
         if (value == null && resolveNestedPrimitive(schema, columnName) == null) {
             return null;
+        }
+        // IS NULL prunes a row group whose stored null count is 0. A read that converts the file's type to the query's
+        // can turn a stored value into a null the count never saw: a declared narrowing fails on a value (unsigned_long
+        // or a scaled decimal read as long), and an undeclared pair that is not a widening, a string or temporal target
+        // included, is nulled whole. So IS NULL pushes only where the read cannot null (readsWithoutNulling). Where it
+        // passes, the temporal arms still decline a decode that can null per value (nullPredicateOrDecline).
+        if (value == null && op == PredicateOp.EQ) {
+            DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(resolveNestedPrimitive(schema, columnName));
+            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, dataType) == false) {
+                return null;
+            }
         }
         return switch (dataType) {
             case INTEGER -> buildIntPredicate(columnName, value, op, schema);

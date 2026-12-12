@@ -3324,9 +3324,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // metadata and emit row-count-only pages instead of building a column iterator over
             // the entire file schema. Skipped when any predicate path is active (record filter,
             // FilterPredicate, or {@link ParquetPushedExpressions}) so we keep the row-group
-            // pruning and YES-conjunct re-evaluation the column iterator performs - the legacy
-            // "empty projection -> full schema" fallback then over-projects. Those surplus blocks
-            // are not leaked: a virtual-column wrap that narrows the page releases them
+            // pruning and YES-conjunct re-evaluation the column iterator performs; that read projects
+            // only the predicate's columns ({@link #buildProjectedAttributes}). Those blocks are not
+            // leaked: a virtual-column wrap that narrows the page releases them
             // ({@link org.elasticsearch.xpack.esql.datasources.VirtualColumnIterator}), and when
             // no wrap is needed (a zero-output read such as a bare COUNT(*)) the page is forwarded
             // whole, so every block stays owned by its page and is released downstream with it.
@@ -4308,8 +4308,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
+    /**
+     * The attributes a read materialises: the projected columns plus the columns a pushed predicate reads. {@code null}
+     * means the caller asked for no projection, so every column is read; an empty list means the query needs no data
+     * column (a {@code COUNT(*)} over a pushed filter), so only the predicate's columns are. Reading every column for
+     * the second decoded columns nobody asked for, and one the file cannot supply as the query's type then failed the
+     * read under {@code fail_fast}. A raw parquet-mr filter names no columns this reader can list, so with one and no
+     * pushed expressions an empty projection still reads every column.
+     */
     private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
-        if (projectedColumns == null || projectedColumns.isEmpty()) {
+        if (projectedColumns == null || (projectedColumns.isEmpty() && pushedExpressions == null)) {
             return fileAttributes;
         }
         Map<String, DatasetField> attributeMap = new HashMap<>();
@@ -4723,7 +4731,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    private static DataType convertParquetTypeToEsql(Type parquetType) {
+    static DataType convertParquetTypeToEsql(Type parquetType) {
         if (parquetType.isPrimitive() == false) {
             return convertGroupTypeToEsql(parquetType.asGroupType());
         }

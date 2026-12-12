@@ -2519,4 +2519,26 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
         assertNull("scale-up non-multiple matches everything -> decline", DeclaredTypeCoercions.rawBoundFor(up, 5001L, NE));
         assertNull("scale-down != is a band complement -> decline", DeclaredTypeCoercions.rawBoundFor(down, 5L, NE));
     }
+
+    /**
+     * A read returns no null for a stored value only on the identity or a widening. A narrowing can fail on a value, a
+     * read as {@code unsigned_long} from another type fails on a negative, and a string target over a number is nulled
+     * whole when the column was not declared.
+     */
+    public void testReadsWithoutNulling() {
+        assertTrue(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.LONG));
+        assertTrue(DeclaredTypeCoercions.readsWithoutNulling(DataType.INTEGER, DataType.LONG));
+        assertTrue(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.DOUBLE));
+        assertTrue(DeclaredTypeCoercions.readsWithoutNulling(DataType.KEYWORD, DataType.KEYWORD));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.KEYWORD));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.BOOLEAN, DataType.KEYWORD));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.INTEGER));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.DOUBLE, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.UNSIGNED_LONG, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.UNSIGNED_LONG));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.KEYWORD, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.BOOLEAN));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.NULL, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(null, DataType.LONG));
+    }
 }

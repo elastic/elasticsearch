@@ -244,6 +244,32 @@ public final class DeclaredTypeCoercions {
         };
     }
 
+    /**
+     * Whether reading a file column of type {@code from} as {@code to} returns every stored value as a value, never a
+     * null, whether or not the column was declared. A filter that prunes on the stored null count, such as
+     * {@code IS NULL}, is only safe to push when this holds.
+     * <p>
+     * The readers' own rule decides it: a column whose pair is neither equal nor a {@link EsqlDataTypeConverter#commonType}
+     * widening is nulled whole unless it was declared, and a declared pair that is not a widening converts each value
+     * and can fail on one. So the answer is the widening rule, less two cases it gets wrong for this question:
+     * {@code unsigned_long} is the common type of any signed whole number, yet a negative value cannot be read as one;
+     * and {@code NULL} or {@code UNSUPPORTED} is never read. A declared string target renders every source and cannot
+     * null, but the same pair over an undeclared column is nulled whole, so this answers no for it.
+     */
+    public static boolean readsWithoutNulling(@Nullable DataType from, @Nullable DataType to) {
+        if (from == null || to == null || isDecodable(from) == false || isDecodable(to) == false) {
+            return false;
+        }
+        if (from == to) {
+            return true;
+        }
+        if (to == DataType.UNSIGNED_LONG) {
+            return false;
+        }
+        DataType unified = EsqlDataTypeConverter.commonType(to, from);
+        return unified != null && unified.equals(to);
+    }
+
     private static boolean isDecodable(DataType type) {
         return type != DataType.NULL && type != DataType.UNSUPPORTED;
     }

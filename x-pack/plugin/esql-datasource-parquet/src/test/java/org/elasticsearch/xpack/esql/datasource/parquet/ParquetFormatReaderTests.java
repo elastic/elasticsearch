@@ -15760,4 +15760,261 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals("eager vs deferred for an inferred date over a bare INT64 file", eager, deferred);
     }
 
+    /**
+     * A column declared {@code long} over an {@code unsigned_long} file column reads a value above {@code 2^63} as null
+     * under {@code null_field}, so {@code IS NULL} matches a row whose stored value is present. The row group's stored
+     * null count is 0, and pushing {@code IS NULL} to its statistics pruned the group and lost the row. Also through
+     * {@code NOT(IS NOT NULL)}, which parquet-mr rewrites to the same predicate.
+     */
+    public void testIsNullDoesNotPruneWhenTheReadCanNullAStoredValue() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.intType(64, false))
+            .named("x")
+            .named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group big = factory.newGroup();
+            big.add("x", -1L); // raw bits of 2^64 - 1: no long holds it
+            Group small = factory.newGroup();
+            small.add("x", 7L);
+            return List.of(big, small);
+        });
+        ReferenceAttribute asLong = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        assertEquals(1, countNullCellsUnder(parquetData, new IsNull(Source.EMPTY, asLong)));
+        assertEquals(1, countNullCellsUnder(parquetData, new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, asLong))));
+        drainWarnings();
+    }
+
+    /**
+     * A column read without a declaration as a type that does not widen its file type is nulled whole: a BINARY decimal
+     * read as {@code keyword} (only a declared column is converted to text), and a bare INT64 read as {@code datetime}.
+     * The row group's stored null count is 0, so an {@code IS NULL} pushed to it, or {@code NOT (x IS NOT NULL)}, pruned
+     * the group and lost both rows, which the read returns as null.
+     */
+    public void testIsNullDoesNotPruneWhenTheReadNullsAnUndeclaredColumn() throws Exception {
+        byte[] decimal = createParquetFile(
+            Types.buildMessage()
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.decimalType(2, 10))
+                .named("x")
+                .named("test_schema"),
+            factory -> {
+                Group a = factory.newGroup();
+                a.add("x", Binary.fromConstantByteArray(new byte[] { 0x04, (byte) 0xD2 })); // 12.34
+                Group b = factory.newGroup();
+                b.add("x", Binary.fromConstantByteArray(new byte[] { 0x07 })); // 0.07
+                return List.of(a, b);
+            }
+        );
+        byte[] bareLong = createParquetFile(
+            Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("test_schema"),
+            factory -> {
+                Group a = factory.newGroup();
+                a.add("x", 1L);
+                Group b = factory.newGroup();
+                b.add("x", 2L);
+                return List.of(a, b);
+            }
+        );
+        Map<DataType, byte[]> files = Map.of(DataType.KEYWORD, decimal, DataType.DATETIME, bareLong);
+        for (Map.Entry<DataType, byte[]> file : files.entrySet()) {
+            ReferenceAttribute x = new ReferenceAttribute(Source.EMPTY, "x", file.getKey());
+            for (Expression filter : List.of(new IsNull(Source.EMPTY, x), new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, x)))) {
+                assertEquals(file.getKey() + " " + filter.nodeString(), 2, countUndeclaredNullCellsUnder(file.getValue(), x, filter));
+            }
+        }
+        drainWarnings();
+    }
+
+    private int countUndeclaredNullCellsUnder(byte[] parquetData, ReferenceAttribute x, Expression filter) throws IOException {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        int nulls = 0;
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(
+                    List.of("x"),
+                    10,
+                    0,
+                    parquetData.length,
+                    List.of(datasetColumn("x", x.dataType(), true)),
+                    ErrorPolicy.PERMISSIVE
+                )
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        if (page.getBlock(0).isNull(p)) {
+                            nulls++;
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return nulls;
+    }
+
+    /** Null cells a {@code null_field} read of {@code x}, declared {@code long}, returns with {@code filter} pushed. */
+    private int countNullCellsUnder(byte[] parquetData, Expression filter) throws IOException {
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        List<DatasetField> plannerTypes = List.of(datasetColumn("x", DataType.LONG, true));
+        int nulls = 0;
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(List.of("x"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.PERMISSIVE)
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    Block block = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        if (block.isNull(p)) {
+                            nulls++;
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return nulls;
+    }
+
+    /**
+     * A read that needs no data column but carries a pushed filter reads only the filter's column. The production shape
+     * is a {@code COUNT(*)} under a filter the reader answers alone, such as {@code s LIKE "a*"}: no filter stays above
+     * the source, so nothing above needs a column. Read as "every column" it also decoded {@code z}, which the query
+     * never reads and which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed the
+     * query. Both entry points; {@code keep == 1} covers a filter the reader evaluates on every row but also leaves to
+     * the filter above the source.
+     */
+    public void testEmptyProjectionUnderPushedFilterReadsOnlyThePredicateColumn() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("z")
+            .named("test_schema");
+        long[] keeps = { 1L, 0L, 1L, 1L };
+        String[] strings = { "apple", "bee", "avocado", "cat" };
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < keeps.length; i++) {
+                Group g = factory.newGroup();
+                g.add("keep", keeps[i]);
+                g.add("s", strings[i]);
+                g.add("z", (long) i);
+                groups.add(g);
+            }
+            return groups;
+        });
+        ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        Expression sLikeA = new WildcardLike(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "s", DataType.KEYWORD),
+            new WildcardPattern("a*")
+        );
+        List<DatasetField> plannerTypes = List.of(
+            datasetColumn("keep", DataType.LONG, false),
+            datasetColumn("s", DataType.KEYWORD, false),
+            datasetColumn("z", DataType.BOOLEAN, false)
+        );
+        for (Expression filter : List.of(keepEqualsOne, sLikeA)) {
+            int expected = filter == keepEqualsOne ? 3 : 2;
+            String label = "filter=" + filter.nodeString();
+            ParquetFormatReader reader = declaredReader("z").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(parquetData),
+                    new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                assertEquals(label, expected, countRows(it, 1));
+            }
+            try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), emptyProjection(plannerTypes))) {
+                assertEquals(label, expected, countRows(it, 1));
+            }
+        }
+        assertThat(drainWarnings(), empty());
+    }
+
+    private static FormatReadContext emptyProjection(List<DatasetField> plannerTypes) {
+        return FormatReadContext.builder()
+            .readSchema(plannerTypes)
+            .projectedColumns(List.of())
+            .batchSize(10)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+    }
+
+    /** Counts the rows {@code it} returns, asserting every page carries exactly {@code blocks} blocks. */
+    private static int countRows(CloseableIterator<Page> it, int blocks) {
+        int rows = 0;
+        while (it.hasNext()) {
+            Page page = it.next();
+            try {
+                assertEquals("blocks per page", blocks, page.getBlockCount());
+                rows += page.getPositionCount();
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * A {@code COUNT(*)} under a pushed filter on a column absent from this file's read schema (a file without it, read
+     * under {@code union_by_name}) reads no data column. Read as "every column" it decoded {@code z}, which the query
+     * never reads and which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed. The
+     * absent column reads null: {@code LIKE}, which the reader answers alone, keeps no row; the filters it leaves to
+     * the filter above the source keep every row for that filter to decide. Both entry points.
+     */
+    public void testEmptyProjectionUnderPushedFilterOnAnAbsentColumnReadsNoDataColumn() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("z").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                Group g = factory.newGroup();
+                g.add("z", (long) i);
+                groups.add(g);
+            }
+            return groups;
+        });
+        ReferenceAttribute missing = new ReferenceAttribute(Source.EMPTY, "missing", DataType.LONG);
+        Expression isNull = new IsNull(Source.EMPTY, missing);
+        Expression equalsOne = new Equals(Source.EMPTY, missing, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        Expression like = new WildcardLike(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "missing_s", DataType.KEYWORD),
+            new WildcardPattern("a*")
+        );
+        List<DatasetField> plannerTypes = List.of(datasetColumn("z", DataType.BOOLEAN, false));
+        for (Expression filter : List.of(isNull, equalsOne, like)) {
+            int expected = filter == like ? 0 : 4;
+            String label = "filter=" + filter.nodeString();
+            ParquetFormatReader reader = declaredReader("z").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(parquetData),
+                    new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                assertEquals(label, expected, countRows(it, 0));
+            }
+            try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), emptyProjection(plannerTypes))) {
+                assertEquals(label, expected, countRows(it, 0));
+            }
+        }
+        assertThat(drainWarnings(), empty());
+    }
 }

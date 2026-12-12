@@ -1058,6 +1058,30 @@ _score:double | color:keyword | hex_code:keyword | id:integer | primary:boolean 
 0.01429       | peru          | #CD853F          | 38         | false           | [77.0, 5.0, -65.0]           | [205.0, 133.0, 63.0]    | colors         | fork2
 ;
 
+// KNN is rejected after FUSE. A vector similarity function filters and ranks the fused rows instead.
+fuseThenFilterAndSortByVectorSimilarity
+required_capability: fork_v9
+required_capability: fuse_v6
+required_capability: match_function
+required_capability: fuse_passthrough_with_first
+required_capability: vector_similarity_functions_pushdown
+
+FROM colors METADATA _id, _index, _score
+| FORK (WHERE MATCH(color, "blue cyan aqua") | LIMIT 10)
+       (WHERE MATCH(color, "cyan teal red")  | LIMIT 10)
+| FUSE
+| EVAL similarity = V_COSINE(rgb_vector, [0, 255, 255])
+| WHERE similarity > 0.9
+| KEEP color, similarity
+| SORT similarity DESC, color ASC
+;
+
+color:keyword | similarity:double
+cyan          | 1.0
+teal          | 1.0
+aqua marine   | 0.929924726486206
+;
+
 fuseFirstFiltersNullPassthroughColumns
 required_capability: fuse_v6
 required_capability: fuse_passthrough_with_first

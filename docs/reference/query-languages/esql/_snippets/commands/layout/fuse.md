@@ -38,6 +38,10 @@ However, as a best practice and to avoid issues when upgrading to newer versions
 
 ::::
 
+Search functions, such as [`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md) and
+[`KNN`](/reference/query-languages/esql/functions-operators/dense-vector-functions/knn.md), can't be used after `FUSE`.
+Run searches before `FUSE`, for example in the `FORK` branches.
+
 :::{note}
 Previously, `FUSE` collected all values for each passthrough column across fork branches. `FUSE` now picks the first non-null value, or null in the absence of a value.
 Since all `FORK` branches read the same underlying document, any non-null value for a passthrough column is that document's actual field value. Note that natively multi-valued fields (for example, `tags: ["a", "b"]`) are preserved intact, while the runtime-generated cross-branch union is dropped.

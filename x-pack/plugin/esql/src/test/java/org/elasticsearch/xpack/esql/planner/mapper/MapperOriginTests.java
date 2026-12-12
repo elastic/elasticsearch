@@ -21,10 +21,12 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.session.Versioned;
@@ -37,6 +39,8 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class MapperOriginTests extends ESTestCase {
 
@@ -85,7 +89,26 @@ public class MapperOriginTests extends ESTestCase {
         PhysicalPlan mapped = new Mapper().map(new Versioned<>(filter, TransportVersion.current()));
         FragmentExec fragment = as(mapped, FragmentExec.class);
         assertThat(fragment.planOrigin(), hasItem(filter.planId()));
-        assertThat(fragment.fragment(), org.hamcrest.Matchers.sameInstance(filter));
+        assertThat(fragment.fragment(), sameInstance(filter));
+    }
+
+    /** The physical expansion reads the elements from the same column the logical one names, or from {@code _doc} when it names none. */
+    public void testNestedExpandKeepsCollection() {
+        Source source = new Source(1, 0, "FROM idx | NESTED_EXPAND items");
+        EsRelation relation = new EsRelation(source, "idx", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of());
+        ReferenceAttribute items = new ReferenceAttribute(source, "items", DataType.KEYWORD);
+        ReferenceAttribute sku = new ReferenceAttribute(source, "items.sku", DataType.KEYWORD);
+        FragmentExec scan = new FragmentExec(relation);
+
+        NestedExpand with = new NestedExpand(source, relation, null, "items", List.of(sku), List.of("sku"), items);
+        NestedExpandExec withExec = as(MapperUtils.mapUnary(with, scan), NestedExpandExec.class);
+        assertThat(withExec.collection(), sameInstance(items));
+        assertThat(withExec.path(), equalTo("items"));
+        assertThat(withExec.expanded(), equalTo(List.of(sku)));
+        assertThat(withExec.paths(), equalTo(List.of("sku")));
+
+        NestedExpand without = new NestedExpand(source, relation, null, "items", List.of(sku), List.of("sku"), null);
+        assertThat(as(MapperUtils.mapUnary(without, scan), NestedExpandExec.class).collection(), nullValue());
     }
 
     private Map<String, Object> parse(String json) throws IOException {

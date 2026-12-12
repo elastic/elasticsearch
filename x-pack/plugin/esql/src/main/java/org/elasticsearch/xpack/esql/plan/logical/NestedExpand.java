@@ -102,8 +102,9 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     }
 
     /**
-     * Writes the collection column. An older peer reads children through {@code _doc} only, so it would expand a dataset
-     * collection into one null row per parent; refuse instead. Without a collection an older peer gets the bytes it read before.
+     * Writes the collection column. An older peer has no code for a collection and would fail local planning with an
+     * internal error for want of {@code _doc}, so refuse here with a request error instead. Without a collection an older
+     * peer gets the bytes it read before.
      */
     public static void writeCollection(StreamOutput out, @Nullable Attribute collection) throws IOException {
         if (out.getTransportVersion().supports(COLLECTION)) {

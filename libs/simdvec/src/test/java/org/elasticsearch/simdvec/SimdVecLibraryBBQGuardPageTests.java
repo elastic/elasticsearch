@@ -58,7 +58,7 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
      */
     private static final int[] DIMS = IntStream.concat(
         IntStream.rangeClosed(1, 40).map(i -> i * 8),
-        IntStream.of(512, 520, 1016, 1024, 1032)
+        IntStream.of(512, 520, 1000, 1016, 1024, 1032)
     ).toArray();
 
     private static SimdVecLibrary library;
@@ -119,7 +119,7 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
         try (var arena = GuardPageAllocator.ofConfined()) {
             for (int dims : DIMS) {
                 int documentBytes = BBQTestUtils.numBytes(dims, type.dataBits());
-                int numVecs = randomIntBetween(2, 8);
+                int numVecs = bulkVectorCount();
 
                 var unpackedDocs = new byte[numVecs][];
                 var dataset = new byte[numVecs * documentBytes];
@@ -148,7 +148,7 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
         try (var arena = GuardPageAllocator.ofConfined()) {
             for (int dims : DIMS) {
                 int documentBytes = BBQTestUtils.numBytes(dims, type.dataBits());
-                int numVecs = randomIntBetween(2, 8);
+                int numVecs = bulkVectorCount();
 
                 // one guard page per doc vector, so an over-read of any of them faults, not just of the last
                 var unpackedDocs = new byte[numVecs][];
@@ -169,6 +169,11 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
                 assertScores(dims, expectedScores, scoresSegment);
             }
         }
+    }
+
+    private int bulkVectorCount() {
+        // Exercise a full NEON D1Q4 batch for every tail length. Smaller batches use the single-vector kernel.
+        return randomIntBetween(type == SimdVecLibrary.BBQType.D1Q4 ? 4 : 2, 8);
     }
 
     private static byte[] randomUnpacked(int dims, byte maxValue) {

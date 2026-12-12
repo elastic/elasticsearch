@@ -20,7 +20,8 @@ import java.io.IOException;
 
 /**
  * Scores the rows of the {@link AshD4Q8} layout against an int8 query, returning the raw score
- * {@code sum_j q8[j] * level[j]} of each row.
+ * {@code sum_j q8[j] * level[j]} of each row. Not {@code VectorUtil.int4DotProductSinglePacked}: it is specified for a
+ * 4-bit query, not int8, and scores whole arrays rather than rows of a bulk.
  */
 public final class D4Q8PackedScorer implements AshBlockScorer {
 
@@ -54,6 +55,8 @@ public final class D4Q8PackedScorer implements AshBlockScorer {
     @Override
     public void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
         assert BulkMask.validate(mask, blockSize);
+        // reads the whole bulk: the input has to move past every row, and one read is cheaper than seeking around
+        // unselected ones
         byte[] rows = heapScratch.apply(blockSize * rowBytes);
         in.readBytes(rows, 0, blockSize * rowBytes);
         for (int i = 0; i < blockSize; i++) {

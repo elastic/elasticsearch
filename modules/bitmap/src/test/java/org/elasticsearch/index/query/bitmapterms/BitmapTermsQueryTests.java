@@ -18,9 +18,12 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -40,6 +43,8 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.search.QueryUtils;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -56,7 +61,9 @@ import java.util.stream.LongStream;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * The width-neutral scenarios run against both {@code integer} and {@code long} fields, since
@@ -367,6 +374,44 @@ public class BitmapTermsQueryTests extends ESTestCase {
         }
     }
 
+    /**
+     * Long-only: each segment holds values from one high-32-bit bucket, as ids with a time prefix do, while
+     * the bitmap spreads values over many buckets below, between and above them. Every segment must seek
+     * past the buckets it cannot match without losing any of its own hits.
+     */
+    public void testLongSegmentsInSeparateBucketsAgreeWithTermInSetQuery() throws IOException {
+        int segments = randomIntBetween(2, 6);
+        IndexWriterConfig config = newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir, config)) {
+            List<Long> indexed = new ArrayList<>();
+            for (int segment = 0; segment < segments; segment++) {
+                long high = 10L * (segment + 1);
+                for (int i = 0; i < 50; i++) {
+                    long value = (high << 32) | (randomInt() & 0xFFFFFFFFL);
+                    indexed.add(value);
+                    Document doc = new Document();
+                    NumberType.LONG.addField(doc, value);
+                    w.addDocument(doc);
+                }
+                w.commit();
+            }
+            long[] queried = new long[indexed.size() / 2 + 500];
+            for (int i = 0; i < queried.length; i++) {
+                queried[i] = i < indexed.size() / 2
+                    ? randomFrom(indexed)
+                    : ((long) randomIntBetween(0, 10 * (segments + 1)) << 32) | (randomInt() & 0xFFFFFFFFL);
+            }
+            try (IndexReader reader = w.getReader()) {
+                assertThat(reader.leaves().size(), greaterThanOrEqualTo(segments));
+                IndexSearcher searcher = newSearcher(reader);
+                assertThat(
+                    matchingDocs(searcher, query(NumberType.LONG, queried), reader.maxDoc()),
+                    equalTo(matchingDocs(searcher, NumberType.LONG.termInSetQuery(queried), reader.maxDoc()))
+                );
+            }
+        }
+    }
+
     public void testEmptyBitmapRewritesToMatchNoDocs() throws IOException {
         for (NumberType type : NumberType.values()) {
             try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
@@ -380,6 +425,120 @@ public class BitmapTermsQueryTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /**
+     * Long-only: decoding just the buckets the shard's values span must leave every document's
+     * membership unchanged, so the hits of a filter and of its negation both match the full bitmap's,
+     * on multi-segment indices that stream (index-sorted) and that collect.
+     */
+    public void testShardTrimmedBitmapMatchesFullBitmap() throws IOException {
+        for (boolean indexSorted : new boolean[] { false, true }) {
+            long shardBase = randomLongBetween(2, 1 << 20) << 32;
+            try (
+                Directory dir = newDirectory();
+                RandomIndexWriter w = indexSorted ? sortedWriter(NumberType.LONG, dir) : new RandomIndexWriter(random(), dir)
+            ) {
+                int numDocs = atLeast(300);
+                long[] indexed = new long[numDocs];
+                for (int i = 0; i < numDocs; i++) {
+                    indexed[i] = shardBase + randomIntBetween(0, 2000) + (randomBoolean() ? 0 : 1L << 32);
+                    Document doc = new Document();
+                    NumberType.LONG.addSortableField(doc, indexed[i]);
+                    w.addDocument(doc);
+                    if (rarely()) {
+                        w.flush();
+                    }
+                }
+                long[] queried = new long[200];
+                for (int i = 0; i < queried.length; i++) {
+                    long offset = randomIntBetween(0, 2000);
+                    queried[i] = switch (randomIntBetween(0, 3)) {
+                        case 0 -> indexed[randomIntBetween(0, numDocs - 1)];
+                        case 1 -> shardBase - (1L << 32) + offset;
+                        case 2 -> shardBase + (2L << 32) + offset;
+                        default -> randomLongBetween(0, Long.MAX_VALUE);
+                    };
+                }
+                byte[] bytes = LongBitmapTests.serializePortable(queried);
+                try (IndexReader reader = w.getReader()) {
+                    IndexSearcher searcher = newSearcher(reader);
+                    if (indexSorted) {
+                        assertSortingOptimizationApplies(reader);
+                    }
+                    BitmapTermsQueryBuilder.HighRange range = BitmapTermsQueryBuilder.HighRange.ofTerms(reader, FIELD);
+                    assertThat(range, equalTo(new BitmapTermsQueryBuilder.HighRange((int) (shardBase >>> 32), highOfMax(indexed))));
+                    LongBitmap full = LongBitmap.deserializePortable(bytes);
+                    LongBitmap trimmed = LongBitmap.deserializePortable(bytes, range.min(), range.max());
+                    assertThat(trimmed.cardinality(), lessThan(full.cardinality()));
+
+                    Query fullQuery = new BitmapTermsQuery(FIELD, full);
+                    Query trimmedQuery = new BitmapTermsQuery(FIELD, trimmed);
+                    List<Integer> hits = matchingDocs(searcher, fullQuery, numDocs);
+                    assertThat(hits.isEmpty(), equalTo(false));
+                    assertThat(matchingDocs(searcher, trimmedQuery, numDocs), equalTo(hits));
+                    assertThat(searcher.count(trimmedQuery), equalTo(hits.size()));
+                    assertThat(
+                        matchingDocs(searcher, excluding(trimmedQuery), numDocs),
+                        equalTo(matchingDocs(searcher, excluding(fullQuery), numDocs))
+                    );
+                }
+            }
+        }
+    }
+
+    private static int highOfMax(long[] values) {
+        return (int) (Arrays.stream(values).max().orElseThrow() >>> 32);
+    }
+
+    private static Query excluding(Query query) {
+        return new BooleanQuery.Builder().add(Queries.ALL_DOCS_INSTANCE, BooleanClause.Occur.MUST)
+            .add(query, BooleanClause.Occur.MUST_NOT)
+            .build();
+    }
+
+    /** A shard with nothing to match decodes no bucket, but the bitmap is still walked, so malformed input fails as on any shard. */
+    public void testShardWithoutValuesDecodesNothingButStillValidates() throws IOException {
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            if (randomBoolean()) {
+                w.addDocument(new Document());
+            } else {
+                Document doc = new Document();
+                NumberType.LONG.addField(doc, -randomLongBetween(1, Long.MAX_VALUE));
+                w.addDocument(doc);
+            }
+            try (IndexReader reader = w.getReader()) {
+                BitmapTermsQueryBuilder.HighRange range = BitmapTermsQueryBuilder.HighRange.ofTerms(reader, FIELD);
+                assertThat(range, equalTo(BitmapTermsQueryBuilder.HighRange.NONE));
+                byte[] bytes = LongBitmapTests.serializePortable(1L, 5L << 32);
+                assertTrue(LongBitmap.deserializePortable(bytes, range.min(), range.max()).isEmpty());
+                byte[] truncated = Arrays.copyOf(bytes, bytes.length - 1);
+                expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated, range.min(), range.max()));
+            }
+        }
+    }
+
+    public void testShardRangeClampsNegativeMinAndReachesTopHigh() throws IOException {
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir)) {
+            for (long value : new long[] { -randomLongBetween(1, Long.MAX_VALUE), Long.MAX_VALUE }) {
+                Document doc = new Document();
+                NumberType.LONG.addField(doc, value);
+                w.addDocument(doc);
+            }
+            try (IndexReader reader = w.getReader()) {
+                assertThat(
+                    BitmapTermsQueryBuilder.HighRange.ofTerms(reader, FIELD),
+                    equalTo(new BitmapTermsQueryBuilder.HighRange(0, Integer.MAX_VALUE))
+                );
+            }
+        }
+    }
+
+    public void testShardRangeWithoutReaderCoversEverything() throws IOException {
+        assertThat(
+            BitmapTermsQueryBuilder.shardHighRange(null, new NumberFieldMapper.NumberFieldType(FIELD, NumberFieldMapper.NumberType.LONG)),
+            equalTo(BitmapTermsQueryBuilder.HighRange.ALL)
+        );
     }
 
     private static RandomIndexWriter sortedWriter(NumberType type, Directory dir) throws IOException {

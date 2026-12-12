@@ -192,9 +192,18 @@ public class FederationTests extends ESTestCase {
         for (Setting<?> setting : ExternalSourceCacheSettings.settings()) {
             assertThat(keys, hasItem(setting.getKey()));
         }
+        for (Setting<?> setting : DatasetByteCache.settings()) {
+            assertThat(keys, hasItem(setting.getKey()));
+        }
         assertThat(keys, hasItem(DataSourceService.MAX_DATA_SOURCES_COUNT_SETTING.getKey()));
         assertThat(keys, hasItem(DatasetService.MAX_DATASETS_COUNT_SETTING.getKey()));
-        assertThat(keys, hasSize(3 + ExternalSourceSettings.settings().size() + ExternalSourceCacheSettings.settings().size()));
+        assertThat(
+            keys,
+            hasSize(
+                3 + ExternalSourceSettings.settings().size() + ExternalSourceCacheSettings.settings().size() + DatasetByteCache.settings()
+                    .size()
+            )
+        );
     }
 
     /**

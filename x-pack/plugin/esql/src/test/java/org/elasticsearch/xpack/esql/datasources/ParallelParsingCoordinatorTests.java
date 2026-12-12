@@ -33,12 +33,7 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -46,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -90,11 +86,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class ParallelParsingCoordinatorTests extends ESTestCase {
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new FieldAttribute(Source.EMPTY, "line", new EsField("line", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
-    );
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
     public void testComputeSegmentsSimple() throws IOException {
         String content = "line1\nline2\nline3\nline4\nline5\nline6\n";
@@ -1827,7 +1823,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         // never check its width themselves.
         SegmentableFormatReader capped = ((CsvFormatReader) new CsvFormatReader(blockFactory()).withConfig(Map.of("mode", "plain")))
             .withSchemaMaxFields(2)
-            .withSchema(List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER)));
+            .withSchema(List.of(datasetColumn("a", DataType.INTEGER, true)));
         assertTrue("payload must exceed 2*minimumSegmentSize to reach the segmented path", bytes.length > 2L * capped.minimumSegmentSize());
         ExecutorService exec = Executors.newFixedThreadPool(2);
         try {
@@ -1876,10 +1872,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not call
-     * {@code metadata()} (CsvFormatReader.metadata opens no-arg {@code newStream()}). File width then
-     * comes from {@code FormatReadContext.readSchema}; this test does not wrap the reader to observe
-     * {@code withSchema} separately.
+     * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
+     * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
+     * wrap the reader to observe {@code withSchema} separately.
      */
     public void testParallelReadEmptyProjectionWithReadSchemaSkipsLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1899,10 +1894,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             "payload must exceed 2*minimumSegmentSize so sequential fallback cannot open no-arg newStream",
             bytes.length > 2L * reader.minimumSegmentSize()
         );
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "c", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("a", DataType.INTEGER, false),
+            datasetColumn("b", DataType.INTEGER, false),
+            datasetColumn("c", DataType.INTEGER, false)
         );
 
         ExecutorService exec = Executors.newFixedThreadPool(4);
@@ -1928,7 +1923,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("pinned leader must not open no-arg newStream (metadata GET)", 0, obj.noArgOpens());
+            assertEquals("pinned leader must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("pinned schema must not open a schema-sample range", 0, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -1936,8 +1932,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Empty {@code List.of()} is a present pin that must still infer: {@code metadata()} /
-     * no-arg {@code newStream()}. File width comes from inference, not width 0.
+     * Empty {@code List.of()} is a present pin that must still infer. The sample is a ranged prefix,
+     * not an unranged GET. File width comes from inference, not width 0.
      */
     public void testParallelReadEmptyProjectionEmptyReadSchemaStillInfersLeaderMetadata() throws Exception {
         String header = "a,b,c\n";
@@ -1981,7 +1977,8 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                     p.releaseBlocks();
                 }
             }
-            assertEquals("empty List.of() pin must still open no-arg newStream (metadata GET)", 1, obj.noArgOpens());
+            assertEquals("schema sample must not open an unranged GET", 0, obj.noArgOpens());
+            assertEquals("empty pin must still open the schema-sample range", 1, obj.sampleRangeOpens());
             assertEquals(expectedRows, rows);
         } finally {
             exec.shutdown();
@@ -3053,7 +3050,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new CloseCountingLineReader(blockFactory, metadataReader);
         }
 
@@ -3676,11 +3673,12 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Counts no-arg {@code newStream()} opens. {@link CsvFormatReader#metadata} uses that overload;
-     * {@link StreamCountingStorageObject} ignores it, so it cannot prove a metadata GET was skipped.
+     * Counts unranged {@code newStream()} opens and the schema-sample range. The sample is
+     * {@code newStream(0, schemaSampleBytes)}; segment reads are smaller ranges.
      */
     private static class NoArgStreamCountingStorageObject extends InMemoryStorageObject {
         private final AtomicInteger noArgOpens = new AtomicInteger();
+        private final AtomicInteger sampleRangeOpens = new AtomicInteger();
 
         NoArgStreamCountingStorageObject(byte[] data) {
             super(data);
@@ -3692,8 +3690,20 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             return super.newStream();
         }
 
+        @Override
+        public InputStream newStream(long position, long length) {
+            if (position == 0L && length == ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes()) {
+                sampleRangeOpens.incrementAndGet();
+            }
+            return super.newStream(position, length);
+        }
+
         int noArgOpens() {
             return noArgOpens.get();
+        }
+
+        int sampleRangeOpens() {
+            return sampleRangeOpens.get();
         }
     }
 

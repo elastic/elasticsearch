@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
 import java.util.HashMap;
@@ -35,7 +35,7 @@ public final class TextFormatStats {
     public static SourceStatistics build(
         Optional<ExternalStats.Stats> measurement,
         OptionalLong lengthDerivedSizeInBytes,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         int maxExtremumBytes
     ) {
         OptionalLong rowCount;
@@ -97,7 +97,7 @@ public final class TextFormatStats {
 
     private static Map<String, SourceStatistics.ColumnStatistics> buildColumns(
         Map<String, ExternalStats.ColumnStats> cached,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         int maxExtremumBytes
     ) {
         if (cached.isEmpty() || schema == null || schema.isEmpty()) {
@@ -107,7 +107,7 @@ public final class TextFormatStats {
         // see in the query schema. Stale entries (column dropped from schema between cold and warm)
         // get dropped here rather than leaking into sourceMetadata.
         Map<String, SourceStatistics.ColumnStatistics> out = new HashMap<>();
-        for (Attribute a : schema) {
+        for (DatasetField a : schema) {
             ExternalStats.ColumnStats cs = cached.get(a.name());
             if (cs == null) {
                 continue;

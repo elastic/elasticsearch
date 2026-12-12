@@ -897,6 +897,11 @@ redirects:
       'promql-limitations-unsupported-constructs': 'prometheus-compatibility-basics'
       'promql-limitations-unsupported-query-params': 'prometheus-compatibility-expression-queries'
       'promql-limitations-time-buckets': 'prometheus-compatibility-staleness'
+  'reference/query-languages/esql.md':
+    anchors:
+      'esql-shard-routing-settings':
+      'esql-circuit-breaker':
+      '_the_esql_compute_engine':
 
   # CJK stop-word list removed from the stop token filter page
   'reference/text-analysis/analysis-stop-tokenfilter.md':

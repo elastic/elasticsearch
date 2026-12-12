@@ -16,6 +16,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
@@ -49,6 +50,12 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
         assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
         assertEquals(
+            FormatVersion.BASELINE,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
+            )
+        );
+        assertEquals(
             FormatVersion.VERSION_SKIP_INDEX_PLAIN,
             ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
         );
@@ -59,19 +66,28 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
                 IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeValuesLength)
             )
         );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH)
+        );
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS))
+        );
+        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS));
         assertEquals(
             FormatVersion.CURRENT,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_VALUES_LENGTH, IndexVersion.current())
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current())
             )
         );
-        assertEquals(
-            FormatVersion.BASELINE,
-            ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
-            )
-        );
+    }
+
+    /** An index written without null slots has mappers that drop every null, so none reaches the codec. */
+    public void testAnIndexWrittenWithoutNullSlotsDropsNulls() {
+        final IndexVersion created = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current());
+        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS, ColumnarDocValuesFormatSelector.writeVersion(created));
+        assertTrue(ColumnarNullPolicy.dropsNulls(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), created));
     }
 
     private static IndexVersion randomEligibleVersion() {

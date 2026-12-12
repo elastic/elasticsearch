@@ -100,9 +100,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
@@ -840,8 +842,15 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             ft.setIndexOptions(opts);
             ft.freeze();
             final int numFields = random().nextInt(5);
+            // A DOCS_AND_CUSTOM_FREQS field is rejected if the same term appears twice.
+            // The default analyzer lowercases values, so random values can produce duplicates.
+            final Set<String> terms = new HashSet<>();
             for (int j = 0; j < numFields; ++j) {
-                doc.add(new Field("f_" + opts, randomAlphaOfLength(5), ft));
+                String value;
+                do {
+                    value = randomAlphaOfLength(5);
+                } while (terms.add(value.toLowerCase(Locale.ROOT)) == false);
+                doc.add(new Field("f_" + opts, value, ft));
             }
         }
     }

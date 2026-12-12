@@ -675,6 +675,18 @@ public class MachineLearning extends Plugin
         Property.NodeScope
     );
 
+    /**
+     * When true, nodes marked for shutdown hand over only as many anomaly detection jobs at the same time as the
+     * ML nodes not shutting down can open, see {@link #CONCURRENT_JOB_ALLOCATIONS}.
+     * When false, or when no ML node can receive jobs, they hand over all jobs at once.
+     */
+    public static final Setting<Boolean> USE_AUTO_VACATING_JOBS_LIMIT = Setting.boolSetting(
+        "xpack.ml.use_auto_vacating_jobs_limit",
+        true,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     // The next two settings currently only have an effect in serverless. They can be set as overrides to
     // trigger a scale up of the ML tier so that it could accommodate the dummy entity in addition to
     // whatever the standard autoscaling formula thinks is necessary.
@@ -985,6 +997,7 @@ public class MachineLearning extends Plugin
             MAX_MACHINE_MEMORY_PERCENT,
             AutodetectBuilder.MAX_ANOMALY_RECORDS_SETTING_DYNAMIC,
             MAX_OPEN_JOBS_PER_NODE,
+            USE_AUTO_VACATING_JOBS_LIMIT,
             MIN_DISK_SPACE_OFF_HEAP,
             MlConfigMigrationEligibilityCheck.ENABLE_CONFIG_MIGRATION,
             InferenceProcessor.MAX_INFERENCE_PROCESSORS,
@@ -1444,6 +1457,7 @@ public class MachineLearning extends Plugin
         this.memoryTracker.set(memoryTracker);
         MlLifeCycleService mlLifeCycleService = new MlLifeCycleService(
             clusterService,
+            threadPool,
             datafeedRunner,
             mlController,
             autodetectProcessManager,

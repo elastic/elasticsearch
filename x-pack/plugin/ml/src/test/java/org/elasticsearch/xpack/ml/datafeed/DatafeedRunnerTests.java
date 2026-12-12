@@ -76,6 +76,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -414,6 +415,24 @@ public class DatafeedRunnerTests extends ESTestCase {
             verify(threadPool, times(1)).schedule(any(), eq(new TimeValue(1)), any(Executor.class));
             assertThat(datafeedRunner.isRunning(task), is(true));
         }
+    }
+
+    public void testVacateDatafeedOfJobGivenRunningDatafeedsShouldOnlyVacateThatJobsDatafeed() throws Exception {
+        when(datafeedJob.runLookBack(anyLong(), anyLong())).thenReturn(1L);
+        when(datafeedJob.runRealtime()).thenReturn(1L);
+        StartDatafeedAction.DatafeedParams params = new StartDatafeedAction.DatafeedParams(DATAFEED_ID, 0L);
+        DatafeedTask task = spyDatafeedTask(
+            TransportStartDatafeedActionTests.createDatafeedTask(1, "type", "action", null, params, datafeedRunner)
+        );
+        doNothing().when(task).markAsLocallyAborted(anyString());
+        datafeedRunner.run(task, false, mockConsumer());
+        assertThat(datafeedRunner.isRunning(task), is(true));
+
+        datafeedRunner.vacateDatafeedOfJob("some_other_job", "node is shutting down");
+        verify(task, never()).markAsLocallyAborted(anyString());
+
+        datafeedRunner.vacateDatafeedOfJob(JOB_ID, "node is shutting down");
+        verify(task).markAsLocallyAborted("node is shutting down");
     }
 
     public void testDatafeedTaskWaitsUntilJobIsOpened() {

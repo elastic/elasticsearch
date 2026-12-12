@@ -83,6 +83,8 @@ import static org.hamcrest.Matchers.notNullValue;
 public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataSourceIT {
 
     private static final int FILE_COUNT = 2;
+    /** Twice the files, so each file keeps two parser threads when both are read at once on one node. */
+    private static final int PROCESSORS = 2 * FILE_COUNT;
     private static final int ROWS_PER_FILE = 120_000; // ~12 MB/file once padded -> 3 chunks at the 4 MB segment size
     private static final long TOTAL = (long) FILE_COUNT * ROWS_PER_FILE;
     private static final long TS_BASE_MILLIS = 1_577_836_800_000L; // 2020-01-01T00:00:00Z
@@ -113,10 +115,11 @@ public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataS
             // the per-stripe interval-cover must stitch fragments from more than one parallel chunk. This is the
             // "multiple chunks per stripe" geometry the sibling fold ITs (64kb stripe, or parallelism 1) never hit.
             .put("esql.external.cache.stripe.size", "6mb")
-            // Empty-pragma parse width now follows node.processors. InternalTestCluster randomizes that 1–4, and
-            // the snapshot-only external_parsing_parallelism pragma cannot pin release ITs, so lock processors at
-            // 2 (capped by host CPUs) so the parallel-chunk path actually runs.
-            .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), Math.min(2, EsExecutors.allocatedProcessors(Settings.EMPTY)))
+            // Empty-pragma parse width is node.processors shared between the splits read at once. InternalTestCluster
+            // randomizes node.processors 1–4, and the snapshot-only external_parsing_parallelism pragma cannot pin
+            // release ITs, so lock processors at 4 (capped by host CPUs): the FILE_COUNT files read side by side on
+            // one node then get 2 parser threads each, and the parallel-chunk path actually runs.
+            .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), Math.min(PROCESSORS, EsExecutors.allocatedProcessors(Settings.EMPTY)))
             // Reap inactive exchange sinks within a few seconds (default is 5 minutes) so a data-node sink whose
             // async cleanup trails the query response is released well inside the exchange/breaker teardown checks.
             .put(ExchangeService.INACTIVE_SINKS_INTERVAL_SETTING, TimeValue.timeValueMillis(between(3000, 4000)))
@@ -164,11 +167,12 @@ public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataS
         String dataset = under.dataset();
         // The multi-chunk-per-stripe geometry requires the parallel-parse path (external_parsing_parallelism > 1). That
         // pragma is snapshot-only (rejected in release builds), so this test relies on node.processors pinned in
-        // nodeSettings (2, or host CPUs if lower) and skips on a single-processor runner, where the read would be a
-        // whole-file sequential scan and the geometry would not be exercised.
+        // nodeSettings (PROCESSORS, or host CPUs if lower) and skips on a runner with too few processors to give each
+        // of the FILE_COUNT files more than one parser thread, where the read would be a whole-file sequential scan
+        // and the geometry would not be exercised.
         assumeTrue(
-            "multi-chunk-per-stripe geometry needs external_parsing_parallelism > 1 (node.processors >= 2)",
-            EsExecutors.allocatedProcessors(Settings.EMPTY) > 1
+            "multi-chunk-per-stripe geometry needs more than one parser thread per file (node.processors > FILE_COUNT)",
+            EsExecutors.allocatedProcessors(Settings.EMPTY) > FILE_COUNT
         );
         String countQuery = "FROM " + dataset + " | STATS c = COUNT(*)";
         Map<String, List<Map<String, Object>>> coldContributions;
@@ -232,7 +236,7 @@ public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataS
      * Runs {@code query} with profiling on. {@code external_parsing_parallelism} is NOT pinned here: it is a
      * snapshot-only pragma (a request carrying it is rejected in release builds), so the parallel-parse path
      * relies on {@code node.processors} pinned in {@link #nodeSettings}, which the {@code assumeTrue} in
-     * {@link #assertWarmAggregatesShortCircuit} requires the host to support at &gt; 1.
+     * {@link #assertWarmAggregatesShortCircuit} requires the host to support above {@code FILE_COUNT}.
      */
     private EsqlQueryResponse runProfiled(String query) {
         return run(syncEsqlQueryRequest(query).profile(true), TimeValue.timeValueMinutes(5));

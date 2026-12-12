@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -742,6 +743,79 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(planned.context().parallelism(), equalTo(5));
         assertThat(planned.context().parsingParallelism(), equalTo(1));
         assertThat(planned.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(5));
+    }
+
+    /**
+     * With no pragma, the parser threads of one split are this node's processors shared between the drivers reading
+     * splits beside it: all of them for a single split, one each once the drivers cover the processors.
+     */
+    public void testExternalSourceParsingParallelismSharesProcessorsBetweenDrivers() throws IOException {
+        int processors = EsExecutors.allocatedProcessors(Settings.EMPTY);
+        assumeTrue("needs more than one processor for the division to be observable", processors > 1);
+        PlannedExternalSource single = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, 1);
+        assertThat(single.context().parallelism(), equalTo(1));
+        assertThat(single.context().parsingParallelism(), equalTo(processors));
+
+        PlannedExternalSource pair = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, 2);
+        assertThat(pair.context().parallelism(), equalTo(2));
+        assertThat(pair.context().parsingParallelism(), equalTo(Math.ceilDiv(processors, 2)));
+
+        int taskConcurrency = QueryPragmas.EMPTY.taskConcurrency(Settings.EMPTY);
+        PlannedExternalSource many = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, taskConcurrency + 1);
+        assertThat(many.context().parallelism(), equalTo(taskConcurrency));
+        assertThat(many.context().parsingParallelism(), equalTo(1));
+    }
+
+    public void testConcurrentExternalSplitsEqualSizesIsDriverCount() {
+        int splits = randomIntBetween(1, 64);
+        int drivers = randomIntBetween(1, splits);
+        long size = randomLongBetween(1, 1L << 40);
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(drivers, sizedSplits(size, splits)), equalTo(drivers));
+    }
+
+    /** One split holding most of the bytes is read alone once the small ones are done, so it keeps the processors. */
+    public void testConcurrentExternalSplitsSkewedSizesFollowsTheLargest() {
+        List<ExternalSplit> splits = sizedSplits(1_000, 15);
+        splits.add(sizedSplit(1_000_000_000, 15));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, splits), equalTo(2));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, List.of(sizedSplit(1_000_000_000, 0))), equalTo(1));
+        // Three times the largest split's bytes in total: three splits' worth of work in flight, whatever the driver count.
+        List<ExternalSplit> threeToOne = sizedSplits(100, 20);
+        threeToOne.add(sizedSplit(1_000, 20));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, threeToOne), equalTo(3));
+    }
+
+    public void testConcurrentExternalSplitsUnknownSizeDoesNotDivide() {
+        List<ExternalSplit> splits = sizedSplits(1_000, 8);
+        splits.add(new ExternalSplit() {
+            @Override
+            public String sourceType() {
+                return "file";
+            }
+
+            @Override
+            public String getWriteableName() {
+                return "unsized";
+            }
+
+            @Override
+            public void writeTo(StreamOutput out) {}
+        });
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(9, splits), equalTo(1));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(4, sizedSplits(0, 4)), equalTo(1));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(4, List.of()), equalTo(1));
+    }
+
+    private static List<ExternalSplit> sizedSplits(long size, int count) {
+        List<ExternalSplit> splits = new ArrayList<>(count + 1);
+        for (int i = 0; i < count; i++) {
+            splits.add(sizedSplit(size, i));
+        }
+        return splits;
+    }
+
+    private static ExternalSplit sizedSplit(long size, int ordinal) {
+        return new FileSplit("file", StoragePath.of("s3://test-bucket/data/part-" + ordinal + ".csv"), 0, size, ".csv", Map.of(), Map.of());
     }
 
     /**

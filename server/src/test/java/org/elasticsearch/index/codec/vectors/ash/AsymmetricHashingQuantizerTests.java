@@ -11,7 +11,14 @@ package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.indices.breaker.BreakerSettings;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.AfterClass;
@@ -33,6 +40,7 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
@@ -1655,5 +1663,207 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         }
 
         return Math.fma(dot, scale, queryConstants[0] + offset);
+    }
+
+    /** A segment build breaker that refuses reservations over {@code limitBytes}. */
+    private static final String SEGMENT_BUILD_BREAKER_NAME = "segment_build";
+
+    private static CircuitBreaker segmentBuildBreaker(long limitBytes) {
+        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
+        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
+        BreakerSettings breakerSettings = new BreakerSettings(
+            SEGMENT_BUILD_BREAKER_NAME,
+            limitBytes,
+            1.0,
+            CircuitBreaker.Type.MEMORY,
+            CircuitBreaker.Durability.TRANSIENT
+        );
+        return new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            settings,
+            List.of(breakerSettings),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        ).getBreaker(SEGMENT_BUILD_BREAKER_NAME);
+    }
+
+    /** As {@link #reuseTestQuantizer}, with training memory reserved on {@code breaker}. */
+    private AsymmetricHashingQuantizer breakerTestQuantizer(CircuitBreaker breaker) {
+        return new AsymmetricHashingQuantizer(
+            0.5f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            executor(),
+            breaker
+        );
+    }
+
+    public void testTrainingEstimateGrowsWithTheSecondMomentMatrix() {
+        // at the largest dimension the second-moment matrix and its block product alone are 2 * 4096^2 floats
+        int dim = 4096;
+        int nDims = 1024;
+        long bytes = AsymmetricHashingQuantizer.trainingBytes(1_000_000, dim, nDims, dim * 10, 0);
+        assertThat(bytes, greaterThanOrEqualTo(2L * dim * dim * Float.BYTES));
+        // each Procrustes iteration needs the projected sample as well
+        assertThat(
+            AsymmetricHashingQuantizer.trainingBytes(1_000_000, dim, nDims, dim * 10, 1),
+            greaterThan(bytes + (long) AsymmetricHashingQuantizer.MAX_PROCRUSTES_SAMPLES * nDims * Float.BYTES)
+        );
+    }
+
+    public void testTrainingReservesExactlyItsEstimateAndReleasesIt() throws IOException {
+        int dim = 32;
+        int rank = 4;
+        float[] centroid = new float[dim];
+        float[] planted = VectorTestUtils.plantedSubspace(random(), dim, rank);
+        float[][] vectors = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
+        int nDims = reuseTestQuantizer().nDims(dim);
+        long needed = AsymmetricHashingQuantizer.trainingBytes(vectors.length, dim, nDims, Math.min(dim * 10, vectors.length), 0);
+
+        CircuitBreaker enough = segmentBuildBreaker(needed);
+        var trained = breakerTestQuantizer(enough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid);
+        assertThat(trained.learned(), is(true));
+        assertThat(enough.getUsed(), equalTo(0L));
+        assertThat(enough.getTrippedCount(), equalTo(0L));
+
+        CircuitBreaker notEnough = segmentBuildBreaker(needed - 1);
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> breakerTestQuantizer(notEnough).train(ord -> vectors[ord], vectors.length, dim, ord -> centroid)
+        );
+        assertThat("a refused reservation is not held", notEnough.getUsed(), equalTo(0L));
+        assertThat(notEnough.getTrippedCount(), equalTo(1L));
+    }
+
+    public void testProjectionsThatNeedNoTrainingDoNotReserve() throws IOException {
+        int dim = 32;
+        float[] centroid = new float[dim];
+        // never more than a byte: anything reserved is refused
+        CircuitBreaker breaker = segmentBuildBreaker(1);
+        AsymmetricHashingQuantizer quantizer = breakerTestQuantizer(breaker);
+        int tooFew = 2 * quantizer.nDims(dim) - 1;
+        float[][] vectors = VectorTestUtils.plantedVectors(random(), dim, 4, tooFew, VectorTestUtils.plantedSubspace(random(), dim, 4));
+
+        var seeded = quantizer.train(ord -> vectors[ord], vectors.length, dim, ord -> centroid);
+        assertThat(seeded.matrix().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(breaker.getTrippedCount(), equalTo(0L));
+        assertThat(quantizer.seededProjection(dim, quantizer.nDims(dim)).matrix().id(), equalTo(seeded.matrix().id()));
+    }
+
+    public void testReusingAndWarmStartingReserveAndReleaseTheirMemory() throws IOException {
+        int dim = 32;
+        int rank = 4;
+        float[] centroid = new float[dim];
+        float[] planted = VectorTestUtils.plantedSubspace(random(), dim, rank);
+        float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
+        var candidate = reuseTestQuantizer().train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+        assertThat(candidate.learned(), is(true));
+        float[][] merged = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
+
+        CircuitBreaker enough = segmentBuildBreaker(1024L * 1024 * 1024);
+        AsymmetricHashingQuantizer unrestricted = breakerTestQuantizer(enough);
+        unrestricted.reuseIfFits(
+            ord -> merged[ord],
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+            AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+        );
+        unrestricted.trainWarmStart(
+            ord -> merged[ord],
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS
+        );
+        unrestricted.useSharedIfFits(
+            ord -> merged[ord],
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+        );
+        assertThat(enough.getUsed(), equalTo(0L));
+        assertThat(enough.getTrippedCount(), equalTo(0L));
+
+        CircuitBreaker refusing = segmentBuildBreaker(1);
+        AsymmetricHashingQuantizer restricted = breakerTestQuantizer(refusing);
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> restricted.reuseIfFits(
+                ord -> merged[ord],
+                merged.length,
+                dim,
+                ord -> centroid,
+                candidate.matrix(),
+                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            )
+        );
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> restricted.trainWarmStart(
+                ord -> merged[ord],
+                merged.length,
+                dim,
+                ord -> centroid,
+                candidate.matrix(),
+                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS
+            )
+        );
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> restricted.useSharedIfFits(
+                ord -> merged[ord],
+                merged.length,
+                dim,
+                ord -> centroid,
+                candidate.matrix(),
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            )
+        );
+        assertThat(refusing.getUsed(), equalTo(0L));
+        assertThat(refusing.getTrippedCount(), equalTo(3L));
+    }
+
+    public void testSharedProjectionThatDoesNotFitIsReplacedUnderTheTrainingReservation() throws IOException {
+        int dim = 32;
+        int rank = 4;
+        float[] centroid = new float[dim];
+        float[] planted = VectorTestUtils.plantedSubspace(random(), dim, rank);
+        float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, rank, 400, planted);
+        var shared = reuseTestQuantizer().train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+        float[][] shifted = VectorTestUtils.plantedVectors(random(), dim, rank, 400, VectorTestUtils.plantedSubspace(random(), dim, rank));
+
+        int nDims = reuseTestQuantizer().nDims(dim);
+        long fitCheck = AsymmetricHashingQuantizer.sampledEnergyBytes(shifted.length, dim, nDims);
+        long training = AsymmetricHashingQuantizer.trainingBytes(shifted.length, dim, nDims, Math.min(dim * 10, shifted.length), 0);
+        assertThat("the fit check is cheaper than training", fitCheck, lessThan(training));
+
+        // room for the fit check but not for learning a replacement: the check's reservation is released before training
+        CircuitBreaker breaker = segmentBuildBreaker(training - 1);
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> breakerTestQuantizer(breaker).useSharedIfFits(
+                ord -> shifted[ord],
+                shifted.length,
+                dim,
+                ord -> centroid,
+                shared.matrix(),
+                AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+            )
+        );
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertThat(breaker.getTrippedCount(), equalTo(1L));
     }
 }

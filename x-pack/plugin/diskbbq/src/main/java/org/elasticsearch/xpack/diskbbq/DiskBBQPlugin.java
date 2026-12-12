@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.diskbbq;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -27,17 +29,21 @@ import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFo
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.VectorsFormatProvider;
+import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.license.License;
 import org.elasticsearch.license.LicenseUtils;
 import org.elasticsearch.license.LicensedFeature;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.plugins.CircuitBreakerPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.internal.InternalVectorFormatProviderPlugin;
 import org.elasticsearch.xpack.core.XPackPlugin;
 
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
-public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProviderPlugin {
+public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProviderPlugin, CircuitBreakerPlugin {
 
     public static final LicensedFeature.Momentary DISK_BBQ_FEATURE = LicensedFeature.momentary(
         "vector-search",
@@ -45,7 +51,20 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
         License.OperationMode.ENTERPRISE
     );
 
+    /**
+     * Limits the memory that flushes and merges use while they build segment data structures, such as the working arrays of
+     * ASH projection training. A flush or merge that can't reserve the memory it needs uses an existing projection instead of
+     * failing. Configured with {@code breaker.segment_build.limit}, {@code .overhead} and {@code .type}.
+     */
+    public static final String SEGMENT_BUILD_CIRCUIT_BREAKER_NAME = "segment_build";
+    // enough for one training run of the largest supported vector dimensions on a 1GB heap, and bounds concurrent merges
+    private static final double SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_HEAP_FRACTION = 0.30;
+    private static final double SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD = 1.0;
+
     private final boolean statelessNode;
+    // Set when the node creates its circuit breaker service, before any format is built; without a breaker service,
+    // as in tests that do not build a node, nothing is limited.
+    private final AtomicReference<CircuitBreaker> segmentBuildBreaker = new AtomicReference<>(NoopCircuitBreaker.INSTANCE);
 
     public DiskBBQPlugin(Settings settings) {
         this.statelessNode = DiscoveryNode.isStateless(settings);
@@ -53,6 +72,26 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
 
     protected XPackLicenseState getLicenseState() {
         return XPackPlugin.getSharedLicenseState();
+    }
+
+    @Override
+    public BreakerSettings getCircuitBreaker(Settings settings) {
+        return BreakerSettings.updateFromSettings(
+            new BreakerSettings(
+                SEGMENT_BUILD_CIRCUIT_BREAKER_NAME,
+                (long) (SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_HEAP_FRACTION * JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()),
+                SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD,
+                CircuitBreaker.Type.MEMORY,
+                CircuitBreaker.Durability.TRANSIENT
+            ),
+            settings
+        );
+    }
+
+    @Override
+    public void setCircuitBreaker(CircuitBreaker circuitBreaker) {
+        assert circuitBreaker.getName().equals(SEGMENT_BUILD_CIRCUIT_BREAKER_NAME);
+        segmentBuildBreaker.set(circuitBreaker);
     }
 
     @Override
@@ -108,7 +147,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                onDiskMerge,
+                                segmentBuildBreaker.get()
                             );
                         }
                         IvfMergeConfigResolver nextMergeConfigResolver = diskbbq.autoCalibrate()
@@ -145,7 +185,8 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                                 sliceField,
                                 IvfFlushConfigSource.empty(),
                                 IvfMergeConfigResolver.useCodecDefault(),
-                                onDiskMerge
+                                onDiskMerge,
+                                segmentBuildBreaker.get()
                             );
                         }
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()

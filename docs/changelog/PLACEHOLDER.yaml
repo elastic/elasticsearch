@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 0
+summary: Don't answer a renamed column's MIN, MAX or COUNT from an unrelated file column of the same name
+type: bug

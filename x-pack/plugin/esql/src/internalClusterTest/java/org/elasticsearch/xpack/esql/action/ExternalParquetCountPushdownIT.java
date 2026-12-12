@@ -37,6 +37,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -700,6 +701,66 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
             );
         } finally {
             Files.deleteIfExists(parquetFile);
+        }
+    }
+
+    /**
+     * {@code ts} is read from the file column {@code start}. The anchor file has {@code start}; the other file has no
+     * {@code start} but its own, unrelated column named {@code ts}. A scan reads {@code start} in both, so that file's
+     * {@code ts} is null on every row. MIN, MAX and COUNT of {@code ts} answered from statistics must agree with the
+     * scan, with and without a WHERE that classifies each file against its statistics, rather than answering from the
+     * other file's {@code ts} column.
+     */
+    public void testRenamedColumnStatsIgnoreAnUnrelatedColumnOfTheSameName() throws Exception {
+        Path root = createTempDir().resolve("rename_shadow");
+        Files.createDirectories(root);
+        writeParquet(root.resolve("a.parquet"), "message test { required int64 id; required int64 start; }", 3, 1024 * 1024, (g, i) -> {
+            g.add("id", (long) i);
+            g.add("start", 100L * (i + 1));
+        });
+        writeParquet(root.resolve("b.parquet"), "message test { required int64 id; required int64 ts; }", 3, 1024 * 1024, (g, i) -> {
+            g.add("id", (long) (3 + i));
+            g.add("ts", 7L + i);
+        });
+        LinkedHashMap<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
+        properties.put("ts", new DatasetFieldMapping("long", "start"));
+        String dataset = registerNonStrictDataset(
+            "rename_shadow",
+            StoragePath.fileUri(root) + "/*.parquet",
+            properties,
+            // Sorted by name so a.parquet, which carries the rename's source, is the anchor.
+            Map.of("schema_resolution", "first_file_wins", "file_sort_by", "name")
+        );
+
+        // The scan: ts is start's values in a.parquet and null in b.parquet.
+        try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | SORT id | KEEP ts"))) {
+            assertThat(
+                getValuesList(response),
+                equalTo(List.of(List.of(100L), List.of(200L), List.of(300L), nullRow(), nullRow(), nullRow()))
+            );
+        }
+        assertRenamedStats(dataset, "", 100L, 300L, 3L);
+        assertRenamedStats(dataset, "WHERE ts < 1000 | ", 100L, 300L, 3L);
+        assertRenamedStats(dataset, "WHERE ts < 50 | ", null, null, 0L);
+    }
+
+    private static List<Object> nullRow() {
+        List<Object> row = new ArrayList<>(1);
+        row.add(null);
+        return row;
+    }
+
+    private void assertRenamedStats(String dataset, String wherePrefix, Long expectedMin, Long expectedMax, long expectedCount) {
+        try (
+            var response = run(
+                syncEsqlQueryRequest("FROM " + dataset + " | " + wherePrefix + "STATS mn = MIN(ts), mx = MAX(ts), c = COUNT(ts)")
+            )
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(wherePrefix, rows.size(), equalTo(1));
+            assertThat(wherePrefix + "MIN(ts)", rows.get(0).get(0), equalTo(expectedMin));
+            assertThat(wherePrefix + "MAX(ts)", rows.get(0).get(1), equalTo(expectedMax));
+            assertThat(wherePrefix + "COUNT(ts)", ((Number) rows.get(0).get(2)).longValue(), equalTo(expectedCount));
         }
     }
 

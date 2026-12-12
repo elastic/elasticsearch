@@ -42,7 +42,7 @@ import java.util.concurrent.Executor;
  * The whole of what is common to every source function lives here. Four steps per call — resolve the name, check
  * the shape, run the function's own validation, bind — and what the facility owns on every query's behalf: the
  * ceiling on how many calls one query may make, refusing a returned relation that names a view, and refusing an
- * answer no two places can hold, which is a relation returned twice, a page returned twice or a column id
+ * answer no two places can hold, which is a relation returned twice, a block returned twice or a column id
  * returned twice. It also refuses a function that bound nothing and one that answered with another call.
  * Everything else a particular function needs — a privilege, a round-trip, a collaborator — belongs to that
  * function, not here. Nothing here reads a function's arguments, holds a collaborator, or itself checks a
@@ -259,14 +259,22 @@ public class SourceFunctionResolver {
         // page around a cached block, being the obvious ways. Checked per block because a block is what is released.
         // peek() reads without copying, and an empty supplier mints a page per call, so two empty relations are not
         // mistaken for one.
-        Map<Block, UnresolvedSourceFunctionRelation> blocks = new IdentityHashMap<>();
+        // Keyed to the place rather than the leaf, because one leaf object stands at every place a FORK reached it,
+        // and a block repeated within one place's page -- projectBlocks builds such pages -- is not shared. A vector
+        // block owns its vector and closes it, so the vector is the thing released and is checked too.
+        Map<Object, Integer> released = new IdentityHashMap<>();
         Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
         for (int i = 0; i < leaves.size(); i++) {
             if (relations[i] instanceof LocalRelation local) {
                 Page page = local.supplier().peek();
                 for (int b = 0; page != null && b < page.getBlockCount(); b++) {
-                    if (blocks.put(page.getBlock(b), leaves.get(i)) != null) {
-                        throw sharedBetweenPlaces(functions.get(i).name(), "block");
+                    Block block = page.getBlock(b);
+                    Object vector = block.asVector();
+                    for (Object owned : vector == null ? List.of(block) : List.of(block, vector)) {
+                        Integer place = released.put(owned, i);
+                        if (place != null && place != i) {
+                            throw sharedBetweenPlaces(functions.get(i).name(), "block");
+                        }
                     }
                 }
             }

@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
@@ -964,6 +965,23 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("same block"));
     }
 
+    /** Below the block: a fresh block per call wrapping one held vector still shares what gets released. */
+    public void testTwoPlacesAnsweredWithOneVectorInFreshBlocksIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new SharingOneVector(),
+                new UnionAll(Source.EMPTY, List.of(named("sharing_one_vector"), named("sharing_one_vector")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [sharing_one_vector] answered more than one place"));
+    }
+
+    /** The discriminating half: a block repeated within one place's page is not sharing between places. */
+    public void testOneBlockInTwoColumnsOfOnePlaceStands() {
+        assertThat(resolve(new OneBlockInTwoColumns(), named("one_block_in_two_columns")), instanceOf(LocalRelation.class));
+    }
+
     /**
      * And the other half of the obligation, which no page check would catch: its own page each time, and one
      * static column list, so the two places carry attributes with the same {@code NameId}s. Ids are what the
@@ -1045,6 +1063,60 @@ public class SourceFunctionResolverTests extends ESTestCase {
         ) {
             Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
             listener.onResponse(new LocalRelation(call.source(), List.of(column), shared));
+        }
+    }
+
+    /** A fresh block per call around one held vector: the block closes the vector, so the vector is what is shared. */
+    private static class SharingOneVector implements SourceFunction {
+        private final LongVector shared = PlannerUtils.NON_BREAKING_BLOCK_FACTORY.newConstantLongVector(7L, 2);
+
+        @Override
+        public String name() {
+            return "sharing_one_vector";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            listener.onResponse(new LocalRelation(call.source(), List.of(column), LocalSupplier.of(new Page(shared.asBlock()))));
+        }
+    }
+
+    /** One place, one page holding one block twice, as {@link Page#projectBlocks} builds: nothing is shared. */
+    private static class OneBlockInTwoColumns implements SourceFunction {
+        @Override
+        public String name() {
+            return "one_block_in_two_columns";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Page page = counting(Source.EMPTY, 2).supplier().peek().projectBlocks(new int[] { 0, 0 });
+            List<Attribute> columns = List.of(
+                new ReferenceAttribute(Source.EMPTY, "a", DataType.LONG),
+                new ReferenceAttribute(Source.EMPTY, "b", DataType.LONG)
+            );
+            listener.onResponse(new LocalRelation(call.source(), columns, LocalSupplier.of(page)));
         }
     }
 

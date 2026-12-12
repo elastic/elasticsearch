@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
@@ -32,7 +33,9 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests the object that {@link UnmappedFields#extract} writes for documents of every shape. Each document is read in
@@ -186,6 +189,39 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
             {"rngx":6}"""));
     }
 
+    public void testScalarsAndArraysOfFieldsThatTakeObjects() throws IOException {
+        // A scalar is left out when the field it is the value of is mapped, also if the type of that field takes an object as its value,
+        // and so is an array of values or of objects. A dotted key below such a field is not an unmapped field either.
+        assertThat(walk("""
+            { "pt": "41.12,-71.34", "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "pt": [ -71.34, 41.12 ], "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "pt": [ { "lat": 1, "lon": 2 }, { "lat": 3, "lon": 4 } ], "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "rng": 5, "flat": "x", "flat.k": 6, "pt.lat": 7, "ptx": "y" }"""), equalTo("""
+            {"ptx":"y"}"""));
+    }
+
+    public void testMappedFieldWithALeadingDotDoesNotSendTheWalkToHoldTheValues() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> {
+            b.field("dynamic", false).field("subobjects", false);
+            b.startObject("properties").startObject(".p.loc").field("type", "geo_point").endObject().endObject();
+        }));
+        unmappedFields = createSearchExecutionContext(mapperService).unmappedFields();
+        // The key of the mapped field starts with a dot, so the part of it before that dot is the empty string, which is the key of the
+        // object. If the walk took the mapped field for an unmapped one, it would see an object that is also the start of a key, spelled
+        // in two ways, and need to start again holding the values until the end of the document.
+        BytesRef written = unmappedFields.extract(new BytesArray("""
+            { ".p.loc": "41.12,-71.34", "": { "x": 1 }, "u": 2 }"""), XContentType.JSON, false, NoopCircuitBreaker.INSTANCE);
+        assertThat(written, not(sameInstance(UnmappedFields.SPELLED_IN_TWO_WAYS)));
+        assertThat(written.utf8ToString(), equalTo("""
+            {".x":1,"u":2}"""));
+    }
+
     public void testObjects() throws IOException {
         assertThat(walk("""
             { "obj": { "kw": "m", "other": 1, "deeper": { "kw": 2 } }, "obj.kw": "m2", "obj.x": 3 }"""), equalTo("""
@@ -217,7 +253,10 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
         for (String json : List.of("""
             { "a": 1, "a": 2 }""", """
             { "o": { "a": { "b": 1 }, "a": { "c": 2 } } }""")) {
-            expectThrows(Exception.class, () -> unmappedFields.extract(new BytesArray(json), XContentType.JSON));
+            expectThrows(
+                Exception.class,
+                () -> unmappedFields.extract(new BytesArray(json), XContentType.JSON, NoopCircuitBreaker.INSTANCE)
+            );
         }
     }
 
@@ -346,8 +385,13 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
                 return false;
             }
         };
-        BytesRef written = unmappedFields.extract(new BytesArray("""
-            { "skip": { "x": { "y": [ 6, { "z": 7 } ] } }, "arr": [ { "q": 1 }, 2 ], "keep": 1 }"""), XContentType.JSON, keep);
+        BytesRef written = unmappedFields.extract(
+            new BytesArray("""
+                { "skip": { "x": { "y": [ 6, { "z": 7 } ] } }, "arr": [ { "q": 1 }, 2 ], "keep": 1 }"""),
+            XContentType.JSON,
+            keep,
+            NoopCircuitBreaker.INSTANCE
+        );
         assertThat(written.utf8ToString(), equalTo("""
             {"keep":1}"""));
         assertThat(asked, equalTo(List.of("skip.", "arr", "arr.", "keep")));
@@ -401,12 +445,12 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
     @Nullable
     private String walk(BytesReference source, XContentType type, @Nullable Set<String> included) throws IOException {
         if (included == null) {
-            BytesRef written = unmappedFields.extract(source, type);
-            assertThat(unmappedFields.extract(source, type, true), equalTo(written));
+            BytesRef written = unmappedFields.extract(source, type, NoopCircuitBreaker.INSTANCE);
+            assertThat(unmappedFields.extract(source, type, true, NoopCircuitBreaker.INSTANCE), equalTo(written));
             return written == null ? null : written.utf8ToString();
         }
-        BytesRef written = unmappedFields.extract(source, type, filter(included));
-        assertThat(unmappedFields.extract(source, type, filter(included), true), equalTo(written));
+        BytesRef written = unmappedFields.extract(source, type, filter(included), NoopCircuitBreaker.INSTANCE);
+        assertThat(unmappedFields.extract(source, type, filter(included), true, NoopCircuitBreaker.INSTANCE), equalTo(written));
         return written == null ? null : written.utf8ToString();
     }
 }

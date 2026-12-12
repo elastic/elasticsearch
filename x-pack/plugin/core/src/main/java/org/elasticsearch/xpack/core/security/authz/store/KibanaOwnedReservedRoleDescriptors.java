@@ -131,7 +131,7 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("all")
                     .allowRestrictedIndices(true)
                     .build(),
-                // Context Engine system indices defined in KibanaPlugin
+                // Context Engine system indices defined in ContextEnginePlugin
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".context-engine-*", ".contextengine-*")
                     .privileges("read", "write", "manage")
@@ -814,6 +814,22 @@ class KibanaOwnedReservedRoleDescriptors {
                         "indices:admin/data_stream/lifecycle/put"
                     )
                     .build(),
+                // Nightshift detection engine. Kibana system user manages the engine's own state index and
+                // signals data stream, which hold no customer data.
+                RoleDescriptor.IndicesPrivileges.builder()
+                    .indices(".nightshift-detection_engine-*")
+                    .privileges(
+                        "auto_configure",
+                        "create_index",
+                        "read",
+                        "write",
+                        RolloverAction.NAME,
+                        TransportPutMappingAction.TYPE.name(),
+                        TransportAutoPutMappingAction.TYPE.name(),
+                        TransportUpdateSettingsAction.TYPE.name(),
+                        "indices:admin/data_stream/lifecycle/put"
+                    )
+                    .build(),
                 // For Agent Builder OTLP telemetry. Kibana ships OpenTelemetry spans
                 // via the /_otlp/v1/traces endpoint; span events are extracted by
                 // ES as log records into the logs data stream.
@@ -874,9 +890,11 @@ class KibanaOwnedReservedRoleDescriptors {
     }
 
     /*
-     * Roles for the service accounts of AlertZero workers (Kibana Security Solution). Each mirrors the worker's
-     * definition in WORKER_ROLE_DEFINITIONS (x-pack/solutions/security/plugins/alertzero/common/worker_roles.ts in Kibana),
-     * and covers the worker, its child workflows and the actions it can run without a human approver, in all spaces.
+     * Roles for the service accounts of AlertZero workers (Kibana Security Solution). Kibana defines no role of its own:
+     * outside Serverless it looks these up by name (getWorkerRoleName in
+     * x-pack/solutions/security/packages/kbn-alertzero-common/worker_roles.ts in Kibana), and on Serverless it uses the
+     * _alertzero_<worker> predefined roles from elasticsearch-controller. Each role covers the worker, its child
+     * workflows and the actions it can run without a human approver, in all spaces.
      */
     private static final String[] ALERTZERO_WORKER_CLUSTER_PRIVILEGES = { "monitor_inference" };
 
@@ -919,12 +937,21 @@ class KibanaOwnedReservedRoleDescriptors {
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".internal.alerts-security.alerts-*")
                 .privileges("index", "maintenance")
+                .build(),
+            RoleDescriptor.IndicesPrivileges.builder()
+                .indices(".ai-index-idx-security-triage-decisions")
+                .privileges("read", "index", "auto_configure")
                 .build()
         );
     }
 
     // package-private to expose to ReservedRoleStore
     static RoleDescriptor alertZeroAttackDiscovery(String name) {
+        // Split from entities-latest-*: a remote twin is rejected unless the local entry also has read_cross_cluster.
+        final RoleDescriptor.IndicesPrivileges endpointEvents = RoleDescriptor.IndicesPrivileges.builder()
+            .indices("logs-endpoint.events.*")
+            .privileges("read", "read_cross_cluster")
+            .build();
         return alertZeroWorker(
             name,
             "Attack Discovery",
@@ -937,6 +964,7 @@ class KibanaOwnedReservedRoleDescriptors {
                 "feature_workflowsManagement.workflow_execute",
                 "feature_securitySolutionAttackDiscovery.all",
                 "feature_securitySolutionAlertsV1.all" },
+            new RoleDescriptor.RemoteIndicesPrivileges[] { new RoleDescriptor.RemoteIndicesPrivileges(endpointEvents, "*") },
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(".alerts-security.attack.discovery.alerts-*", ".adhoc.alerts-security.attack.discovery.alerts-*")
                 .privileges("read", "view_index_metadata", "index", "maintenance")
@@ -961,7 +989,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 .indices(".kibana-elastic-ai-assistant-anonymization-fields-*")
                 .privileges("read")
                 .build(),
-            RoleDescriptor.IndicesPrivileges.builder().indices("logs-endpoint.events.*", "entities-latest-*").privileges("read").build(),
+            endpointEvents,
+            RoleDescriptor.IndicesPrivileges.builder().indices("entities-latest-*").privileges("read").build(),
             RoleDescriptor.IndicesPrivileges.builder()
                 .indices(
                     "apm-*-transaction*",

@@ -103,6 +103,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class LookupFromIndexOperatorTests extends AsyncOperatorTestCase {
     static final int LOOKUP_SIZE = 1000;
@@ -423,6 +424,7 @@ public class LookupFromIndexOperatorTests extends AsyncOperatorTestCase {
             new ClusterSettings(Settings.EMPTY, registeredSettings)
         );
         IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.storeBytesReadSupplier()).thenReturn(() -> 0L);
         IndexNameExpressionResolver indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance();
         releasables.add(clusterService::stop);
         final var projectId = randomProjectIdOrDefault();

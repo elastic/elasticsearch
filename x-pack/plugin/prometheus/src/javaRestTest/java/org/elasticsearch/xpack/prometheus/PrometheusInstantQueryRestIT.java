@@ -290,6 +290,41 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
         }
     }
 
+    public void testInstantQuerySortByLabelOrdersByPod() throws Exception {
+        ingestLabelledSeries(METRIC);
+
+        List<PromqlResponseSeries> series = instantSeries("sort_by_label(" + METRIC + ", \"pod\")");
+        // p1 before p2; ties broken by remaining identity (cluster a before b in _timeseries).
+        assertThat(series, contains(LABELLED_SERIES.get(0), LABELLED_SERIES.get(2), LABELLED_SERIES.get(1), LABELLED_SERIES.get(3)));
+        assertMetricObjectUnchanged(series);
+        assertNoSyntheticSortLabels(series);
+    }
+
+    public void testInstantQuerySortByLabelDescOrdersByPodReversed() throws Exception {
+        ingestLabelledSeries(METRIC);
+
+        List<PromqlResponseSeries> series = instantSeries("sort_by_label_desc(" + METRIC + ", \"pod\")");
+        assertThat(series, contains(LABELLED_SERIES.get(3), LABELLED_SERIES.get(1), LABELLED_SERIES.get(2), LABELLED_SERIES.get(0)));
+        assertMetricObjectUnchanged(series);
+        assertNoSyntheticSortLabels(series);
+    }
+
+    private static void assertMetricObjectUnchanged(List<PromqlResponseSeries> series) {
+        for (PromqlResponseSeries s : series) {
+            assertEquals("duplicate labels in metric object: " + s.labels(), LABELLED_SERIES_LABELS.size(), s.labels().size());
+            assertTrue(s.labels().keySet().containsAll(LABELLED_SERIES_LABELS));
+        }
+    }
+
+    private static void assertNoSyntheticSortLabels(List<PromqlResponseSeries> series) {
+        for (PromqlResponseSeries s : series) {
+            for (String label : s.labels().keySet()) {
+                assertFalse("synthetic sort key leaked into metric labels: " + s.labels(), label.contains("promql_sort"));
+                assertFalse("synthetic sort key leaked into metric labels: " + s.labels(), label.startsWith("$$"));
+            }
+        }
+    }
+
     private static PromqlResponseSeries[] seriesWithValueAbove(double threshold) {
         return LABELLED_SERIES.stream().filter(series -> series.value() > threshold).toArray(PromqlResponseSeries[]::new);
     }
@@ -639,6 +674,35 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
     private void assertBinopInstantDuplicate(String expression) {
         ResponseException error = expectThrows(ResponseException.class, () -> executeBinopInstantQuery(expression));
         assertThat(error.getMessage(), containsString("duplicate"));
+    }
+
+    /**
+     * Prometheus reads {@code {__name__!="tx",host="a"}} as every metric but {@code tx} with {@code host="a"}: here
+     * {@code rx{host="a"} 2}. A selector reads one metric field, so the shape is rejected until it can scan the others.
+     */
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/146977")
+    public void testInstantNegativeNameMatcherSelectsTheOtherMetrics() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_TIME);
+        assertThat(
+            PromqlResponseSeries.ofInstant(executeBinopInstantQuery("{__name__!=\"tx\",host=\"a\"}")),
+            equalTo(List.of(new PromqlResponseSeries(Map.of("host", "a", "cluster", "prod"), 2.0)))
+        );
+    }
+
+    /** Until then the shape is a clear rejection rather than a silent read of the metric it excludes. */
+    public void testInstantNegativeNameMatcherIsRejected() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_TIME);
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/query",
+            new BasicNameValuePair("query", "{__name__!=\"tx\",host=\"a\"}"),
+            new BasicNameValuePair("time", QUERY_TIME.toString())
+        );
+        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(
+            EntityUtils.toString(e.getResponse().getEntity()),
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
     }
 
     /**

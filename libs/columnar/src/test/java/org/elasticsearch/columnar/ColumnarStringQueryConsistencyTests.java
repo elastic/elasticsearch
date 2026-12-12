@@ -126,7 +126,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
     }
 
     /**
-     * A random column: documents without the field, empty arrays, documents of nulls, several values, runs of equal
+     * A random column: documents without the field, empty arrays, sometimes nulls, several values, runs of equal
      * values, at a random density, with or without a dictionary, in several segments, some documents deleted.
      */
     private void withIndex(IndexCheck check) throws Exception {
@@ -134,6 +134,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
         final double present = randomFrom(1.0, 0.9, 0.3, 0.02);
         final boolean multiValued = randomBoolean();
         final boolean singleValued = multiValued == false && randomBoolean();
+        final boolean nulls = multiValued && randomBoolean();
         String current = randomFrom(VOCABULARY);
         for (int d = 0; d < docs.length; d++) {
             if (random().nextInt(12) == 0) {
@@ -145,7 +146,11 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             final int slots = multiValued && random().nextInt(4) == 0 ? between(0, 3) : 1;
             docs[d] = new String[slots];
             for (int s = 0; s < slots; s++) {
-                docs[d][s] = multiValued && random().nextInt(6) == 0 ? null : s == 0 ? current : randomFrom(VOCABULARY);
+                if (nulls && random().nextInt(6) == 0) {
+                    docs[d][s] = null;
+                } else {
+                    docs[d][s] = s == 0 ? current : randomFrom(VOCABULARY);
+                }
             }
         }
         final DictionaryPolicy policy = randomFrom(DictionaryPolicy.NONE, new DictionaryPolicy(512 * 1024, 0.5, 0.2));
@@ -155,7 +160,8 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             StringColumnOptionsSelector.always(
                 StringColumnOptions.DEFAULT.withPolicies(policy, SummaryPolicy.NONE).withSingleValued(singleValued)
-            )
+            ),
+            ColumnarTestUtils.writeVersionFor(nulls)
         );
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(format))
             .setMaxBufferedDocs(between(500, 8000))
@@ -223,21 +229,21 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             cases.add(
                 new Case(
                     "term [" + probe + "]",
-                    ColumnarStringTermQuery.term(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.term(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.equals(probe))
                 )
             );
             cases.add(
                 new Case(
                     "prefix [" + probe + "]",
-                    ColumnarStringTermQuery.prefix(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.prefix(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.startsWith(probe))
                 )
             );
             cases.add(
                 new Case(
                     "contains [" + probe + "]",
-                    ColumnarStringTermQuery.contains(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.contains(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.contains(probe))
                 )
             );
@@ -245,7 +251,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
                 new Case(
                     "not [" + probe + "]",
                     new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, Occur.FILTER)
-                        .add(ColumnarStringTermQuery.term(FIELD, term, singleValued, s -> {}), Occur.MUST_NOT)
+                        .add(ColumnarStringTermQuery.term(FIELD, term, singleValued, ScanBudget.UNLIMITED), Occur.MUST_NOT)
                         .build(),
                     v -> v != DELETED && any(v, x -> x.equals(probe)) == false
                 )
@@ -261,7 +267,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
                         Operations.determinize(new RegExp(pattern).toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT),
                         pattern,
                         singleValued,
-                        s -> {}
+                        ScanBudget.UNLIMITED
                     ),
                     v -> any(v, x -> x.matches(regex))
                 )
@@ -271,9 +277,9 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             new Case(
                 "prefix [a] and contains [b]",
                 new BooleanQuery.Builder().add(
-                    ColumnarStringTermQuery.prefix(FIELD, new BytesRef("a"), singleValued, s -> {}),
+                    ColumnarStringTermQuery.prefix(FIELD, new BytesRef("a"), singleValued, ScanBudget.UNLIMITED),
                     Occur.FILTER
-                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef("b"), singleValued, s -> {}), Occur.FILTER).build(),
+                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef("b"), singleValued, ScanBudget.UNLIMITED), Occur.FILTER).build(),
                 v -> any(v, x -> x.startsWith("a")) && any(v, x -> x.contains("b"))
             )
         );
@@ -281,9 +287,14 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             new Case(
                 "contains [google] and not contains [.google.]",
                 new BooleanQuery.Builder().add(
-                    ColumnarStringTermQuery.contains(FIELD, new BytesRef("google"), singleValued, s -> {}),
+                    ColumnarStringTermQuery.contains(FIELD, new BytesRef("google"), singleValued, ScanBudget.UNLIMITED),
                     Occur.FILTER
-                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef(".google."), singleValued, s -> {}), Occur.MUST_NOT).build(),
+                )
+                    .add(
+                        ColumnarStringTermQuery.contains(FIELD, new BytesRef(".google."), singleValued, ScanBudget.UNLIMITED),
+                        Occur.MUST_NOT
+                    )
+                    .build(),
                 v -> any(v, x -> x.contains("google")) && any(v, x -> x.contains(".google.")) == false
             )
         );

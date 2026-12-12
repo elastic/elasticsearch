@@ -13,10 +13,10 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
@@ -65,7 +65,7 @@ class FlightConnectorFactory implements ConnectorFactory {
             FlightClient client = FlightClient.builder(allocator, flightLocation).build()
         ) {
             Schema arrowSchema = client.getSchema(FlightDescriptor.path(target)).getSchema();
-            List<Attribute> attributes = FlightTypeMapping.toAttributes(arrowSchema);
+            List<DatasetField> attributes = FlightTypeMapping.toAttributes(arrowSchema);
             Map<String, Object> resolvedConfig = Map.of("endpoint", endpoint, "target", target);
             return new SimpleSourceMetadata(attributes, "flight", location, null, null, null, resolvedConfig);
         } catch (InterruptedException e) {

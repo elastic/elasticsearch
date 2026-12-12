@@ -11,10 +11,10 @@ package org.elasticsearch.cluster.routing.allocation;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.cluster.routing.MoveReason;
 import org.elasticsearch.cluster.routing.RoutingChangesObserver;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
-import org.elasticsearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -24,7 +24,8 @@ import java.util.Map;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
-/// Observes shard state transitions during allocation rounds, logging them and emitting APM timing metrics.
+/// Observes shard state transitions during allocation rounds, logging them, emitting APM timing metrics and forwarding them as
+/// shard movement events to the configured [ShardMovementListener].
 class ShardChangesObserver implements RoutingChangesObserver {
     private static final Logger logger = LogManager.getLogger(ShardChangesObserver.class);
 
@@ -35,23 +36,21 @@ class ShardChangesObserver implements RoutingChangesObserver {
 
     private static final Map<UnassignedInfo.Reason, Map<String, Object>> PRIMARY_ATTRIBUTES = buildAttributesByReason(true);
     private static final Map<UnassignedInfo.Reason, Map<String, Object>> REPLICA_ATTRIBUTES = buildAttributesByReason(false);
-    // Pre-calculate attributes for the most common move reasons
-    static final Map<String, Map<String, Object>> PRIMARY_RELOCATION_ATTRIBUTES = buildRelocationAttributes(true);
-    static final Map<String, Map<String, Object>> REPLICA_RELOCATION_ATTRIBUTES = buildRelocationAttributes(false);
 
     private static Map<UnassignedInfo.Reason, Map<String, Object>> buildAttributesByReason(boolean primary) {
         return Arrays.stream(UnassignedInfo.Reason.values())
             .collect(Collectors.toUnmodifiableMap(r -> r, r -> Map.of("es_shard_primary", primary, "es_shard_reason", r.name())));
     }
 
-    private static Map<String, Map<String, Object>> buildRelocationAttributes(boolean primary) {
+    // Relocations are rare and the telemetry client builds its own attributes from this map on every call, so it is not worth caching
+    private static Map<String, Object> relocationAttributes(MoveReason reason, boolean primary) {
         return Map.of(
-            BalancedShardsAllocator.MoveType.REBALANCE.reason(),
-            Map.of("es_relocation_reason", BalancedShardsAllocator.MoveType.REBALANCE.reason(), "es_shard_primary", primary),
-            BalancedShardsAllocator.MoveType.CANNOT_REMAIN.reason(),
-            Map.of("es_relocation_reason", BalancedShardsAllocator.MoveType.CANNOT_REMAIN.reason(), "es_shard_primary", primary),
-            BalancedShardsAllocator.MoveType.NOT_PREFERRED.reason(),
-            Map.of("es_relocation_reason", BalancedShardsAllocator.MoveType.NOT_PREFERRED.reason(), "es_shard_primary", primary)
+            "es_relocation_reason",
+            reason.type().reason(),
+            "es_can_remain_decider",
+            reason.canRemainDecider() == null ? "missing" : reason.canRemainDecider(),
+            "es_shard_primary",
+            primary
         );
     }
 
@@ -60,12 +59,14 @@ class ShardChangesObserver implements RoutingChangesObserver {
     private final LongCounter shardInitializingCounter;
     private final LongCounter relocationStartedCounter;
     private final LongSupplier currentTimeMillisSupplier;
+    private final ShardMovementListener listener;
 
-    ShardChangesObserver(MeterRegistry meterRegistry) {
-        this(meterRegistry, System::currentTimeMillis);
+    ShardChangesObserver(MeterRegistry meterRegistry, ShardMovementListener listener) {
+        this(meterRegistry, System::currentTimeMillis, listener);
     }
 
-    ShardChangesObserver(MeterRegistry meterRegistry, LongSupplier currentTimeMillisSupplier) {
+    ShardChangesObserver(MeterRegistry meterRegistry, LongSupplier currentTimeMillisSupplier, ShardMovementListener listener) {
+        this.listener = listener;
         this.unassignedToInitializingDuration = meterRegistry.registerLongHistogram(
             UNASSIGNED_TO_INITIALIZING_METRIC,
             "Duration a shard spent in UNASSIGNED state before being assigned to a node",
@@ -104,6 +105,7 @@ class ShardChangesObserver implements RoutingChangesObserver {
             unassignedToInitializingDuration.record(Math.max(0, durationMillis), attrs);
             shardInitializingCounter.incrementBy(1, attrs);
         }
+        listener.shardInitialized(unassignedShard, initializedShard);
     }
 
     @Override
@@ -120,31 +122,31 @@ class ShardChangesObserver implements RoutingChangesObserver {
             long durationMillis = currentTimeMillisSupplier.getAsLong() - info.unassignedTimeMillis();
             unassignedToStartedDuration.record(Math.max(0, durationMillis), attributes(info, startedShard));
         }
+        listener.shardStarted(initializingShard, startedShard);
     }
 
     @Override
-    public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, String reason) {
+    public void relocationStarted(ShardRouting startedShard, ShardRouting targetRelocatingShard, MoveReason reason) {
         logger.debug(
             "{} is relocating ({}) from [{}] to [{}]",
             shardIdentifier(startedShard),
-            reason,
+            reason.type().reason(),
             startedShard.currentNodeId(),
             targetRelocatingShard.currentNodeId()
         );
         relocationStartedCounter.incrementBy(1, relocationAttributes(reason, startedShard.primary()));
+        listener.relocationStarted(startedShard, targetRelocatingShard, reason);
     }
 
-    private static Map<String, Object> relocationAttributes(String reason, boolean primary) {
-        final var attrs = (primary ? PRIMARY_RELOCATION_ATTRIBUTES : REPLICA_RELOCATION_ATTRIBUTES).get(reason);
-        if (attrs != null) {
-            return attrs;
-        }
-        return Map.of("es_relocation_reason", reason, "es_shard_primary", primary);
+    @Override
+    public void relocationCompleted(ShardRouting removedRelocationSource) {
+        listener.relocationCompleted(removedRelocationSource);
     }
 
     @Override
     public void shardFailed(ShardRouting failedShard, UnassignedInfo unassignedInfo) {
         logger.debug("{} has failed on [{}]: {}", shardIdentifier(failedShard), failedShard.currentNodeId(), unassignedInfo.reason());
+        listener.shardFailed(failedShard, unassignedInfo);
     }
 
     @Override

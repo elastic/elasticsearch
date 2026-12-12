@@ -6,6 +6,9 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -25,12 +28,12 @@ import java.util.Map;
  *                 so {@code TransportEsqlQueryAction#toResponse} can emit them as client {@code Warning}
  *                 headers. Empty when nothing was shadowed.
  */
-public record ExternalSourceResolution(Map<String, ResolvedSource> resolved, List<String> warnings) {
+public record ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> resolved, List<String> warnings) {
 
     public static final ExternalSourceResolution EMPTY = new ExternalSourceResolution(Map.of());
 
     /** Compact overload defaulting {@link #warnings} to empty. */
-    public ExternalSourceResolution(Map<String, ResolvedSource> resolved) {
+    public ExternalSourceResolution(Map<ExternalSourceSpec, ResolvedSource> resolved) {
         this(resolved, List.of());
     }
 
@@ -38,7 +41,8 @@ public record ExternalSourceResolution(Map<String, ResolvedSource> resolved, Lis
         ExternalSourceMetadata metadata,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        DeclaredReadSpec declaredReadSpec
+        DeclaredReadSpec declaredReadSpec,
+        List<Attribute> attributes
     ) {
         /** Compact overload defaulting {@link #declaredReadSpec} to {@link DeclaredReadSpec#NONE}. */
         public ResolvedSource(
@@ -49,9 +53,22 @@ public record ExternalSourceResolution(Map<String, ResolvedSource> resolved, Lis
             this(metadata, fileList, schemaMap, DeclaredReadSpec.NONE);
         }
 
+        /**
+         * Reads of one dataset share these attributes, as they did before plan attributes were built from schema fields.
+         * Nothing depends on the sharing any more; it is to be removed in favour of one set of attributes per read.
+         */
+        public ResolvedSource(
+            ExternalSourceMetadata metadata,
+            FileList fileList,
+            Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+            DeclaredReadSpec declaredReadSpec
+        ) {
+            this(metadata, fileList, schemaMap, declaredReadSpec, Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.schema()));
+        }
+
         /** Returns a copy carrying the given declared read-instructions. */
         public ResolvedSource withDeclaredReadSpec(DeclaredReadSpec spec) {
-            return new ResolvedSource(metadata, fileList, schemaMap, spec);
+            return new ResolvedSource(metadata, fileList, schemaMap, spec, attributes);
         }
     }
 
@@ -62,8 +79,11 @@ public record ExternalSourceResolution(Map<String, ResolvedSource> resolved, Lis
         warnings = warnings == null || warnings.isEmpty() ? List.of() : List.copyOf(warnings);
     }
 
-    public ResolvedSource resolvedSource(String path) {
-        return resolved.get(path);
+    /**
+     * The resolution for one spec, or {@code null} when nothing resolved it.
+     */
+    public ResolvedSource resolvedSource(ExternalSourceSpec spec) {
+        return resolved.get(spec);
     }
 
     public boolean isEmpty() {

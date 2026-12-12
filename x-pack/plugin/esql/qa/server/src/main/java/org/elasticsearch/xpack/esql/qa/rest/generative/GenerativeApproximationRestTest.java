@@ -23,8 +23,8 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMA
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.APPROXIMATION_V7;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.FIX_SUM_AGG_LONG_OVERFLOW;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND;
-import static org.elasticsearch.xpack.esql.approximation.ApproximationPlan.CERTIFIED_COLUMN_PREFIX;
-import static org.elasticsearch.xpack.esql.approximation.ApproximationPlan.CONFIDENCE_INTERVAL_COLUMN_PREFIX;
+import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CERTIFIED_COLUMN_PREFIX;
+import static org.elasticsearch.xpack.esql.approximation.ApproximationColumns.CONFIDENCE_INTERVAL_COLUMN_PREFIX;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -79,6 +79,10 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
             ForkTestUtils.shouldSkipForkTest(testCase, adminClient());
             assumeTrue("Subqueries in approximation require inline stats capability", APPROXIMATION_INLINE_STATS_V2.isEnabled());
             assumeTrue("Subquery must start with FROM", query.toUpperCase(Locale.ROOT).startsWith("FROM "));
+            assumeTrue(
+                "The subqueries repeat the query, so its anonymous ? markers would run out of parameters",
+                testCase.params.isEmpty() || testCase.params.getFirst().name() != null
+            );
             executeQuery("""
                 SET approximation={"rows":2000000000};
                 FROM ({QUERY} | EVAL _subquery=1), ({QUERY} | EVAL _subquery=2)

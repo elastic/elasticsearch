@@ -109,6 +109,26 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
         assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString("for range query, must be Scalar or instant Vector"));
     }
 
+    /** Like Prometheus, a range query with more than 11,000 points per series is rejected as bad data. */
+    public void testQueryRangeOverMaxPointsPerSeriesIsRejected() throws Exception {
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/query_range",
+            new BasicNameValuePair("query", "up"),
+            new BasicNameValuePair("start", "2026-01-01T00:00:00Z"),
+            new BasicNameValuePair("end", "2026-01-01T00:00:11.001Z"),
+            new BasicNameValuePair("step", "1ms")
+        );
+        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        ObjectPath errorPath = ObjectPath.createFromResponse(e.getResponse());
+        assertThat(errorPath.evaluate("status"), equalTo("error"));
+        assertThat(errorPath.evaluate("errorType"), equalTo("bad_data"));
+        assertThat(
+            errorPath.evaluate("error"),
+            equalTo("exceeded maximum resolution of 11,000 points per timeseries. Try decreasing the query resolution (?step=XX)")
+        );
+    }
+
     public void testQueryRangeWithIngestedData() throws Exception {
         ingestTestData("test_gauge_qr");
 
@@ -612,6 +632,34 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
     private void assertBinopRangeDuplicate(String expression) {
         ResponseException error = expectThrows(ResponseException.class, () -> executeBinopRangeQuery(expression));
         assertThat(error.getMessage(), containsString("duplicate"));
+    }
+
+    /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantNegativeNameMatcherSelectsTheOtherMetrics}. */
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/146977")
+    public void testRangeNegativeNameMatcherSelectsTheOtherMetrics() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        assertThat(
+            PromqlResponseSeries.ofRange(executeBinopRangeQuery("{__name__!=\"tx\",host=\"a\"}")),
+            equalTo(List.of(new PromqlResponseSeries(Map.of("host", "a", "cluster", "prod"), 2.0)))
+        );
+    }
+
+    /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantNegativeNameMatcherIsRejected}. */
+    public void testRangeNegativeNameMatcherIsRejected() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/query_range",
+            new BasicNameValuePair("query", "{__name__!=\"tx\",host=\"a\"}"),
+            new BasicNameValuePair("start", RANGE_START),
+            new BasicNameValuePair("end", RANGE_END),
+            new BasicNameValuePair("step", RANGE_STEP)
+        );
+        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(
+            EntityUtils.toString(e.getResponse().getEntity()),
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
     }
 
     /**

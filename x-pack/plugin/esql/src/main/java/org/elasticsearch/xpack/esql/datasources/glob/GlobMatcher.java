@@ -148,6 +148,41 @@ final class GlobMatcher {
         return true;
     }
 
+    /**
+     * The literal prefix that every key matching beneath {@code relativeDirectory} (already stripped of the
+     * listing root and any single trailing separator) must begin with immediately under that directory, or
+     * {@code ""} if none can be guaranteed. Uses {@link #split(String)} so empty path segments advance depth
+     * identically to {@link #couldContainMatch(String)}.
+     */
+    String literalPrefixForDirectory(String relativeDirectory) {
+        if (relativeDirectory == null || relativeDirectory.isEmpty()) {
+            return "";
+        }
+        return literalPrefixAtDepth(split(relativeDirectory).size());
+    }
+
+    /**
+     * The literal prefix that every key matching beneath a directory at depth {@code dirDepth}
+     * (measured in segments below the listing root) must begin with immediately under that directory,
+     * or {@code ""} if none can be guaranteed.
+     *
+     * <p>For example, for {@code * /01*.csv}, a folder at depth 1 (e.g. {@code 2024}) gets {@code "01"}.
+     * If any segment up to and including {@code dirDepth} is a {@code **}, the segment alignment is lost
+     * and {@code ""} is returned. Returns the parser's existing literal token text without allocating.
+     */
+    String literalPrefixAtDepth(int dirDepth) {
+        if (dirDepth < 0 || dirDepth >= segments.size()) {
+            return "";
+        }
+        for (int i = 0; i <= dirDepth; i++) {
+            if (segments.get(i).globstar()) {
+                return "";
+            }
+        }
+        List<Token> tokens = segments.get(dirDepth).tokens();
+        return tokens.isEmpty() == false && tokens.get(0) instanceof Literal(String text) ? text : "";
+    }
+
     String glob() {
         return glob;
     }
@@ -196,6 +231,36 @@ final class GlobMatcher {
             keys = next;
         }
         return keys;
+    }
+
+    /**
+     * True when leading literal or brace segments expand to more than one prefix before a wildcard
+     * or globstar. Those shapes list by prefix fan-out, not one LIST page. A two-alternative brace
+     * before a globstar or star is fan-out; a leading globstar or a hive {@code year=*} folder glob is not.
+     */
+    boolean enumeratesMultiplePrefixes() {
+        List<String> keys = new ArrayList<>();
+        keys.add("");
+        for (Segment segment : segments) {
+            if (segment.globstar()) {
+                return keys.size() > 1;
+            }
+            List<String> spellings = literalSpellings(segment.tokens());
+            if (spellings == null) {
+                return keys.size() > 1;
+            }
+            if ((long) keys.size() * spellings.size() > 1) {
+                return true;
+            }
+            List<String> next = new ArrayList<>(keys.size() * spellings.size());
+            for (String prefix : keys) {
+                for (String spelling : spellings) {
+                    next.add(prefix.isEmpty() ? spelling : prefix + PATH_SEP + spelling);
+                }
+            }
+            keys = next;
+        }
+        return false;
     }
 
     /** Every literal spelling one segment can take, or {@code null} if it holds a wildcard and so has infinitely many. */

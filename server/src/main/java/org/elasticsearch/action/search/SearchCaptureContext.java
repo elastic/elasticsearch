@@ -13,7 +13,9 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.Map;
 import java.util.Optional;
@@ -62,13 +64,30 @@ public class SearchCaptureContext extends QueryCaptureContext {
         this(task, namedWriteableRegistry, request, null, tookInNanos, error);
     }
 
+    /**
+     * The request as it was received, before it was rewritten.
+     */
+    public SearchRequest getRequest() {
+        return request;
+    }
+
+    /**
+     * The response, or {@code null} if the search failed. It is ref-counted and may be released once the sinks have handled
+     * the context, so whatever a sink needs of it is copied while handling it.
+     */
+    @Nullable
+    public SearchResponse getResponse() {
+        return response;
+    }
+
+    /** The query rendered with {@code params}, which select how float vectors are written. */
     @Override
-    public String getQuery() {
+    public String getQuery(ToXContent.Params params) {
         var source = request.source();
         if (source == null) {
             return "{}";
         } else {
-            return source.toString(FORMAT_PARAMS);
+            return source.toString(params);
         }
     }
 
@@ -111,6 +130,17 @@ public class SearchCaptureContext extends QueryCaptureContext {
 
     public boolean hasAggregations() {
         return response != null && response.hasAggregations();
+    }
+
+    /**
+     * The search load, CPU time and waiting of the search, or {@code null} if it reported none.
+     */
+    @Nullable
+    SearchLoadMetrics getSearchLoad() {
+        if (response == null) {
+            return null;
+        }
+        return response.getDirectoryMetrics().metrics(SearchLoadMetrics.NAME) instanceof SearchLoadMetrics metrics ? metrics : null;
     }
 
     @Override

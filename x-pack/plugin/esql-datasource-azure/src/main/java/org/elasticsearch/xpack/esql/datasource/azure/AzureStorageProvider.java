@@ -366,8 +366,8 @@ public final class AzureStorageProvider implements StorageProvider {
 
     private BlobServiceClientBuilder configureBlobServiceClientBuilder(AzureConfiguration config, String accountFromPath) {
         if (config == null) {
-            // The datasource layer always builds a provider from a validated configuration.
-            throw new IllegalArgumentException("Azure data source requires a configuration");
+            // No settings: default provider, or a data source stored empty.
+            throw new IllegalArgumentException(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE);
         }
         BlobServiceClientBuilder builder = new BlobServiceClientBuilder().httpClient(buildSizedHttpClient());
 
@@ -508,7 +508,9 @@ public final class AzureStorageProvider implements StorageProvider {
     static TokenCredential buildClientAssertionCredential(AzureConfiguration config, ExecutorService executor) {
         WorkloadIdentityIssuerClient issuerClient = WorkloadIdentityRegistry.getSharedIssuerClient();
         if (issuerClient.isEnabled() == false) {
-            throw new IllegalStateException(
+            // Operator misconfiguration, not a broken invariant: the data source asked for federated
+            // identity on a node where the feature is off.
+            throw new IllegalArgumentException(
                 "Azure federated authentication requires the workload-identity feature to be enabled on this node"
             );
         }

@@ -7,12 +7,16 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import org.apache.tools.ant.filters.ReplaceTokens
+import com.netflix.gradle.plugins.deb.Deb
+import org.elasticsearch.gradle.internal.conventions.filters.ReplaceTokens
 import org.elasticsearch.gradle.OS
 import org.elasticsearch.gradle.internal.distribution.CreateEmptyDirectories
 import org.elasticsearch.gradle.internal.distribution.PackageMetadata
 import org.elasticsearch.gradle.internal.distribution.TokenExpansions
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
 import org.redline_rpm.header.Flags
+import org.redline_rpm.payload.Directive
 
 /*****************************************************************************
  *                         Deb and rpm configuration                         *
@@ -50,6 +54,24 @@ plugins {
   alias(buildLibs.plugins.ospackage)
 }
 
+/**
+ * Every ospackage Deb task stages its control files in the same fixed directory, {@code build/debian} of this project.
+ * With the configuration cache and parallel execution enabled, Gradle runs tasks of one project concurrently, so
+ * buildDeb and buildAarch64Deb overwrite each other's control file and one package ends up with the wrong
+ * Architecture. Limiting the service to one concurrent user serializes the Deb tasks.
+ *
+ * TEMPORARY WORKAROUND: remove once the ospackage plugin stages Deb control files in a per-task directory and we
+ * have upgraded to a release containing that fix, see https://github.com/nebula-plugins/gradle-ospackage-plugin/pull/510
+ */
+abstract class DebStagingDirLock implements BuildService<BuildServiceParameters.None> {}
+
+def debStagingDirLock = gradle.sharedServices.registerIfAbsent('debStagingDirLock', DebStagingDirLock) {
+  maxParallelUsages = 1
+}
+tasks.withType(Deb).configureEach {
+  usesService(debStagingDirLock)
+}
+
 ['deb', 'rpm'].each { type ->
   String packagingFiles = "build/packaging/${type}"
 
@@ -59,14 +81,14 @@ plugins {
     with copySpec {
       from 'src/common'
       from "src/${type}"
-      filter("tokens": TokenExpansions.forProject(project, type, false), ReplaceTokens.class)
+      filter("tokens": esDistributionLayout.tokenExpansions(type, false), ReplaceTokens.class)
     }
 
     into('etc/elasticsearch') {
-      with configFiles(type, false)
+      with esDistributionLayout.config(type, false)
     }
 
-    filter("tokens": TokenExpansions.forProject(project, type, false), ReplaceTokens.class)
+    filter("tokens": esDistributionLayout.tokenExpansions(type, false), ReplaceTokens.class)
 
     // create empty dirs, we set the permissions when configuring the packages
     doLast(new CreateEmptyDirectories([
@@ -80,12 +102,18 @@ plugins {
   }
 }
 
+// ospackage 14+ no longer adds an `or` operator to Directive, so combine the flags explicitly
+ext.CONFIG_NOREPLACE = new Directive(Directive.RPMFILE_CONFIG | Directive.RPMFILE_NOREPLACE)
+
 // Common configuration that is package dependent. This can't go in ospackage
 // since we have different templated files that need to be consumed, but the structure
 // is the same
 def commonPackageConfig(String type, String architecture) {
   PackageMetadata metadata = PackageMetadata.of(type, architecture)
   return {
+    // keep an explicit reference to the packaging task: the eachFile closure below runs at execution
+    // time from the configuration cache, where the script delegate chain can no longer resolve task methods
+    def packagingTask = delegate
     onlyIf("not running on windows") {
       OS.current().equals(OS.WINDOWS) == false
     }
@@ -110,7 +138,7 @@ def commonPackageConfig(String type, String architecture) {
     // specify it again explicitly for copying common files
     into('/usr/share/elasticsearch') {
       into('bin') {
-        with binFiles(type, false)
+        with esDistributionLayout.bin(type, false)
       }
       from(rootProject.projectDir) {
         include 'README.asciidoc'
@@ -119,13 +147,13 @@ def commonPackageConfig(String type, String architecture) {
         }
       }
       into('lib') {
-        with libFiles('linux', architecture)
+        with esDistributionLayout.lib('linux', architecture, false)
       }
       into('modules') {
-        with modulesFiles('linux', architecture)
+        with esDistributionLayout.modules('linux', architecture)
       }
       into('jdk') {
-        with jdkFiles(project, 'linux', architecture)
+        with esDistributionLayout.jdk('linux', architecture)
       }
       // we need to specify every intermediate directory in these paths so the package managers know they are explicitly
       // intended to manage them; otherwise they may be left behind on uninstallation. duplicate calls of the same
@@ -134,7 +162,7 @@ def commonPackageConfig(String type, String architecture) {
         String[] segments = fcp.relativePath.segments
         for (int i = segments.length - 2; i > 2; --i) {
           if (type == 'rpm') {
-            directory('/' + segments[0..i].join('/'), 0755)
+            packagingTask.directory('/' + segments[0..i].join('/'), 0755)
           }
           if (segments[-2] == 'bin' || segments[-1] == 'jspawnhelper') {
             fcp.permissions {
@@ -203,12 +231,12 @@ def commonPackageConfig(String type, String architecture) {
       permissionGroup 'elasticsearch'
       includeEmptyDirs = true
       createDirectoryEntry true
-      fileType CONFIG | NOREPLACE
+      fileType CONFIG_NOREPLACE
     }
     String envFile = metadata.type().envFile()
     configurationFile envFile
     into(new File(envFile).getParent()) {
-      fileType CONFIG | NOREPLACE
+      fileType CONFIG_NOREPLACE
       permissionGroup 'elasticsearch'
       filePermissions {
         unix(0660)
@@ -224,14 +252,14 @@ def commonPackageConfig(String type, String architecture) {
       }
     }
     into('/usr/lib/systemd/system') {
-      fileType CONFIG | NOREPLACE
+      fileType CONFIG_NOREPLACE
       from "${packagingFiles}/systemd/elasticsearch.service"
       filePermissions {
         unix(0644)
       }
     }
     into('/usr/lib/sysctl.d') {
-      fileType CONFIG | NOREPLACE
+      fileType CONFIG_NOREPLACE
       from "${packagingFiles}/systemd/sysctl/elasticsearch.conf"
       filePermissions {
         unix(0644)
@@ -269,7 +297,7 @@ def commonPackageConfig(String type, String architecture) {
     conflicts('elasticsearch-oss')
 
     into '/usr/share/elasticsearch'
-    with noticeFile(false)
+    with esDistributionLayout.notice(false)
   }
 }
 

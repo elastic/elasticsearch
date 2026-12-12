@@ -10,9 +10,19 @@ Known issues are significant defects or limitations that may impact your impleme
 
 ## 9.6.0 [elasticsearch-9.6.0-known-issues]
 
+* A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
+
+  * Secure settings are reloaded before every node's keystore has the password. `POST /_nodes/reload_secure_settings` reloads every node.
+  * A node joins the cluster without the password.
+  * A node's keystore is rewritten without the password and secure settings are then reloaded.
+
+  Errors containing `cannot wrap PEK for disk` name the affected node. Cluster state updates that change cluster-wide metadata, such as cluster settings, snapshots, and SLM and ILM steps, can fail. If most master-eligible nodes are affected, the cluster has no elected master. No encryption keys are lost.
+
+  To avoid this, follow [Configure the password on every node](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-configure-password). To recover, follow [Recover a node that's missing the password](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-recover-missing-password). A fix is in progress.
+
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes such as `[a-z]+` and `foo|bar` are unaffected, but patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
 
-This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and is fixed in [#164859](https://github.com/elastic/elasticsearch/pull/164859).
+  This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and is fixed in [#164859](https://github.com/elastic/elasticsearch/pull/164859).
 
   Refer to [#164857](https://github.com/elastic/elasticsearch/issues/164857) for further details.
 
@@ -24,7 +34,21 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   Refer to [#163402](https://github.com/elastic/elasticsearch/issues/163402) for further details.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.5.2 [elasticsearch-9.5.2-known-issues]
+
+* A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
+
+  * Secure settings are reloaded before every node's keystore has the password. `POST /_nodes/reload_secure_settings` reloads every node.
+  * A node joins the cluster without the password.
+  * A node's keystore is rewritten without the password and secure settings are then reloaded.
+
+  Errors containing `cannot wrap PEK for disk` name the affected node. Cluster state updates that change cluster-wide metadata, such as cluster settings, snapshots, and SLM and ILM steps, can fail. If most master-eligible nodes are affected, the cluster has no elected master. No encryption keys are lost.
+
+  To avoid this, follow [Configure the password on every node](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-configure-password). To recover, follow [Recover a node that's missing the password](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-recover-missing-password). A fix is in progress.
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
 
@@ -38,7 +62,21 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.5.1 [elasticsearch-9.5.1-known-issues]
+
+* A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
+
+  * Secure settings are reloaded before every node's keystore has the password. `POST /_nodes/reload_secure_settings` reloads every node.
+  * A node joins the cluster without the password.
+  * A node's keystore is rewritten without the password and secure settings are then reloaded.
+
+  Errors containing `cannot wrap PEK for disk` name the affected node. Cluster state updates that change cluster-wide metadata, such as cluster settings, snapshots, and SLM and ILM steps, can fail. If most master-eligible nodes are affected, the cluster has no elected master. No encryption keys are lost.
+
+  To avoid this, follow [Configure the password on every node](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-configure-password). To recover, follow [Recover a node that's missing the password](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-recover-missing-password). A fix is in progress.
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
 
@@ -63,7 +101,21 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.5.0 [elasticsearch-9.5.0-known-issues]
+
+* A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
+
+  * Secure settings are reloaded before every node's keystore has the password. `POST /_nodes/reload_secure_settings` reloads every node.
+  * A node joins the cluster without the password.
+  * A node's keystore is rewritten without the password and secure settings are then reloaded.
+
+  Errors containing `cannot wrap PEK for disk` name the affected node. Cluster state updates that change cluster-wide metadata, such as cluster settings, snapshots, and SLM and ILM steps, can fail. If most master-eligible nodes are affected, the cluster has no elected master. No encryption keys are lost.
+
+  To avoid this, follow [Configure the password on every node](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-configure-password). To recover, follow [Recover a node that's missing the password](/reference/elasticsearch/cluster-state-encryption-key.md#cluster-state-encryption-recover-missing-password). A fix is in progress.
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
 
@@ -81,6 +133,28 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   Refer to [#158212](https://github.com/elastic/elasticsearch/issues/158212) for further details, including information about determining whether your cluster has been affected by this issue and our recommended workarounds should any be needed.
 
+* Shards can fail to allocate after an upgrade when an index template or index sets [`index.merge.scheduler.max_merge_count`](/reference/elasticsearch/index-settings/merge.md#index-merge-scheduler-max-merge-count) to a value lower than half the number of processors on the node and does not set `index.merge.scheduler.max_thread_count`. In 9.4.0, the default for `max_thread_count` changed to half the number of processors on the node, so it can now exceed `max_merge_count`. The shard fails to open with `maxThreadCount (= <max_thread_count>) should be <= maxMergeCount (= <max_merge_count>)`.
+
+  This issue is fixed in [#155693](https://github.com/elastic/elasticsearch/pull/155693), released in {{es}} 9.5.1. To avoid the issue on an affected version, remove `max_merge_count` from your index templates and indices, or set `max_thread_count` explicitly to a value that is less than or equal to `max_merge_count`.
+
+  Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
+## 9.4.0 [elasticsearch-9.4.0-known-issues]
+
+* Shards can fail to allocate after an upgrade to {{es}} 9.4.0 through 9.4.4 when an index template or index sets [`index.merge.scheduler.max_merge_count`](/reference/elasticsearch/index-settings/merge.md#index-merge-scheduler-max-merge-count) to a value lower than half the number of processors on the node and does not set `index.merge.scheduler.max_thread_count`. In 9.4.0, the default for `max_thread_count` changed to half the number of processors on the node, so it can now exceed `max_merge_count`. The shard fails to open with `maxThreadCount (= <max_thread_count>) should be <= maxMergeCount (= <max_merge_count>)`.
+
+  This issue is fixed in [#155693](https://github.com/elastic/elasticsearch/pull/155693), released in {{es}} 9.4.5. To avoid the issue on an affected version, remove `max_merge_count` from your index templates and indices, or set `max_thread_count` explicitly to a value that is less than or equal to `max_merge_count`.
+
+  Refer to [#155678](https://github.com/elastic/elasticsearch/issues/155678) for further details.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.3.6 [elasticsearch-9.3.6-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -93,6 +167,9 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   The [fix](https://github.com/elastic/elasticsearch/pull/152000) is included in 9.3.7.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.3.3 [elasticsearch-9.3.3-known-issues]
 
@@ -111,6 +188,10 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
     ```
     -Des.entitlements.policy.repository-gcs=dmVyc2lvbnM6CiAgLSA5LjMuMwpwb2xpY3k6CiAgQUxMLVVOTkFNRUQ6CiAgICAtIHNldF9odHRwc19jb25uZWN0aW9uX3Byb3BlcnRpZXMKICAgIC0gb3V0Ym91bmRfbmV0d29yawogICAgLSBmaWxlczoKICAgICAgICAtIHJlbGF0aXZlX3BhdGg6ICIuY29uZmlnL2djbG91ZCIKICAgICAgICAgIHJlbGF0aXZlX3RvOiBob21lCiAgICAgICAgICBtb2RlOiByZWFkCg==
     ```
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.3.1 [elasticsearch-9.3.1-known-issues]
 
@@ -141,6 +222,9 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   This bug is fixed in version 9.3.2.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.2.8 [elasticsearch-9.2.8-known-issues]
 
@@ -160,6 +244,10 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
     -Des.entitlements.policy.repository-gcs=dmVyc2lvbnM6CiAgLSA5LjIuOApwb2xpY3k6CiAgQUxMLVVOTkFNRUQ6CiAgICAtIHNldF9odHRwc19jb25uZWN0aW9uX3Byb3BlcnRpZXMKICAgIC0gb3V0Ym91bmRfbmV0d29yawogICAgLSBmaWxlczoKICAgICAgICAtIHJlbGF0aXZlX3BhdGg6ICIuY29uZmlnL2djbG91ZCIKICAgICAgICAgIHJlbGF0aXZlX3RvOiBob21lCiAgICAgICAgICBtb2RlOiByZWFkCg==
     ```
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.2.4 [elasticsearch-9.2.4-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -178,6 +266,10 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 
   This bug is addressed in version 9.2.5.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.2.0 [elasticsearch-9.2.0-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -189,6 +281,10 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
 * The `bbq_disk` index format, licensed under the [Enterprise subscription tier](https://www.elastic.co/subscriptions) was introduced in 9.2.0 without appropriate license enforcement. This allowed users to create and use `bbq_disk` indices without an Enterprise license. This will be addressed in version 9.3.0. Upon upgrading to 9.3+ indices created on 9.2 will still be available for updates and queries, but new indices created on 9.3+ will require an Enterprise license.
 
   This will be addressed in version 9.3.0.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.1.1 [elasticsearch-9.1.1-known-issues]
 
@@ -206,6 +302,10 @@ This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0 and i
     * *Important:* Remove this property when upgrading to the fixed version to re-enable merge optimization. Otherwise, merges will be slower.
 
 The bug is addressed in version 9.1.2.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.1.0 [elasticsearch-9.1.0-known-issues]
 
@@ -230,6 +330,10 @@ The bug is addressed in version 9.1.2.
 
 * Prior to 9.1, the vector type had to be explicitly set to `bbq_hnsw`. Starting with 9.1, `bbq_hnsw` is the default vector type for dense vectors with more than 384 dimensions in new indices, unless another type is specified.
 
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
 ## 9.0.3 [elasticsearch-9.0.3-known-issues]
 
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -251,6 +355,10 @@ To mitigate this issue, the disk space checker is disabled by default in 9.0.3 b
   Possible workarounds include:
   * switching the order of the grouping keys (eg. `STATS ... BY keyword2, keyword1`, if the `keyword2` has a lower cardinality)
   * reducing the grouping key cardinality, by filtering out values before STATS
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
 
 ## 9.0.0 [elasticsearch-9.0.0-known-issues]
 * A `simple_pattern` tokenizer whose regex does not compile to a Deterministic Finite Automaton (DFA) fails to instantiate on 9.x with `java.lang.IllegalArgumentException: please determinize the incoming automaton first`. Indices whose analyzers reference such a tokenizer cannot open their shards on 9.x nodes, so during a rolling upgrade from 8.x their replicas fail to allocate on upgraded nodes, and once all nodes are on 9.x their primaries cannot open either. Simple regexes (e.g. `[a-z]+`, `foo|bar`) are unaffected; patterns such as `ab|ac` or `[0-9]{2}/[0-9]{2}/[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2}` fail. The sibling `simple_pattern_split` tokenizer is not affected.
@@ -319,3 +427,7 @@ This issue will be fixed in a future patch release (see [PR #126990](https://git
   To avoid the issue on an affected version, send floating-point values with a decimal point (for example `2.0`), or raise `index.mapping.total_fields.limit` so that dynamic fields are not dropped.
 
   Refer to [#162209](https://github.com/elastic/elasticsearch/issues/162209) for further details.
+
+* In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
+
+  Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.

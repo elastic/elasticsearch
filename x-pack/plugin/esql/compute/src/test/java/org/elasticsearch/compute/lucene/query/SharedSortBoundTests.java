@@ -51,6 +51,19 @@ public class SharedSortBoundTests extends ESTestCase {
         assertFalse(bound.canSkip(FIELD, true, Resolution.MILLISECONDS, 0, 200));
     }
 
+    public void testBoundIsTheBestOffer() {
+        SharedSortBound bound = new SharedSortBound(1);
+        assertNull(bound.bound(FIELD, false, Resolution.MILLISECONDS));
+        bound.offer(FIELD, false, Resolution.MILLISECONDS, 100);
+        bound.offer(FIELD, false, Resolution.MILLISECONDS, 50);
+        assertThat(bound.bound(FIELD, false, Resolution.MILLISECONDS), equalTo(100L));
+        assertNull(bound.bound("other", false, Resolution.MILLISECONDS));
+        assertNull(bound.bound(FIELD, true, Resolution.MILLISECONDS));
+        assertNull(bound.bound(FIELD, false, Resolution.NANOSECONDS));
+        bound.invalidate();
+        assertNull(bound.bound(FIELD, false, Resolution.MILLISECONDS));
+    }
+
     public void testShardsWithoutValues() {
         SharedSortBound bound = new SharedSortBound(1);
         bound.offer(FIELD, false, Resolution.MILLISECONDS, 100);

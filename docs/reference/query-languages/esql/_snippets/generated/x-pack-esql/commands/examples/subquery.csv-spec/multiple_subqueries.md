@@ -7,13 +7,13 @@ FROM employees,
      (FROM sample_data_str metadata _index
       | STATS cnt = count(*) by _index, client_ip)
      metadata _index
-| EVAL client_ip = client_ip::ip, _index = MV_LAST(SPLIT(_index, ":"))
+| EVAL client_ip = client_ip::ip, index_name = MV_LAST(SPLIT(_index, ":"))
 | WHERE client_ip == "172.21.3.15" AND cnt >0
-| SORT _index, emp_no, client_ip
-| KEEP _index, emp_no, languages, cnt, client_ip
+| SORT index_name, emp_no, client_ip
+| KEEP index_name, emp_no, languages, cnt, client_ip
 ```
 
-| _index:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip |
+| index_name:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip |
 | --- | --- | --- | --- | --- |
 | sample_data | null | null | 4 | 172.21.3.15 |
 | sample_data_str | null | null | 4 | 172.21.3.15 |

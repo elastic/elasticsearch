@@ -20,6 +20,10 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -106,6 +110,10 @@ public final class RuleUtils {
      * {@code InlineJoin} plans before calling this method — see
      * {@link org.elasticsearch.xpack.esql.optimizer.rules.logical.local.PruneLeftJoinOnNullMatchingField} for an
      * example of that explicit exclusion.
+     * <p>
+     * The subquery of an {@link IndependentSubqueryJoin} is not walked. It is a query of its own, and its constants do not hold
+     * above the join: a {@code LEFT JOIN} on a subquery gives a row without a match null for the subquery's columns. Callers that
+     * fold the whole plan fold each subquery with the references collected from it alone.
      *
      * @param plan The logical plan to analyze.
      * @param ctx The optimizer context providing fold context.
@@ -132,8 +140,17 @@ public final class RuleUtils {
         if (stopCondition.test(plan)) {
             return;
         }
-        for (LogicalPlan child : plan.children()) {
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
             collectFoldableRefs(child, collectRefsBuilder, ctx, stopCondition);
+        }
+        // A constant below does not hold above where a column takes other values there: a LEFT hash join fills its build
+        // side's columns with null for a probe row without a match, and a merge's columns, which may share their ids
+        // with the columns of the branch that brings them, carry every branch's values.
+        if (plan instanceof HashJoin join && join.config().type() == JoinTypes.LEFT) {
+            join.right().output().forEach(collectRefsBuilder::remove);
+        }
+        if (plan instanceof MergePlan merge) {
+            merge.output().forEach(collectRefsBuilder::remove);
         }
         // At Aggregate boundaries, remove multi-valued grouping keys before processing this node's expressions.
         // After GROUP BY, these attributes represent expanded single values, not the original multi-valued literals.
@@ -155,6 +172,10 @@ public final class RuleUtils {
             }
             if (shouldCollect) {
                 collectRefsBuilder.put(a.toAttribute(), Literal.of(ctx.foldCtx(), c));
+            } else {
+                // The alias gives its column values of its own from here up: a constant that an alias of the same id holds
+                // below, in one branch of a merge or on one side of a join, is no longer that column's value.
+                collectRefsBuilder.remove(a.toAttribute());
             }
         });
     }

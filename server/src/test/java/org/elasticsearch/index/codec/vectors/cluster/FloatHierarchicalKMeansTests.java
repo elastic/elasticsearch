@@ -8,9 +8,13 @@
  */
 package org.elasticsearch.index.codec.vectors.cluster;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 public class FloatHierarchicalKMeansTests extends AbstractHierarchicalKMeansTestCase<float[]> {
 
@@ -42,5 +46,26 @@ public class FloatHierarchicalKMeansTests extends AbstractHierarchicalKMeansTest
             vectorList.add(values[random().nextInt(diffValues)]);
         }
         return KMeansFloatVectorValues.build(vectorList, null, dims);
+    }
+
+    /**
+     * Mostly duplicate vectors with a few scattered outliers collapse on every split. A retried split seeded on an
+     * outlier must not be kept, otherwise each recursion level peels a handful of outliers into a tiny cluster.
+     */
+    public void testDuplicatesWithOutliersDoNotPeelTinyClusters() throws IOException {
+        int nOutliers = 20;
+        List<float[]> vectorList = new ArrayList<>(Collections.nCopies(500, new float[] { 0, 0 }));
+        for (int i = 0; i < nOutliers; i++) {
+            double angle = 2 * Math.PI * i / nOutliers;
+            vectorList.add(new float[] { (float) (100 * Math.cos(angle)), (float) (100 * Math.sin(angle)) });
+        }
+        var vectors = KMeansFloatVectorValues.build(vectorList, null, 2);
+        int targetSize = 64;
+
+        var result = HierarchicalKMeans.ofSerial(CentroidOps.FLOAT, 2).cluster(vectors, targetSize);
+
+        for (int count : result.result().clusterCounts()) {
+            assertThat(count, greaterThanOrEqualTo(HierarchicalKMeans.minRetryChildSize(targetSize)));
+        }
     }
 }

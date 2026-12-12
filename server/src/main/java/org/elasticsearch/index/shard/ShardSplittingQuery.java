@@ -95,7 +95,7 @@ public final class ShardSplittingQuery extends Query {
             IndexRouting.fromIndexMetadata(indexMetadata),
             indexMetadata.getCreationVersion(),
             indexMetadata.isRoutingPartitionedIndex(),
-            indexMetadata.mapping() == null ? false : indexMetadata.mapping().routingRequired(),
+            indexMetadata.isRoutingRequired(),
             hasNested
         );
     }

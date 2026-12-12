@@ -55,6 +55,18 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
         assertEquals(ur.source(), ur.buildResolved(randomConfiguration(), def).source());
     }
 
+    public void testCapabilitiesAddUp() {
+        FunctionDefinition def = FunctionDefinition.def(DummyFunction.class)
+            .capabilities("a")
+            .snapshotCapabilities("c")
+            .noArgs(DummyFunction::new)
+            .capabilities("b")
+            .snapshotCapabilities("d")
+            .name("dummyFunction");
+        assertEquals(List.of("a", "b"), def.capabilities());
+        assertEquals(List.of("c", "d"), def.snapshotCapabilities());
+    }
+
     public void testBinaryFunction() {
         UnresolvedFunction ur = uf(mock(Expression.class), mock(Expression.class));
         EsqlFunctionRegistry r = new EsqlFunctionRegistry(
@@ -334,10 +346,12 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.math.AbsSerializationTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.math.AbsTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersectionErrorTests is missing")
+                // NESTED_ANY is lowered to NestedPredicate during analysis and is never evaluated or serialized as itself
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnyErrorTests is missing")
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnySerializationTests is missing")
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnyTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.nulls.CoalesceErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.string.ContainsErrorTests is missing")
-                .item("org.elasticsearch.xpack.esql.expression.function.scalar.util.DelayErrorTests is missing")
-                .item("org.elasticsearch.xpack.esql.expression.function.scalar.util.DelayTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.vector.MagnitudeErrorTests is missing")
         );
     }

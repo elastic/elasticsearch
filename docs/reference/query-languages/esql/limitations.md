@@ -35,7 +35,7 @@ By default, an {{esql}} query returns up to 1,000 rows. You can increase the num
 * `double` (`float`, `half_float`, `scaled_float` are represented as `double`)
 * `double_range` [range family](/reference/elasticsearch/mapping-reference/range.md) {applies_to}`stack: preview 9.6.0` {applies_to}`serverless: preview`
 * `dense_vector` {applies_to}`stack: preview 9.2+` {applies_to}`serverless: preview`
-* `flattened` {applies_to}`stack: preview 9.5.0`
+* `flattened` {applies_to}`stack: preview 9.5.0, ga 9.6.0`
 * `ip`
 * `keyword` [family](/reference/elasticsearch/mapping-reference/keyword.md) including `keyword`, `constant_keyword`, and `wildcard`
 * `int` (`short` and `byte` are represented as `int`)
@@ -116,6 +116,7 @@ For example:
 ```esql
 FROM airports
 | EVAL geohex = ST_GEOHEX(location, 1)
+| SORT abbrev
 | KEEP location, geohex
 ```
 
@@ -125,12 +126,35 @@ However, the following example will perform much faster:
 ```esql
 FROM airports
 | EVAL geohex = ST_GEOHEX(location, 1)
-| EVAL x = ST_X(location), y = ST_Y(location)
-| KEEP x, y, geohex
+| SORT abbrev
+| KEEP geohex
 ```
 
-This query will perform much faster, since the original field `location` is not retrieved, and the three spatial functions used will all return values aligned with the Lucene index grid.
-Note that if you return both the original `location` and the extracted `x` and `y` you will see very slight differences in the extracted values due to the precision loss.
+This query will perform much faster, since the original field `location` is not retrieved, and `ST_GEOHEX` is computed directly from the doc values.
+The `SORT` matters too: it lets the spatial functions run on the data nodes, where the doc values are read. Without it, they run on the coordinating node and the field is read from the source document.
+
+`ST_X` and `ST_Y` read the field from the source document, unless other spatial functions in the same query read it from doc values. Either way they return values aligned with the Lucene index grid, so if you return both the original `location` and the extracted `x` and `y` you will see very slight differences in the extracted values due to the precision loss.
+
+##### Shape fields [esql-limitations-spatial-precision-shapes]
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+Shape fields benefit in the same way. When the original `geo_shape` or `cartesian_shape` field is not returned, spatial functions that run on the data nodes, for example before a `SORT` or `STATS`, read the geometry from [doc values](/reference/elasticsearch/mapping-reference/geo-shape.md#geoshape-doc-values) at index precision instead of from the source document:
+
+```esql
+FROM airport_city_boundaries
+| EVAL simplified = ST_SIMPLIFY(city_boundary, 0.01)
+| SORT abbrev
+| KEEP abbrev, simplified
+```
+
+Functions that transform geometries, such as `ST_SIMPLIFY` and `ST_BUFFER`, round their input to the index grid even when it is read from the source document, so this query returns the same result if you also keep `city_boundary`, only more slowly. Constant geometries written in the query are not rounded. In indices created before 9.7, functions that need the whole geometry always read shapes from the source document.
+
+Doc values keep each value of a multi-valued shape field separate, except when every value is a point. Such a field is read from doc values as a single `MULTIPOINT`, so for example `VALUES` counts it as one value, where the source document has one value per point.
+
+When a spatial function reads a shape field from doc values, other functions and aggregations that consume the same field, such as `VALUES`, also receive it at index precision. To get the original geometries, return the field itself, without applying any function or aggregation to it.
 
 #### Partial support in 9.2.0
 
@@ -385,17 +409,17 @@ version-specific rules for nested branching and
 ## Data Federation limitations [esql-limitations-data-federation]
 ```{applies_to}
 stack: preview 9.6+, experimental =9.5
-serverless: unavailable
+serverless: preview
 ```
 
 [Datasets](/reference/query-languages/esql/esql-data-federation-datasets.md) created through [{{esql}} Data Federation](/reference/query-languages/esql/esql-data-federation.md) don't support every operation that works on an {{es}} index. For example, a dataset can't be the lookup target of `LOOKUP JOIN` or the source of `TS`. For the full list, refer to [](/reference/query-languages/esql/esql-data-federation-querying.md#limitations).
 
 ## Kibana limitations [esql-limitations-kibana]
 
-* The filter bar interface is not enabled when Discover is in {{esql}} mode. To filter data, use [variable controls](docs-content://explore-analyze/discover/try-esql.md#add-variable-control), filter buttons within the table and field list, or write a query that uses the [`WHERE`](/reference/query-languages/esql/commands/where.md) command instead.
+* The filter bar interface is not enabled when Discover is in {{esql}} mode. To filter data, use [variable controls](docs-content://explore-analyze/discover/esql-variable-controls.md#add-variable-control), filter buttons within the table and field list, or write a query that uses the [`WHERE`](/reference/query-languages/esql/commands/where.md) command instead.
 * Discover shows no more than 10,000 rows. This limit only applies to the number of rows that are retrieved by the query and displayed in Discover. Queries and aggregations run on the full data set.
-* Discover shows no more than 50 columns. If a query returns more than 50 columns, Discover only shows the first 50.
-* CSV export from Discover shows no more than 10,000 rows. This limit only applies to the number of rows that are retrieved by the query and displayed in Discover. Queries and aggregations run on the full data set.
+* When a query uses `KEEP`, `STATS`, or `PROMQL` and returns more than 50 columns, Discover shows the first 50 columns by default. To choose which columns appear, refer to [Show specific columns in the results table](docs-content://explore-analyze/discover/esql-results.md#esql-kibana-results-table).
+* CSV export from Discover stops at a row limit that depends on your version and deployment, or at a file size limit, whichever comes first. Queries and aggregations still run on the full data set. To find the limits, refer to [Export Discover session results as CSV](docs-content://explore-analyze/discover/export-discover-session.md#export-discover-session-csv).
 * Querying many indices at once without any filters can cause an error in kibana which looks like `[esql] > Unexpected error from Elasticsearch: The content length (536885793) is bigger than the maximum allowed string (536870888)`. The response from {{esql}} is too long. Use [`DROP`](/reference/query-languages/esql/commands/drop.md) or [`KEEP`](/reference/query-languages/esql/commands/keep.md) to limit the number of fields returned.
 
 ## Known issues [esql-known-issues]

@@ -12,14 +12,22 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.geo.GeoJson;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.geo.SpatialStrategy;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Circle;
+import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.Line;
+import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Polygon;
+import org.elasticsearch.geometry.utils.StandardValidator;
+import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
@@ -27,6 +35,7 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
@@ -39,17 +48,25 @@ import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.GeoShapeFieldType;
+import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
+import org.elasticsearch.lucene.spatial.CentroidCalculator;
+import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
+import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.ScriptFactory;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xpack.spatial.index.mapper.GeometricShapeSyntheticSourceSupport.FieldType;
 
 import java.io.IOException;
+import java.text.ParseException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.DEPRECATED_PARAMETERS;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -262,6 +279,130 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         hasDocValues = ((AbstractGeometryFieldMapper<?>) fieldMapper).fieldType().hasDocValues();
         assertFalse(hasDocValues);
         assertFalse(((AbstractGeometryFieldMapper<?>) fieldMapper).fieldType().isAggregatable());
+    }
+
+    /**
+     * Indices created before {@link IndexVersions#GEOMETRY_DOC_VALUES_V2} keep writing the legacy doc-values format,
+     * so that their on-disk format matches what the index version declares.
+     */
+    public void testDocValuesFormatFollowsIndexVersion() throws IOException {
+        assertDocValuesFormat(
+            IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            GeometryDocValueFormat.LEGACY
+        );
+        assertDocValuesFormat(IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2), GeometryDocValueFormat.V2);
+    }
+
+    private void assertDocValuesFormat(IndexVersion version, GeometryDocValueFormat expectedFormat) throws IOException {
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(b -> b.field("type", getFieldName())));
+        var fieldType = (AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType<?>) mapper.mappers().getFieldType(FIELD_NAME);
+        assertThat("index version " + version, fieldType.docValueFormat(), equalTo(expectedFormat));
+
+        Polygon polygon = new Polygon(new LinearRing(new double[] { 0, 10, 10, 0, 0 }, new double[] { 0, 0, 10, 10, 0 }));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))")));
+        List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
+        assertThat(docValues, hasSize(1));
+        CentroidCalculator centroid = new CentroidCalculator();
+        centroid.add(polygon);
+        BytesRef expected = switch (expectedFormat) {
+            case LEGACY -> GeometryDocValueWriter.writeLegacy(triangles, CoordinateEncoder.GEO, centroid);
+            case V2 -> GeometryDocValueWriter.write(triangles, CoordinateEncoder.GEO, centroid, List.of(polygon));
+        };
+        assertThat("index version " + version, docValues.getFirst().binaryValue(), equalTo(expected));
+    }
+
+    /**
+     * Doc values store the geometry as normalized with the orientation of the mapping, which is what fetching from source
+     * returns. Geometries crossing the dateline are stored split at it, whether their longitudes are out of range or not,
+     * so the reconstructed geometry is what was indexed, whatever its winding. Polygons shifted by more than one turn are
+     * indexed as the band their normalization gives, which normalizing again would turn into a strip across the dateline,
+     * so the band itself must be stored.
+     */
+    public void testDocValuesStoreNormalizedGeometry() throws IOException, ParseException {
+        for (Orientation orientation : Orientation.values()) {
+            DocumentMapper mapper = createDocumentMapper(
+                IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+                fieldMapping(b -> b.field("type", getFieldName()).field("orientation", orientation))
+            );
+            GeoShapeIndexer indexer = new GeoShapeIndexer(orientation, FIELD_NAME);
+            for (String wkt : List.of(
+                "POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))",
+                "POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))",
+                "POLYGON ((170 0, -170 0, -170 10, 170 10, 170 0))",
+                "POLYGON ((-170 0, 170 0, 170 10, -170 10, -170 0))",
+                "POLYGON ((170 -10, 200 -10, 200 10, 170 10, 170 -10), (175 -5, 185 -5, 185 5, 175 5, 175 -5))",
+                "MULTIPOLYGON (((170 0, 170 10, 190 10, 190 0, 170 0)), ((0 0, 1 0, 1 1, 0 1, 0 0)))",
+                "LINESTRING (170 0, 190 0)",
+                "GEOMETRYCOLLECTION (POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0)), POINT (0 0))",
+                "GEOMETRYCOLLECTION (POINT (181 0))",
+                "POLYGON ((530 0, 530 10, 550 10, 550 0, 530 0))",
+                "POLYGON ((-530 0, -530 10, -550 10, -550 0, -530 0))",
+                "POLYGON ((370 0, 370 10, 380 10, 380 0, 370 0))",
+                "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))"
+            )) {
+                String message = wkt + " with orientation " + orientation;
+                ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, wkt)));
+                List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+                List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+                assertThat(docValues, hasSize(1));
+                Geometry reconstructed = reconstruct(docValues.getFirst().binaryValue());
+
+                Geometry normalized = indexer.normalize(WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt));
+                CentroidCalculator centroid = new CentroidCalculator();
+                centroid.add(normalized);
+                BytesRef expected = GeometryDocValueWriter.write(
+                    indexer.getIndexableFields(normalized),
+                    CoordinateEncoder.GEO,
+                    centroid,
+                    List.of(normalized)
+                );
+                assertThat(message, reconstructed, equalTo(reconstruct(expected)));
+                assertSameCoordinates(message, normalized, reconstructed);
+            }
+        }
+    }
+
+    /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */
+    private static void assertSameCoordinates(String message, Geometry expected, Geometry actual) {
+        assertThat(message, actual.type(), equalTo(expected.type()));
+        switch (expected) {
+            case GeometryCollection<?> expectedCollection -> {
+                GeometryCollection<?> actualCollection = (GeometryCollection<?>) actual;
+                assertThat(message, actualCollection.size(), equalTo(expectedCollection.size()));
+                for (int i = 0; i < expectedCollection.size(); i++) {
+                    assertSameCoordinates(message, expectedCollection.get(i), actualCollection.get(i));
+                }
+            }
+            case Polygon expectedPolygon -> {
+                Polygon actualPolygon = (Polygon) actual;
+                assertThat(message, actualPolygon.getNumberOfHoles(), equalTo(expectedPolygon.getNumberOfHoles()));
+                assertSameCoordinates(message, expectedPolygon.getPolygon(), actualPolygon.getPolygon());
+                for (int i = 0; i < expectedPolygon.getNumberOfHoles(); i++) {
+                    assertSameCoordinates(message, expectedPolygon.getHole(i), actualPolygon.getHole(i));
+                }
+            }
+            case Line expectedLine -> {
+                Line actualLine = (Line) actual;
+                assertThat(message, actualLine.length(), equalTo(expectedLine.length()));
+                for (int i = 0; i < expectedLine.length(); i++) {
+                    assertThat(message, actualLine.getX(i), closeTo(expectedLine.getX(i), 1e-6));
+                    assertThat(message, actualLine.getY(i), closeTo(expectedLine.getY(i), 1e-6));
+                }
+            }
+            case Point expectedPoint -> {
+                assertThat(message, ((Point) actual).getX(), closeTo(expectedPoint.getX(), 1e-6));
+                assertThat(message, ((Point) actual).getY(), closeTo(expectedPoint.getY(), 1e-6));
+            }
+            default -> throw new AssertionError("unexpected geometry " + expected.type());
+        }
+    }
+
+    private static Geometry reconstruct(BytesRef docValue) throws IOException {
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(docValue);
+        return reader.getGeometry(CoordinateEncoder.GEO);
     }
 
     /**

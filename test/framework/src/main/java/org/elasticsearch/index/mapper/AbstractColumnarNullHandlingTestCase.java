@@ -16,11 +16,14 @@ import org.apache.lucene.document.column.ColumnBatch;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiTerms;
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
@@ -57,6 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -73,14 +77,16 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * <ul>
  *   <li>a bare {@code null} is dropped outright: it reaches neither the postings nor the doc values, so the document does not carry
  *       the field at all;</li>
- *   <li>a null inside an array keeps its slot in the doc values, so synthetic source can put the null back in its original position,
- *       and if the document ends up holding no value the payload reports the field's index options itself, inverting into nothing so
- *       that it adds no term a query could match.</li>
+ *   <li>in an index created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} so is every null inside an array
+ *       ({@link ColumnarNullPolicy}): {@code [null]} is an absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]};</li>
+ *   <li>in an index created before it a null inside an array keeps its slot in the doc values, so synthetic source can put the null
+ *       back in its original position, and if the document ends up holding no value the payload reports the field's index options
+ *       itself, inverting into nothing so that it adds no term a query could match.</li>
  * </ul>
  *
- * <p>This applies only under the codec. The layouts a strictly columnar index uses without it keep a document's slot count in a
- * companion column and so never register the field for an all-null document; their behaviour is unchanged and is covered by
- * {@link AbstractColumnarArrayOrderFieldDataTestCase}.
+ * <p>The payload applies only under the codec. The layouts a strictly columnar index uses without it keep a document's slot count in a
+ * companion column and so never register the field for an all-null document; they only exist for indices created before the new
+ * version, and their behaviour is unchanged and is covered by {@link AbstractColumnarArrayOrderFieldDataTestCase}.
  *
  * <p>Concrete subclasses supply the field type (keyword, text, match_only_text).
  */
@@ -125,70 +131,123 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
     }
 
     protected MapperService codecMapperService() throws IOException {
+        return codecMapperService(IndexVersion.current());
+    }
+
+    /** A strictly columnar index created at {@code version}, with the field indexed. */
+    protected MapperService codecMapperService(IndexVersion version) throws IOException {
         return createMapperService(
+            version,
             codecSettings(),
             mapping(b -> b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject())
         );
     }
 
+    /** The newest version that still keeps the null elements of an array, with the ColumNAR codec on. */
+    protected static IndexVersion legacyCodecVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+    }
+
     /**
-     * Asserts that {@code doc} comes back out of synthetic source as {@code expected}, in a strictly columnar index both with the
-     * ColumNAR codec and without it.
+     * One way a strictly columnar index can be laid out, as far as nulls are concerned.
      *
-     * <p>Which nulls survive is a property of the index mode, not of the format writing the doc values, so the two layouts have to
-     * give the same answer. Asserting them together rather than one per run is what would catch them drifting apart.
+     * @param dropsNulls whether the index drops the nulls inside an array, rather than keeping a slot for them
      */
-    protected void assertSourceUnderBothCodecs(String expected, CheckedConsumer<XContentBuilder, IOException> doc) throws IOException {
-        for (boolean withCodec : new boolean[] { true, false }) {
-            MapperService mapperService = createMapperService(
-                columnarVersion(withCodec),
-                columnarSettings(),
-                mapping(b -> b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject())
-            );
-            // Otherwise a version that quietly stopped selecting the codec would leave both halves running the same layout, and the
-            // agreement this asserts would be worth nothing.
+    private record Layout(String name, IndexVersion version, boolean codec, boolean dropsNulls) {}
+
+    /**
+     * The layouts to compare. Which nulls survive is a property of the index mode and the version it was created at, not of the format
+     * writing the doc values, so the layouts that share a version have to give the same answer. Asserting them together rather than
+     * one per run is what would catch them drifting apart.
+     */
+    private static List<Layout> layouts() {
+        return List.of(
+            new Layout("current", IndexVersion.current(), true, true),
+            new Layout("legacy with codec", legacyCodecVersion(), true, false),
+            new Layout("legacy without codec", columnarVersion(false), false, false)
+        );
+    }
+
+    private MapperService mapperServiceFor(Layout layout) throws IOException {
+        MapperService mapperService = createMapperService(
+            layout.version(),
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject())
+        );
+        // Otherwise a version that quietly stopped selecting the codec would leave the layouts running the same code, and the
+        // agreement this asserts would be worth nothing.
+        assertEquals(
+            "the index version has to select the codec for this to compare anything",
+            layout.codec(),
+            ColumnarDocValuesFormatSelector.useColumnarCodec(mapperService.getIndexSettings())
+        );
+        assertEquals(
+            "the index version has to drop nulls for this to compare anything",
+            layout.dropsNulls(),
+            ColumnarNullPolicy.dropsNulls(mapperService.getIndexSettings())
+        );
+        return mapperService;
+    }
+
+    /** Asserts that {@code doc} comes back out of synthetic source as {@code expected} in every layout. */
+    protected void assertSourceInEveryLayout(String expected, CheckedConsumer<XContentBuilder, IOException> doc) throws IOException {
+        assertSourceInEveryLayout(expected, expected, doc);
+    }
+
+    /**
+     * Asserts that {@code doc} comes back out of synthetic source as {@code expectedCurrent} in an index that drops nulls, and as
+     * {@code expectedLegacy} in one that keeps the nulls inside an array, with the ColumNAR codec and without it.
+     */
+    protected void assertSourceInEveryLayout(
+        String expectedCurrent,
+        String expectedLegacy,
+        CheckedConsumer<XContentBuilder, IOException> doc
+    ) throws IOException {
+        for (Layout layout : layouts()) {
             assertEquals(
-                "the index version has to select the codec for this to compare anything",
-                withCodec,
-                ColumnarDocValuesFormatSelector.useColumnarCodec(mapperService.getIndexSettings())
+                layout.name(),
+                layout.dropsNulls() ? expectedCurrent : expectedLegacy,
+                syntheticSource(mapperServiceFor(layout).documentMapper(), doc)
             );
-            assertEquals("codec=" + withCodec, expected, syntheticSource(mapperService.documentMapper(), doc));
         }
     }
 
     // ---------------------------------------------------------------------------------------------------------------------------
-    // What a null means, read back through synthetic source. The rule is the index mode's, so each of these holds whichever format
-    // is writing; the sections below are about the ColumNAR payload in particular.
+    // What a null means, read back through synthetic source. The rule is the index mode's and the version's, so each of these holds
+    // whichever format is writing; the sections below are about the ColumNAR payload in particular.
     // ---------------------------------------------------------------------------------------------------------------------------
 
     public void testBareNullIsAbsent() throws IOException {
-        assertSourceUnderBothCodecs("{}", b -> b.nullField(FIELD));
+        assertSourceInEveryLayout("{}", b -> b.nullField(FIELD));
     }
 
     public void testEmptyArrayIsAbsent() throws IOException {
-        assertSourceUnderBothCodecs("{}", b -> b.startArray(FIELD).endArray());
+        assertSourceInEveryLayout("{}", b -> b.startArray(FIELD).endArray());
     }
 
-    public void testNullInArrayKeepsItsPlace() throws IOException {
-        assertSourceUnderBothCodecs("""
+    /** A null inside an array is dropped, so the field is absent; an index created before the new version keeps its place. */
+    public void testNullInArray() throws IOException {
+        assertSourceInEveryLayout("{}", """
             {"field":[null]}""", b -> b.startArray(FIELD).nullValue().endArray());
     }
 
-    public void testAllNullArrayKeepsEverySlot() throws IOException {
-        assertSourceUnderBothCodecs("""
+    public void testAllNullArray() throws IOException {
+        assertSourceInEveryLayout("{}", """
             {"field":[null,null]}""", b -> b.startArray(FIELD).nullValue().nullValue().endArray());
     }
 
-    public void testNullBetweenValuesKeepsItsPlace() throws IOException {
-        assertSourceUnderBothCodecs("""
+    public void testNullBetweenValues() throws IOException {
+        assertSourceInEveryLayout("""
+            {"field":["a","b"]}""", """
             {"field":["a",null,"b"]}""", b -> b.startArray(FIELD).value("a").nullValue().value("b").endArray());
     }
 
     /**
      * {@code exists} asks whether the document wrote at least one slot, which is the same question the source round-trips above
-     * answer: a value or a null inside an array means the field is there, a bare null and an empty array mean it is not. The two
-     * layouts reach it differently — the ColumNAR payload is written for such a document, the in-order column writes only its
-     * companion count — so the query differs while the answer must not.
+     * answer: a value means the field is there, a bare null and an empty array mean it is not, and a null inside an array means it
+     * is only in an index created before the new version, which kept a slot for it. The layouts reach it differently — the ColumNAR
+     * payload is written for such a document, the in-order column writes only its companion count — so the query differs while the
+     * answer must not.
      */
     public void testExistsAsksForAtLeastOneSlot() throws IOException {
         final List<String> shapes = List.of(
@@ -198,12 +257,8 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
             "{\"" + FIELD + "\":null}",
             "{}"
         );
-        for (boolean withCodec : new boolean[] { true, false }) {
-            MapperService mapperService = createMapperService(
-                columnarVersion(withCodec),
-                columnarSettings(),
-                mapping(b -> b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject())
-            );
+        for (Layout layout : layouts()) {
+            MapperService mapperService = mapperServiceFor(layout);
             final List<String> matched = new ArrayList<>();
             withLuceneIndex(mapperService, iw -> {
                 for (int i = 0; i < shapes.size(); i++) {
@@ -223,7 +278,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
                     matched.add(shapes.get(doc));
                 }
             });
-            assertEquals("codec=" + withCodec, List.of(shapes.get(0), shapes.get(1)), matched);
+            assertEquals(layout.name(), layout.dropsNulls() ? List.of(shapes.get(0)) : List.of(shapes.get(0), shapes.get(1)), matched);
         }
     }
 
@@ -270,13 +325,42 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
         indexAlongsideValue(codecMapperService(), b -> b.nullField(FIELD));
     }
 
-    /** The payload is the whole of what an all-null array leaves behind, and it states the field's index options itself. */
-    public void testNullInArrayKeepsSlotAndStatesIndexOptions() throws IOException {
+    /** A dropped null leaves nothing behind: no doc values, no postings and so no norm. */
+    public void testNullInArrayIsDroppedEntirely() throws IOException {
         MapperService mapperService = codecMapperService();
+        assertThat(
+            "an all-null array reaches neither the postings nor the doc values",
+            fieldsFor(mapperService, b -> b.startArray(FIELD).nullValue().endArray()),
+            empty()
+        );
+        assertThat(
+            "nor does an array of several nulls",
+            fieldsFor(mapperService, b -> b.startArray(FIELD).nullValue().nullValue().endArray()),
+            empty()
+        );
+    }
+
+    /**
+     * An index created before the new version keeps the null's slot. The payload is the whole of what an all-null array leaves behind,
+     * and it states the field's index options itself.
+     */
+    public void testLegacyNullInArrayKeepsSlotAndStatesIndexOptions() throws IOException {
+        MapperService mapperService = codecMapperService(legacyCodecVersion());
         List<IndexableField> fields = fieldsFor(mapperService, b -> b.startArray(FIELD).nullValue().endArray());
         assertEquals("the field is carried once", 1, fields.size());
         assertEquals("the null slot is kept in the doc values", 1, docValues(fields).size());
         assertEquals("and the same field states the index options", 1, postings(fields).size());
+    }
+
+    /** The values around a dropped null are all that is left, in their order. */
+    public void testNullBetweenValuesLeavesOnlyTheValues() throws IOException {
+        MapperService mapperService = codecMapperService();
+        List<IndexableField> fields = fieldsFor(
+            mapperService,
+            b -> b.startArray(FIELD).value(sampleValue()).nullValue().value(sampleValue()).endArray()
+        );
+        assertEquals("one posting per value", 2, postings(fields).size());
+        assertEquals("and one payload carrying them", 1, docValues(fields).size());
     }
 
     /**
@@ -373,9 +457,20 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
         assertEquals("and carried once in the doc values, with no slot for the null", 1, docValues(fields).size());
     }
 
-    /** A field written as two valueless arrays shares one payload, so it still carries the field once. */
+    /** A field written as two valueless arrays carries nothing, as a null inside an array is dropped. */
     public void testObjectArrayWritesFieldTwiceWithNoValue() throws IOException {
+        assertThat("the field is not carried", fieldsOfTwoNullArrays(IndexVersion.current()), empty());
+    }
+
+    /** An index created before the new version shares one payload between the two valueless arrays, so it carries the field once. */
+    public void testLegacyObjectArrayWritesFieldTwiceWithNoValue() throws IOException {
+        List<IndexableField> fields = fieldsOfTwoNullArrays(legacyCodecVersion());
+        assertEquals("the field is carried once, not once per array", 1, postings(fields).size());
+    }
+
+    private List<IndexableField> fieldsOfTwoNullArrays(IndexVersion version) throws IOException {
         MapperService mapperService = createMapperService(
+            version,
             codecSettings(),
             mapping(b -> b.startObject("outer." + FIELD).field("type", fieldTypeName()).field("index", true).endObject())
         );
@@ -389,7 +484,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
                 fields.add(field);
             }
         }
-        assertEquals("the field is carried once, not once per array", 1, postings(fields).size());
+        return fields;
     }
 
     /**
@@ -458,7 +553,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
         final IndexSettings indexSettings = mapperService.getIndexSettings();
         assertTrue(
             "the field must take the batch path, otherwise this test proves nothing",
-            ((FieldMapper) mappingLookup.getMapper(FIELD)).supportsColumnarParse(indexSettings)
+            ((FieldMapper) mappingLookup.getMapper(FIELD)).supportsColumnarParse(indexSettings, Set.of())
         );
 
         final int docCount = sources.size();
@@ -478,7 +573,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
             )
         ) {
             final List<MetadataFieldMapper> metadata = Arrays.stream(mappingLookup.getMapping().getSortedMetadataMappers())
-                .filter(m -> m.supportsColumnarParse(indexSettings))
+                .filter(m -> m.supportsColumnarParse(indexSettings, Set.of()))
                 .toList();
             for (MetadataFieldMapper m : metadata) {
                 m.preColumnarParse(ctx);
@@ -550,6 +645,96 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
                 assertEquals("only the valued document has postings", 1, terms == null ? 0 : terms.getDocCount());
             }
         }
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInLogsdbColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.LOGSDB_COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInLogsdbColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.LOGSDB_COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInVectordbColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.VECTORDB_COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInVectordbColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.VECTORDB_COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    private record DocValuesAndNorms(List<Integer> withDocValues, List<Integer> withNorm) {}
+
+    private void assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode indexMode, IndexingStrategy strategy) throws IOException {
+        final MapperService mapperService = createMapperService(
+            IndexVersion.current(),
+            Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build(),
+            mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject();
+            })
+        );
+        final List<String> shapes = new ArrayList<>(valuedBatch());
+        shapes.addAll(VALUELESS_FIELD_SHAPES);
+        final List<String> sources = shapes.stream().map(AbstractColumnarNullHandlingTestCase::timestamped).toList();
+
+        final DocValuesAndNorms indexed;
+        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, batchIndexWriterConfig(mapperService))) {
+            final IndexingStrategy.Outcome outcome = strategy.index(mapperService, iw, sources, 0);
+            if (strategy == IndexingStrategy.BATCH) {
+                assertTrue("the documents must be indexed as a batch, but " + outcome.fallbackReason(), outcome.batched());
+            }
+            try (DirectoryReader reader = DirectoryReader.open(iw)) {
+                indexed = docValuesAndNorms(reader);
+            }
+        }
+
+        assertEquals("documents that have doc values, indexed with " + strategy, List.of(0), indexed.withDocValues());
+        final List<Integer> expectedWithNorm = mapperService.fieldType(FIELD).getTextSearchInfo().hasNorms() ? List.of(0) : List.of();
+        assertEquals("documents that have a norm, indexed with " + strategy, expectedWithNorm, indexed.withNorm());
+    }
+
+    private DocValuesAndNorms docValuesAndNorms(DirectoryReader reader) throws IOException {
+        final List<Integer> withDocValues = new ArrayList<>();
+        final List<Integer> withNorm = new ArrayList<>();
+        for (LeafReaderContext leaf : reader.leaves()) {
+            final DocIdSetIterator docValues = docValuesIterator(leaf);
+            if (docValues != null) {
+                for (int doc = docValues.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docValues.nextDoc()) {
+                    withDocValues.add(leaf.docBase + doc);
+                }
+            }
+            final NumericDocValues norms = leaf.reader().getNormValues(FIELD);
+            if (norms != null) {
+                for (int doc = norms.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = norms.nextDoc()) {
+                    withNorm.add(leaf.docBase + doc);
+                }
+            }
+        }
+        return new DocValuesAndNorms(withDocValues, withNorm);
+    }
+
+    private static DocIdSetIterator docValuesIterator(LeafReaderContext leaf) throws IOException {
+        final FieldInfo fieldInfo = leaf.reader().getFieldInfos().fieldInfo(FIELD);
+        if (fieldInfo == null) {
+            return null;
+        }
+        return switch (fieldInfo.getDocValuesType()) {
+            case NONE -> null;
+            case NUMERIC -> leaf.reader().getNumericDocValues(FIELD);
+            case BINARY -> leaf.reader().getBinaryDocValues(FIELD);
+            case SORTED -> leaf.reader().getSortedDocValues(FIELD);
+            case SORTED_NUMERIC -> leaf.reader().getSortedNumericDocValues(FIELD);
+            case SORTED_SET -> leaf.reader().getSortedSetDocValues(FIELD);
+        };
     }
 
     private static String timestamped(String field) {
@@ -680,12 +865,43 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
         });
     }
 
+    /** A dropped null produces no entry in any column, so the batch leaves the document without the field, as the row path does. */
+    public void testBatchAllNullArrayProducesNoColumnEntry() throws IOException {
+        MapperService mapperService = codecMapperService();
+        withMappedColumns(mapperService, List.of("{\"" + FIELD + "\":[null]}", "{\"" + FIELD + "\":[null,null]}"), columns -> {
+            for (Column column : fieldColumns(columns)) {
+                assertThat("an all-null array produces no entry in any column for the field", docsIn(column), empty());
+            }
+        });
+    }
+
+    /**
+     * The row cursor replays a batch's columns a document at a time, through the same {@code addDocument} that the row path uses. A
+     * dropped null leaves the document without the field there too.
+     */
+    public void testBatchRowCursorLeavesAllNullArrayWithoutTheField() throws IOException {
+        MapperService mapperService = codecMapperService();
+        withMappedColumns(
+            mapperService,
+            List.of("{\"" + FIELD + "\":\"" + sampleValue() + "\"}", "{\"" + FIELD + "\":[null]}"),
+            columns -> {
+                final MappedColumns.RowCursor cursor = columns.rowCursor();
+                cursor.advance(); // the document holding a value
+                cursor.advance();
+                for (IndexableField field : cursor.fields()) {
+                    assertNotEquals("the all-null document carries no field", FIELD, field.name());
+                }
+            }
+        );
+    }
+
     /**
      * The row cursor replays a batch's columns a document at a time, through the same {@code addDocument} that the row path uses, so
-     * an all-null document has to be given the field's index options there just as it is when parsed from x-content.
+     * an all-null document has to be given the field's index options there just as it is when parsed from x-content. This is an
+     * index created before the new version, which keeps the null's slot.
      */
-    public void testBatchRowCursorGivesAllNullArrayItsIndexOptions() throws IOException {
-        MapperService mapperService = codecMapperService();
+    public void testLegacyBatchRowCursorGivesAllNullArrayItsIndexOptions() throws IOException {
+        MapperService mapperService = codecMapperService(legacyCodecVersion());
         withMappedColumns(
             mapperService,
             List.of("{\"" + FIELD + "\":\"" + sampleValue() + "\"}", "{\"" + FIELD + "\":[null]}"),

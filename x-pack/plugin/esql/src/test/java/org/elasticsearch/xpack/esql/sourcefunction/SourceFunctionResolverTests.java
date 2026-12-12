@@ -812,11 +812,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
     public void testALeafReachedFromSeveralParentsIsAskedPerParent() {
         Numbers function = new Numbers();
         UnresolvedSourceFunctionRelation shared = call("2");
-        LogicalPlan plan = new UnionAll(
-            Source.EMPTY,
-            List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
-            List.of()
-        );
+        LogicalPlan plan = forkedOver(shared);
 
         LogicalPlan resolved = resolve(function, plan);
 
@@ -894,11 +890,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
      */
     public void testOneCallUnderSeveralParentsAnsweredWithOneRelationIsRefused() {
         UnresolvedSourceFunctionRelation shared = named("caching");
-        LogicalPlan plan = new UnionAll(
-            Source.EMPTY,
-            List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
-            List.of()
-        );
+        LogicalPlan plan = forkedOver(shared);
 
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new Caching(), plan));
 

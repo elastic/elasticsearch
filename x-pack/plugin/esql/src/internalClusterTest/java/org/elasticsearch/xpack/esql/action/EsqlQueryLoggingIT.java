@@ -261,6 +261,7 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertShardsThatFailToOpenLogWhatTheyCharged(boolean allowPartialResults) {
+        assumeTrue("query pragmas require a snapshot build", canUseQueryPragmas());
         String dataNode = internalCluster().getRandomDataNodeName();
         // the coordinator charges the same breaker when it runs on the data node
         String coordinator = randomValueOtherThan(dataNode, () -> randomFrom(internalCluster().getNodeNames()));

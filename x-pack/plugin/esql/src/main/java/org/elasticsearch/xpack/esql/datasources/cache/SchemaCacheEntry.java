@@ -118,7 +118,7 @@ public final class SchemaCacheEntry {
         this.estimatedBytes = computeEstimatedBytes();
     }
 
-    /** {@code source} with {@code safeMetadata} replaced; its other components are already checked immutable copies. */
+    /** {@code source} with {@code safeMetadata} replaced; its other components are reused as they are, validated when it was built. */
     private SchemaCacheEntry(SchemaCacheEntry source, Map<String, Object> safeMetadata) {
         this.columnNames = source.columnNames;
         this.columnTypes = source.columnTypes;

@@ -62,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
@@ -1070,6 +1071,38 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             List<String> output = plan.output().stream().map(Attribute::name).toList();
             assertThat(promql + " " + output, output.stream().noneMatch(name -> name.endsWith(LabelMatcher.NAME)), equalTo(true));
         }
+    }
+
+    /**
+     * Only an index that stores the metric name as a dimension holds {@code __name__} in a label set, so matching on it pairs
+     * different metrics everywhere else. {@code on (...)}, {@code group_left (...)} and {@code group_right (...)} listing it
+     * fail on every layout.
+     */
+    public void testMatchOnMetricNameRejected() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        for (String template : List.of(
+            "sum by (__name__) (%1$s) / on (__name__) sum by (__name__) (%2$s)",
+            "sum by (__name__, cluster) (%1$s) / on (cluster, __name__) sum by (__name__, cluster) (%2$s)",
+            "sum by (cluster, pod) (%1$s) * on (cluster) group_left (__name__) sum by (cluster, __name__) (%2$s)",
+            "sum by (cluster, __name__) (%1$s) * on (cluster) group_right (__name__) sum by (cluster, pod) (%2$s)"
+        )) {
+            String k8s = String.format(Locale.ROOT, template, "network.eth0.tx", "network.eth0.rx");
+            VerificationException e = expectThrows(
+                VerificationException.class,
+                () -> planPromql("PROMQL index=k8s step=5m result=(" + k8s + ")")
+            );
+            assertThat(k8s, e.getMessage(), containsString("vector matching on [__name__] is not supported"));
+            String remoteWrite = String.format(Locale.ROOT, template, "rate(requests[1h])", "rate(errors[1h])");
+            e = expectThrows(VerificationException.class, () -> planMetricNameIndex(remoteWrite));
+            assertThat(remoteWrite, e.getMessage(), containsString("vector matching on [__name__] is not supported"));
+        }
+    }
+
+    /** {@code ignoring (__name__)} only leaves the metric name out of the signature, which default matching does anyway. */
+    public void testIgnoringMetricNameAccepted() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        String promql = "sum by (cluster) (network.eth0.tx) / ignoring (__name__) sum by (cluster) (network.eth0.rx)";
+        assertThat(planPromql("PROMQL index=k8s step=5m result=(" + promql + ")").collect(HashJoin.class), hasSize(1));
     }
 
 }

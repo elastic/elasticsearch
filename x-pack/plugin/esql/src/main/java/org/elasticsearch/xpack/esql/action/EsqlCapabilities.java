@@ -5414,7 +5414,9 @@ public class EsqlCapabilities {
 
         /**
          * PromQL default matching and {@code ignoring (...)} leave the metric name out of the match signature, as Prometheus
-         * does, also between operands that group {@code by (__name__, ...)}.
+         * does, also between operands that group {@code by (__name__, ...)}. Matching on {@code __name__}, with
+         * {@code on (...)}, {@code group_left (...)} or {@code group_right (...)}, fails: off an index storing the metric name
+         * as a dimension, it paired different metrics.
          */
         FIX_PROMQL_MATCH_SIGNATURE_WITHOUT_METRIC_NAME,
 

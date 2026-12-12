@@ -1,5 +1,6 @@
 area: PromQL
-issues: []
+issues:
+ - 168977
 pr: 168870
-summary: Leave the metric name out of a PromQL match signature
+summary: PromQL vector matching no longer matches series on the metric name
 type: bug

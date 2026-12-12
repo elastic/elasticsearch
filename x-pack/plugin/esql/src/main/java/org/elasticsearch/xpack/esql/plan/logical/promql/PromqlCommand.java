@@ -589,6 +589,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         failures.add(fail(lp, "PromQL vector matching is not enabled in this build [{}]", lp.sourceText()));
                         return;
                     }
+                    if (matchesOnMetricName(binaryOperator.match())) {
+                        // Only an index that stores the metric name as a dimension, as Prometheus remote write does, holds
+                        // __name__ in a label set. Elsewhere it is null on both sides, so different metrics would match.
+                        failures.add(fail(lp, "vector matching on [__name__] is not supported [{}]", lp.sourceText()));
+                        return;
+                    }
                     if (binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.hasMismatchedLabelSets()
                         && EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled() == false) {
@@ -1013,6 +1019,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     private static boolean containsAbsent(LogicalPlan plan) {
         return plan.anyMatch(p -> p instanceof AbsentFunction);
+    }
+
+    /**
+     * Whether a match pairs or copies series by the metric name: {@code on (...)}, {@code group_left (...)} or
+     * {@code group_right (...)} listing {@code __name__}. {@code ignoring (__name__)} only drops it from the signature.
+     */
+    private static boolean matchesOnMetricName(VectorMatch match) {
+        return (match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME))
+            || match.groupingLabels().contains(LabelMatcher.NAME);
     }
 
     private static boolean containsVectorMatch(LogicalPlan plan) {

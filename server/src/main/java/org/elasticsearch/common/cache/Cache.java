@@ -246,6 +246,21 @@ public class Cache<K, V> {
             }
         }
 
+        V getIfCompleted(K key, long now) {
+            CompletableFuture<Entry<K, V>> future;
+            readLock.lock();
+            try {
+                future = map == null ? null : map.get(key);
+            } finally {
+                readLock.unlock();
+            }
+            if (future == null || future.isDone() == false || future.isCompletedExceptionally()) {
+                return null;
+            }
+            Entry<K, V> entry = future.getNow(null);
+            return entry == null || isExpired(entry, now) ? null : entry.value;
+        }
+
         /**
          * put an entry into the segment
          *
@@ -441,6 +456,15 @@ public class Cache<K, V> {
      */
     public V get(K key) {
         return get(key, now(), false);
+    }
+
+    /**
+     * Observationally returns {@code key}'s value if completed and unexpired, or {@code null}. Acquires only segment
+     * read lock; never waits, acquires LRU lock, weighs, updates stats/LRU/access-time, or evicts. Hits never pin; do
+     * not follow with {@link #get} for non-blocking reads. {@link #put} over in-flight loads still holds write lock.
+     */
+    public V getIfCompleted(K key) {
+        return getCacheSegment(key).getIfCompleted(key, now());
     }
 
     private V get(K key, long now, boolean eagerEvict) {

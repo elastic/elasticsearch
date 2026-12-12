@@ -62,7 +62,11 @@ public final class AshD4Q8 {
         return paddedDims(nDims) / 2;
     }
 
-    /** Packs the {@code nDims} levels of one vector, from {@code levels[offset]}, into its row at {@code out[outOffset ..]}. */
+    /**
+     * Packs the {@code nDims} levels of one vector, from {@code levels[offset]}, into its row at {@code out[outOffset ..]}.
+     * This is the packing of {@code OffHeapQuantizedByteVectorValues.compressBytes}, which simdvec cannot use, without its
+     * padded copy of the levels.
+     */
     public static void packRow(byte[] levels, int offset, int nDims, byte[] out, int outOffset) {
         int half = rowBytes(nDims);
         // byte i: dimension i in the high nibble, half + i in the low nibble

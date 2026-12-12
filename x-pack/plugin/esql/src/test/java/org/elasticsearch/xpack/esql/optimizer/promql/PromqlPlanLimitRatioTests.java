@@ -400,6 +400,23 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
         return comparisons.get(0);
     }
 
+    /**
+     * A match outputs the labels it declares as columns beside time series metadata that leaves them out. Time series
+     * metadata is always named {@code _timeseries}, so the sample is keyed by its value and the labels beside it, not by
+     * the name alone: else every series of a cluster would share one key. A match naming every label of its result, as
+     * {@code on (cluster, pod)} does, carries no time series metadata, and its label columns are the key.
+     */
+    public void testLimitRatioOverAMatchSamplesByTheLabelsBesideTheTimeSeriesMetadata() {
+        assumeTrue("a match over raw operands requires the time series metadata functions", containerFunctions());
+        var offset = hashOffset(
+            "PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster) group_left () "
+                + "sum by (cluster) (network.eth0.rx)))"
+        );
+        assertThat(samplingKeyNames(offset), equalTo(List.of(MetadataAttribute.TIMESERIES, "cluster")));
+        offset = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster, pod) network.eth0.rx))");
+        assertThat(samplingKeyNames(offset), equalTo(List.of("cluster", "pod")));
+    }
+
     /** The sampling key names carried by the offset function. */
     private static List<String> samplingKeyNames(HashOffset offset) {
         return offset.children().stream().map(c -> {

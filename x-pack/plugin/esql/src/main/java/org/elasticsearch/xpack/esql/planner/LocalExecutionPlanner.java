@@ -40,7 +40,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
-import org.elasticsearch.compute.lucene.query.LuceneOperator;
+import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.SharedSortBound;
 import org.elasticsearch.compute.lucene.query.TimeSeriesSourceOperator;
 import org.elasticsearch.compute.lucene.read.FieldPresenceOperator;
@@ -949,7 +949,6 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
-        var source = plan(aggregate.child(), context);
         HashAggregationOperator.ParallelConfig parallelConfig = null;
         if (parallelWorkerExecutor != null) {
             parallelConfig = new HashAggregationOperator.ParallelConfig(
@@ -963,6 +962,20 @@ public class LocalExecutionPlanner {
                     .getBytes()
             );
         }
+        if (physicalOperationProviders instanceof EsPhysicalOperationProviders esProvider
+            && aggregate.child() instanceof EsQueryExec esQuery) {
+            PhysicalOperation aggregatedBySource = esProvider.aggregatingSourcePhysicalOperation(
+                aggregate,
+                esQuery,
+                parallelConfig,
+                allowPartitionedOutput,
+                context
+            );
+            if (aggregatedBySource != null) {
+                return aggregatedBySource;
+            }
+        }
+        var source = plan(aggregate.child(), context);
         return physicalOperationProviders.groupingPhysicalOperation(aggregate, source, parallelConfig, allowPartitionedOutput, context);
     }
 
@@ -982,7 +995,17 @@ public class LocalExecutionPlanner {
             case EsStatsQueryExec.BasicStat basic -> esProvider.querySupplierForField(basic.filter(statsQuery.query()), basic.name());
             case EsStatsQueryExec.ByStat byStat -> esProvider.querySupplier(byStat.queryBuilderAndTags());
         };
-        final LuceneOperator.Factory luceneFactory = esProvider.countSource(context, queryFunction, stat.tagTypes(), statsQuery.limit());
+        final LuceneCountOperator.Factory luceneFactory = esProvider.countSource(
+            context,
+            queryFunction,
+            stat.tagTypes(),
+            statsQuery.limit()
+        );
+        if (statsQuery.residualFilter() != null && stat instanceof EsStatsQueryExec.BasicStat basic) {
+            luceneFactory.runPass(
+                esProvider.passSource(basic.filter(statsQuery.query()), statsQuery.residualFilter(), List.of(), List.of(), context)
+            );
+        }
 
         Layout.Builder layout = new Layout.Builder();
         layout.append(statsQuery.outputSet());

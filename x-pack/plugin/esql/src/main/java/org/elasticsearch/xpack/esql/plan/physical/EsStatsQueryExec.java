@@ -92,6 +92,13 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
     private final List<Attribute> attrs;
     private final Stat stat;
 
+    /**
+     * The part of a {@code WHERE} that Lucene cannot run, which the count source evaluates on the docs the query matches. {@code null} when
+     * the count is of the query alone.
+     */
+    @Nullable
+    private final Expression residualFilter;
+
     public EsStatsQueryExec(
         Source source,
         String indexPattern,
@@ -100,12 +107,25 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
         List<Attribute> attributes,
         Stat stat
     ) {
+        this(source, indexPattern, query, limit, attributes, stat, null);
+    }
+
+    public EsStatsQueryExec(
+        Source source,
+        String indexPattern,
+        @Nullable QueryBuilder query,
+        Expression limit,
+        List<Attribute> attributes,
+        Stat stat,
+        @Nullable Expression residualFilter
+    ) {
         super(source);
         this.indexPattern = indexPattern;
         this.query = query;
         this.limit = limit;
         this.attrs = attributes;
         this.stat = stat;
+        this.residualFilter = residualFilter;
     }
 
     @Override
@@ -120,7 +140,7 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
 
     @Override
     protected NodeInfo<EsStatsQueryExec> info() {
-        return NodeInfo.create(this, EsStatsQueryExec::new, indexPattern, query, limit, attrs, stat);
+        return NodeInfo.create(this, EsStatsQueryExec::new, indexPattern, query, limit, attrs, stat, residualFilter);
     }
 
     public @Nullable QueryBuilder query() {
@@ -129,6 +149,11 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
 
     public Stat stat() {
         return stat;
+    }
+
+    @Nullable
+    public Expression residualFilter() {
+        return residualFilter;
     }
 
     @Override
@@ -151,7 +176,7 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
 
     @Override
     public int hashCode() {
-        return Objects.hash(indexPattern, query, limit, attrs, stat);
+        return Objects.hash(indexPattern, query, limit, attrs, stat, residualFilter);
     }
 
     @Override
@@ -169,7 +194,8 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
             && Objects.equals(attrs, other.attrs)
             && Objects.equals(query, other.query)
             && Objects.equals(limit, other.limit)
-            && Objects.equals(stat, other.stat);
+            && Objects.equals(stat, other.stat)
+            && Objects.equals(residualFilter, other.residualFilter);
     }
 
     @Override
@@ -184,5 +210,10 @@ public class EsStatsQueryExec extends LeafExec implements EstimatesRowSize, Data
             .append(']');
         NodeUtils.toString(sb, attrs, format, mapper);
         sb.append(", limit[").append(limit != null ? limit.toString(format) : "").append("], ");
+        if (residualFilter != null) {
+            sb.append(" residualFilter[");
+            NodeUtils.toString(sb, residualFilter, format, mapper);
+            sb.append(']');
+        }
     }
 }

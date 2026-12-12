@@ -451,3 +451,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
   issue: https://github.com/elastic/elasticsearch/issues/169919
+- class: org.elasticsearch.columnar.string.StringBlockReadTests
+  tasks:
+  - :libs:columnar:test
+  method: testPageSmallerThanTheDictionary
+  issue: https://github.com/elastic/elasticsearch/issues/169924

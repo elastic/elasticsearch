@@ -83,12 +83,22 @@ stack: ga 9.6+
 serverless: ga
 ```
 
-A runtime search can appear anywhere in the query, including after `STATS`, `LIMIT`, and `FORK`. The
+A runtime search can appear anywhere in the query except after
+[`FUSE`](/reference/query-languages/esql/commands/fuse.md), including after `STATS`, `LIMIT`, and `FORK`. The
 [position restriction](/reference/query-languages/esql/limitations.md#esql-limitations-full-text-search-position)
 on searches of indexed fields doesn't apply to it.
 
+A search after `FUSE` is rejected, because `FUSE` replaces `_score` with a fused score that a later search can't
+add to ([#169499](https://github.com/elastic/elasticsearch/issues/169499)). Search before `FUSE` instead, for
+example in the `FORK` branches. To filter the fused rows, use a condition that is not a search, such as
+[`LIKE`](/reference/query-languages/esql/functions-operators/operators.md#esql-like). To filter or rank them by
+vector similarity, compute it with a
+[vector similarity function](/reference/query-languages/esql/functions-operators/dense-vector-functions.md), such as
+[`V_COSINE`](/reference/query-languages/esql/functions-operators/dense-vector-functions/v_cosine.md), instead of
+`KNN`.
+
 {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview`
-`KNN` on an expression is the exception: it needs a `LIMIT` after it. Refer to
+`KNN` on an expression also needs a `LIMIT` after it. Refer to
 [`KNN` on `dense_vector` expressions](#esql-runtime-search-knn).
 
 This query searches a computed column after `LIMIT`:
@@ -141,10 +151,14 @@ Options such as `operator` and `fuzziness` behave the same way as on an indexed 
 value exactly, as for an indexed `keyword` field.
 
 :::{tip}
-String functions such as [`CONCAT`](/reference/query-languages/esql/functions-operators/string-functions/concat.md)
-return `keyword`, so searching their output requires an exact match of the whole value. To search it as full text,
-convert it with [`TO_TEXT`](/reference/query-languages/esql/functions-operators/type-conversion-functions/to_text.md),
-as in the examples on this page.
+Most functions return `keyword` when given `text`, so searching their output requires an exact match of the whole
+value. This includes string functions such as
+[`CONCAT`](/reference/query-languages/esql/functions-operators/string-functions/concat.md) and aggregate functions
+such as [`VALUES`](/reference/query-languages/esql/functions-operators/aggregation-functions/values.md) and
+[`MAX`](/reference/query-languages/esql/functions-operators/aggregation-functions/max.md). To search the output as
+full text, convert it with
+[`TO_TEXT`](/reference/query-languages/esql/functions-operators/type-conversion-functions/to_text.md), as in the
+examples on this page.
 :::
 
 ### Multivalued columns [esql-runtime-search-multivalued]

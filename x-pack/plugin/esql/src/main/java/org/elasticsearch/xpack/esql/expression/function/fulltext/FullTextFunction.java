@@ -79,6 +79,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -237,7 +238,31 @@ public abstract class FullTextFunction extends Function
 
     @Override
     public BiConsumer<LogicalPlan, Failures> postAnalysisPlanVerification() {
-        return FullTextFunction::checkFullTextQueryFunctions;
+        return (plan, failures) -> {
+            checkFullTextQueryFunctions(plan, failures);
+            checkRuntimeSearchAfterFuse(plan, failures);
+        };
+    }
+
+    /**
+     * Rejects a runtime search of the rows {@code FUSE} returns. {@code FUSE} replaces the metadata {@code _score} with
+     * a fused score that a later search does not add to, so the search would only filter the rows, and a {@code KNN}
+     * with no similarity threshold would do nothing at all. Whether a search should add to a fused score is undecided:
+     * a runtime match adds a whole number per term, which would swamp the small scores of a rank-based fusion.
+     * <p>
+     * The score is the problem whatever column is searched, so the rule goes by the position of the search and not by
+     * the column it reads. {@code HIGHLIGHT} is left alone: it marks matches up in the rows it is given and neither
+     * filters nor scores them. The functions without runtime search are already rejected after {@code FUSE} by
+     * {@link #checkCommandsBeforeExpression}.
+     */
+    private void checkRuntimeSearchAfterFuse(LogicalPlan plan, Failures failures) {
+        if (isRuntimeSearch() == false || plan instanceof Highlight || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        // FUSE is replaced when the plan is analyzed, this is the command that is left to tell it was there
+        if (IndependentSubqueryJoin.anyMatchInMainScope(plan, p -> p instanceof FuseScoreEval)) {
+            failures.add(fail(this, "[{}] {} cannot be used after FUSE. Search before FUSE instead.", functionName(), functionType()));
+        }
     }
 
     public boolean isRuntimeSearch() {

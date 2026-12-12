@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 161267
+pr: 169439
+summary: Use token stream for runtime MATCH with redundant options
+type: enhancement

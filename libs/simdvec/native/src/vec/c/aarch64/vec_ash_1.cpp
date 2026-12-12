@@ -13,6 +13,7 @@
 #include <algorithm>
 #include "vec.h"
 #include "vec_common.h"
+#include "ash_corrections.h"
 #include "aarch64/aarch64_vec_common.h"
 
 // Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
@@ -64,4 +65,23 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         });
     }
     apply_indexed<8>([&](auto K) { vst1q_f32(results + 4 * K, vcvtq_f32_u32(acc32[K])); });
+}
+
+EXPORT f32_t vec_ash_apply_corrections_bulk(
+    const int8_t* corrections,
+    const int32_t count,
+    const int32_t mask,
+    const int32_t mode,
+    const f32_t invQScale,
+    const f32_t qOffset,
+    const f32_t constantCorrection,
+    const f32_t queryDotCentroid,
+    const f32_t queryCentroidSqDist,
+    const f32_t centroidNormSq,
+    f32_t* __restrict scores
+) {
+    return ash_apply_corrections<4>(
+        corrections, count, mask, mode, invQScale, qOffset, constantCorrection,
+        queryDotCentroid, queryCentroidSqDist, centroidNormSq, scores
+    );
 }

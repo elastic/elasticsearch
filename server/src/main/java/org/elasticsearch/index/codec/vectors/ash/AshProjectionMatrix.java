@@ -68,6 +68,12 @@ import java.util.UUID;
  * retain at least {@code 1 - retainedEnergyTolerance} of its recorded retained energy (see {@link #retainedEnergy}) on the
  * merged sample, which such a shift brings down.
  * <p>
+ * A merge of fewer vectors than a full sample, as merges of a shard's small segments are, is only checked against the
+ * recorded retained energy. The refined subspace is fitted to the vectors it is compared on, so on a small sample it
+ * retains more of them than any W learned from other vectors of the same distribution: 2.2-2.5% more on merges of 2,000 to
+ * 11,000 dbpedia vectors (3072 dims), which rejected a W that retained 99.6-99.8% of its recorded energy on them. Each such
+ * merge then learned a W of its own, and a shard's segments ended with as many distinct W as these merges.
+ * <p>
  * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
  * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
  * <p>
@@ -88,8 +94,19 @@ import java.util.UUID;
  *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
  *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
  *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
- *     flush or merge writes becomes shared: a merge reuses the W most of its inputs' vectors use, if it fits, and a flush
- *     learns one, onto which later merges move the older segments.</li>
+ *     flush or merge writes, or flushes learn together (below), becomes shared: a merge reuses the W most of its inputs'
+ *     vectors use, if it fits, and a flush learns one, onto which later merges move the older segments.</li>
+ *     <li>Until a W is shared, each flush too small to learn W from a full sample itself adds the second-moment matrix of
+ *     its vectors, centered by cluster and normalized, to a running sum per field in the registry, see
+ *     {@link SecondMomentAccumulator}. Once the sum covers a full sample, W is learned from it, once, and becomes the
+ *     shared W, even if the flush that completed the sum is too small to use it; until then, flushes learn their own. W
+ *     learned from the sum is the one learned from all its vectors together, as the second-moment matrix is a sum over
+ *     vectors. It is rotated randomly: Procrustes iterations would need the vectors themselves, so flushes don't add to a
+ *     sum when they are configured, nor without dimensionality reduction, where W is the seeded rotation. Refresh-driven
+ *     flushes have a few hundred vectors per indexing thread, so none learns W from a full sample: without the sum, the
+ *     first shared W would come from a merge, and every merge started before it would learn a W of its own, each of which
+ *     a search projects its query with. The sum is one {@code dims x dims} float matrix per field per shard, from the first
+ *     flush that adds to it until a W is shared: 37.7 MB at 3072 dimensions, 2.4 MB at 768.</li>
  * </ul>
  */
 public final class AshProjectionMatrix implements Accountable {

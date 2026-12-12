@@ -331,7 +331,7 @@ public final class AsymmetricHashingQuantizer {
             return seededProjection(originalDim, nDims);
         }
 
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
+        int trainingSize = trainingSize(count, originalDim);
         float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
         if (trace(secondMoment, originalDim) <= 0) {
             // every training vector is its own centroid: there is no variance to learn from
@@ -339,6 +339,11 @@ public final class AsymmetricHashingQuantizer {
         }
 
         return learnedFrom(secondMoment, trainingSize, vectors, count, centroids, originalDim);
+    }
+
+    /** The number of a segment's {@code count} vectors that W is learned from: up to {@code trainingFactor x originalDim}. */
+    int trainingSize(int count, int originalDim) {
+        return Math.min(originalDim * trainingFactor, count);
     }
 
     /**
@@ -354,13 +359,40 @@ public final class AsymmetricHashingQuantizer {
         int originalDim
     ) throws IOException {
         int nDims = nDims(originalDim);
+        LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
+        float[] wT = rotated(subspace.basisT(), vectors, count, centroids, originalDim, nDims, trainingSize);
+        return newProjection(wT, originalDim, nDims, trainingSize, subspace.retainedEnergy());
+    }
+
+    /**
+     * A new W learned from the second-moment matrix alone of a sample of {@code sampleSize} vectors, as
+     * {@link SecondMomentAccumulator} learns it. The sample must have at least twice as many vectors as projected dimensions,
+     * and some variance.
+     *
+     * @throws IllegalStateException if Procrustes iterations are configured, which need the sample's vectors
+     */
+    TrainedProjection learnedFromSecondMoment(float[] secondMoment, int sampleSize, int originalDim) {
+        if (nTrainingIterations > 0) {
+            throw new IllegalStateException("Procrustes iterations need the training sample's vectors, not only its second moment");
+        }
+        int nDims = nDims(originalDim);
+        LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
+        float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
+        return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy());
+    }
+
+    /**
+     * The orthonormal basis of the dominant {@code nDims}-dimensional subspace of a second-moment matrix, shape
+     * {@code (nDims, originalDim)}, and the fraction of the matrix's energy it retains.
+     */
+    private record LearnedSubspace(float[] basisT, float retainedEnergy) {}
+
+    private LearnedSubspace dominantSubspace(float[] secondMoment, int originalDim, int nDims) {
         // Only the span of the top nDims eigenvectors matters, so we iterate to a subspace rather than
         // resolving eigenvectors, and then rotate it to spread the variance over the projected coordinates.
         float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
         // before rotating, which does not change it
-        float retainedEnergy = retainedFraction(secondMoment, pT, originalDim, nDims);
-        float[] wT = rotated(pT, vectors, count, centroids, originalDim, nDims, trainingSize);
-        return newProjection(wT, originalDim, nDims, trainingSize, retainedEnergy);
+        return new LearnedSubspace(pT, retainedFraction(secondMoment, pT, originalDim, nDims));
     }
 
     /**
@@ -390,12 +422,17 @@ public final class AsymmetricHashingQuantizer {
             float[] w = learnedTrainingFromBasis(xTraining, p, procrustesSize, originalDim, nDims, nTrainingIterations);
             return ESVectorUtil.transposeMatrix(w, originalDim, nDims);
         }
+        return randomlyRotated(pT, originalDim, nDims);
+    }
+
+    /** W^T = R P^T for a random orthogonal R generated from this quantizer's seed. */
+    private float[] randomlyRotated(float[] pT, int originalDim, int nDims) {
         float[] rotation = AshUtils.randomOrthogonal(new Random(seed + 1), nDims, executor);
         return ESVectorUtil.matrixMultiply(rotation, pT, nDims, nDims, originalDim, executor);
     }
 
     /** The sum of the diagonal of a square row-major matrix: the total energy, for a second-moment matrix. */
-    private static double trace(float[] matrix, int n) {
+    static double trace(float[] matrix, int n) {
         double trace = 0;
         for (int i = 0; i < n; i++) {
             trace += matrix[i * n + i];
@@ -444,10 +481,11 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
-     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
-     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
-     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
+     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - retainedEnergyTolerance} of the
+     * fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) and, on a full training
+     * sample, at least {@code 1 - tolerance} of the energy of the segment's training sample that the subspace refined from
+     * it does; otherwise a new W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for
+     * why both, and why the second only on a full sample.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -467,7 +505,8 @@ public final class AsymmetricHashingQuantizer {
         double candidateEnergy = refinement.inheritedEnergy();
         double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
         double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
-        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
+        boolean fullSample = refinement.trainingSize() >= originalDim * trainingFactor;
+        boolean fits = (fullSample == false || candidateEnergy >= (1 - tolerance) * refinedEnergy)
             && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
         logger.debug(
             "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
@@ -514,7 +553,7 @@ public final class AsymmetricHashingQuantizer {
             return null;
         }
 
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
+        int trainingSize = trainingSize(count, originalDim);
         float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
         if (trace(secondMoment, originalDim) <= 0) {
             return null;

@@ -13,21 +13,25 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The W the segments of one shard share, per field, see {@link AshProjectionMatrix}. State of the shard's
- * {@link ShardCodecStateDirectory}; a writer whose directory isn't wrapped gets a registry of its own.
+ * The W the segments of one shard share, per field, and until there is one, the sum its flushes learn it from, see
+ * {@link AshProjectionMatrix}. State of the shard's {@link ShardCodecStateDirectory}; a writer whose directory isn't
+ * wrapped gets a registry of its own.
  */
 final class AshProjectionRegistry implements Accountable {
 
-    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + RamUsageEstimator
-        .shallowSizeOfInstance(ConcurrentHashMap.class);
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + 2
+        * RamUsageEstimator.shallowSizeOfInstance(ConcurrentHashMap.class);
 
     private final ConcurrentHashMap<String, AshProjectionMatrix> shared = new ConcurrentHashMap<>();
+    // the flushes of a field without a shared W add to its accumulator, until a W is shared
+    private final ConcurrentHashMap<String, SecondMomentAccumulator> accumulators = new ConcurrentHashMap<>();
 
     private AshProjectionRegistry() {}
 
@@ -48,6 +52,29 @@ final class AshProjectionRegistry implements Accountable {
     void offer(String field, AshProjectionMatrix matrix, int requiredSampleSize) {
         if (shareable(matrix, requiredSampleSize)) {
             shared.compute(field, (f, current) -> current == null || sameShape(current, matrix) == false ? matrix : current);
+            discardAccumulator(field);
+        }
+    }
+
+    /**
+     * Returns the accumulator the field's flushes add to while it has no shared W that projects {@code originalDim} to
+     * {@code nDims}, see {@link SecondMomentAccumulator}; or {@code null} if it has one. The W learned from it is offered
+     * ({@link #offer}), and once any W is shared, the accumulator is discarded.
+     */
+    SecondMomentAccumulator accumulator(String field, int originalDim, int nDims, int requiredSampleSize) {
+        // a W is shared before its field's accumulator is discarded, so none is created after that
+        return accumulators.computeIfAbsent(
+            field,
+            f -> shared(f, originalDim, nDims).isPresent()
+                ? null
+                : new SecondMomentAccumulator(originalDim, requiredSampleSize, learned -> offer(f, learned, requiredSampleSize))
+        );
+    }
+
+    private void discardAccumulator(String field) {
+        SecondMomentAccumulator accumulator = accumulators.remove(field);
+        if (accumulator != null) {
+            accumulator.discard();
         }
     }
 
@@ -64,6 +91,7 @@ final class AshProjectionRegistry implements Accountable {
                     ? replacement
                     : current
             );
+            discardAccumulator(field);
         }
     }
 
@@ -84,6 +112,9 @@ final class AshProjectionRegistry implements Accountable {
         long ramBytesUsed = BASE_RAM_BYTES_USED;
         for (AshProjectionMatrix matrix : shared.values()) {
             ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + matrix.ramBytesUsed();
+        }
+        for (SecondMomentAccumulator accumulator : accumulators.values()) {
+            ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + accumulator.ramBytesUsed();
         }
         return ramBytesUsed;
     }

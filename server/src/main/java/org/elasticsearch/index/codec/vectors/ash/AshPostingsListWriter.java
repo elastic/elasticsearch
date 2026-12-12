@@ -89,6 +89,7 @@ public class AshPostingsListWriter {
      * Where the projection matrix of the segment being written comes from:
      * <ul>
      *     <li>trained from the segment's vectors;</li>
+     *     <li>at flush, learned from the shard's flushes together, or trained until then;</li>
      *     <li>the matrix the shard's segments share;</li>
      *     <li>at merge, the matrix of an input segment, reused as-is;</li>
      *     <li>at merge, the matrix of an input segment, warm-started from.</li>
@@ -98,6 +99,16 @@ public class AshPostingsListWriter {
     public sealed interface ProjectionSource {
         /** Train W from the segment's vectors. */
         record Train() implements ProjectionSource {}
+
+        /**
+         * Add the segment's vectors to {@code accumulator}, see {@link SecondMomentAccumulator#add}, and use the W learned
+         * from it if it fits, as {@link Shared} does; train W until one is learned.
+         */
+        record Accumulate(SecondMomentAccumulator accumulator) implements ProjectionSource {
+            public Accumulate {
+                Objects.requireNonNull(accumulator);
+            }
+        }
 
         /** Use the shard's shared matrix if it fits, see {@link AsymmetricHashingQuantizer#useSharedIfFits}. */
         record Shared(AshProjectionMatrix matrix) implements ProjectionSource {
@@ -180,6 +191,7 @@ public class AshPostingsListWriter {
 
         // Projection matrix selection:
         // - the shard's shared W: keep it unchanged, with its id, if it fits and the segment is large enough to learn W from.
+        // - flush without a shared W: add the vectors to the shard's sum, and use the W learned from it as a shared W.
         // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
         // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
         // second-moment matrix, then apply a new rotation.
@@ -189,6 +201,12 @@ public class AshPostingsListWriter {
         CheckedIntFunction<float[], IOException> centroidGetter = i -> centroidSupplier.centroid(assignments[i]);
         final AsymmetricHashingQuantizer.TrainedProjection trained = switch (projectionSource) {
             case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
+            case ProjectionSource.Accumulate(SecondMomentAccumulator accumulator) -> {
+                AshProjectionMatrix learned = accumulator.add(ashQuantizer, vectors, nVectors, centroidGetter);
+                yield learned == null
+                    ? ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter)
+                    : ashQuantizer.useSharedIfFits(vectors, nVectors, originalDim, centroidGetter, learned, RETAINED_ENERGY_TOLERANCE);
+            }
             // useSharedIfFits, reuseIfFits and trainWarmStart check the matrix's shape themselves
             case ProjectionSource.Shared(AshProjectionMatrix matrix) -> ashQuantizer.useSharedIfFits(
                 vectors,

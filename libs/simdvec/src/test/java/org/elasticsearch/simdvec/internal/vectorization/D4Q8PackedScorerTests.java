@@ -26,8 +26,8 @@ import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatV
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Tests that {@link D4Q8PackedScorer} gives, for rows packed by {@link AshD4Q8}, in bulk and masked, exactly the raw
- * scores a scalar reference computes from the levels.
+ * Tests that {@link D4Q8PackedScorer} scores rows packed by {@link AshD4Q8} exactly as a scalar reference does, in bulk and
+ * masked.
  */
 public class D4Q8PackedScorerTests extends BaseVectorizationTests {
 

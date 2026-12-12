@@ -37,7 +37,10 @@ public final class AshD4Q8 {
     /** Bits per dimension of the codes this layout holds. */
     public static final int BITS_PER_DIM = 4;
 
-    /** Dimensions are padded to a multiple of this, so that each half of a row is a whole number of 32-byte loads. */
+    /**
+     * Dimensions are padded to a multiple of this, so that a row, and each half of the query, is a whole number of 32-byte
+     * loads.
+     */
     public static final int PAD_DIMS = 64;
 
     /** Largest magnitude of a quantized query value, symmetric so that zero stays exact. */
@@ -81,6 +84,7 @@ public final class AshD4Q8 {
 
     /** Quantizes the projected query {@code q} of {@code nDims} dimensions, see the class documentation. */
     public static AshPreparedQuery buildQuery(float[] q, int nDims) {
+        assert q.length >= nDims : "query of " + q.length + " dimensions for " + nDims;
         float maxAbs = 0;
         double sum = 0;
         for (int j = 0; j < nDims; j++) {

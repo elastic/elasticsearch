@@ -102,6 +102,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.FieldNameUtils;
@@ -932,7 +933,9 @@ public class Verifier {
 
     private static boolean supportedInLoadAllMode(LogicalPlan plan) {
         return plan instanceof EsRelation || plan instanceof Project || plan instanceof Row
-        // Keep/Drop/Rename may still be present, or already resolved to Project, by the time verification runs.
+        // A source function's rows, which like a ROW's carry no unmapped fields to load.
+            || plan instanceof LocalRelation
+            // Keep/Drop/Rename may still be present, or already resolved to Project, by the time verification runs.
             || plan instanceof Keep
             || plan instanceof Drop
             || plan instanceof Rename

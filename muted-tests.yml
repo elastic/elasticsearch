@@ -446,3 +446,8 @@ tests:
   - :x-pack:plugin:ml:test
   method: testDuplicateModelAcrossProjectsCountedOnce
   issue: https://github.com/elastic/elasticsearch/issues/169913
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testANoneAtTheFirstOffsetDoesNotCollapseALimitedFile
+  issue: https://github.com/elastic/elasticsearch/issues/169919

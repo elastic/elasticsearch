@@ -113,7 +113,13 @@ public class ValueStreamRunsTests extends ESTestCase {
     private long write(List<BytesRef> values, ChunkCodec codec) throws IOException {
         try (Directory dir = newDirectory()) {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
-                final ValueStream.Writer writer = new ValueStream.Writer(codec, ChunkBounds.ofBytes(65536), 128, out.outputs());
+                final ValueStream.Writer writer = new ValueStream.Writer(
+                    codec,
+                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
+                    ChunkBounds.ofBytes(65536),
+                    128,
+                    out.outputs()
+                );
                 for (BytesRef value : values) {
                     writer.add(value);
                 }
@@ -142,6 +148,7 @@ public class ValueStreamRunsTests extends ESTestCase {
                 try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
                     final ValueStream.Writer writer = new ValueStream.Writer(
                         randomFrom(ChunkCodec.IDENTITY, ChunkCodec.ZSTD),
+                        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                         ChunkBounds.ofBytes(randomFrom(64, 4096, 65536)),
                         perBlock,
                         out.outputs()

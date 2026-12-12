@@ -178,10 +178,10 @@ public final class ValueStream {
         private int pendingCount = 0;
         private int pendingLength = 0;
 
-        public Writer(ChunkCodec codec, ChunkBounds chunkBounds, int valuesPerBlock, ColumnOutputs outputs) {
+        public Writer(ChunkCodec codec, int compressionLevel, ChunkBounds chunkBounds, int valuesPerBlock, ColumnOutputs outputs) {
             this.valuesPerBlock = valuesPerBlock;
             this.pending = new int[valuesPerBlock];
-            this.chunks = new ChunkedBytesWriter(codec, chunkBounds, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, compressionLevel, chunkBounds, outputs.data(), outputs.navigation());
             this.offsets = new MonotonicWriter(outputs.navigation());
         }
 

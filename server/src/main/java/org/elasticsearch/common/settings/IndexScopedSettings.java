@@ -285,6 +285,10 @@ public final class IndexScopedSettings extends AbstractScopedSettings {
         if (IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()) {
             settings.add(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING);
         }
+        if (IndexSettings.columnarStringCompressionAvailable()) {
+            settings.add(IndexSettings.COLUMNAR_STRING_COMPRESSION_CHUNK_SIZE_SETTING);
+            settings.add(IndexSettings.COLUMNAR_STRING_COMPRESSION_LEVEL_SETTING);
+        }
         settings.add(IndexSettings.INDEX_DISABLED_BY_DEFAULT);
         settings.add(IndexSettings.USE_COLUMNAR_ID_BY_DEFAULT);
         settings.add(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING);

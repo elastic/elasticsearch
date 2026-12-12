@@ -319,6 +319,20 @@ public final class QuerySettings {
         .build();
 
     @Param(
+        name = "doc_partitioning_for_wide_rows",
+        type = { "boolean" },
+        since = "9.7+",
+        description = "When enabled, splits scans that read wide rows (many fields per matching document) and use costly filters, "
+            + "such as terms, wildcard, or range filters, into smaller slices that can run on more cores. This can speed up queries "
+            + "when matches are concentrated in a few segments, but can use several times more CPU and slow queries when matches "
+            + "span many segments. Defaults to `false`."
+    )
+    public static final QuerySettingDef<Boolean> DOC_PARTITIONING_FOR_WIDE_ROWS = QuerySettingDef.bool("doc_partitioning_for_wide_rows")
+        .withPreview()
+        .withTelemetryLabels(List.of("false", "true"), value -> Boolean.toString(Boolean.TRUE.equals(value)))
+        .build();
+
+    @Param(
         name = "exemplars",
         type = { "boolean", "map_param" },
         since = "9.7+",
@@ -381,6 +395,7 @@ public final class QuerySettings {
     public static final List<QuerySettingDef<?>> ALL = List.of(
         APPROXIMATION,
         COLUMN_METADATA,
+        DOC_PARTITIONING_FOR_WIDE_ROWS,
         EXEMPLARS,
         WILDCARDS_MATCH_DATASETS,
         WILDCARDS_MATCH_VIEWS,

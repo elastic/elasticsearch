@@ -416,9 +416,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
-  method: testSignificantTermsBackgroundFilters
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396

@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.UnresolvedPromqlFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryArithmetic;
@@ -423,9 +424,9 @@ public class PromqlLogicalPlanBuilder extends PromqlExpressionBuilder {
         PromqlBaseParser.ModifierContext modifierCtx = ctx.modifier();
         if (modifierCtx != null) {
             VectorMatch.Filter filter = modifierCtx.ON() != null ? VectorMatch.Filter.ON : VectorMatch.Filter.IGNORING;
-            List<String> filterList = visitLabelList(modifierCtx.modifierLabels);
+            List<String> filterList = matchLabels(modifierCtx.modifierLabels);
             VectorMatch.Joining joining = VectorMatch.Joining.NONE;
-            List<String> groupingList = visitLabelList(modifierCtx.groupLabels);
+            List<String> groupingList = matchLabels(modifierCtx.groupLabels);
             if (modifierCtx.joining != null) {
                 joining = modifierCtx.GROUP_LEFT() != null ? VectorMatch.Joining.LEFT : VectorMatch.Joining.RIGHT;
 
@@ -495,6 +496,15 @@ public class PromqlLogicalPlanBuilder extends PromqlExpressionBuilder {
             case VectorBinarySet.SetOp setOp -> new VectorBinarySet(source, le, re, modifier, setOp);
             default -> throw new ParsingException(source(ctx.op), "Unknown arithmetic {}", opText);
         };
+    }
+
+    /**
+     * The labels a matching modifier lists - {@code on}, {@code ignoring}, {@code group_left} or {@code group_right} - as
+     * PromQL label names. A query can spell a label with the passthrough prefix ({@code labels.job}); the operator matches
+     * and carries its operands' labels by label name, so both spellings must name the same label here.
+     */
+    private List<String> matchLabels(PromqlBaseParser.LabelListContext ctx) {
+        return visitLabelList(ctx).stream().map(PromqlLabels::labelName).toList();
     }
 
     private BinaryOp binaryOp(Token opType) {

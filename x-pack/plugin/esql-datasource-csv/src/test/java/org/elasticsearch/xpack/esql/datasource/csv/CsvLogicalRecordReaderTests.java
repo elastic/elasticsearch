@@ -16,6 +16,8 @@ import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Pins the per-record byte accounting that {@link CsvLogicalRecordReader} exposes via
@@ -428,5 +430,150 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
     public void testRecordTooLargeInQuotedFieldDrainsPastALaterBracketWithCrlf() throws IOException {
         String input = "ok,1\r\n" + "\"" + "x".repeat(30) + "\r\nzz\",[a\r\nb]\r\n" + "fin,3\r\n";
         assertBracketAwareDrainsToFin(newCappedReader(input, 20), input);
+    }
+
+    /**
+     * {@link CsvLogicalRecordReader#nextRecord}, which consumes a run of ordinary chars in one loop, returns the records,
+     * byte counts and errors that {@link CsvLogicalRecordReader#readRecord} returns reading one char at a time. The input
+     * mixes quoted and unquoted fields, doubled quotes, a quote in the middle of a field, escapes, every line terminator
+     * and multi-byte text; the bulk reader is fed a few chars per read so runs stop at every kind of buffer end.
+     */
+    public void testNextRecordMatchesReadRecordOnRandomInput() throws IOException {
+        for (int iter = 0; iter < 2000; iter++) {
+            // A quote wider than one byte makes a doubled quote count for more than two.
+            char quote = randomBoolean() ? '"' : '\u00AB';
+            String input = randomRecords().replace('"', quote);
+            boolean quoteAware = randomBoolean();
+            boolean escapeAware = randomBoolean();
+            boolean failOnLineSpan = randomBoolean();
+            int cap = randomBoolean() ? between(5, 60) : MAX_BYTES;
+            // Small reads end runs at every kind of buffer end; an unbounded one lets a run outgrow the record buffer.
+            int charsPerRead = randomBoolean() ? between(1, 9) : Integer.MAX_VALUE;
+            // Outside UTF-8 the run scan is off, and nextRecord must still agree.
+            Charset charset = rarely() ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8;
+            List<String> expected = drain(
+                newReader(input, quote, charset, quoteAware, escapeAware, failOnLineSpan, cap, Integer.MAX_VALUE),
+                false
+            );
+            List<String> actual = drain(
+                newReader(input, quote, charset, quoteAware, escapeAware, failOnLineSpan, cap, charsPerRead).enableBulkBuffering(),
+                true
+            );
+            assertEquals(
+                "input=["
+                    + input.replace("\r", "\\r").replace("\n", "\\n")
+                    + "] quote="
+                    + quote
+                    + " charset="
+                    + charset
+                    + " quoteAware="
+                    + quoteAware
+                    + " escapeAware="
+                    + escapeAware
+                    + " failOnLineSpan="
+                    + failOnLineSpan
+                    + " cap="
+                    + cap
+                    + " charsPerRead="
+                    + charsPerRead,
+                expected,
+                actual
+            );
+        }
+    }
+
+    public void testDoubledQuoteThatCrossesTheRecordCapIsTooLarge() throws IOException {
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(
+            new StringReader("\"\"\""),
+            '"',
+            ',',
+            '\\',
+            2,
+            StandardCharsets.UTF_8,
+            true,
+            false
+        ).enableBulkBuffering();
+        expectThrows(CsvRecordTooLargeException.class, reader::nextRecord);
+        assertEquals(3L, reader.bytesRead());
+    }
+
+    private static CsvLogicalRecordReader newReader(
+        String input,
+        char quote,
+        Charset charset,
+        boolean quoteAware,
+        boolean escapeAware,
+        boolean failOnLineSpan,
+        int cap,
+        int charsPerRead
+    ) {
+        StringReader source = new StringReader(input) {
+            @Override
+            public int read(char[] cbuf, int off, int len) throws IOException {
+                return super.read(cbuf, off, Math.min(len, charsPerRead));
+            }
+        };
+        CsvLogicalRecordReader reader = new CsvLogicalRecordReader(source, quote, ',', '\\', cap, charset, quoteAware, escapeAware);
+        return failOnLineSpan ? reader.failOnLineSpan() : reader;
+    }
+
+    /** Every record with its byte accounting, and every error; an oversized record is skipped, any other error ends the read. */
+    private static List<String> drain(CsvLogicalRecordReader reader, boolean bulk) throws IOException {
+        List<String> out = new ArrayList<>();
+        for (int guard = 0; guard < 10_000; guard++) {
+            String record;
+            try {
+                if (bulk) {
+                    record = reader.nextRecord() ? new String(reader.recordBuffer(), 0, reader.recordLength()) : null;
+                } else {
+                    record = reader.readRecord(false);
+                }
+            } catch (CsvRecordTooLargeException e) {
+                out.add("too large, bytesRead=" + reader.bytesRead());
+                continue;
+            } catch (RuntimeException e) {
+                out.add("error " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                return out;
+            }
+            if (record == null) {
+                out.add("end, bytesRead=" + reader.bytesRead());
+                return out;
+            }
+            out.add(record + " bytesRead=" + reader.bytesRead() + " lastRecordBytes=" + reader.lastRecordBytes());
+        }
+        throw new AssertionError("reader made no progress");
+    }
+
+    private static String randomRecords() {
+        StringBuilder sb = new StringBuilder();
+        int rows = between(0, 12);
+        for (int r = 0; r < rows; r++) {
+            int fields = between(1, 6);
+            for (int f = 0; f < fields; f++) {
+                if (f > 0) {
+                    sb.append(',');
+                }
+                sb.append(switch (between(0, 12)) {
+                    case 0 -> "";
+                    case 1 -> Integer.toString(between(-1000, 1000));
+                    case 2 -> randomAlphaOfLengthBetween(1, 12);
+                    case 3 -> randomFrom("привет", "日本語", "a\uD83D\uDE00b", "é");
+                    case 4 -> "\"" + randomFrom("a,b", "x\ny", "q\"\"q", "\r\nz", "", "привет", " sp ", "r\rs") + "\"";
+                    case 5 -> randomFrom("\"a\\\"b\"", "\"c\\\\\"", "\"\\n\"", "\"d\\\ne\"");
+                    case 6 -> randomFrom("a\\,b", "x\\", "\\\"y", "p\\\nq", "p\\\r\nq");
+                    // A line break inside the quotes shows whether the quote opened after the leading whitespace.
+                    case 7 -> randomFrom("  \"x\"", "\t\"y,z\"", " plain", "\f\"w\"", " \"x\ny\"", "\t\"x\ny\"", "\f\"x\r\ny\"");
+                    case 8 -> randomFrom("\"x\"y", "\"x\" ", "\"a\"\"", "\"x\"\"y\"z");
+                    case 9 -> randomFrom("ab\"c", "1\"", "a \"b\"", "Inch \" mark");
+                    case 10 -> "\"unterminated";
+                    case 11 -> randomAlphaOfLengthBetween(20, 70);
+                    default -> randomAlphaOfLengthBetween(600, 900);
+                });
+            }
+            if (r < rows - 1 || randomBoolean()) {
+                sb.append(randomFrom("\n", "\n", "\r\n", "\r"));
+            }
+        }
+        return sb.toString();
     }
 }

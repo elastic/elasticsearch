@@ -81,6 +81,8 @@ final class CsvLogicalRecordReader {
     private static final int NO_PENDING = Integer.MIN_VALUE;
     private static final int NO_BRACKETS = -1;
     private boolean bulkBuffered;
+    /** Whether {@link #nextRecord} may take the run scan, which counts bytes as UTF-8 widths. */
+    private boolean runScan;
     private char[] inBuf;
     private int inPos;
     private int inLimit;
@@ -353,6 +355,7 @@ final class CsvLogicalRecordReader {
      */
     CsvLogicalRecordReader enableBulkBuffering() {
         bulkBuffered = true;
+        runScan = utf8;
         inBuf = new char[INPUT_BUFFER_SIZE];
         recBuf = new char[256];
         return this;
@@ -387,6 +390,90 @@ final class CsvLogicalRecordReader {
         int recordBytes = 0;
 
         while (true) {
+            if (runScan && pending == NO_PENDING && inPos < inLimit) {
+                // Run scan: consume every char of inBuf that the per-char state machine below would only count and
+                // append, in one tight loop with no per-char call, then bulk-copy the run. It stops (leaving the char
+                // to the per-char path) on anything with a side effect it does not reproduce: a carriage return, an
+                // escape, a quote whose lookahead is past the buffer, an in-quote line break under failOnLineSpan,
+                // and a char that would cross the record cap, which throws and drains on the per-char path.
+                final char[] in = inBuf;
+                final int lim = inLimit;
+                final int start = inPos;
+                int i = start;
+                int bytes = recordBytes;
+                boolean q = inQuotes;
+                boolean nw = fieldHasNonWhitespace;
+                boolean ended = false;
+                while (i < lim) {
+                    char c = in[i];
+                    int w = c <= 0x7f ? 1 : utf8Length(c);
+                    if (bytes + w > maxRecordBytes) {
+                        break;
+                    }
+                    if (q) {
+                        if (c == quoteChar) {
+                            if (i + 1 >= lim) {
+                                break;
+                            }
+                            if (in[i + 1] == quoteChar) {
+                                if (bytes + 2 * w > maxRecordBytes) {
+                                    break;
+                                }
+                                bytes += 2 * w;
+                                i += 2;
+                                continue;
+                            }
+                            q = false;
+                        } else if ((escapeAware && c == escapeChar) || (failOnLineSpan && (c == '\n' || c == '\r'))) {
+                            break;
+                        }
+                        bytes += w;
+                        i++;
+                        continue;
+                    }
+                    if (escapeAware && c == escapeChar) {
+                        break;
+                    }
+                    if (c == '\n') {
+                        bytes += 1;
+                        ended = true;
+                        break;
+                    }
+                    if (c == '\r') {
+                        break;
+                    }
+                    if (c == delimiter) {
+                        nw = false;
+                    } else if (quoteAware && c == quoteChar && nw == false) {
+                        q = true;
+                    } else if (CsvFormatReader.isAsciiCsvFieldLeadingWhitespace(c) == false) {
+                        nw = true;
+                    }
+                    bytes += w;
+                    i++;
+                }
+                int n = i - start;
+                if (n > 0) {
+                    if (recLen + n > recBuf.length) {
+                        recBuf = Arrays.copyOf(recBuf, Math.max(recBuf.length * 2, recLen + n));
+                    }
+                    System.arraycopy(in, start, recBuf, recLen, n);
+                    recLen += n;
+                }
+                recordBytes = bytes;
+                inQuotes = q;
+                fieldHasNonWhitespace = nw;
+                if (ended) {
+                    inPos = i + 1;
+                    this.lastRecordBytes = recordBytes;
+                    this.bytesRead += recordBytes;
+                    return true;
+                }
+                inPos = i;
+                if (i == lim) {
+                    continue;
+                }
+            }
             int ch = nextBulkChar();
             if (ch == -1) {
                 // Trailing unterminated record at EOF: commit its bytes so a subsequent caller's offset

@@ -806,19 +806,24 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * One dataset read twice in one query: the two relations share their attributes.
+     * One dataset read twice in one query: each relation has attributes of its own, as each read of an index has.
      */
-    public void testSameDatasetTwiceSharesAttributes() {
+    public void testSameDatasetTwiceHasAttributesOfItsOwn() {
         LogicalPlan analyzed = analyzeUnionOf("sales");
 
         List<ExternalRelation> relations = new ArrayList<>();
         analyzed.forEachDown(ExternalRelation.class, relations::add);
         assertThat(relations, hasSize(2));
         assertThat(relations.get(0).output().stream().map(Attribute::name).toList(), equalTo(List.of("id", "name")));
-        assertThat(
-            relations.get(1).output().stream().map(Attribute::id).toList(),
-            equalTo(relations.get(0).output().stream().map(Attribute::id).toList())
-        );
+        for (int i = 0; i < relations.get(0).output().size(); i++) {
+            assertNotEquals(relations.get(0).output().get(i).id(), relations.get(1).output().get(i).id());
+        }
+        for (ExternalRelation relation : relations) {
+            assertThat(relation.source(), not(equalTo(Source.EMPTY)));
+            for (Attribute attribute : relation.output()) {
+                assertThat("a dataset column points at its read in the query", attribute.source(), equalTo(relation.source()));
+            }
+        }
     }
 
     /**

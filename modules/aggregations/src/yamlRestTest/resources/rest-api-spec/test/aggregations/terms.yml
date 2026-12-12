@@ -33,6 +33,13 @@ setup:
                 number:
                   type: double
 
+  - do:
+      cluster.health:
+          index: test_1,test_2
+          wait_for_status: yellow
+          wait_for_events: languid
+          wait_for_no_initializing_shards: true
+
 ---
 "Basic test":
   - do:

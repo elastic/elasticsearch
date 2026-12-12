@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -1533,9 +1534,10 @@ public final class StreamingParallelParsingCoordinator {
                     chargeRetainedSchema(bytes);
                     fileHeaderColumns = columns;
                 }
-            } catch (CircuitBreakingException e) {
-                // A breaker trip is the real answer (429); swallowing it would turn it into every later chunk
-                // failing with "no header columns".
+            } catch (CircuitBreakingException | ExternalClientException e) {
+                // A breaker trip (429) or a file the user must fix (400, such as a header wider than can be read) is
+                // the real answer; swallowing it would turn it into every later chunk failing with "no header columns",
+                // and logging it would warn the operator about something only the user can act on.
                 throw e;
             } catch (IOException | RuntimeException e) {
                 // Every later chunk will now fail with "no header columns", which says nothing about why they

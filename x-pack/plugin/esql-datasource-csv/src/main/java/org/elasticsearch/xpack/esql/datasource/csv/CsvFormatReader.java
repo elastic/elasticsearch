@@ -150,7 +150,7 @@ import java.util.regex.Pattern;
  * {@code ip}, {@code version} ({@code v}), {@code null} ({@code n}).
  *
  * <h2>Configurable options</h2>
- * All options are set via the {@code WITH} clause and parsed by {@link #withConfig(Map)}.
+ * All options come from the dataset's format settings and are parsed by {@link #withConfig(Map)}.
  *
  * <table>
  *   <caption>CSV options</caption>
@@ -564,7 +564,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private final long schemaSampleBytes;
     private final int schemaMaxFields;
     /**
-     * Notices this reader can raise about its own {@code WITH} options ({@code mode: escaped} with a {@code quote}
+     * Notices this reader can raise about its own format options ({@code mode: escaped} with a {@code quote}
      * override, which switches the escaped decode off; {@code multiline_fields} set where it conflicts with the
      * multi-value syntax or has no effect). They are known when the options are parsed, but
      * parsing runs on the resolver's executor and again on every data node, and neither can reach the client. So they
@@ -575,7 +575,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private final List<String> configWarnings;
     /**
      * ErrorPolicy used by the planning-time {@link #metadata} call (which has no per-query
-     * {@link FormatReadContext}). Resolved from the {@code WITH} options in {@link #withConfig}
+     * {@link FormatReadContext}). Resolved from the format options in {@link #withConfig}
      * so a dataset configured with {@code error_mode=skip_row} also applies it to schema
      * sampling — matching common database readers' error-tolerance semantics.
      * Defaults to {@link #defaultErrorPolicy()} (FAIL_FAST), so unset implies "fail at planning
@@ -583,7 +583,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      */
     private final ErrorPolicy effectivePolicy;
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config, as produced by
+     * Node-stable identity of the row-interpretation-affecting format config, as produced by
      * {@link Configured#identityOf}. Used as the external-stats cache fingerprint. It is
      * deliberately derived from the canonical config rather than the parsed options or the resolved
      * schema: a data node reads only the query's projected columns and an instance-local options
@@ -865,7 +865,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * What a dataset's {@code WITH} options resolve to: the parsed {@link CsvFormatOptions} ({@code null} when nothing
+     * What a dataset's format options resolve to: the parsed {@link CsvFormatOptions} ({@code null} when nothing
      * differs from the baseline), the user's {@code multiline_fields} decision ({@code null} when unset) and any notices
      * about those options worth telling the user.
      */
@@ -899,7 +899,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * Merge {@code WITH} options into {@code baseline} (the reader's current {@link CsvFormatOptions}).
+     * Merge format options into {@code baseline} (the reader's current {@link CsvFormatOptions}).
      * Absent keys keep baseline values so e.g. TSV's tab delimiter is preserved when only {@code header_row}
      * is overridden.
      *
@@ -1825,7 +1825,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config — the same
+     * Node-stable identity of the row-interpretation-affecting format config — the same
      * canonical string this reader derives from its own recognised keys, so a data
      * node's shipped-back contribution and the coordinator's cache entry compare equal across JVMs.
      */

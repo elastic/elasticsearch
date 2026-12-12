@@ -352,8 +352,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private volatile String thresholdColumnName;
     /**
      * Pre-formatted dataset label set by the planner after factory construction, e.g.
-     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for inline
-     * {@code EXTERNAL} and tests that do not wire it. Passed to each operator in
+     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for reads that name
+     * neither a dataset nor a data source, and for tests that do not wire it. Passed to each operator in
      * {@link #get(DriverContext)} so classified failures carry the dataset context.
      */
     @Nullable
@@ -1032,7 +1032,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 Releasables.close(producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
-            // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
+            // Implements async STOP semantics for coordinator-only external-source plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
             // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
             // that also records the cut in the same transition, so the operator status reports it as partial

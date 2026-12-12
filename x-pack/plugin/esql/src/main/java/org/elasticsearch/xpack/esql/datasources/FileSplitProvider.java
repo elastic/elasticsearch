@@ -5906,8 +5906,8 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Whether a config carries query options. A file's version is internal bookkeeping, not an option: a query with no
-     * {@code WITH} options has no hoisted provider, and its files must still resolve through the registry default.
+     * Whether a config carries query options. A file's version is internal bookkeeping, not an option: a read whose
+     * config carries no options has no hoisted provider, and its files must still resolve through the registry default.
      */
     static boolean carriesQueryConfig(Map<String, Object> config) {
         return config.size() > (config.containsKey(FILE_VERSION_KEY) ? 1 : 0);

@@ -5096,6 +5096,52 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * A header wider than can be read is the user's to fix, so capturing it under a settled schema fails the read with
+     * that 400 and warns the operator about nothing. Logging it would put a file only the user can change in the
+     * operator's log.
+     */
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator:WARN",
+        reason = "asserts the too-wide header is not logged as a header-read warning"
+    )
+    public void testAPinnedReadOfAHeaderTooWideToReadFailsWithoutAWarning() throws Exception {
+        int width = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + 1;
+        StringBuilder csv = new StringBuilder();
+        for (int i = 0; i < width; i++) {
+            csv.append(i == 0 ? "" : ",").append('c').append(i);
+        }
+        csv.append("\n1\n2\n");
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(256));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        SegmentableFormatReader reader = (SegmentableFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of());
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (MockLog mockLog = MockLog.capture(StreamingParallelParsingCoordinator.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no warning from the coordinator",
+                    StreamingParallelParsingCoordinator.class.getCanonicalName(),
+                    Level.WARN,
+                    "*"
+                )
+            );
+            CloseableIterator<Page> it = parallelReadBoundWithBreaker(reader, bytes, List.of(pinColumn("c0")), breaker, executor);
+            try (it) {
+                ExternalClientException e = expectThrows(ExternalClientException.class, () -> collectLines(it));
+                assertEquals(RestStatus.BAD_REQUEST, e.status());
+                assertThat(
+                    e.getMessage(),
+                    Matchers.containsString("the file has more than [" + ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + "] columns")
+                );
+            }
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
     private static CloseableIterator<Page> parallelReadBoundWithBreaker(
         SegmentableFormatReader reader,
         byte[] bytes,

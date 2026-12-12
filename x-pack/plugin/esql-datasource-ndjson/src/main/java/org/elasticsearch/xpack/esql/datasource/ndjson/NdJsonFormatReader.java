@@ -141,7 +141,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
      */
     private final Map<String, String> declaredDateFormats;
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config, per
+     * Node-stable identity of the row-interpretation-affecting format config, per
      * {@link Configured#identityOf} — the external-stats cache fingerprint. Derived from
      * the canonical config rather than the projected/resolved schema so a data node's shipped-back
      * contribution matches the coordinator's cache entry across JVMs. Empty until {@link #withConfig}.
@@ -741,7 +741,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config — the same
+     * Node-stable identity of the row-interpretation-affecting format config — the same
      * canonical string this reader derives from its own recognised keys, so a data
      * node's contribution and the coordinator's entry compare equal across JVMs. Derived from the
      * canonical config rather than the resolved schema (which is projection-dependent and would

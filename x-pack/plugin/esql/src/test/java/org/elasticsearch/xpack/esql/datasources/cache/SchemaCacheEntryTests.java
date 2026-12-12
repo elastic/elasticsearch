@@ -393,6 +393,25 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals("field [items] has child [sku] keyed as [qty]", e.getMessage());
     }
 
+    public void testConstructorRejectsChildrenListOfAnotherLength() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new SchemaCacheEntry(
+                new String[] { "a", "b" },
+                new DataType[] { DataType.UNSUPPORTED, DataType.LONG },
+                new boolean[] { true, true },
+                List.of(Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true))),
+                "parquet",
+                "p",
+                Map.of(),
+                Map.of(),
+                List.of(),
+                List.of()
+            )
+        );
+        assertEquals("All column arrays must have the same length", e.getMessage());
+    }
+
     private static DatasetField withChildren(String name) {
         return new DatasetField(
             name,

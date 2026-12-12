@@ -83,7 +83,7 @@ import static org.hamcrest.Matchers.notNullValue;
 public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataSourceIT {
 
     private static final int FILE_COUNT = 2;
-    /** Twice the files, so each file keeps two parser threads when both are read at once on one node. */
+    /** Twice the files, so each file keeps at least two parser threads when both are read at once on one node. */
     private static final int PROCESSORS = 2 * FILE_COUNT;
     private static final int ROWS_PER_FILE = 120_000; // ~12 MB/file once padded -> 3 chunks at the 4 MB segment size
     private static final long TOTAL = (long) FILE_COUNT * ROWS_PER_FILE;
@@ -117,8 +117,8 @@ public class ExternalMultiChunkPerStripeWarmFoldIT extends AbstractExternalDataS
             .put("esql.external.cache.stripe.size", "6mb")
             // Empty-pragma parse width is node.processors shared between the splits read at once. InternalTestCluster
             // randomizes node.processors 1–4, and the snapshot-only external_parsing_parallelism pragma cannot pin
-            // release ITs, so lock processors at 4 (capped by host CPUs): the FILE_COUNT files read side by side on
-            // one node then get 2 parser threads each, and the parallel-chunk path actually runs.
+            // release ITs, so lock processors at 4 (capped by host CPUs): the FILE_COUNT files then get at least 2
+            // parser threads each even when both are read side by side on one node, and the parallel-chunk path runs.
             .put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), Math.min(PROCESSORS, EsExecutors.allocatedProcessors(Settings.EMPTY)))
             // Reap inactive exchange sinks within a few seconds (default is 5 minutes) so a data-node sink whose
             // async cleanup trails the query response is released well inside the exchange/breaker teardown checks.

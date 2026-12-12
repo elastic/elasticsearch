@@ -1,0 +1,13 @@
+area: Inference
+breaking:
+  area: Inference
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: "[Inference API] Do not replace templates in custom service values"
+issues:
+ - 169815
+pr: 169840
+summary: "[Inference API] Do not replace templates in custom service values"
+type: "breaking, bug"

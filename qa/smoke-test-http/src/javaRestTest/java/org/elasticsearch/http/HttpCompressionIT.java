@@ -15,7 +15,9 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -29,13 +31,19 @@ import static org.hamcrest.CoreMatchers.not;
 public class HttpCompressionIT extends AbstractHttpSmokeTestIT {
 
     private static final String GZIP_ENCODING = "gzip";
-    private static final String SAMPLE_DOCUMENT = """
+    // The node sends a body smaller than http.compression_min_size uncompressed, so the padding alone has the default size of that
+    // setting.
+    private static final String PADDING = "x".repeat(
+        Math.toIntExact(HttpTransportSettings.SETTING_HTTP_COMPRESSION_MIN_SIZE.getDefault(Settings.EMPTY).getBytes())
+    );
+    private static final String SAMPLE_DOCUMENT = Strings.format("""
         {
            "name": {
               "first name": "Steve",
               "last name": "Jobs"
-           }
-        }""";
+           },
+           "padding": "%s"
+        }""", PADDING);
 
     public void testCompressesResponseIfRequested() throws IOException {
         Request request = new Request("POST", "/company/_doc/2");
@@ -56,7 +64,10 @@ public class HttpCompressionIT extends AbstractHttpSmokeTestIT {
 
         String body = EntityUtils.toString(response.getEntity());
         Map<String, Object> getResponse = XContentHelper.convertToMap(new BytesArray(body), false, XContentType.JSON).v2();
-        assertThat(getResponse.get("_source"), equalTo(Map.of("name", Map.of("first name", "Steve", "last name", "Jobs"))));
+        assertThat(
+            getResponse.get("_source"),
+            equalTo(Map.of("name", Map.of("first name", "Steve", "last name", "Jobs"), "padding", PADDING))
+        );
     }
 
     public void testUncompressedResponseByDefault() throws IOException {

@@ -222,6 +222,9 @@ $$$http-compression$$$
 `http.compression_level`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting), integer) Defines the compression level to use for HTTP responses. Valid values are in the range of 1 (minimum compression) and 9 (maximum compression). Defaults to `3`.
 
+`http.compression_min_size` {applies_to}`stack: ga 9.7`
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting), [byte value](/reference/elasticsearch/rest-apis/api-conventions.md#byte-units)) The minimum size of a response body that {{es}} compresses. {{es}} generally sends a smaller body uncompressed, because compressing it costs CPU and saves few or no bytes. Set to `0` to compress a response of any size. Defaults to `1kb`.
+
 $$$http-cors-enabled$$$
 
 `http.cors.enabled` ![logo cloud](https://doc-icons.s3.us-east-2.amazonaws.com/logo_cloud.svg "Supported on Elastic Cloud Hosted")

@@ -79,8 +79,17 @@ class Netty4HttpClient implements Closeable {
     }
 
     private final Bootstrap clientBootstrap;
+    private final boolean decompressResponses;
 
     Netty4HttpClient() {
+        this(true);
+    }
+
+    /**
+     * @param decompressResponses {@code false} to get each response as the server sent it, with its {@code Content-Encoding} header
+     */
+    Netty4HttpClient(boolean decompressResponses) {
+        this.decompressResponses = decompressResponses;
         clientBootstrap = new Bootstrap().channel(NettyAllocator.getChannelType())
             .option(ChannelOption.ALLOCATOR, NettyAllocator.getAllocator())
             .group(new NioEventLoopGroup(1));
@@ -136,7 +145,7 @@ class Netty4HttpClient implements Closeable {
         final CountDownLatch latch = new CountDownLatch(requests.size());
         final List<FullHttpResponse> content = Collections.synchronizedList(new ArrayList<>(requests.size()));
 
-        clientBootstrap.handler(new CountDownLatchHandler(latch, content));
+        clientBootstrap.handler(new CountDownLatchHandler(latch, content, decompressResponses));
 
         ChannelFuture channelFuture = null;
         try {
@@ -199,16 +208,20 @@ class Netty4HttpClient implements Closeable {
 
         private final CountDownLatch latch;
         private final Collection<FullHttpResponse> content;
+        private final boolean decompressResponses;
 
-        CountDownLatchHandler(final CountDownLatch latch, final Collection<FullHttpResponse> content) {
+        CountDownLatchHandler(final CountDownLatch latch, final Collection<FullHttpResponse> content, boolean decompressResponses) {
             this.latch = latch;
             this.content = content;
+            this.decompressResponses = decompressResponses;
         }
 
         @Override
         protected void initChannel(SocketChannel ch) {
             ch.pipeline().addLast(new HttpClientCodec());
-            ch.pipeline().addLast(new HttpContentDecompressor());
+            if (decompressResponses) {
+                ch.pipeline().addLast(new HttpContentDecompressor());
+            }
             ch.pipeline().addLast(new HttpObjectAggregator(ByteSizeUnit.MB.toIntBytes(100)));
             ch.pipeline().addLast(new SimpleChannelInboundHandler<HttpObject>() {
                 @Override

@@ -464,6 +464,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             if (handlingSettings.compression()) {
                 final int compressionLevel = handlingSettings.compressionLevel();
                 final int maxPipelineDepth = transport.pipeliningMaxEvents;
+                final int compressionMinSize = handlingSettings.compressionMinSize();
                 ch.pipeline()
                     .addLast(
                         "encoder_compress",
@@ -478,6 +479,12 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                             @Override
                             protected Result beginEncode(HttpResponse httpResponse, String acceptEncoding) throws Exception {
                                 if (ChunkedZipResponse.ZIP_CONTENT_TYPE.equals(httpResponse.headers().get("content-type"))) {
+                                    return null;
+                                }
+                                // The size threshold of the compressor only applies to a body that arrives together with its
+                                // headers, and the pipelining handler splits a large full response into headers and content. The
+                                // content length is known in both cases.
+                                if (HttpUtil.getContentLength(httpResponse, Long.MAX_VALUE) < compressionMinSize) {
                                     return null;
                                 }
                                 return super.beginEncode(httpResponse, acceptEncoding);

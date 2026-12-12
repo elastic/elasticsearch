@@ -13,14 +13,19 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.io.stream.BytesStream;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.network.CloseableChannel;
 import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.LoggingChunkedRestResponseBodyPart;
@@ -29,6 +34,7 @@ import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.telemetry.instrumentation.HttpServerInstrumentation;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +47,16 @@ import static org.elasticsearch.tasks.Task.X_OPAQUE_ID_HTTP_HEADER;
  * response. It will set necessary headers nad ensure that bytes are released after the response is sent.
  */
 public class DefaultRestChannel extends AbstractRestChannel {
+
+    private static final Logger logger = LogManager.getLogger(DefaultRestChannel.class);
+
+    /**
+     * The size hint for the first chunk of a chunked response that has one part. This channel encodes that chunk before it creates the
+     * HTTP response, and a body that is complete in the chunk goes out as a full response with a content length. The chunked response
+     * machinery of the transport then only runs for a body that needs it, and the transport knows the size of each other body when it
+     * decides whether to compress it.
+     */
+    private static final int FIRST_CHUNK_SIZE_HINT = ByteSizeUnit.KB.toIntBytes(256);
 
     static final String CLOSE = "close";
     static final String CONNECTION = "connection";
@@ -133,7 +149,38 @@ public class DefaultRestChannel extends AbstractRestChannel {
                     chunkedContent = new LoggingChunkedRestResponseBodyPart(chunkedContent, loggerStream);
                 }
 
-                httpResponse = httpRequest.createResponse(restResponse.status(), chunkedContent);
+                if (chunkedContent.isLastPart()) {
+                    // A body with more than one part keeps all of its encoding on the transport thread, which the streaming responses
+                    // rely on.
+                    final FirstChunkEncodedBodyPart encodedContent;
+                    final boolean isBodyComplete;
+                    try {
+                        encodedContent = new FirstChunkEncodedBodyPart(
+                            chunkedContent.encodeChunk(FIRST_CHUNK_SIZE_HINT, recycler),
+                            chunkedContent
+                        );
+                        toClose.add(encodedContent);
+                        isBodyComplete = chunkedContent.isPartComplete();
+                    } catch (Exception e) {
+                        // The transport closes the connection when it cannot encode a chunk, and so does this channel. An exception
+                        // would make the caller send an error response, which the REST layer refuses as a second response.
+                        logger.error(
+                            () -> Strings.format("caught exception while encoding response chunk, closing connection %s", httpChannel),
+                            e
+                        );
+                        toClose.add(() -> CloseableChannel.closeChannel(httpChannel));
+                        return;
+                    }
+                    if (isBodyComplete) {
+                        final BytesReference content = encodedContent.firstChunk();
+                        contentLength = String.valueOf(content.length());
+                        httpResponse = httpRequest.createResponse(restResponse.status(), content);
+                    } else {
+                        httpResponse = httpRequest.createResponse(restResponse.status(), encodedContent);
+                    }
+                } else {
+                    httpResponse = httpRequest.createResponse(restResponse.status(), chunkedContent);
+                }
             } else {
                 final BytesReference content = restResponse.content();
                 if (content instanceof Releasable releasable) {
@@ -180,6 +227,9 @@ public class DefaultRestChannel extends AbstractRestChannel {
             if (restResponse.isChunked() == false) {
                 // If our response has no content-length, calculate and set one
                 contentLength = String.valueOf(restResponse.content().length());
+                setHeaderField(httpResponse, CONTENT_LENGTH, contentLength, false);
+            } else if (contentLength != null) {
+                // the chunked body was complete in its first chunk
                 setHeaderField(httpResponse, CONTENT_LENGTH, contentLength, false);
             } else {
                 setHeaderField(httpResponse, "Transfer-Encoding", "chunked");
@@ -239,6 +289,63 @@ public class DefaultRestChannel extends AbstractRestChannel {
                     response.addHeader(SET_COOKIE, cookie);
                 }
             }
+        }
+    }
+
+    /**
+     * The first part of a chunked body whose first chunk is encoded already. The HTTP transport gets that chunk from the first call to
+     * {@link #encodeChunk} and takes over its release. Until then this object releases the chunk when it is closed, which covers a
+     * response that the transport never writes and a body that goes out as a full response.
+     */
+    private static final class FirstChunkEncodedBodyPart implements ChunkedRestResponseBodyPart, Releasable {
+
+        @Nullable // once the transport took it, or it is released
+        private ReleasableBytesReference firstChunk;
+        private final ChunkedRestResponseBodyPart delegate;
+
+        FirstChunkEncodedBodyPart(ReleasableBytesReference firstChunk, ChunkedRestResponseBodyPart delegate) {
+            this.firstChunk = firstChunk;
+            this.delegate = delegate;
+        }
+
+        ReleasableBytesReference firstChunk() {
+            return firstChunk;
+        }
+
+        @Override
+        public boolean isPartComplete() {
+            return firstChunk == null && delegate.isPartComplete();
+        }
+
+        @Override
+        public boolean isLastPart() {
+            return delegate.isLastPart();
+        }
+
+        @Override
+        public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+            delegate.getNextPart(listener);
+        }
+
+        @Override
+        public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+            if (firstChunk != null) {
+                final ReleasableBytesReference chunk = firstChunk;
+                firstChunk = null;
+                return chunk;
+            }
+            return delegate.encodeChunk(sizeHint, recycler);
+        }
+
+        @Override
+        public String getResponseContentTypeString() {
+            return delegate.getResponseContentTypeString();
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(firstChunk);
+            firstChunk = null;
         }
     }
 }

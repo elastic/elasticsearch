@@ -3661,6 +3661,8 @@ public class FileSplitProvider implements SplitProvider {
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
         FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
+        // An unresolvable reader answers false: implicit nulls license rewriting a present harvest to
+        // value_count = 0, so guessing footer behavior would manufacture an undercount.
         boolean implicitNulls = reader != null && implicitNullsFor(reader);
         if (ranges.isEmpty()) {
             // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
@@ -3682,7 +3684,7 @@ public class FileSplitProvider implements SplitProvider {
                             file.statistics(),
                             file.foldedSourceMetadata(),
                             implicitNulls,
-                            unconvertibleColumnReadsNull(file.config(), reader),
+                            declaredUnconvertibleReadsNull(file.config(), reader),
                             file.unknownNativeTypes()
                         )
                     )
@@ -3718,7 +3720,7 @@ public class FileSplitProvider implements SplitProvider {
             splits,
             file.foldedSourceMetadata(),
             implicitNulls,
-            unconvertibleColumnReadsNull(file.config(), reader),
+            declaredUnconvertibleReadsNull(file.config(), reader),
             file.unknownNativeTypes()
         );
         return new PlanResult.Splits(splits);
@@ -5205,7 +5207,7 @@ public class FileSplitProvider implements SplitProvider {
                         fileStatistics,
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
-                        unconvertibleColumnReadsNull(config, reader),
+                        declaredUnconvertibleReadsNull(config, reader),
                         unknownNativeTypes
                     )
                 );
@@ -5235,7 +5237,7 @@ public class FileSplitProvider implements SplitProvider {
                     splits,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
-                    unconvertibleColumnReadsNull(config, reader),
+                    declaredUnconvertibleReadsNull(config, reader),
                     unknownNativeTypes
                 );
                 return true;
@@ -5272,7 +5274,7 @@ public class FileSplitProvider implements SplitProvider {
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unconvertibleColumnReadsNull,
+        boolean declaredUnconvertibleReadsNull,
         boolean unknownNativeTypes
     ) {
         Map<String, Object> stats = normalizeSplitStats(
@@ -5283,7 +5285,7 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes,
             foldedSourceMetadata,
             implicitNulls,
-            unconvertibleColumnReadsNull,
+            declaredUnconvertibleReadsNull,
             unknownNativeTypes
         );
         return FileSplit.withStatisticsAndReadSchema(
@@ -5354,7 +5356,7 @@ public class FileSplitProvider implements SplitProvider {
                         task.statistics(),
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
-                        unconvertibleColumnReadsNull(task.config(), reader),
+                        declaredUnconvertibleReadsNull(task.config(), reader),
                         task.unknownNativeTypes()
                     )
                 )
@@ -5387,7 +5389,7 @@ public class FileSplitProvider implements SplitProvider {
                             splits,
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
-                            unconvertibleColumnReadsNull(task.config(), reader),
+                            declaredUnconvertibleReadsNull(task.config(), reader),
                             task.unknownNativeTypes()
                         );
                         closing.onResponse(splits);
@@ -5424,7 +5426,7 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unconvertibleColumnReadsNull,
+        boolean declaredUnconvertibleReadsNull,
         boolean unknownNativeTypes
     ) {
         Map<String, Object> splitConfig = new HashMap<>(config);
@@ -5445,7 +5447,7 @@ public class FileSplitProvider implements SplitProvider {
                 fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unconvertibleColumnReadsNull,
+                declaredUnconvertibleReadsNull,
                 unknownNativeTypes && fileTypes == null
             );
             // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
@@ -5501,7 +5503,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unconvertibleColumnReadsNull,
+        boolean declaredUnconvertibleReadsNull,
         boolean unknownNativeTypes
     ) {
         Map<String, Object> stats = rawStats == null || rawStats.isEmpty() ? null : rawStats;
@@ -5523,7 +5525,8 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 readSchema != null ? attributesToTypeMap(readSchema) : null,
                 implicitNulls,
-                unconvertibleColumnReadsNull
+                declaredReadSpec.declaredTypeColumns(),
+                declaredUnconvertibleReadsNull
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
@@ -5589,7 +5592,8 @@ public class FileSplitProvider implements SplitProvider {
                 statsFileTypes,
                 attributesToTypeMap(readSchema),
                 implicitNulls,
-                unconvertibleColumnReadsNull
+                declaredReadSpec.declaredTypeColumns(),
+                declaredUnconvertibleReadsNull
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
@@ -5612,31 +5616,21 @@ public class FileSplitProvider implements SplitProvider {
             statsFileTypes,
             attributesToTypeMap(readSchema),
             implicitNulls,
-            unconvertibleColumnReadsNull
+            declaredReadSpec.declaredTypeColumns(),
+            declaredUnconvertibleReadsNull
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
     }
 
     /**
-     * Footer implicit-nulls for this file's configured reader, including an extensionless object
-     * with an explicit {@code format}. An unresolvable reader answers {@code false}: this flag
-     * licenses rewriting a present harvest to {@code value_count = 0}, so guessing footer
-     * behavior would manufacture an undercount.
-     */
-    private boolean implicitNullsFor(FileTask task) {
-        FormatReader reader = resolveConfiguredReader(task.filePath(), task.config());
-        return reader != null && implicitNullsFor(reader);
-    }
-
-    /**
      * Whether {@code reader} under {@code config} runs with error mode {@code null_field}, the only mode under which a
-     * column no conversion reads is read as nulls whether or not it is declared. Only then may such a column's split
-     * statistics take the all-null contract. An invalid policy, which the read itself rejects, answers {@code false},
-     * which withholds those statistics.
+     * footer reader reads a declared column it cannot convert as nulls. Only then may such a column's split statistics
+     * take the all-null contract. An invalid policy, which the read itself rejects, answers {@code false}, which
+     * withholds those statistics.
      */
-    private static boolean unconvertibleColumnReadsNull(Map<String, Object> config, @Nullable FormatReader reader) {
+    private static boolean declaredUnconvertibleReadsNull(Map<String, Object> config, @Nullable FormatReader reader) {
         try {
-            return ErrorPolicy.forReader(config, reader).mode() == ErrorPolicy.Mode.NULL_FIELD;
+            return ErrorPolicy.forReader(config, reader).isPermissive();
         } catch (IllegalArgumentException e) {
             return false;
         }

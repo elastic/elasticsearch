@@ -1,5 +1,5 @@
 pr: 169349
-summary: Combine file statistics by `error_mode`, not by whether the column is declared, for a column a later Parquet or ORC file stores at a type the first file cannot represent
+summary: An aggregate on a declared dataset column that a later Parquet or ORC file stores at a type the column cannot be read as now follows `error_mode` instead of being answered from file statistics
 area: ES|QL
 type: bug
 issues: []

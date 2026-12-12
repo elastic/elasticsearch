@@ -6660,19 +6660,19 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(columnValues("FROM drift_pq_type_ffw | KEEP x | SORT x"), containsInAnyOrder(1, 2, null, null));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(List.of(2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(4L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(0L));
         assertThat(
             firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
         assertThat(firstRowOf("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(List.of(1, 2, 2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(4L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(0L));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(
             firstRowOf("FROM drift_pq_type_ffw | KEEP x | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), equalTo(4L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), equalTo(0L));
     }
 
     public void testFirstFileWinsColdIsNullCountMatchesTheScanOnDivergentColumnTypes() throws Exception {
@@ -6771,13 +6771,13 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(firstRowOf("FROM drift_pq_type_default | KEEP x | SORT x"), equalTo(List.of(1)));
         assertThat(firstRowOf("FROM drift_pq_type_default | WHERE x IS NOT NULL | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM drift_pq_type_default | STATS c = COUNT(x)"), equalTo(List.of(2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS c = COUNT(x)"), equalTo(4L));
+        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS c = COUNT(x)"), equalTo(0L));
         assertThat(
             firstRowOf("FROM drift_pq_type_default | WHERE x IS NOT NULL | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
         assertThat(firstRowOf("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(List.of(1, 2, 2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(4L));
+        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(0L));
     }
 
     public void testOmittedSchemaResolutionWarmAggregateKeepsWideningFileValues() throws Exception {
@@ -6973,11 +6973,14 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         putFirstFileWinsGlob("bool_declared_skip_row", dir, "parquet", Map.of("error_mode", "skip_row"), mapping);
         putFirstFileWinsGlob("bool_declared_null_field", dir, "parquet", Map.of("error_mode", "null_field"), mapping);
 
-        Exception failure = expectThrows(
-            Exception.class,
-            () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | STATS c = COUNT(x)"), TIMEOUT).close()
-        );
-        assertThat(failure.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+        // Twice: the second run plans from the per-file metadata the first one cached.
+        for (int run = 0; run < 2; run++) {
+            Exception failure = expectThrows(
+                Exception.class,
+                () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | STATS c = COUNT(x)"), TIMEOUT).close()
+            );
+            assertThat(failure.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+        }
 
         List<String> dropWarnings = collectWarningsContaining("FROM bool_declared_skip_row | STATS c = COUNT(x)", "the query");
         assertThat(dropWarnings, hasItem(containsString("part-b.parquet")));
@@ -6991,6 +6994,33 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(columnValues("FROM bool_declared_null_field | KEEP x"), containsInAnyOrder(1, 2, null, null));
         assertThat(firstRowOf("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(documentsReadBy("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(0L));
+    }
+
+    /**
+     * The same drift on an undeclared column. The reader reads a later file's column it cannot read as the anchor's
+     * type as nulls under every error mode, so the files' statistics answer the count under every mode.
+     */
+    public void testFirstFileWinsUndeclaredDriftIsAnsweredFromStatisticsInEveryErrorMode() throws Exception {
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        Path widened = createTempDir();
+        writeParquet(widened.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(widened.resolve("part-b.parquet"), "message m { required int64 x; }", 2, 1024, (g, i) -> g.add("x", (long) i));
+        Path unconvertible = createTempDir();
+        writeParquet(unconvertible.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(unconvertible.resolve("part-b.parquet"), "message m { required boolean x; }", 2, 1024, (g, i) -> g.add("x", i == 0));
+        for (String mode : List.of("fail_fast", "skip_row", "null_field")) {
+            for (Map.Entry<String, Path> fixture : Map.of("long", widened, "bool", unconvertible).entrySet()) {
+                String dataset = "undeclared_" + fixture.getKey() + "_" + mode;
+                putFirstFileWinsGlob(dataset, fixture.getValue(), "parquet", Map.of("error_mode", mode));
+                assertThat(dataset, columnValues("FROM " + dataset + " | KEEP x"), containsInAnyOrder(1, 2, null, null));
+                assertThat(
+                    dataset,
+                    firstRowOf("FROM " + dataset + " | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
+                    equalTo(List.of(1, 2, 2L))
+                );
+                assertThat(dataset, documentsReadBy("FROM " + dataset + " | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(0L));
+            }
+        }
     }
 
     // dataset and fork

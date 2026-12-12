@@ -46,9 +46,10 @@ final class RunningFileStatsFold {
 
     private final Mode mode;
     private final boolean implicitNullsForAbsentColumn;
-    /** Whether the read's error mode is {@code null_field}; see {@link #firstFileWins}. */
-    private final boolean unconvertibleColumnReadsNull;
     private final Map<String, DataType> anchorTypes;
+    private final Set<String> declaredTypeColumns;
+    /** See {@link #firstFileWins}. */
+    private final boolean declaredUnconvertibleReadsNull;
 
     private Map<String, DataType> runningTypes = Map.of();
     private SplitStats accumulator;
@@ -68,30 +69,40 @@ final class RunningFileStatsFold {
     private RunningFileStatsFold(
         Mode mode,
         boolean implicitNullsForAbsentColumn,
-        boolean unconvertibleColumnReadsNull,
-        @Nullable Map<String, DataType> anchorTypes
+        @Nullable Map<String, DataType> anchorTypes,
+        Set<String> declaredTypeColumns,
+        boolean declaredUnconvertibleReadsNull
     ) {
         this.mode = mode;
         this.implicitNullsForAbsentColumn = implicitNullsForAbsentColumn;
-        this.unconvertibleColumnReadsNull = unconvertibleColumnReadsNull;
         this.anchorTypes = anchorTypes == null ? Map.of() : anchorTypes;
+        this.declaredTypeColumns = declaredTypeColumns;
+        this.declaredUnconvertibleReadsNull = declaredUnconvertibleReadsNull;
     }
 
     static RunningFileStatsFold reconciliation(boolean implicitNullsForAbsentColumn) {
-        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, false, null);
+        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, null, Set.of(), false);
     }
 
     /**
-     * {@code unconvertibleColumnReadsNull} is whether the read's error mode is {@code null_field}, the only mode
-     * under which a footer column that no conversion reads as the anchor's type is read as nulls whether or not it is
-     * declared. Only then are its statistics published as the all-null contract; otherwise they are withheld.
+     * {@code declaredUnconvertibleReadsNull} is whether the read's error mode is {@code null_field}. A footer reader
+     * reads an undeclared column that no conversion reads as the anchor's type as nulls under every mode, and a
+     * declared one only under {@code null_field}; otherwise that read fails or drops the file's rows. The column's
+     * statistics take the all-null contract only where the read is all null, and are withheld elsewhere.
      */
     static RunningFileStatsFold firstFileWins(
         Map<String, DataType> anchorTypes,
         boolean implicitNullsForAbsentColumn,
-        boolean unconvertibleColumnReadsNull
+        Set<String> declaredTypeColumns,
+        boolean declaredUnconvertibleReadsNull
     ) {
-        return new RunningFileStatsFold(Mode.FIRST_FILE_WINS, implicitNullsForAbsentColumn, unconvertibleColumnReadsNull, anchorTypes);
+        return new RunningFileStatsFold(
+            Mode.FIRST_FILE_WINS,
+            implicitNullsForAbsentColumn,
+            anchorTypes,
+            declaredTypeColumns == null ? Set.of() : declaredTypeColumns,
+            declaredUnconvertibleReadsNull
+        );
     }
 
     /**
@@ -256,7 +267,8 @@ final class RunningFileStatsFold {
                 ExternalSourceResolver.attributesToTypeMap(meta.schema()),
                 anchorTypes,
                 implicitNullsForAbsentColumn,
-                unconvertibleColumnReadsNull,
+                declaredTypeColumns,
+                declaredUnconvertibleReadsNull,
                 invalidCountColumns,
                 unsignedForeignDomainColumns
             );

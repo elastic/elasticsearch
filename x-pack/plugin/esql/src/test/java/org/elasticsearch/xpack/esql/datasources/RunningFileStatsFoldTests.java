@@ -152,7 +152,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
                 files.add(file("file:///" + i + ".parquet", schema, harvest));
             }
             assertReconciliationMatches(files, implicitNulls, Map.of(), false);
-            assertFirstFileWinsMatches(files, implicitNulls);
+            assertFirstFileWinsMatches(files, implicitNulls, Set.of());
         }
     }
 
@@ -170,28 +170,40 @@ public class RunningFileStatsFoldTests extends ESTestCase {
                 typed("file:///1.parquet", DataType.DATETIME, DataType.LONG, datetimeAndId(2L, 1000L, 5000L, 1L, 9L)),
                 typed("file:///2.parquet", DataType.DATE_NANOS, DataType.LONG, datetimeAndId(2L, 2_000_000L, 9_000_000L, 3L, 7L))
             ),
-            true
+            true,
+            Set.of()
         );
-        // A convertible pair: the merged counts are dropped, whether or not the column was declared.
         assertFirstFileWinsMatches(
             List.of(
                 file("file:///part-a.parquet", DataType.INTEGER, 1L, 2L, 2L),
                 file("file:///part-b.parquet", DataType.LONG, -10L, 20L, 2L)
             ),
-            true
+            true,
+            Set.of()
         );
-        // Nothing converts this pair, so under null_field the footer reader reads the column as nulls and the
-        // harvest becomes the all-null contract; otherwise it is withheld.
         assertFirstFileWinsMatches(
             List.of(
-                file("file:///part-a.parquet", DataType.BOOLEAN, 0L, 1L, 2L),
-                file("file:///part-b.parquet", DataType.INTEGER, -10L, 20L, 2L)
+                file("file:///part-a.parquet", DataType.INTEGER, 1L, 2L, 2L),
+                file("file:///part-b.parquet", DataType.LONG, -10L, 20L, 2L)
             ),
-            true
+            true,
+            Set.of("x")
         );
+        // Nothing converts this pair. An undeclared column reads as nulls; a declared one only under null_field.
+        for (Set<String> declared : List.of(Set.<String>of(), Set.of("x"))) {
+            assertFirstFileWinsMatches(
+                List.of(
+                    file("file:///part-a.parquet", DataType.BOOLEAN, 0L, 1L, 2L),
+                    file("file:///part-b.parquet", DataType.INTEGER, -10L, 20L, 2L)
+                ),
+                true,
+                declared
+            );
+        }
         assertFirstFileWinsMatches(
             List.of(file("file:///part-a.csv", DataType.INTEGER, 1L, 2L, 2L), file("file:///part-b.csv", DataType.LONG, -10L, 20L, 2L)),
-            false
+            false,
+            Set.of()
         );
         long encoded0 = DeclaredTypeCoercions.coerceToUnsignedLong(0L);
         long encoded200 = DeclaredTypeCoercions.coerceToUnsignedLong(200L);
@@ -200,7 +212,8 @@ public class RunningFileStatsFoldTests extends ESTestCase {
                 file("file:///part-a.parquet", DataType.UNSIGNED_LONG, encoded0, encoded200, 2L),
                 file("file:///part-b.parquet", DataType.LONG, 1L, 50L, 2L)
             ),
-            true
+            true,
+            Set.of()
         );
     }
 
@@ -259,22 +272,28 @@ public class RunningFileStatsFoldTests extends ESTestCase {
         }
     }
 
-    private void assertFirstFileWinsMatches(List<SourceMetadata> files, boolean implicitNulls) {
+    private void assertFirstFileWinsMatches(List<SourceMetadata> files, boolean implicitNulls, Set<String> declared) {
         // Under null_field and under any other mode, the running fold matches the batch fold.
-        for (boolean unconvertibleReadsNull : new boolean[] { true, false }) {
+        for (boolean declaredUnconvertibleReadsNull : new boolean[] { true, false }) {
             Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(
                 files,
                 implicitNulls,
-                unconvertibleReadsNull
+                declared,
+                declaredUnconvertibleReadsNull
             );
             Map<String, DataType> anchorTypes = ExternalSourceResolver.attributesToTypeMap(files.get(0).schema());
             for (int[] order : orders(files.size())) {
-                RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(anchorTypes, implicitNulls, unconvertibleReadsNull);
+                RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
+                    anchorTypes,
+                    implicitNulls,
+                    declared,
+                    declaredUnconvertibleReadsNull
+                );
                 for (int index : order) {
                     fold.accept(index, files.get(index));
                 }
                 assertEquals(
-                    "completion order " + Arrays.toString(order) + ", null_field " + unconvertibleReadsNull,
+                    "completion order " + Arrays.toString(order) + ", null_field " + declaredUnconvertibleReadsNull,
                     expected,
                     fold.finish()
                 );

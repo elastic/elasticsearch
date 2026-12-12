@@ -1250,9 +1250,9 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * The repeat is caught on a field no column projects, which is what makes the drop projection-INDEPENDENT:
-     * the decoder checks every name in the record, the ones inside values it skips included. A detector that only watched projected columns would answer this query and drop the
-     * record for a query that happened to project {@code x}, and the row count would then depend on the
-     * projection.
+     * the decoder checks every name in the record, the ones inside values it skips included. A detector that only
+     * watched projected columns would answer this query and drop the record for a query that happened to project
+     * {@code x}, and the row count would then depend on the projection.
      */
     public void testRepeatedLiteralKeyIsRejectedOnAnUnprojectedField() throws IOException {
         String ndjson = "{\"v\":1}\n{\"v\":2,\"x\":3,\"x\":4}\n{\"v\":5}\n";
@@ -1397,7 +1397,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertDroppedOnlyForARepeatedName();
     }
 
-    /** Every line dropped since the last drain was dropped for repeating a name, and at least one was. */
+    /** A line was dropped since the last drain for repeating a name, and none for being malformed. */
     private void assertDroppedOnlyForARepeatedName() {
         String warnings = String.join("\n", drainWarnings());
         assertThat(warnings, Matchers.containsString("duplicate field name"));

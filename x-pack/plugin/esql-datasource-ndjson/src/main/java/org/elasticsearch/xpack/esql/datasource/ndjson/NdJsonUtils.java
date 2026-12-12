@@ -84,7 +84,7 @@ class NdJsonUtils {
      * reads, including the names inside subtrees it skips undecoded, and raises a {@code JsonParseException} with the
      * same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's detector
      * allocates and fills a fresh {@code HashSet} for every object holding more than two names; the decoder already
-     * resolves each name to a per-node slot, so it can check repeats with one array read per name.
+     * resolves each name to a per-node slot, so it can check repeats with one field read per name.
      * <p>
      * One thing differs. Jackson's detector fires as soon as a name is read, and the decoder's check runs once the
      * tokeniser has also read the start of that name's value. A line whose repeated name is followed by something the

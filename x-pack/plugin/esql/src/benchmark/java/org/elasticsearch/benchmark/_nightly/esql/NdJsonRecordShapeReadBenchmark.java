@@ -53,8 +53,9 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code manyNames}: forty members per record drawn from thousands of distinct names, as a file keyed by
  *       tenant or event id has.</li>
  * </ul>
- * The four {@code wideFlat} shapes hold the same members and differ only in the order they arrive in, so a difference
- * between them is the cost of whatever in the decoder depends on that order.
+ * {@code wideFlat}, {@code wideFlatShuffled} and {@code wideFlatOrderSwitch} hold the same members and differ only in
+ * the order they arrive in, so a difference between them is the cost of whatever in the decoder depends on that order.
+ * {@code wideFlatOptional} has shorter records, so its rows are not the same work as theirs.
  */
 @Fork(1)
 @Warmup(iterations = 3, time = 5, timeUnit = TimeUnit.SECONDS)

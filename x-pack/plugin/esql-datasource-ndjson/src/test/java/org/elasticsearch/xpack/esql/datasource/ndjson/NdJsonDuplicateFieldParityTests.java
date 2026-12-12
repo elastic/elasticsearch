@@ -125,7 +125,8 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
 
     /**
      * Shapes the random records reach too rarely to rely on: a repeat inside what is left of an array after one of
-     * its values failed and the rest is being drained, directly and through a nested array.
+     * its values failed and the rest is being drained, directly and through a nested array. Only the lenient modes
+     * get that far: a strict read stops at the value that failed.
      */
     public void testRepeatInsideADrainedArrayIsRejectedAsJacksonRejectsIt() throws IOException {
         List<DatasetField> projection = List.of(NdJsonSchemaInferrer.attribute("v", DataType.LONG, true));
@@ -136,7 +137,7 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
             "{\"v\":[1,[\"x\",[{\"a\":1,\"a\":2}]],2]}"
         )) {
             byte[] bytes = ("{\"v\":1}\n" + line + "\n{\"v\":5}\n").getBytes(StandardCharsets.UTF_8);
-            for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            for (ErrorPolicy policy : List.of(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
                 assertSameOutcome(bytes, projection, policy, 10, policy + " " + line);
             }
         }
@@ -241,7 +242,7 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
 
     /** Writes random records, some of them with one name repeated in one of their objects. */
     private static final class RecordWriter {
-        /** A member every record opens with, holding the record's own number. No other member takes this name. */
+        /** A member every record opens with, holding the record's own number. No nested object has a member of this name. */
         static final String NUMBER = "rid";
 
         private final StringBuilder out = new StringBuilder();

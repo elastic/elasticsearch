@@ -7554,6 +7554,32 @@ public class FileSplitProviderTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@code ts} is declared {@code epoch_second} and read from {@code start}, which this file stores as a double, so
+     * {@code start} cannot be rescaled and {@code ts} stays poisoned. The file also has a long column named {@code ts}.
+     * That column must not prove {@code ts} rescalable: if it did, {@code start}'s raw seconds would be served as
+     * {@code ts}'s millisecond extrema.
+     */
+    public void testSplitStatsShadowDoesNotUnpoisonAnUnscalableRenameSource() {
+        Map<String, Object> both = harvestStats("ts", 7L, 9L);
+        both.put(SourceStatisticsSerializer.columnMinKey("start"), 100.0);
+        both.put(SourceStatisticsSerializer.columnMaxKey("start"), 200.0);
+        both.put(SourceStatisticsSerializer.columnValueCountKey("start"), 2L);
+        both.put(SourceStatisticsSerializer.columnNullCountKey("start"), 0L);
+        Map<String, DataType> fileTypes = Map.of("start", DataType.DOUBLE, "ts", DataType.LONG);
+        for (SchemaProvenance provenance : SchemaProvenance.values()) {
+            Map<String, Object> stats = renamedColumnSplitStats(
+                both,
+                fileTypes,
+                DataType.DATETIME,
+                Map.of("ts", "epoch_second"),
+                provenance
+            );
+            assertNull(provenance.toString(), stats.get(SourceStatisticsSerializer.columnMinKey("ts")));
+            assertNull(provenance.toString(), stats.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        }
+    }
+
     /** Split statistics of one file whose read schema is {@code ts}, read from the file column {@code start}. */
     private static Map<String, Object> renamedColumnSplitStats(
         Map<String, Object> harvest,

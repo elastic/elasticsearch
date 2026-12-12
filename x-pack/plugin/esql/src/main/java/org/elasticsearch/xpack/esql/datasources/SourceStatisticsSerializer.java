@@ -528,7 +528,9 @@ public final class SourceStatisticsSerializer {
      * pure move changes no value, so the rekeyed stats stay exactly correct and warm serving survives the rename; (2)
      * POISONS the extrema and DROPS {@code value_count}/{@code null_count} for {@code poisonColumns} (declared retype or
      * declared date format — read-time coercion can null cells and re-represent values, so no pre-coercion stat is
-     * trustworthy). {@code row_count}/{@code file_count}/{@code size_bytes} and non-column keys are untouched, so
+     * trustworthy); (3) DROPS every per-column stat of a file column that carries a renamed column's logical name but is
+     * not that rename's source ({@link #shadowedByRename}): the scan reads the source under that name, never this
+     * column. {@code row_count}/{@code file_count}/{@code size_bytes} and non-column keys are untouched, so
      * {@code COUNT(*)} stays warm and the cost estimator keeps its byte signal. Returns the input instance unchanged when
      * there is nothing to do; otherwise a new map (inputs are routinely {@code Map.copyOf}-immutable).
      *
@@ -561,8 +563,9 @@ public final class SourceStatisticsSerializer {
         // A file column named like a renamed column's logical name, but not the column that logical name is read from,
         // is not what the query reads under that name: the scan reads the rename's source. Its statistics are dropped
         // rather than served under the logical name, whether or not the source is present in this file.
+        // Every name here is a rename's logical name, so it is shadowed exactly when it is no rename's source.
         for (String logical : physicalToLogical.values()) {
-            if (shadowedByRename(logical, physicalToLogical)) {
+            if (physicalToLogical.containsKey(logical) == false) {
                 for (String suffix : COLUMN_STAT_SUFFIXES) {
                     out.remove(STATS_COL_PREFIX + logical + suffix);
                 }
@@ -639,7 +642,8 @@ public final class SourceStatisticsSerializer {
      * A column is unpoisoned only when every predicate holds: the declared format has an exact scale, the
      * inferred physical type is LONG or INTEGER (UNSIGNED_LONG and DOUBLE stay poisoned), both extrema are
      * present as {@link Number} (INTEGER harvests arrive as {@link Integer}), both sit in
-     * {@code [epochMinRaw, epochMaxRaw]}, and neither already carries an unservable marker. Out-of-range
+     * {@code [epochMinRaw, epochMaxRaw]}, neither already carries an unservable marker, and the column is not shadowed
+     * by a rename ({@link #shadowedByRename}: the logical name is read from another file column). Out-of-range
      * extrema stay poisoned — a valid superset of the scan, but one rule is cheaper than two. Counts are
      * kept (in-range &rarr; no cell fails). Copy-on-write: inputs are routinely {@code Map.copyOf}.
      *
@@ -670,12 +674,12 @@ public final class SourceStatisticsSerializer {
                 continue;
             }
             String physical = inferred.getKey();
-            if (shadowedByRename(physical, moves)) {
-                continue;
-            }
             String logical = moves.getOrDefault(physical, physical);
             EpochScale epochScale = epochScales.get(logical);
             if (epochScale == null) {
+                continue;
+            }
+            if (shadowedByRename(physical, moves)) {
                 continue;
             }
             if (Boolean.TRUE.equals(statsMap.get(columnMinUnservableKey(physical)))

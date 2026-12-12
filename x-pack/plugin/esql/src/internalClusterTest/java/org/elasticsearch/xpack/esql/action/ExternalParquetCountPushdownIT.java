@@ -708,8 +708,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
      * {@code ts} is read from the file column {@code start}. The anchor file has {@code start}; the other file has no
      * {@code start} but its own, unrelated column named {@code ts}. A scan reads {@code start} in both, so that file's
      * {@code ts} is null on every row. MIN, MAX and COUNT of {@code ts} answered from statistics must agree with the
-     * scan, with and without a WHERE that classifies each file against its statistics, rather than answering from the
-     * other file's {@code ts} column.
+     * scan rather than answer from the other file's {@code ts} column. The WHERE cases classify each file against its
+     * own split statistics and are the ones that fail without the fix; the case with no WHERE is a control.
      */
     public void testRenamedColumnStatsIgnoreAnUnrelatedColumnOfTheSameName() throws Exception {
         Path root = createTempDir().resolve("rename_shadow");
@@ -739,6 +739,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 equalTo(List.of(List.of(100L), List.of(200L), List.of(300L), nullRow(), nullRow(), nullRow()))
             );
         }
+        // Control: with no WHERE, main already answers from the dataset-level fold, where start's family overwrites the
+        // shadow's under ts. Only the WHERE cases, classified against each file's own split statistics, fail on main.
         assertRenamedStats(dataset, "", 100L, 300L, 3L);
         assertRenamedStats(dataset, "WHERE ts < 1000 | ", 100L, 300L, 3L);
         assertRenamedStats(dataset, "WHERE ts < 50 | ", null, null, 0L);

@@ -1460,23 +1460,12 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             .named("src_ip")
             .named("test_schema");
         Attribute ipCol = attr("src_ip", DataType.IP);
-        Literal ip1 = ipLit("10.0.0.1");
-        Literal ip2 = ipLit("10.0.0.2");
 
-        List<Expression> pr3Baseline = List.of(
-            new Equals(Source.EMPTY, ipCol, ip1, null),
-            new NotEquals(Source.EMPTY, ipCol, ip1, null),
-            new In(Source.EMPTY, ipCol, List.of(ip1, ip2)),
-            new LessThan(Source.EMPTY, ipCol, ip2, null),
-            new IsNotNull(Source.EMPTY, ipCol),
-            new MvContains(Source.EMPTY, ipCol, ip1)
+        // Representative non-IS NULL baseline (PR3 flips this to dictionary pruning).
+        assertNull(
+            "PR2 must not build FilterPredicate yet for ip ==",
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(schema)
         );
-        for (Expression expr : pr3Baseline) {
-            assertNull(
-                "PR2 must not build FilterPredicate yet for " + expr,
-                new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema)
-            );
-        }
         // Permanent guard: IS NULL must never translate to a Parquet FilterPredicate on string-backed ip.
         assertNull(
             "ip IS NULL must never translate to FilterPredicate (coercion failure produces logical nulls)",

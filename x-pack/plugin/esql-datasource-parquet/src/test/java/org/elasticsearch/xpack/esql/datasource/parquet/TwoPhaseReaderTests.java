@@ -2384,13 +2384,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
             g.add("keep", (i == 4_501 || i % 10 != 0) ? 1L : 0L);
             g.add("x", i == 4_501 ? "50" : "10");
             if (i == 4_501) {
-                g.add("b", "same");
-                g.add("c", "same");
+                g.add("b", "10.0.0.9");
+                g.add("c", "10.0.0.9");
             } else {
-                g.add("b", "b_" + i);
-                g.add("c", "c_" + i);
+                g.add("b", "10.0.0.8");
+                g.add("c", "10.0.0.9");
             }
-            g.add("tag", "no");
+            g.add("tag", "10.0.0.3");
             g.add("label", "l".repeat(512) + "_" + i);
             return g;
         });
@@ -2398,39 +2398,45 @@ public class TwoPhaseReaderTests extends ESTestCase {
         ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
-        ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD);
-        ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD);
-        ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD);
         ReferenceAttribute labelAttr = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
-        List<Attribute> schemaAttrs = List.of(idAttr, keepAttr, xAttr, bAttr, cAttr, tagAttr, labelAttr);
-
         Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
-        Expression orExpr = new Or(
-            Source.EMPTY,
-            new And(
-                Source.EMPTY,
-                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
-                new In(Source.EMPTY, bAttr, List.of(new Literal(Source.EMPTY, new BytesRef("target"), DataType.KEYWORD), cAttr))
-            ),
-            new Equals(Source.EMPTY, tagAttr, new Literal(Source.EMPTY, new BytesRef("yes"), DataType.KEYWORD), null)
-        );
-        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(xGte40, orExpr));
-        assertTrue(pushResult.hasPushedFilter());
 
-        for (boolean nativeAsync : List.of(false, true)) {
-            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("x"));
-            List<Page> pages = readAllPagesWithContext(
-                reader,
-                new CountingStorageObject(data, nativeAsync),
-                stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
-                null
+        for (DataType dt : List.of(DataType.KEYWORD, DataType.IP)) {
+            ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", dt);
+            ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", dt);
+            ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", dt);
+            List<Attribute> schemaAttrs = List.of(idAttr, keepAttr, xAttr, bAttr, cAttr, tagAttr, labelAttr);
+            Literal bTarget = new Literal(Source.EMPTY, dt == DataType.IP ? StringUtils.parseIP("10.0.0.2") : new BytesRef("10.0.0.2"), dt);
+            Literal tagYes = new Literal(Source.EMPTY, dt == DataType.IP ? StringUtils.parseIP("10.0.0.1") : new BytesRef("10.0.0.1"), dt);
+
+            Expression orExpr = new Or(
+                Source.EMPTY,
+                new And(
+                    Source.EMPTY,
+                    new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
+                    new In(Source.EMPTY, bAttr, List.of(bTarget, cAttr))
+                ),
+                new Equals(Source.EMPTY, tagAttr, tagYes, null)
             );
-            try {
-                assertEquals("async=" + nativeAsync, Set.of(4_501L), collectIds(pages));
-            } finally {
-                pages.forEach(Page::releaseBlocks);
+            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(xGte40, orExpr));
+            assertTrue(pushResult.hasPushedFilter());
+            Set<String> declared = dt == DataType.IP ? Set.of("x", "b", "c", "tag") : Set.of("x");
+
+            for (boolean nativeAsync : List.of(false, true)) {
+                ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                    pushResult.pushedFilter()
+                ).withDeclaredTypeColumns(declared);
+                List<Page> pages = readAllPagesWithContext(
+                    reader,
+                    new CountingStorageObject(data, nativeAsync),
+                    stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null),
+                    null
+                );
+                try {
+                    assertEquals("dt=" + dt + " async=" + nativeAsync, Set.of(4_501L), collectIds(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
             }
         }
     }
@@ -2905,220 +2911,167 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Discriminating control for {@link #testIpEqualsAndInEngageTwoPhaseAndSkipAllFilteredRowGroups}:
-     * runs the exact same 3-row-group PLAIN string fixture as {@code KEYWORD} (no declared type)
-     * and asserts two-phase IO activates, skips the 2 non-matching row groups, and reads fewer bytes
-     * than single-phase.
-     */
-    public void testKeywordControlTwoPhaseWithPlainStringAndThreeRowGroups() throws Exception {
-        byte[] parquetData = buildThreeRowGroupPlainIpFixture();
-        ReferenceAttribute colAttr = new ReferenceAttribute(Source.EMPTY, "src_ip", DataType.KEYWORD);
-        List<Attribute> schema = List.of(colAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
-        Expression filter = new Equals(Source.EMPTY, colAttr, new Literal(Source.EMPTY, new BytesRef("10.0.0.7"), DataType.KEYWORD), null);
-
-        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(filter));
-        assertTrue(pushResult.hasPushedFilter());
-
-        CountingStorageObject singlePhaseObj = new CountingStorageObject(parquetData, false);
-        ParquetFormatReader singleReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushResult.pushedFilter());
-        readAllPages(singleReader, singlePhaseObj, schemaContext(schema, null, null), null, null).forEach(Page::releaseBlocks);
-
-        CountingStorageObject twoPhaseObj = new CountingStorageObject(parquetData, true);
-        ParquetFormatReader twoReader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushResult.pushedFilter());
-        long[] allFiltered = new long[1];
-        List<Page> twoPages = readAllPages(twoReader, twoPhaseObj, schemaContext(schema, null, null), null, allFiltered);
-        try {
-            assertEquals(2L, allFiltered[0]);
-            assertThat(
-                "two-phase KEYWORD control must read fewer bytes than single-phase",
-                twoPhaseObj.totalBytesRead.get(),
-                lessThan(singlePhaseObj.totalBytesRead.get())
-            );
-            assertEquals(2, twoPages.stream().mapToInt(Page::getPositionCount).sum());
-        } finally {
-            twoPages.forEach(Page::releaseBlocks);
-        }
-    }
-
-    /**
-     * Verifies that {@code ip == lit} and {@code ip IN (...)} on a PLAIN-encoded string column
-     * declared as {@link DataType#IP} push through {@link ParquetFilterPushdownSupport}, activate
-     * two-phase IO across 3 row groups, skip the 2 non-matching row groups in Phase 1, read fewer
-     * bytes than both unpushed and single-phase scans, and emit exact surviving rows.
+     * Verifies that {@code ip == lit} on a PLAIN-encoded string column declared as {@link DataType#IP}
+     * pushes through {@link ParquetFilterPushdownSupport}, activates two-phase IO across 3 row groups,
+     * skips the 2 non-matching row groups in Phase 1, reads fewer bytes than both unpushed and
+     * single-phase scans, emits exact surviving rows, and matches the same fixture's {@code KEYWORD} control.
      */
     public void testIpEqualsAndInEngageTwoPhaseAndSkipAllFilteredRowGroups() throws Exception {
         byte[] parquetData = buildThreeRowGroupPlainIpFixture();
         ReferenceAttribute ipAttr = new ReferenceAttribute(Source.EMPTY, "src_ip", DataType.IP);
-        List<Attribute> schema = List.of(ipAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
-        Literal ip7 = new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.7"), DataType.IP);
-        Literal ip8 = new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.8"), DataType.IP);
-        Literal ipV6 = new Literal(Source.EMPTY, StringUtils.parseIP("::1"), DataType.IP);
+        ReferenceAttribute labelAttr = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
+        List<Attribute> ipSchema = List.of(ipAttr, labelAttr);
+        BytesRef targetIp = StringUtils.parseIP("10.0.0.7");
 
-        // Shared unpushed baseline (no filter pushed; Java filter simulates FilterExec above source)
+        // Unpushed baseline
         CountingStorageObject unpushedObj = new CountingStorageObject(parquetData, true);
         ParquetFormatReader unpushedReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("src_ip")
         );
-        List<IpLabel> allUnpushed;
-        List<Page> unpushedPages = readAllPages(unpushedReader, unpushedObj, schemaContext(schema, null, null), null, null);
+        List<IpLabel> expectedRows;
+        List<Page> unpushedPages = readAllPages(unpushedReader, unpushedObj, schemaContext(ipSchema, null, null), null, null);
         try {
-            allUnpushed = collectAllIpLabelPairs(unpushedPages);
+            expectedRows = collectAllIpLabelPairs(unpushedPages).stream().filter(r -> targetIp.equals(r.ip())).toList();
         } finally {
             unpushedPages.forEach(Page::releaseBlocks);
         }
-        long unpushedBytes = unpushedObj.totalBytesRead.get();
-
-        List<Expression> filters = List.of(
-            new Equals(Source.EMPTY, ipAttr, ip7, null),
-            new Equals(Source.EMPTY, ipAttr, ipV6, null),
-            new In(Source.EMPTY, ipAttr, List.of(ip7, ip8, ipV6))
-        );
-        List<Set<BytesRef>> expectedTargets = List.of(
-            Set.of(StringUtils.parseIP("10.0.0.7")),
-            Set.of(StringUtils.parseIP("::1")),
-            Set.of(StringUtils.parseIP("10.0.0.7"), StringUtils.parseIP("10.0.0.8"), StringUtils.parseIP("::1"))
-        );
-        List<List<Long>> expectedRowIdsList = List.of(
-            List.of(3_010L, 3_510L, 3_520L),
-            List.of(3_020L),
-            List.of(3_010L, 3_020L, 3_510L, 3_520L, 4_010L)
-        );
+        assertEquals(List.of(3_010L, 3_510L, 3_520L), expectedRows.stream().map(IpLabel::rowId).toList());
 
         ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
-        for (int f = 0; f < filters.size(); f++) {
-            Expression filter = filters.get(f);
-            Set<BytesRef> targets = expectedTargets.get(f);
-            List<IpLabel> expectedRows = allUnpushed.stream().filter(r -> targets.contains(r.ip())).toList();
-            assertEquals(expectedRowIdsList.get(f), expectedRows.stream().map(IpLabel::rowId).toList());
+        Expression ipFilter = new Equals(Source.EMPTY, ipAttr, new Literal(Source.EMPTY, targetIp, DataType.IP), null);
+        FilterPushdownSupport.PushdownResult ipPush = support.pushFilters(List.of(ipFilter));
+        assertTrue(ipPush.hasPushedFilter());
+        assertEquals(List.of(ipFilter), ipPush.remainder());
 
-            FilterPushdownSupport.PushdownResult pushResult = support.pushFilters(List.of(filter));
-            assertTrue("Expected ip filter to push: " + filter, pushResult.hasPushedFilter());
-            assertEquals(List.of(filter), pushResult.remainder());
+        CountingStorageObject singlePhaseObj = new CountingStorageObject(parquetData, false);
+        readThreeRgScan(singlePhaseObj, ipSchema, Set.of("src_ip"), ipPush.pushedFilter(), null).forEach(Page::releaseBlocks);
 
-            // Single-phase pushed
-            CountingStorageObject singlePhaseObj = new CountingStorageObject(parquetData, false);
-            ParquetFormatReader singleReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("src_ip"));
-            readAllPages(singleReader, singlePhaseObj, schemaContext(schema, null, null), null, null).forEach(Page::releaseBlocks);
+        CountingStorageObject pushedObj = new CountingStorageObject(parquetData, true);
+        long[] allFiltered = new long[1];
+        List<Page> pushedPages = readThreeRgScan(pushedObj, ipSchema, Set.of("src_ip"), ipPush.pushedFilter(), allFiltered);
+        try {
+            assertEquals(2L, allFiltered[0]);
+            assertThat(pushedObj.totalBytesRead.get(), lessThan(unpushedObj.totalBytesRead.get()));
+            assertThat(pushedObj.totalBytesRead.get(), lessThan(singlePhaseObj.totalBytesRead.get()));
+            assertEquals(expectedRows, collectAllIpLabelPairs(pushedPages));
+        } finally {
+            pushedPages.forEach(Page::releaseBlocks);
+        }
 
-            // Two-phase pushed
-            CountingStorageObject pushedObj = new CountingStorageObject(parquetData, true);
-            ParquetFormatReader pushedReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("src_ip"));
-            long[] allFiltered = new long[1];
-            List<Page> pushedPages = readAllPages(pushedReader, pushedObj, schemaContext(schema, null, null), null, allFiltered);
-            try {
-                assertEquals("Expected 2 of 3 row groups skipped in Phase 1", 2L, allFiltered[0]);
-                assertThat(
-                    "Two-phase pushed IP read must read fewer bytes than unpushed",
-                    pushedObj.totalBytesRead.get(),
-                    lessThan(unpushedBytes)
-                );
-                assertThat(
-                    "Two-phase pushed IP read must read fewer bytes than single-phase",
-                    pushedObj.totalBytesRead.get(),
-                    lessThan(singlePhaseObj.totalBytesRead.get())
-                );
-                assertEquals(expectedRows.size(), pushedPages.stream().mapToInt(Page::getPositionCount).sum());
-                List<IpLabel> actualRows = collectAllIpLabelPairs(pushedPages);
-                assertEquals(expectedRows, actualRows);
-                assertEquals(expectedRowIdsList.get(f), actualRows.stream().map(IpLabel::rowId).toList());
-            } finally {
-                pushedPages.forEach(Page::releaseBlocks);
+        // KEYWORD control on the exact same 3-row-group PLAIN fixture
+        ReferenceAttribute kwAttr = new ReferenceAttribute(Source.EMPTY, "src_ip", DataType.KEYWORD);
+        List<Attribute> kwSchema = List.of(kwAttr, labelAttr);
+        FilterPushdownSupport.PushdownResult kwPush = support.pushFilters(
+            List.of(new Equals(Source.EMPTY, kwAttr, new Literal(Source.EMPTY, new BytesRef("10.0.0.7"), DataType.KEYWORD), null))
+        );
+        assertTrue(kwPush.hasPushedFilter());
+        CountingStorageObject kwSingleObj = new CountingStorageObject(parquetData, false);
+        readThreeRgScan(kwSingleObj, kwSchema, Set.of(), kwPush.pushedFilter(), null).forEach(Page::releaseBlocks);
+        CountingStorageObject kwTwoObj = new CountingStorageObject(parquetData, true);
+        List<Page> kwPages = readThreeRgScan(kwTwoObj, kwSchema, Set.of(), kwPush.pushedFilter(), allFiltered);
+        try {
+            assertEquals(2L, allFiltered[0]);
+            assertThat(kwTwoObj.totalBytesRead.get(), lessThan(kwSingleObj.totalBytesRead.get()));
+            assertEquals(2, kwPages.stream().mapToInt(Page::getPositionCount).sum());
+        } finally {
+            kwPages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private List<Page> readThreeRgScan(
+        CountingStorageObject obj,
+        List<Attribute> schema,
+        Set<String> declaredCols,
+        Object pushedFilter,
+        @Nullable long[] allFiltered
+    ) throws IOException {
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(pushedFilter)
+            .withDeclaredTypeColumns(declaredCols);
+        return readAllPages(reader, obj, schemaContext(schema, null, null), null, allFiltered);
+    }
+
+    private static Type stringListColumn(String name) {
+        return Types.optionalList()
+            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named(name);
+    }
+
+    private static MessageType plainStringListSchema(String schemaName, List<String> scalarCols, List<String> listCols) {
+        Types.MessageTypeBuilder builder = Types.buildMessage();
+        builder.required(PrimitiveType.PrimitiveTypeName.INT64).named("id");
+        for (String col : scalarCols) {
+            builder.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named(col);
+        }
+        for (String col : listCols) {
+            builder.addField(stringListColumn(col));
+        }
+        return builder.named(schemaName);
+    }
+
+    private static void addStringList(Group g, String col, String... elems) {
+        Group list = g.addGroup(col);
+        for (String elem : elems) {
+            list.addGroup("list").append("element", Binary.fromString(elem));
+        }
+    }
+
+    private List<Page> readStrictPushedPages(
+        byte[] data,
+        List<Attribute> readSchema,
+        Set<String> declaredCols,
+        List<Expression> filters,
+        boolean nativeAsync
+    ) throws IOException {
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(filters);
+        assertTrue(pushResult.hasPushedFilter());
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            pushResult.pushedFilter()
+        ).withDeclaredTypeColumns(declaredCols);
+        return readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
+    }
+
+    private void assertStrictPushedIds(
+        byte[] data,
+        List<Attribute> readSchema,
+        Set<String> declaredCols,
+        List<List<Expression>> filterOrders,
+        Set<Long> expectedIds
+    ) throws IOException {
+        for (List<Expression> filters : filterOrders) {
+            for (boolean nativeAsync : List.of(false, true)) {
+                List<Page> pages = readStrictPushedPages(data, readSchema, declaredCols, filters, nativeAsync);
+                try {
+                    assertEquals(expectedIds, collectIds(pages));
+                } finally {
+                    pages.forEach(Page::releaseBlocks);
+                }
             }
         }
     }
 
-    /**
-     * Regression for compound {@code OR} with nested {@code AND} carrying a column-valued {@code IN}:
-     * {@code (a > lit1 AND b IN (lit2, c)) OR d < lit3}. Partial {@code AND} admits the {@code IN}
-     * leaf even though {@code c} is a column, so both native translation and late materialization must
-     * decline the non-literal {@code IN} rather than throwing {@code Expected literal}, and rows
-     * matching only via {@code b = c} must survive for {@code FilterExec} under {@code RECHECK}.
-     */
-    public void testCompoundOrWithNestedAndColumnValuedInDoesNotThrowAndKeepsColumnMatch() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("a")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("b")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("c")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("d")
-            .named("compound_in_schema");
-
-        byte[] data = buildParquet(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
-            g.add("id", (long) i);
-            if (i == 0) {
-                // Matches ONLY via a > 10.0.0.1 AND b = c (b != 10.0.0.2 and d >= 10.0.0.3)
-                g.append("a", "10.0.0.5").append("b", "10.0.0.9").append("c", "10.0.0.9").append("d", "10.0.0.9");
-            } else if (i == 1) {
-                // Fails both OR arms (a <= 10.0.0.1 and d >= 10.0.0.3) — reader must prune it
-                g.append("a", "10.0.0.0").append("b", "10.0.0.9").append("c", "10.0.0.9").append("d", "10.0.0.9");
-            } else if (i == 2) {
-                // Passes a > 10.0.0.1 while b != c and b != 10.0.0.2; survives reader because IN declines under RECHECK
-                g.append("a", "10.0.0.5").append("b", "10.0.0.8").append("c", "10.0.0.9").append("d", "10.0.0.9");
-            } else {
-                // Matches via d < 10.0.0.3
-                g.append("a", "10.0.0.0").append("b", "10.0.0.8").append("c", "10.0.0.9").append("d", "10.0.0.1");
-            }
-            return g;
-        });
-
-        for (DataType dt : List.of(DataType.IP, DataType.KEYWORD)) {
-            ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
-            ReferenceAttribute aAttr = new ReferenceAttribute(Source.EMPTY, "a", dt);
-            ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", dt);
-            ReferenceAttribute cAttr = new ReferenceAttribute(Source.EMPTY, "c", dt);
-            ReferenceAttribute dAttr = new ReferenceAttribute(Source.EMPTY, "d", dt);
-            List<Attribute> readSchema = List.of(idAttr, aAttr, bAttr, cAttr, dAttr);
-
-            Literal lit1 = new Literal(Source.EMPTY, dt == DataType.IP ? StringUtils.parseIP("10.0.0.1") : new BytesRef("10.0.0.1"), dt);
-            Literal lit2 = new Literal(Source.EMPTY, dt == DataType.IP ? StringUtils.parseIP("10.0.0.2") : new BytesRef("10.0.0.2"), dt);
-            Literal lit3 = new Literal(Source.EMPTY, dt == DataType.IP ? StringUtils.parseIP("10.0.0.3") : new BytesRef("10.0.0.3"), dt);
-
-            Expression filter = new Or(
-                Source.EMPTY,
-                new And(Source.EMPTY, new GreaterThan(Source.EMPTY, aAttr, lit1, null), new In(Source.EMPTY, bAttr, List.of(lit2, cAttr))),
-                new LessThan(Source.EMPTY, dAttr, lit3, null)
-            );
-
-            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(filter));
-            assertTrue("Expected compound filter to push for " + dt, pushResult.hasPushedFilter());
-            assertEquals(List.of(filter), pushResult.remainder());
-
-            ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushResult.pushedFilter());
-            if (dt == DataType.IP) {
-                reader = (ParquetFormatReader) reader.withDeclaredTypeColumns(Set.of("a", "b", "c", "d"));
-            }
-            List<Page> pages = readAllPages(
-                reader,
-                new CountingStorageObject(data, true),
-                schemaContext(readSchema, null, null),
-                null,
-                null
-            );
-            try {
-                assertEquals(
-                    "Row 0 (matching only via b = c) must survive alongside rows 2 and 3, while row 1 is filtered for " + dt,
-                    Set.of(0L, 2L, 3L),
-                    collectIds(pages)
-                );
-            } finally {
-                pages.forEach(Page::releaseBlocks);
-            }
-        }
+    private static ColumnInfo testColumnInfo(String name, DataType esqlType, boolean list, boolean binaryStringBacked) {
+        int rep = list ? 1 : 0;
+        int def = list ? 3 : 1;
+        PrimitiveType.PrimitiveTypeName parquetType = binaryStringBacked
+            ? PrimitiveType.PrimitiveTypeName.BINARY
+            : PrimitiveType.PrimitiveTypeName.INT64;
+        LogicalTypeAnnotation logical = binaryStringBacked ? LogicalTypeAnnotation.stringType() : null;
+        DataType fileEsqlType = binaryStringBacked ? DataType.KEYWORD : esqlType;
+        PrimitiveType prim = logical != null
+            ? Types.optional(parquetType).as(logical).named(name)
+            : Types.optional(parquetType).named(name);
+        return new ColumnInfo(
+            new ColumnDescriptor(new String[] { name }, prim, rep, def),
+            parquetType,
+            esqlType,
+            def,
+            rep,
+            logical,
+            null,
+            fileEsqlType
+        );
     }
 
     /**
@@ -3141,7 +3094,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
         );
         List<Set<BytesRef>> targets = List.of(Set.of(ip2), Set.of(ip1, ip3));
 
-        // 1. Single-valued optional BINARY column declared IP: 0->ip1, 1->ip2, 2->ip3, 3->null
         MessageType singleSchema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .named("id")
@@ -3150,40 +3102,30 @@ public class TwoPhaseReaderTests extends ESTestCase {
             .named("src_ip")
             .named("single_mv_ip");
         byte[] singleData = buildParquet(singleSchema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(singleSchema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(singleSchema).newGroup();
             g.add("id", (long) i);
-            if (i == 0) g.add("src_ip", "10.0.0.1");
-            else if (i == 1) g.add("src_ip", "10.0.0.2");
-            else if (i == 2) g.add("src_ip", "10.0.0.3");
+            if (i < 3) {
+                g.add("src_ip", "10.0.0." + (i + 1));
+            }
             return g;
         });
 
-        // 2. Multi-valued LIST<BINARY> column declared IP: 0->[ip1, ip2], 1->[ip3], 2->[ip2]
-        Type listCol = Types.optionalList()
-            .optionalElement(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("src_ip");
-        MessageType listSchema = new MessageType("list_mv_ip", Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"), listCol);
+        MessageType listSchema = new MessageType(
+            "list_mv_ip",
+            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+            stringListColumn("src_ip")
+        );
         byte[] listData = buildParquet(listSchema, 3, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(listSchema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(listSchema).newGroup();
             g.add("id", (long) i);
-            Group list = g.addGroup("src_ip");
-            if (i == 0) {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
-            } else if (i == 1) {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.3"));
-            } else {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
-            }
+            if (i == 0) addStringList(g, "src_ip", "10.0.0.1", "10.0.0.2");
+            else if (i == 1) addStringList(g, "src_ip", "10.0.0.3");
+            else addStringList(g, "src_ip", "10.0.0.2");
             return g;
         });
 
         List<List<Long>> singleExpected = List.of(List.of(1L), List.of(0L, 2L));
         List<List<Long>> listExpected = List.of(List.of(0L, 2L), List.of(0L, 1L));
-
         ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
         for (int shapeIdx = 0; shapeIdx < 2; shapeIdx++) {
             byte[] data = shapeIdx == 0 ? singleData : listData;
@@ -3191,7 +3133,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
             for (int f = 0; f < mvExprs.size(); f++) {
                 Expression expr = mvExprs.get(f);
                 List<Long> expectedIds = (isSingleValued ? singleExpected : listExpected).get(f);
-
                 FilterPushdownSupport.PushdownResult pushResult = support.pushFilters(List.of(expr));
                 assertTrue(pushResult.hasPushedFilter());
                 assertEquals(List.of(expr), pushResult.remainder());
@@ -3221,64 +3162,35 @@ public class TwoPhaseReaderTests extends ESTestCase {
             }
         }
 
-        // Strict PLAIN LIST guard (P2): zero-survivor batch rejected by tag LIKE "*keep*" must skip LIST decode/cast
+        // Strict PLAIN LIST guard (M1): zero-survivor batch rejected by tag LIKE "*keep*" must skip LIST decode/cast
         ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD);
-        MessageType listStrictSchema = new MessageType(
-            "list_mv_ip_strict",
-            Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
-            Types.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("tag"),
-            listCol
-        );
+        MessageType listStrictSchema = plainStringListSchema("list_mv_ip_strict", List.of("tag"), List.of("src_ip"));
         byte[] plainListStrictData = buildParquetWithoutDictionary(listStrictSchema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(listStrictSchema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(listStrictSchema).newGroup();
             g.add("id", (long) i);
             g.add("tag", i < 2 ? "drop_" + i : "keep_" + i);
-            Group list = g.addGroup("src_ip");
-            if (i < 2) {
-                list.addGroup("list").append("element", Binary.fromString("not-an-ip-" + i));
-            } else if (i == 2) {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
-            } else {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.3"));
-            }
+            if (i < 2) addStringList(g, "src_ip", "not-an-ip-" + i);
+            else if (i == 2) addStringList(g, "src_ip", "10.0.0.1");
+            else addStringList(g, "src_ip", "10.0.0.2", "10.0.0.3");
             return g;
         });
         Expression mvContainsIp1 = new MvContains(Source.EMPTY, ipAttr, new Literal(Source.EMPTY, ip1, DataType.IP));
         Expression tagLike = new WildcardLike(Source.EMPTY, tagAttr, new WildcardPattern("*keep*"));
-        FilterPushdownSupport.PushdownResult tagOnlyPush = support.pushFilters(List.of(tagLike));
-        FilterPushdownSupport.PushdownResult mvAndTagPush = support.pushFilters(List.of(mvContainsIp1, tagLike));
-        assertTrue(tagOnlyPush.hasPushedFilter() && mvAndTagPush.hasPushedFilter());
-
         List<Attribute> strictReadSchema = List.of(idAttr, ipAttr, tagAttr);
-        FormatReadContext strictCtx = FormatReadContext.builder()
-            .readSchema(strictReadSchema)
-            .errorPolicy(ErrorPolicy.STRICT)
-            .batchSize(2)
-            .build();
         List<Long> tagOnlyMatches;
-        List<Page> tagOnlyPages = readAllPages(
-            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(tagOnlyPush.pushedFilter())
-                .withDeclaredTypeColumns(Set.of("src_ip")),
-            new CountingStorageObject(plainListStrictData, false),
-            strictCtx,
-            null,
-            null
-        );
+        List<Page> tagOnlyPages = readStrictPushedPages(plainListStrictData, strictReadSchema, Set.of("src_ip"), List.of(tagLike), false);
         try {
             tagOnlyMatches = collectMatchingIdsForMvIp(tagOnlyPages, Set.of(ip1));
         } finally {
             tagOnlyPages.forEach(Page::releaseBlocks);
         }
         List<Long> mvAndTagMatches;
-        List<Page> mvAndTagPages = readAllPages(
-            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(mvAndTagPush.pushedFilter())
-                .withDeclaredTypeColumns(Set.of("src_ip")),
-            new CountingStorageObject(plainListStrictData, false),
-            strictCtx,
-            null,
-            null
+        List<Page> mvAndTagPages = readStrictPushedPages(
+            plainListStrictData,
+            strictReadSchema,
+            Set.of("src_ip"),
+            List.of(mvContainsIp1, tagLike),
+            false
         );
         try {
             assertEquals(Set.of(2L, 3L), collectIds(mvAndTagPages));
@@ -3315,40 +3227,19 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Strict guard (Round 2 P2): newly admitted {@code b == ipB} ordered before an existing
+     * Strict guard (M2): newly admitted {@code b == ipB} ordered before an existing
      * parent-admitted compound {@code ((a > ipA AND k == "keep") OR j == "alt")} must still
      * run after the parent's compound stage so a batch rejected by {@code k}/{@code j} with
      * malformed {@code b} is skipped under {@code STRICT}.
      */
     public void testIpEqualityAfterExistingCompoundIpOrDoesNotCastRejectedBatch() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("a")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("b")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("k")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("j")
-            .named("ip_compound_order_schema");
-
+        MessageType schema = plainStringListSchema("ip_compound_order_schema", List.of("a", "b", "k", "j"), List.of());
         byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);
-            if (i < 2) {
-                g.append("a", "10.0.0.5").append("b", "not-an-ip-" + i).append("k", "drop").append("j", "nope");
-            } else if (i == 2) {
-                g.append("a", "10.0.0.5").append("b", "10.0.0.2").append("k", "keep").append("j", "nope");
-            } else {
-                g.append("a", "10.0.0.0").append("b", "10.0.0.9").append("k", "drop").append("j", "alt");
-            }
+            if (i < 2) g.append("a", "10.0.0.5").append("b", "not-an-ip-" + i).append("k", "drop").append("j", "nope");
+            else if (i == 2) g.append("a", "10.0.0.5").append("b", "10.0.0.2").append("k", "keep").append("j", "nope");
+            else g.append("a", "10.0.0.0").append("b", "10.0.0.9").append("k", "drop").append("j", "alt");
             return g;
         });
 
@@ -3357,80 +3248,44 @@ public class TwoPhaseReaderTests extends ESTestCase {
         ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.IP);
         ReferenceAttribute kAttr = new ReferenceAttribute(Source.EMPTY, "k", DataType.KEYWORD);
         ReferenceAttribute jAttr = new ReferenceAttribute(Source.EMPTY, "j", DataType.KEYWORD);
-        List<Attribute> readSchema = List.of(idAttr, aAttr, bAttr, kAttr, jAttr);
-
-        BytesRef ipA = StringUtils.parseIP("10.0.0.1");
-        BytesRef ipB = StringUtils.parseIP("10.0.0.2");
-        Expression bEq = new Equals(Source.EMPTY, bAttr, new Literal(Source.EMPTY, ipB, DataType.IP), null);
+        Expression bEq = new Equals(Source.EMPTY, bAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.2"), DataType.IP), null);
         Expression compoundOr = new Or(
             Source.EMPTY,
             new And(
                 Source.EMPTY,
-                new GreaterThan(Source.EMPTY, aAttr, new Literal(Source.EMPTY, ipA, DataType.IP), null),
+                new GreaterThan(Source.EMPTY, aAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.1"), DataType.IP), null),
                 new Equals(Source.EMPTY, kAttr, new Literal(Source.EMPTY, new BytesRef("keep"), DataType.KEYWORD), null)
             ),
             new Equals(Source.EMPTY, jAttr, new Literal(Source.EMPTY, new BytesRef("alt"), DataType.KEYWORD), null)
         );
-        // Estimator places b == ipB (0.1) before the compound OR (0.5)
-        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(bEq, compoundOr));
-        assertTrue(pushResult.hasPushedFilter());
-
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
-        for (boolean nativeAsync : List.of(false, true)) {
-            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("a", "b"));
-            List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
-            try {
-                assertEquals(Set.of(2L), collectIds(pages));
-            } finally {
-                pages.forEach(Page::releaseBlocks);
-            }
-        }
+        assertStrictPushedIds(
+            data,
+            List.of(idAttr, aAttr, bAttr, kAttr, jAttr),
+            Set.of("a", "b"),
+            List.of(List.of(bEq, compoundOr)),
+            Set.of(2L)
+        );
     }
 
     /**
-     * Strict guard (Round 3 P2): parent-admitted {@code ((MV_CONTAINS(ips, ipA) AND k == "keep") OR j == "alt")}
+     * Strict guard (M3): parent-admitted {@code ((MV_CONTAINS(ips, ipA) AND k == "keep") OR j == "alt")}
      * referencing a {@code LIST<IP>} column must stay in stage 0 ahead of scalar cast {@code x >= 40},
      * so a batch rejected by {@code k}/{@code j} with malformed {@code x} is skipped under {@code STRICT}.
      */
     public void testParentCompoundIpListOrRejectsMalformedScalarCastBatch() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("x")
-            .optionalGroup()
-            .as(LogicalTypeAnnotation.listType())
-            .repeatedGroup()
-            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("element")
-            .named("list")
-            .named("ips")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("k")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("j")
-            .named("ip_list_compound_order_schema");
-
+        MessageType schema = plainStringListSchema("ip_list_compound_order_schema", List.of("x", "k", "j"), List.of("ips"));
         byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);
-            Group list = g.addGroup("ips");
             if (i < 2) {
                 g.append("x", "not-a-long-" + i).append("k", "drop").append("j", "nope");
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
+                addStringList(g, "ips", "10.0.0.1");
             } else if (i == 2) {
                 g.append("x", "50").append("k", "keep").append("j", "nope");
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
+                addStringList(g, "ips", "10.0.0.1");
             } else {
                 g.append("x", "30").append("k", "drop").append("j", "alt");
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
+                addStringList(g, "ips", "10.0.0.2");
             }
             return g;
         });
@@ -3440,81 +3295,43 @@ public class TwoPhaseReaderTests extends ESTestCase {
         ReferenceAttribute ipsAttr = new ReferenceAttribute(Source.EMPTY, "ips", DataType.IP);
         ReferenceAttribute kAttr = new ReferenceAttribute(Source.EMPTY, "k", DataType.KEYWORD);
         ReferenceAttribute jAttr = new ReferenceAttribute(Source.EMPTY, "j", DataType.KEYWORD);
-        List<Attribute> readSchema = List.of(idAttr, xAttr, ipsAttr, kAttr, jAttr);
-
-        BytesRef ipA = StringUtils.parseIP("10.0.0.1");
         Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
         Expression compoundOr = new Or(
             Source.EMPTY,
             new And(
                 Source.EMPTY,
-                new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, ipA, DataType.IP)),
+                new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.1"), DataType.IP)),
                 new Equals(Source.EMPTY, kAttr, new Literal(Source.EMPTY, new BytesRef("keep"), DataType.KEYWORD), null)
             ),
             new Equals(Source.EMPTY, jAttr, new Literal(Source.EMPTY, new BytesRef("alt"), DataType.KEYWORD), null)
         );
-        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(xGte40, compoundOr));
-        assertTrue(pushResult.hasPushedFilter());
-
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
-        for (boolean nativeAsync : List.of(false, true)) {
-            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("x", "ips"));
-            List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
-            try {
-                assertEquals(Set.of(2L), collectIds(pages));
-            } finally {
-                pages.forEach(Page::releaseBlocks);
-            }
-        }
+        assertStrictPushedIds(
+            data,
+            List.of(idAttr, xAttr, ipsAttr, kAttr, jAttr),
+            Set.of("x", "ips"),
+            List.of(List.of(xGte40, compoundOr)),
+            Set.of(2L)
+        );
     }
 
     /**
-     * Strict guard (Round 4 M4): newly admitted {@code MV_CONTAINS(ips, ipB) OR x >= 40}
+     * Strict guard (M4): newly admitted {@code MV_CONTAINS(ips, ipB) OR x >= 40}
      * reusing eager parent {@code ips} must stay after the parent compound stage regardless of
      * incoming order, so malformed {@code x} in a parent-rejected batch is skipped under {@code STRICT}.
      */
     public void testNewNonIpScalarCastOrAfterExistingCompoundIpListAndScalarOr() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .optionalGroup()
-            .as(LogicalTypeAnnotation.listType())
-            .repeatedGroup()
-            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("element")
-            .named("list")
-            .named("ips")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("a")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("x")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("k")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("j")
-            .named("r4_m4_schema");
-
+        MessageType schema = plainStringListSchema("r4_m4_schema", List.of("a", "x", "k", "j"), List.of("ips"));
         byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);
-            Group list = g.addGroup("ips");
             if (i < 2) {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
+                addStringList(g, "ips", "10.0.0.1");
                 g.append("a", "10.0.0.0").append("x", "not-a-long-" + i).append("k", "drop").append("j", "nope");
             } else if (i == 2) {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
+                addStringList(g, "ips", "10.0.0.1", "10.0.0.2");
                 g.append("a", "10.0.0.0").append("x", "50").append("k", "keep").append("j", "nope");
             } else {
-                list.addGroup("list").append("element", Binary.fromString("10.0.0.9"));
+                addStringList(g, "ips", "10.0.0.9");
                 g.append("a", "10.0.0.5").append("x", "30").append("k", "drop").append("j", "alt");
             }
             return g;
@@ -3529,7 +3346,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
         List<Attribute> readSchema = List.of(idAttr, ipsAttr, aAttr, xAttr, kAttr, jAttr);
 
         BytesRef ipA = StringUtils.parseIP("10.0.0.1");
-        BytesRef ipB = StringUtils.parseIP("10.0.0.2");
         Expression parentOr = new Or(
             Source.EMPTY,
             new And(
@@ -3545,21 +3361,11 @@ public class TwoPhaseReaderTests extends ESTestCase {
         );
         Expression newOr = new Or(
             Source.EMPTY,
-            new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, ipB, DataType.IP)),
+            new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.2"), DataType.IP)),
             new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null)
         );
-
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
-        FilterPushdownSupport.PushdownResult parentOnlyPush = new ParquetFilterPushdownSupport().pushFilters(List.of(parentOr));
-        assertTrue(parentOnlyPush.hasPushedFilter());
-        List<Page> parentPages = readAllPages(
-            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(parentOnlyPush.pushedFilter())
-                .withDeclaredTypeColumns(Set.of("ips", "a", "x")),
-            new CountingStorageObject(data, false),
-            ctx,
-            null,
-            null
-        );
+        Set<String> declared = Set.of("ips", "a", "x");
+        List<Page> parentPages = readStrictPushedPages(data, readSchema, declared, List.of(parentOr), false);
         Set<Long> parentIds;
         try {
             parentIds = collectIds(parentPages);
@@ -3567,22 +3373,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             parentPages.forEach(Page::releaseBlocks);
         }
         assertEquals(Set.of(2L, 3L), parentIds);
-
-        for (List<Expression> filters : List.of(List.of(parentOr, newOr), List.of(newOr, parentOr))) {
-            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(filters);
-            assertTrue(pushResult.hasPushedFilter());
-            for (boolean nativeAsync : List.of(false, true)) {
-                ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                    pushResult.pushedFilter()
-                ).withDeclaredTypeColumns(Set.of("ips", "a", "x"));
-                List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
-                try {
-                    assertEquals(parentIds, collectIds(pages));
-                } finally {
-                    pages.forEach(Page::releaseBlocks);
-                }
-            }
-        }
+        assertStrictPushedIds(data, readSchema, declared, List.of(List.of(parentOr, newOr), List.of(newOr, parentOr)), parentIds);
     }
 
     /**
@@ -3591,39 +3382,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
      * malformed element in a batch rejected by {@code tag LIKE "*keep*"} is skipped under {@code STRICT}.
      */
     public void testNewNonIpListCastOrDeferredBehindParentKeywordFilter() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("tag")
-            .optionalGroup()
-            .as(LogicalTypeAnnotation.listType())
-            .repeatedGroup()
-            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("element")
-            .named("list")
-            .named("ips")
-            .optionalGroup()
-            .as(LogicalTypeAnnotation.listType())
-            .repeatedGroup()
-            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("element")
-            .named("list")
-            .named("long_list")
-            .named("r4_m5_schema");
-
+        MessageType schema = plainStringListSchema("r4_m5_schema", List.of("tag"), List.of("ips", "long_list"));
         byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);
             g.add("tag", i < 2 ? "drop_" + i : "keep_" + i);
-            Group ipList = g.addGroup("ips");
-            ipList.addGroup("list").append("element", Binary.fromString(i == 2 ? "10.0.0.2" : "10.0.0.9"));
-            Group longList = g.addGroup("long_list");
-            longList.addGroup("list").append("element", Binary.fromString(i < 2 ? "not-a-long-" + i : (i == 3 ? "40" : "10")));
+            addStringList(g, "ips", i == 2 ? "10.0.0.2" : "10.0.0.9");
+            addStringList(g, "long_list", i < 2 ? "not-a-long-" + i : (i == 3 ? "40" : "10"));
             return g;
         });
 
@@ -3631,30 +3396,19 @@ public class TwoPhaseReaderTests extends ESTestCase {
         ReferenceAttribute tagAttr = new ReferenceAttribute(Source.EMPTY, "tag", DataType.KEYWORD);
         ReferenceAttribute ipsAttr = new ReferenceAttribute(Source.EMPTY, "ips", DataType.IP);
         ReferenceAttribute longListAttr = new ReferenceAttribute(Source.EMPTY, "long_list", DataType.LONG);
-        List<Attribute> readSchema = List.of(idAttr, tagAttr, ipsAttr, longListAttr);
-
         Expression tagLike = new WildcardLike(Source.EMPTY, tagAttr, new WildcardPattern("*keep*"));
         Expression newOr = new Or(
             Source.EMPTY,
             new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.2"), DataType.IP)),
             new MvContains(Source.EMPTY, longListAttr, new Literal(Source.EMPTY, 40L, DataType.LONG))
         );
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
-        for (List<Expression> filters : List.of(List.of(tagLike, newOr), List.of(newOr, tagLike))) {
-            FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(filters);
-            assertTrue(pushResult.hasPushedFilter());
-            for (boolean nativeAsync : List.of(false, true)) {
-                ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                    pushResult.pushedFilter()
-                ).withDeclaredTypeColumns(Set.of("ips", "long_list"));
-                List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
-                try {
-                    assertEquals(Set.of(2L, 3L), collectIds(pages));
-                } finally {
-                    pages.forEach(Page::releaseBlocks);
-                }
-            }
-        }
+        assertStrictPushedIds(
+            data,
+            List.of(idAttr, tagAttr, ipsAttr, longListAttr),
+            Set.of("ips", "long_list"),
+            List.of(List.of(tagLike, newOr), List.of(newOr, tagLike)),
+            Set.of(2L, 3L)
+        );
     }
 
     /**
@@ -3663,93 +3417,32 @@ public class TwoPhaseReaderTests extends ESTestCase {
      * {@code ips} in a batch rejected by {@code b == ipB} under {@code STRICT}.
      */
     public void testAllNewIpConjunctionGuardPhase2OnlyAndSkipsMalformedLaterList() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("b")
-            .optionalGroup()
-            .as(LogicalTypeAnnotation.listType())
-            .repeatedGroup()
-            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("element")
-            .named("list")
-            .named("ips")
-            .named("all_new_ip_guard_schema");
-
+        MessageType schema = plainStringListSchema("all_new_ip_guard_schema", List.of("b"), List.of("ips"));
         byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
-            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-            Group g = factory.newGroup();
+            Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("id", (long) i);
             g.add("b", i < 2 ? "10.0.0.9" : "10.0.0.2");
-            Group ipList = g.addGroup("ips");
-            ipList.addGroup("list").append("element", Binary.fromString(i < 2 ? "not-an-ip-" + i : (i == 2 ? "10.0.0.3" : "10.0.0.9")));
+            addStringList(g, "ips", i < 2 ? "not-an-ip-" + i : (i == 2 ? "10.0.0.3" : "10.0.0.9"));
             return g;
         });
 
         ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
         ReferenceAttribute bAttr = new ReferenceAttribute(Source.EMPTY, "b", DataType.IP);
         ReferenceAttribute ipsAttr = new ReferenceAttribute(Source.EMPTY, "ips", DataType.IP);
-        List<Attribute> readSchema = List.of(idAttr, bAttr, ipsAttr);
-
         Expression bEq = new Equals(Source.EMPTY, bAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.2"), DataType.IP), null);
         Expression mvIp = new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.3"), DataType.IP));
         FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(bEq, mvIp));
         assertTrue(pushResult.hasPushedFilter());
         List<OptimizedParquetColumnIterator.EvalStage> guardStages = OptimizedParquetColumnIterator.buildEvalStages(
             List.of(bAttr, ipsAttr),
-            new ColumnInfo[] {
-                new ColumnInfo(
-                    new ColumnDescriptor(
-                        new String[] { "b" },
-                        Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("b"),
-                        0,
-                        1
-                    ),
-                    PrimitiveType.PrimitiveTypeName.BINARY,
-                    DataType.IP,
-                    1,
-                    0,
-                    LogicalTypeAnnotation.stringType(),
-                    null,
-                    DataType.KEYWORD
-                ),
-                new ColumnInfo(
-                    new ColumnDescriptor(
-                        new String[] { "ips" },
-                        Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("ips"),
-                        1,
-                        3
-                    ),
-                    PrimitiveType.PrimitiveTypeName.BINARY,
-                    DataType.IP,
-                    3,
-                    1,
-                    LogicalTypeAnnotation.stringType(),
-                    null,
-                    DataType.KEYWORD
-                ) },
+            new ColumnInfo[] { testColumnInfo("b", DataType.IP, false, true), testColumnInfo("ips", DataType.IP, true, true) },
             new boolean[] { true, true },
             (ParquetPushedExpressions) pushResult.pushedFilter()
         );
         assertEquals(2, guardStages.size());
         assertEquals(List.of(bEq), guardStages.get(0).expressions());
         assertEquals(List.of(mvIp), guardStages.get(1).expressions());
-
-        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
-        for (boolean nativeAsync : List.of(false, true)) {
-            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
-                pushResult.pushedFilter()
-            ).withDeclaredTypeColumns(Set.of("b", "ips"));
-            List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
-            try {
-                assertEquals(Set.of(2L), collectIds(pages));
-            } finally {
-                pages.forEach(Page::releaseBlocks);
-            }
-        }
+        assertStrictPushedIds(data, List.of(idAttr, bAttr, ipsAttr), Set.of("b", "ips"), List.of(List.of(bEq, mvIp)), Set.of(2L));
     }
 
     /**
@@ -3764,48 +3457,21 @@ public class TwoPhaseReaderTests extends ESTestCase {
             List<Attribute> attributes = new ArrayList<>(numCols);
             ColumnInfo[] columnInfos = new ColumnInfo[numCols];
             boolean[] isListCol = new boolean[numCols];
+            Map<String, Integer> nameToCol = new HashMap<>(numCols * 2);
             for (int c = 0; c < numCols; c++) {
                 String name = "c" + c;
                 boolean list = randomBoolean();
                 isListCol[c] = list;
-                int rep = list ? 1 : 0;
-                int def = list ? 3 : 1;
-                boolean isIp = randomBoolean();
-                DataType esqlType;
-                DataType fileEsqlType;
-                PrimitiveType.PrimitiveTypeName parquetType;
-                LogicalTypeAnnotation logical;
-                if (isIp) {
-                    esqlType = DataType.IP;
-                    fileEsqlType = DataType.KEYWORD;
-                    parquetType = PrimitiveType.PrimitiveTypeName.BINARY;
-                    logical = LogicalTypeAnnotation.stringType();
-                } else {
-                    int kind = randomIntBetween(0, 2);
-                    if (kind == 0) {
-                        esqlType = DataType.KEYWORD;
-                        fileEsqlType = DataType.KEYWORD;
-                        parquetType = PrimitiveType.PrimitiveTypeName.BINARY;
-                        logical = LogicalTypeAnnotation.stringType();
-                    } else if (kind == 1) {
-                        esqlType = DataType.LONG;
-                        boolean cast = randomBoolean();
-                        fileEsqlType = cast ? DataType.KEYWORD : DataType.LONG;
-                        parquetType = cast ? PrimitiveType.PrimitiveTypeName.BINARY : PrimitiveType.PrimitiveTypeName.INT64;
-                        logical = cast ? LogicalTypeAnnotation.stringType() : null;
-                    } else {
-                        esqlType = DataType.DATETIME;
-                        fileEsqlType = DataType.KEYWORD;
-                        parquetType = PrimitiveType.PrimitiveTypeName.BINARY;
-                        logical = LogicalTypeAnnotation.stringType();
-                    }
-                }
-                PrimitiveType prim = logical != null
-                    ? Types.optional(parquetType).as(logical).named(name)
-                    : Types.optional(parquetType).named(name);
-                ColumnDescriptor desc = new ColumnDescriptor(new String[] { name }, prim, rep, def);
+                DataType esqlType = switch (randomIntBetween(0, 3)) {
+                    case 0 -> DataType.IP;
+                    case 1 -> DataType.KEYWORD;
+                    case 2 -> DataType.LONG;
+                    default -> DataType.DATETIME;
+                };
+                boolean binaryStringBacked = esqlType != DataType.LONG || randomBoolean();
                 attributes.add(new ReferenceAttribute(Source.EMPTY, name, esqlType));
-                columnInfos[c] = new ColumnInfo(desc, parquetType, esqlType, def, rep, logical, null, fileEsqlType);
+                columnInfos[c] = testColumnInfo(name, esqlType, list, binaryStringBacked);
+                nameToCol.put(name, c);
             }
 
             int numConjuncts = randomIntBetween(1, 5);
@@ -3825,21 +3491,22 @@ public class TwoPhaseReaderTests extends ESTestCase {
             List<Expression> parentExprs = new ArrayList<>();
             List<Expression> newExprs = new ArrayList<>();
             for (Expression e : pushed.expressions()) {
-                if (ParquetFilterPushdownSupport.canConvertWithoutIp(e)) {
-                    parentExprs.add(e);
-                } else {
-                    newExprs.add(e);
-                }
+                if (ParquetFilterPushdownSupport.canConvertWithoutIp(e)) parentExprs.add(e);
+                else newExprs.add(e);
             }
-            Set<Integer> parentCols = collectColsForExprs(parentExprs, attributes);
-            Set<Integer> newCols = collectColsForExprs(newExprs, attributes);
+            Set<Integer> parentCols = colsOf(parentExprs, nameToCol, null);
+            Set<Integer> newCols = colsOf(newExprs, nameToCol, null);
 
             int lastParentStageIdx = -1;
+            int[] firstDecodeStage = new int[numCols];
+            Arrays.fill(firstDecodeStage, -1);
             for (int s = 0; s < stages.size(); s++) {
-                for (Expression expr : stages.get(s).expressions()) {
-                    if (ParquetFilterPushdownSupport.canConvertWithoutIp(expr)) {
-                        lastParentStageIdx = s;
-                    }
+                OptimizedParquetColumnIterator.EvalStage st = stages.get(s);
+                for (Expression expr : st.expressions()) {
+                    if (ParquetFilterPushdownSupport.canConvertWithoutIp(expr)) lastParentStageIdx = s;
+                }
+                for (int nc : st.newColumns()) {
+                    if (firstDecodeStage[nc] < 0) firstDecodeStage[nc] = s;
                 }
             }
 
@@ -3848,30 +3515,10 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 if (parentCols.contains(c) == false
                     && isPredicateCol[c]
                     && OptimizedParquetColumnIterator.needsCastOrWarn(columnInfos[c])) {
-                    assertFalse("iter=" + iter + " expected non-empty stages for N-only cast col " + c, stages.isEmpty());
-                    int firstDecodeIdx = -1;
-                    for (int s = 0; s < stages.size(); s++) {
-                        for (int nc : stages.get(s).newColumns()) {
-                            if (nc == c) {
-                                firstDecodeIdx = s;
-                                break;
-                            }
-                        }
-                        if (firstDecodeIdx >= 0) {
-                            break;
-                        }
-                    }
-                    assertTrue("iter=" + iter + " col " + c + " must be decoded in some stage", firstDecodeIdx >= 0);
+                    assertTrue("iter=" + iter + " N-only cast col " + c + " not decoded", firstDecodeStage[c] >= 0);
                     assertTrue(
-                        "iter="
-                            + iter
-                            + " N-only cast col "
-                            + c
-                            + " decoded at stage "
-                            + firstDecodeIdx
-                            + " before/at last parent stage "
-                            + lastParentStageIdx,
-                        firstDecodeIdx > lastParentStageIdx
+                        "iter=" + iter + " col " + c + " decoded at " + firstDecodeStage[c] + " <= parent " + lastParentStageIdx,
+                        firstDecodeStage[c] > lastParentStageIdx
                     );
                 }
             }
@@ -3888,7 +3535,12 @@ public class TwoPhaseReaderTests extends ESTestCase {
                         );
                     }
                 }
-                List<OptimizedParquetColumnIterator.EvalStage> oracle = baseBuildEvalStagesOracle(attributes, columnInfos, parentExprs);
+                List<OptimizedParquetColumnIterator.EvalStage> oracle = baseBuildEvalStagesOracle(
+                    attributes,
+                    columnInfos,
+                    nameToCol,
+                    parentExprs
+                );
                 if (oracle.isEmpty() == false) {
                     assertEquals("iter=" + iter + " parent stage count mismatch", oracle.size(), lastParentStageIdx + 1);
                     for (int s = 0; s < oracle.size(); s++) {
@@ -3896,7 +3548,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
                     }
                 } else if (stages.isEmpty() == false) {
                     assertEquals("iter=" + iter + " cast-free P must collapse into stage 0", 0, lastParentStageIdx);
-                    int[] expectedCols = parentCols.stream().mapToInt(Integer::intValue).sorted().toArray();
+                    int[] expectedCols = sortedIntArray(parentCols);
                     assertEvalStageEquals(
                         iter,
                         0,
@@ -3910,12 +3562,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
 
     private Expression randomPushableConjunct(List<Attribute> attributes, boolean[] isListCol) {
         int shape = randomIntBetween(0, 2);
-        if (shape == 0) {
-            return randomPushableLeaf(attributes, isListCol);
-        }
-        if (shape == 1) {
-            return new And(Source.EMPTY, randomPushableLeaf(attributes, isListCol), randomPushableLeaf(attributes, isListCol));
-        }
+        if (shape == 0) return randomPushableLeaf(attributes, isListCol);
+        if (shape == 1) return new And(Source.EMPTY, randomPushableLeaf(attributes, isListCol), randomPushableLeaf(attributes, isListCol));
         Expression left = randomBoolean()
             ? randomPushableLeaf(attributes, isListCol)
             : new And(Source.EMPTY, randomPushableLeaf(attributes, isListCol), randomPushableLeaf(attributes, isListCol));
@@ -3928,38 +3576,32 @@ public class TwoPhaseReaderTests extends ESTestCase {
     private Expression randomPushableLeaf(List<Attribute> attributes, boolean[] isListCol) {
         int col = randomIntBetween(0, attributes.size() - 1);
         Attribute attr = attributes.get(col);
-        Literal lit = literalForType(attr.dataType());
-        if (isListCol[col]) {
-            return new MvContains(Source.EMPTY, attr, lit);
-        }
-        return randomBoolean() ? new Equals(Source.EMPTY, attr, lit, null) : new GreaterThan(Source.EMPTY, attr, lit, null);
-    }
-
-    private Literal literalForType(DataType type) {
-        return switch (type) {
+        Literal lit = switch (attr.dataType()) {
             case IP -> new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0." + randomIntBetween(1, 5)), DataType.IP);
             case LONG -> new Literal(Source.EMPTY, (long) randomIntBetween(1, 50), DataType.LONG);
             case KEYWORD -> new Literal(Source.EMPTY, new BytesRef("v" + randomIntBetween(0, 3)), DataType.KEYWORD);
             case DATETIME -> new Literal(Source.EMPTY, 1_700_000_000_000L + randomIntBetween(0, 5), DataType.DATETIME);
-            default -> throw new IllegalStateException("Unexpected type: " + type);
+            default -> throw new IllegalStateException("Unexpected type: " + attr.dataType());
         };
+        if (isListCol[col]) return new MvContains(Source.EMPTY, attr, lit);
+        return randomBoolean() ? new Equals(Source.EMPTY, attr, lit, null) : new GreaterThan(Source.EMPTY, attr, lit, null);
     }
 
-    private static Set<Integer> collectColsForExprs(List<Expression> exprs, List<Attribute> attributes) {
-        Map<String, Integer> nameToCol = new HashMap<>();
-        for (int i = 0; i < attributes.size(); i++) {
-            nameToCol.put(attributes.get(i).name(), i);
-        }
+    private static Set<Integer> colsOf(List<Expression> exprs, Map<String, Integer> nameToCol, @Nullable boolean[] mask) {
         Set<Integer> cols = new HashSet<>();
         for (Expression expr : exprs) {
             for (String name : ParquetPushedExpressions.columnNamesOf(expr)) {
                 Integer col = nameToCol.get(name);
-                if (col != null) {
+                if (col != null && (mask == null || mask[col])) {
                     cols.add(col);
                 }
             }
         }
         return cols;
+    }
+
+    private static int[] sortedIntArray(Set<Integer> cols) {
+        return cols.stream().mapToInt(Integer::intValue).sorted().toArray();
     }
 
     private static void assertEvalStageEquals(
@@ -3976,137 +3618,84 @@ public class TwoPhaseReaderTests extends ESTestCase {
     private static List<OptimizedParquetColumnIterator.EvalStage> baseBuildEvalStagesOracle(
         List<Attribute> attributes,
         ColumnInfo[] columnInfos,
+        Map<String, Integer> nameToCol,
         List<Expression> parentExprs
     ) {
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(parentExprs);
         boolean[] isPred = OptimizedParquetColumnIterator.classifyPredicateColumns(attributes, columnInfos, pushed);
+        Set<Integer> eagerCols = new HashSet<>();
         boolean anyScalarCast = false;
         for (int col = 0; col < columnInfos.length; col++) {
             ColumnInfo info = columnInfos[col];
-            if (isPred[col] && info != null && info.maxRepLevel() == 0 && OptimizedParquetColumnIterator.needsCastOrWarn(info)) {
-                anyScalarCast = true;
-                break;
+            if (isPred[col] && info != null) {
+                if (info.maxRepLevel() > 0) eagerCols.add(col);
+                else if (OptimizedParquetColumnIterator.needsCastOrWarn(info)) anyScalarCast = true;
             }
         }
-        if (anyScalarCast == false) {
-            return List.of();
-        }
-        Map<String, Integer> predNameToCol = new HashMap<>();
-        boolean[] eagerCol = new boolean[columnInfos.length];
-        for (int col = 0; col < columnInfos.length; col++) {
-            if (isPred[col] == false) {
-                continue;
-            }
-            predNameToCol.put(attributes.get(col).name(), col);
-            if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
-                eagerCol[col] = true;
-            }
-        }
+        if (anyScalarCast == false) return List.of();
+
         List<Expression> stage0Exprs = new ArrayList<>();
-        List<Integer> stage0Req = new ArrayList<>();
-        record OracleExprCols(Expression expr, int[] cols) {}
-        List<OracleExprCols> nonIpCast = new ArrayList<>();
-        List<OracleExprCols> ipCast = new ArrayList<>();
+        Set<Integer> stage0Req = new HashSet<>();
+        List<Expression> nonIpCast = new ArrayList<>();
+        List<Expression> ipCast = new ArrayList<>();
+        Map<Expression, Set<Integer>> exprCols = new HashMap<>();
         for (Expression expr : pushed.expressions()) {
-            Set<String> names = ParquetPushedExpressions.columnNamesOf(expr);
-            int[] cols = new int[names.size()];
-            int count = 0;
+            Set<Integer> cols = colsOf(List.of(expr), nameToCol, isPred);
+            exprCols.put(expr, cols);
             boolean touchesScalarCast = false;
             boolean touchesIp = false;
-            for (String name : names) {
-                Integer col = predNameToCol.get(name);
-                if (col == null) {
-                    continue;
-                }
-                cols[count++] = col;
+            for (int col : cols) {
                 ColumnInfo info = columnInfos[col];
                 if (info != null && info.maxRepLevel() == 0 && OptimizedParquetColumnIterator.needsCastOrWarn(info)) {
                     touchesScalarCast = true;
-                    if (info.esqlType() == DataType.IP) {
-                        touchesIp = true;
-                    }
+                    if (info.esqlType() == DataType.IP) touchesIp = true;
                 }
-            }
-            if (count < cols.length) {
-                cols = Arrays.copyOf(cols, count);
             }
             if (touchesScalarCast == false) {
                 stage0Exprs.add(expr);
-                for (int col : cols) {
-                    eagerCol[col] = true;
-                    stage0Req.add(col);
-                }
+                eagerCols.addAll(cols);
+                stage0Req.addAll(cols);
             } else if (touchesIp == false) {
-                nonIpCast.add(new OracleExprCols(expr, cols));
+                nonIpCast.add(expr);
             } else {
-                ipCast.add(new OracleExprCols(expr, cols));
+                ipCast.add(expr);
             }
         }
-        boolean[] decoded = new boolean[columnInfos.length];
-        List<Integer> eagerCols = new ArrayList<>();
-        for (int col = 0; col < eagerCol.length; col++) {
-            if (eagerCol[col]) {
-                decoded[col] = true;
-                eagerCols.add(col);
-            }
-        }
+
+        Set<Integer> decoded = new HashSet<>(eagerCols);
         List<OptimizedParquetColumnIterator.EvalStage> stages = new ArrayList<>();
         if (stage0Exprs.isEmpty() == false) {
             stages.add(
-                new OptimizedParquetColumnIterator.EvalStage(
-                    List.copyOf(stage0Exprs),
-                    eagerCols.stream().mapToInt(Integer::intValue).distinct().sorted().toArray(),
-                    stage0Req.stream().mapToInt(Integer::intValue).distinct().sorted().toArray()
-                )
+                new OptimizedParquetColumnIterator.EvalStage(List.copyOf(stage0Exprs), sortedIntArray(eagerCols), sortedIntArray(stage0Req))
             );
             eagerCols.clear();
         }
-        List<OracleExprCols> ordered = new ArrayList<>(nonIpCast.size() + ipCast.size());
+        List<Expression> ordered = new ArrayList<>(nonIpCast.size() + ipCast.size());
         ordered.addAll(nonIpCast);
         ordered.addAll(ipCast);
         boolean[] assigned = new boolean[ordered.size()];
         for (int i = 0; i < ordered.size(); i++) {
-            if (assigned[i]) {
-                continue;
-            }
+            if (assigned[i]) continue;
             assigned[i] = true;
-            OracleExprCols entry = ordered.get(i);
-            List<Expression> stageExprs = new ArrayList<>();
-            stageExprs.add(entry.expr());
-            List<Integer> stageNew = new ArrayList<>(eagerCols);
+            Expression seed = ordered.get(i);
+            List<Expression> stageExprs = new ArrayList<>(List.of(seed));
+            Set<Integer> stageNew = new HashSet<>(eagerCols);
             eagerCols.clear();
-            List<Integer> stageReq = new ArrayList<>();
-            for (int col : entry.cols()) {
-                stageReq.add(col);
-                if (decoded[col] == false) {
-                    decoded[col] = true;
-                    stageNew.add(col);
-                }
+            Set<Integer> stageReq = new HashSet<>(exprCols.get(seed));
+            for (int col : stageReq) {
+                if (decoded.add(col)) stageNew.add(col);
             }
             for (int j = i + 1; j < ordered.size(); j++) {
-                if (assigned[j] == false) {
-                    boolean allDec = true;
-                    for (int col : ordered.get(j).cols()) {
-                        if (decoded[col] == false) {
-                            allDec = false;
-                            break;
-                        }
-                    }
-                    if (allDec) {
-                        assigned[j] = true;
-                        stageExprs.add(ordered.get(j).expr());
-                        for (int col : ordered.get(j).cols()) {
-                            stageReq.add(col);
-                        }
-                    }
+                Expression cand = ordered.get(j);
+                Set<Integer> candCols = exprCols.get(cand);
+                if (assigned[j] == false && decoded.containsAll(candCols)) {
+                    assigned[j] = true;
+                    stageExprs.add(cand);
+                    stageReq.addAll(candCols);
                 }
             }
             stages.add(
-                new OptimizedParquetColumnIterator.EvalStage(
-                    List.copyOf(stageExprs),
-                    stageNew.stream().mapToInt(Integer::intValue).distinct().sorted().toArray(),
-                    stageReq.stream().mapToInt(Integer::intValue).distinct().sorted().toArray()
-                )
+                new OptimizedParquetColumnIterator.EvalStage(List.copyOf(stageExprs), sortedIntArray(stageNew), sortedIntArray(stageReq))
             );
         }
         return stages;

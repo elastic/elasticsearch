@@ -82,7 +82,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
     /**
      * Storage objects up to this size use Jackson's {@code createParser(byte[])} fast path.
      * {@link ByteRegionInputStream} chunks wrap in place; other streams still copy via
-     * {@code readAllBytes()}. Streaming-parallel chunks are ~4 MiB, single-file reads are usually
+     * {@code readAllBytes()}. Streaming-parallel chunks are ~1 MiB, single-file reads are usually
      * well under this; very large files fall back to streaming so they do not pin a
      * multi-hundred-MiB array.
      */

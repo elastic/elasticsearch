@@ -104,6 +104,13 @@ public class HeapFootprintTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> HeapFootprint.lengthFittingIn(HEADER));
     }
 
+    /** A 1 MiB region-friendly array occupies exactly 1 MiB at the region sizes a 4 GB heap uses. */
+    public void testOneMiBRegionFriendlyLengthIsNotHumongousOnFourGigabyteHeaps() {
+        int length = HeapFootprint.regionFriendlyLength((int) MB);
+        assertThat(HeapFootprint.byteArrayBytes(length, 2 * MB), equalTo(MB));
+        assertThat(HeapFootprint.byteArrayBytes(length, 4 * MB), equalTo(MB));
+    }
+
     public void testRegionFriendlyLengthRejectsNonPowerOfTwo() {
         expectThrows(IllegalArgumentException.class, () -> HeapFootprint.regionFriendlyLength(0));
         expectThrows(IllegalArgumentException.class, () -> HeapFootprint.regionFriendlyLength(-4));

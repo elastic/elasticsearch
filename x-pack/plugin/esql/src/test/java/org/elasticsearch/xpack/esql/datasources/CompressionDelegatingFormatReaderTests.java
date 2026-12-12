@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -697,6 +698,34 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
+    public void testWithElementReadsReachesTheInnerReader() {
+        ElementReadsRecordingFormatReader inner = new ElementReadsRecordingFormatReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
+        List<ElementRead> reads = List.of(new ElementRead("items", List.of(datasetColumn("sku", DataType.KEYWORD, true))));
+
+        FormatReader configured = delegating.withElementReads(reads);
+
+        assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
+        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
+        assertThat(unwrapped, instanceOf(ElementReadsRecordingFormatReader.class));
+        assertEquals(reads, ((ElementReadsRecordingFormatReader) unwrapped).reads);
+    }
+
+    /**
+     * A reader that cannot read elements must refuse a request for them: ignoring it would put the column's own block in
+     * the channel, which reads as "no elements" and silently changes the answer. An empty request is not a request.
+     */
+    public void testWithElementReadsIsRefusedByAReaderThatCannotReadElements() {
+        CsvFormatReader csv = new CsvFormatReader(blockFactory);
+        FormatReader gz = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
+        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        for (FormatReader reader : List.of(csv, gz)) {
+            assertSame(reader, reader.withElementReads(List.of()));
+            UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> reader.withElementReads(reads));
+            assertThat(e.getMessage(), Matchers.containsString("[items]"));
+        }
+    }
+
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
         FormatReader configured = new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 800));
         FormatReader compressed = new CompressionDelegatingFormatReader(configured, new GzipDecompressionCodec());
@@ -805,6 +834,46 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         @Override
         public List<String> fileExtensions() {
             return List.of(".csv");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** Records the element reads the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
+    private static class ElementReadsRecordingFormatReader implements NoConfigFormatReader {
+        List<ElementRead> reads;
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public FormatReader withElementReads(List<ElementRead> elementReads) {
+            ElementReadsRecordingFormatReader configured = new ElementReadsRecordingFormatReader();
+            configured.reads = elementReads;
+            return configured;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return new SimpleSourceMetadata(List.of(), "parquet", object.path().toString());
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException("not used by this test");
+        }
+
+        @Override
+        public String formatName() {
+            return "parquet";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
         }
 
         @Override

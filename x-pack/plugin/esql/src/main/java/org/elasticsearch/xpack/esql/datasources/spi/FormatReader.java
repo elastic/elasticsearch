@@ -339,6 +339,27 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Returns a reader that reads the element fields of each requested list-of-objects column into that column's channel,
+     * packed as {@link NestedElements} describes, instead of the column's own values.
+     * <p>
+     * A reader that ignored the request would put an ordinary block in the channel, which reads as "no elements" and
+     * changes the answer without an error. So the default refuses any non-empty request, and only a reader that packs
+     * element blocks overrides it.
+     *
+     * @param reads the columns and element fields to read; empty for none
+     * @return a new reader reading the given elements, or {@code this} when {@code reads} is empty
+     * @throws UnsupportedOperationException when {@code reads} is not empty and this reader cannot read elements
+     */
+    default FormatReader withElementReads(List<ElementRead> reads) {
+        if (reads.isEmpty()) {
+            return this;
+        }
+        throw new UnsupportedOperationException(
+            "format [" + formatName() + "] cannot read the elements of [" + reads.getFirst().column() + "]"
+        );
+    }
+
+    /**
      * Tells a text reader whether the pinned schema it was handed is a DECLARED claim (provenance DECLARED) or an
      * INFERRED description. The bit matters only for a headerless file, which has no header to bind against:
      * <ul>

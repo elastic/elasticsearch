@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
@@ -135,6 +136,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         // Forward for symmetry with the other declared withers; the wrapped text readers no-op on it (they gate per-field
         // via ErrorPolicy, not on a whole-column type check), so this is inert today but keeps the wrapper transparent.
         FormatReader configured = inner.withDeclaredTypeColumns(physicalDeclaredColumns);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
+    public FormatReader withElementReads(List<ElementRead> reads) {
+        FormatReader configured = inner.withElementReads(reads);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 

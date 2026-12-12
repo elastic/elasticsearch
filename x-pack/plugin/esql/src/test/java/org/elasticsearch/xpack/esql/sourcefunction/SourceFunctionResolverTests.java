@@ -957,6 +957,15 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("same block"));
     }
 
+    /** One column id twice in one place's output is malformed, and is named as that rather than as two places. */
+    public void testOneColumnIdTwiceInOnePlaceIsRefusedAsSuch() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new OneIdInTwoColumns(), named("one_id_in_two_columns"))
+        );
+        assertThat(e.getMessage(), containsString("source function [one_id_in_two_columns] returned two columns with the same id"));
+    }
+
     /** Under FORK one leaf object stands at both places, so the check must tell places apart, not leaves. */
     public void testOneLeafAtTwoPlacesAnsweredWithOneBlockIsRefused() {
         UnresolvedSourceFunctionRelation shared = named("sharing_one_block");
@@ -1102,6 +1111,31 @@ public class SourceFunctionResolverTests extends ESTestCase {
         ) {
             Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
             listener.onResponse(new LocalRelation(call.source(), List.of(column), LocalSupplier.of(new Page(shared.asBlock()))));
+        }
+    }
+
+    /** One place whose output names one attribute twice. */
+    private static class OneIdInTwoColumns implements SourceFunction {
+        @Override
+        public String name() {
+            return "one_id_in_two_columns";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.LONG);
+            Page page = counting(Source.EMPTY, 2).supplier().peek().projectBlocks(new int[] { 0, 0 });
+            listener.onResponse(new LocalRelation(call.source(), List.of(column, column), LocalSupplier.of(page)));
         }
     }
 

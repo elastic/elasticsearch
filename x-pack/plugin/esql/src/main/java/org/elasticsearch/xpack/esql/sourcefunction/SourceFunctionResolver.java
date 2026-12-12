@@ -261,7 +261,7 @@ public class SourceFunctionResolver {
         // a FORK reached it, and a block repeated within one place's page -- projectBlocks builds such pages -- is
         // not shared.
         Map<Object, Integer> released = new IdentityHashMap<>();
-        Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
+        Map<NameId, Integer> ids = new HashMap<>();
         for (int i = 0; i < leaves.size(); i++) {
             if (relations[i] instanceof LocalRelation local) {
                 Page page = local.supplier().peek();
@@ -277,8 +277,14 @@ public class SourceFunctionResolver {
                 }
             }
             for (Attribute attribute : relations[i].output()) {
-                if (ids.put(attribute.id(), leaves.get(i)) != null) {
+                Integer place = ids.put(attribute.id(), i);
+                if (place != null && place != i) {
                     throw sharedBetweenPlaces(functions.get(i).name(), "column id");
+                }
+                if (place != null) {
+                    throw new IllegalStateException(
+                        "source function [" + functions.get(i).name() + "] returned two columns with the same id"
+                    );
                 }
             }
         }

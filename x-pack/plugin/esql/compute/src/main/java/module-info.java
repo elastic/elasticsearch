@@ -10,6 +10,7 @@ module org.elasticsearch.compute {
     requires org.apache.lucene.analysis.common;
     requires org.apache.lucene.core;
     requires org.apache.lucene.highlighter;
+    requires org.apache.lucene.join;
     requires org.apache.lucene.memory;
     requires org.elasticsearch.base;
     requires org.elasticsearch.server;
@@ -50,5 +51,6 @@ module org.elasticsearch.compute {
     exports org.elasticsearch.compute.lucene.read;
     exports org.elasticsearch.compute.operator.fuse;
     exports org.elasticsearch.compute.lucene.query;
+    exports org.elasticsearch.compute.lucene.pass;
     exports org.elasticsearch.compute.expression;
 }

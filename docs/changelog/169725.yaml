@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 159298
+pr: 169725
+summary: Return null from `DATE_DIFF` for NULL-typed timestamps
+type: bug

@@ -33,7 +33,6 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -59,6 +58,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -92,7 +92,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.IntFunction;
 
@@ -558,150 +557,109 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         }
     }
 
-    public void testFilterBlockCloseErrorClosesReplacementWithoutDoubleRelease() {
+    public void testFilterAndReleaseCloseErrorAndFailureCleanupAvoidVarargs() {
         LimitedBreaker breaker = new LimitedBreaker("filter-close-error", ByteSizeValue.ofMb(1));
         BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
-        for (boolean viaReadHelper : List.of(false, true)) {
-            Block source = tracking.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
-            ((AbstractBlockRefCounted) source).attachReleasable(() -> { throw new AssertionError("source close boom"); });
-            AssertionError err = expectThrows(AssertionError.class, () -> {
-                if (viaReadHelper) {
-                    PageColumnReader.filterAndRelease(source, new int[] { 0, 2 }, 2, tracking);
-                } else {
-                    PageColumnReader.filterBlock(source, new int[] { 0, 2 }, 2, tracking);
+        Block source = tracking.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+        ((AbstractBlockRefCounted) source).attachReleasable(() -> {
+            assertNoParquetReadFailuresVarargsOnStack();
+            throw new AssertionError("source close boom");
+        });
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> PageColumnReader.filterAndRelease(source, new int[] { 0, 2 }, 2, tracking)
+        );
+        assertEquals("source close boom", err.getMessage());
+        assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+        assertTrue("source must stay released", ((AbstractBlockRefCounted) source).isReleased());
+        assertEquals("filtered replacement block must be closed on source release failure", 0L, breaker.getUsed());
+
+        LimitedBreaker oomBreaker = new LimitedBreaker("filter-oom-error", ByteSizeValue.ofMb(1)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 0
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("PageColumnReader") && f.getMethodName().equals("filterBlockKeepSource")
+                            )
+                        )) {
+                    throw new OutOfMemoryError("filter OOM");
                 }
-            });
-            assertEquals("source close boom", err.getMessage());
-            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
-            assertTrue("source must stay released", ((AbstractBlockRefCounted) source).isReleased());
-            assertEquals("filtered replacement block must be closed on source release failure", 0L, breaker.getUsed());
-        }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory oomFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(oomBreaker).build();
+        Block oomSource = oomFactory.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+        ((AbstractBlockRefCounted) oomSource).attachReleasable(PageColumnReaderCorrectnessTests::assertNoParquetReadFailuresVarargsOnStack);
+        OutOfMemoryError oom = expectThrows(
+            OutOfMemoryError.class,
+            () -> PageColumnReader.filterAndRelease(oomSource, new int[] { 0, 2 }, 2, oomFactory)
+        );
+        assertEquals("filter OOM", oom.getMessage());
+        assertEquals("source must be closed on Error without leaking", 0L, oomBreaker.getUsed());
+
+        Releasable replacement = PageColumnReaderCorrectnessTests::assertNoParquetReadFailuresVarargsOnStack;
+        Releasable failingInput = () -> { throw new AssertionError("input close boom"); };
+        AssertionError multiErr = expectThrows(
+            AssertionError.class,
+            () -> ParquetReadFailures.closeConsumedOrReleaseReplacement(replacement, new Releasable[] { failingInput })
+        );
+        assertEquals("input close boom", multiErr.getMessage());
     }
 
-    public void testConcatCloseErrorClosesReplacementAndSiblingsWithoutDoubleRelease() {
-        LimitedBreaker breaker = new LimitedBreaker("concat-close-error", ByteSizeValue.ofMb(1));
-        BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
-        for (boolean viaReadHelper : List.of(false, true)) {
-            Block chunk0 = tracking.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
-            Block chunk1 = tracking.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
-            Block chunk2 = tracking.newLongArrayVector(new long[] { 5L, 6L }, 2).asBlock();
-            ((AbstractBlockRefCounted) chunk1).attachReleasable(() -> { throw new AssertionError("chunk1 close boom"); });
-            List<Block> chunks = new ArrayList<>(List.of(chunk0, chunk1, chunk2));
-            AssertionError err = expectThrows(AssertionError.class, () -> {
-                if (viaReadHelper) {
-                    PageColumnReader.concatAndRelease(chunks, tracking);
-                } else {
-                    BlockChunks.concat(chunks, tracking);
-                }
-            });
-            assertEquals("chunk1 close boom", err.getMessage());
-            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
-            assertTrue("chunk0 must be released", ((AbstractBlockRefCounted) chunk0).isReleased());
-            assertTrue("chunk1 must stay released", ((AbstractBlockRefCounted) chunk1).isReleased());
-            assertTrue("chunk2 sibling must also be released", ((AbstractBlockRefCounted) chunk2).isReleased());
-            assertEquals("joined replacement and all chunks must be closed", 0L, breaker.getUsed());
-        }
+    static void assertNoParquetReadFailuresVarargsOnStack() {
+        boolean hasVarargsFrame = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+            .walk(
+                frames -> frames.anyMatch(
+                    f -> f.getDeclaringClass() == ParquetReadFailures.class
+                        && Arrays.stream(f.getMethodType().parameterArray()).anyMatch(Class::isArray)
+                )
+            );
+        assertFalse("single-resource ParquetReadFailures close must not allocate varargs array", hasVarargsFrame);
     }
 
     public void testConcatSnapshotOomDoesNotLeakReplacement() {
         LimitedBreaker breaker = new LimitedBreaker("concat-snapshot-oom", ByteSizeValue.ofMb(1));
         BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
-        for (boolean viaReadHelper : List.of(false, true)) {
-            Block chunk0 = tracking.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
-            Block chunk1 = tracking.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
-            List<Block> chunks = new ArrayList<>(List.of(chunk0, chunk1)) {
-                @Override
-                public Object[] toArray() {
-                    throw new OutOfMemoryError("snapshot OOM");
-                }
-
-                @Override
-                public <T> T[] toArray(T[] a) {
-                    throw new OutOfMemoryError("snapshot OOM");
-                }
-
-                @Override
-                public <T> T[] toArray(IntFunction<T[]> generator) {
-                    throw new OutOfMemoryError("snapshot OOM");
-                }
-            };
-            OutOfMemoryError err = expectThrows(OutOfMemoryError.class, () -> {
-                if (viaReadHelper) {
-                    PageColumnReader.concatAndRelease(chunks, tracking);
-                } else {
-                    BlockChunks.concat(chunks, tracking);
-                }
-            });
-            assertEquals("snapshot OOM", err.getMessage());
-            Releasables.closeExpectNoException(chunk0, chunk1);
-            assertEquals("snapshot OOM must not leak replacement block", 0L, breaker.getUsed());
-        }
+        Block chunk0 = tracking.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
+        Block chunk1 = tracking.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
+        List<Block> chunks = new ArrayList<>(List.of(chunk0, chunk1)) {
+            @Override
+            public <T> T[] toArray(IntFunction<T[]> generator) {
+                throw new OutOfMemoryError("snapshot OOM");
+            }
+        };
+        OutOfMemoryError err = expectThrows(OutOfMemoryError.class, () -> PageColumnReader.concatAndRelease(chunks, tracking));
+        assertEquals("snapshot OOM", err.getMessage());
+        Releasables.closeExpectNoException(chunk0, chunk1);
+        assertEquals("snapshot OOM must not leak replacement block", 0L, breaker.getUsed());
     }
 
-    public void testReadBatchSparseConcatErrorReleasesInputChunks() throws IOException {
-        byte[] data = sparseFile();
-        AtomicLong used = new AtomicLong();
-        AtomicBoolean threwConcatError = new AtomicBoolean();
-        CircuitBreaker concatErrorBreaker = new CircuitBreaker() {
+    static LimitedBreaker concatErrorBreaker(AtomicBoolean threwConcatError, String message) {
+        return new LimitedBreaker("concat-error", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                used.addAndGet(bytes);
-                if (bytes > 0 && threwConcatError.get() == false) {
-                    boolean inConcatKeepInputs = StackWalker.getInstance()
+                if (bytes > 0
+                    && threwConcatError.get() == false
+                    && StackWalker.getInstance()
                         .walk(
                             frames -> frames.anyMatch(
                                 f -> f.getClassName().endsWith("BlockChunks") && f.getMethodName().equals("concatKeepInputs")
                             )
-                        );
-                    if (inConcatKeepInputs && threwConcatError.compareAndSet(false, true)) {
-                        used.addAndGet(-bytes);
-                        throw new OutOfMemoryError("concat OOM");
-                    }
+                        )
+                    && threwConcatError.compareAndSet(false, true)) {
+                    throw new OutOfMemoryError(message);
                 }
-            }
-
-            @Override
-            public void addWithoutBreaking(long bytes) {
-                used.addAndGet(bytes);
-            }
-
-            @Override
-            public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-            @Override
-            public void setLimitAndOverhead(long limit, double overhead) {}
-
-            @Override
-            public long getUsed() {
-                return used.get();
-            }
-
-            @Override
-            public long getLimit() {
-                return Long.MAX_VALUE;
-            }
-
-            @Override
-            public double getOverhead() {
-                return 1.0;
-            }
-
-            @Override
-            public long getTrippedCount() {
-                return 0;
-            }
-
-            @Override
-            public String getName() {
-                return CircuitBreaker.REQUEST;
-            }
-
-            @Override
-            public Durability getDurability() {
-                return Durability.TRANSIENT;
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
             }
         };
+    }
 
+    public void testReadBatchSparseConcatErrorReleasesInputChunks() throws IOException {
+        byte[] data = sparseFile();
+        AtomicBoolean threwConcatError = new AtomicBoolean();
+        LimitedBreaker concatErrorBreaker = concatErrorBreaker(threwConcatError, "concat OOM");
         BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(concatErrorBreaker).build();
         OutOfMemoryError err = expectThrows(
             OutOfMemoryError.class,

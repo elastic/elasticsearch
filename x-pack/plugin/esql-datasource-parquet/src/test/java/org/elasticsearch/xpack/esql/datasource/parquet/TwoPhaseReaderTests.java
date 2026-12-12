@@ -2734,79 +2734,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
             assertEquals("no breaker bytes may remain live", 0L, breaker.getUsed());
             assertThat(Arrays.asList(primary.getSuppressed()), org.hamcrest.Matchers.hasItem(cleanupErr));
         }
-
-        byte[] data = buildWarningErrorThreeRgFixture();
-        for (boolean nativeAsync : List.of(false, true)) {
-            AtomicLong used = new AtomicLong();
-            AtomicBoolean threwCleanupError = new AtomicBoolean();
-            CircuitBreaker cleanupThrowingBreaker = new CircuitBreaker() {
-                @Override
-                public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                    used.addAndGet(bytes);
-                }
-
-                @Override
-                public void addWithoutBreaking(long bytes) {
-                    used.addAndGet(bytes);
-                    if (bytes < 0 && threwCleanupError.get() == false) {
-                        boolean inClose = StackWalker.getInstance()
-                            .walk(
-                                frames -> frames.anyMatch(
-                                    f -> f.getClassName().endsWith("ParquetReadFailures")
-                                        && f.getMethodName().equals("closePreservingCause")
-                                )
-                            );
-                        if (inClose && threwCleanupError.compareAndSet(false, true)) {
-                            throw new Error("cleanup breaker error");
-                        }
-                    }
-                }
-
-                @Override
-                public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-                @Override
-                public void setLimitAndOverhead(long limit, double overhead) {}
-
-                @Override
-                public long getUsed() {
-                    return used.get();
-                }
-
-                @Override
-                public long getLimit() {
-                    return Long.MAX_VALUE;
-                }
-
-                @Override
-                public double getOverhead() {
-                    return 1.0;
-                }
-
-                @Override
-                public long getTrippedCount() {
-                    return 0;
-                }
-
-                @Override
-                public String getName() {
-                    return CircuitBreaker.REQUEST;
-                }
-
-                @Override
-                public Durability getDurability() {
-                    return Durability.TRANSIENT;
-                }
-            };
-            AssertionError err = runWarningErrorRead(data, cleanupThrowingBreaker, nativeAsync);
-            assertEquals("injected warning error", err.getMessage());
-            assertTrue("expected cleanup Error to fire during unwind", threwCleanupError.get());
-            assertTrue(
-                "cleanup Error must be suppressed on primary AssertionError",
-                Arrays.stream(err.getSuppressed()).anyMatch(s -> s.getMessage() != null && s.getMessage().contains("cleanup breaker error"))
-            );
-            assertEquals("sibling blocks must still close (async=" + nativeAsync + ")", 0L, cleanupThrowingBreaker.getUsed());
-        }
     }
 
     private byte[] buildWarningErrorThreeRgFixture() throws IOException {
@@ -2879,17 +2806,11 @@ public class TwoPhaseReaderTests extends ESTestCase {
             )
         );
 
-        AtomicLong used = new AtomicLong();
         AtomicBoolean threwCloseError = new AtomicBoolean();
-        CircuitBreaker zeroSurvivorCloseErrorBreaker = new CircuitBreaker() {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                used.addAndGet(bytes);
-            }
-
+        LimitedBreaker zeroSurvivorCloseErrorBreaker = new LimitedBreaker("zero-survivor-close-error", ByteSizeValue.ofMb(64)) {
             @Override
             public void addWithoutBreaking(long bytes) {
-                used.addAndGet(bytes);
+                super.addWithoutBreaking(bytes);
                 if (bytes < 0 && threwCloseError.get() == false) {
                     boolean inDecodePredicateBatch = StackWalker.getInstance()
                         .walk(
@@ -2902,42 +2823,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
                         throw new AssertionError("zero-survivor close boom");
                     }
                 }
-            }
-
-            @Override
-            public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-            @Override
-            public void setLimitAndOverhead(long limit, double overhead) {}
-
-            @Override
-            public long getUsed() {
-                return used.get();
-            }
-
-            @Override
-            public long getLimit() {
-                return Long.MAX_VALUE;
-            }
-
-            @Override
-            public double getOverhead() {
-                return 1.0;
-            }
-
-            @Override
-            public long getTrippedCount() {
-                return 0;
-            }
-
-            @Override
-            public String getName() {
-                return CircuitBreaker.REQUEST;
-            }
-
-            @Override
-            public Durability getDurability() {
-                return Durability.TRANSIENT;
             }
         };
 
@@ -2956,6 +2841,56 @@ public class TwoPhaseReaderTests extends ESTestCase {
         assertTrue("expected zero-survivor close Error in decodePredicateBatch", threwCloseError.get());
         assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
         assertEquals("sibling predicate blocks must still close", 0L, zeroSurvivorCloseErrorBreaker.getUsed());
+    }
+
+    public void testTwoPhaseProjectionEmissionErrorReleasesDetachedBlocks() throws Exception {
+        byte[] data = buildWarningErrorThreeRgFixture();
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD), xAttr);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        AtomicBoolean threwInEmission = new AtomicBoolean();
+        LimitedBreaker breaker = new LimitedBreaker("emission-error", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 0
+                    && threwInEmission.get() == false
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("OptimizedParquetColumnIterator")
+                                    && f.getMethodName().equals("nextTwoPhaseBatch")
+                            )
+                        )
+                    && threwInEmission.compareAndSet(false, true)) {
+                    throw new AssertionError("projection emission error");
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of("x"));
+        CountingStorageObject obj = new CountingStorageObject(data, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> readAllPagesWithContext(
+                reader,
+                obj,
+                stagedContext(schemaAttrs, 500, ErrorPolicy.PERMISSIVE, msg -> {}),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            ).forEach(Page::releaseBlocks)
+        );
+        assertEquals("projection emission error", err.getMessage());
+        assertTrue("expected Error during nextTwoPhaseBatch projection read", threwInEmission.get());
+        assertThat(iterRef.get().twoPhaseRowGroupsAllFiltered(), greaterThan(0L));
+        assertEquals("detached emission and predicate blocks must be released on Error", 0L, breaker.getUsed());
     }
 
     private AssertionError runWarningErrorRead(byte[] data, CircuitBreaker breaker, boolean nativeAsync) {

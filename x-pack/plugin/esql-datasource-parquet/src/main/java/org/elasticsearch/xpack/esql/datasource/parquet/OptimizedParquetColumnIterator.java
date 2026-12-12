@@ -4320,6 +4320,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int sourceRows = state.currentSourceRows();
         int survivorCount = state.currentSurvivorCount();
         int[] survivorPositions = state.currentSurvivorPositions();
+        // Allocate the output array before detaching predicateBlocks from state so an OOM here
+        // leaves the iterator state owning the batch for close().
+        Block[] blocks = new Block[attributes.size()];
         Block[] predicateBlocks = state.takeCurrentPredicateBlocks();
 
         // Ownership invariant for the rest of this method: every predicate Block lives in EXACTLY
@@ -4333,9 +4336,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // CircuitBreakingException from a projection allocation) then triggered a double-release
         // when the catch closed both arrays — observed as the production crash on q23 with a
         // selective LIKE filter.
-        Block[] blocks = new Block[attributes.size()];
         int emitCount = survivorCount;
         boolean budgetExhaustsBatch = false;
+        Page page;
         try {
             // Apply the row budget to survivor count: if the budget is smaller than the number of
             // surviving rows in this batch, truncate predicate and projection blocks to the first
@@ -4421,13 +4424,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
                 }
             }
-        } catch (CircuitBreakingException e) {
+            page = new Page(blocks);
+        } catch (CircuitBreakingException | Error e) {
             // Invariant: blocks[] and predicateBlocks[] hold disjoint references at every point
             // in the loop above (eager null-on-transfer for predicate slots; readColumnBlockNoCleanup
             // for projection slots leaves blocks[] alone on failure). Closing both arrays here
-            // therefore releases each Block exactly once. Surface the breaker exception unwrapped
-            // to match the sibling iterator paths so upstream operators (LIMIT, exchange, breaker
-            // telemetry) classify it correctly.
+            // therefore releases each Block exactly once. Surface breaker exceptions and Errors
+            // unwrapped so upstream handlers classify them correctly.
             ParquetReadFailures.closePreservingCause(e, blocks);
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
@@ -4460,7 +4463,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(emitCount);
         }
-        return new Page(blocks);
+        return page;
     }
 
     /**
@@ -4486,7 +4489,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (newCount == source.getPositionCount()) {
             return source;
         }
-        int[] head = UninitializedArrays.newIntArray(newCount);
+        int[] head;
+        try {
+            head = UninitializedArrays.newIntArray(newCount);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, source);
+            throw e;
+        }
         for (int i = 0; i < newCount; i++) {
             head[i] = i;
         }

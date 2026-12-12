@@ -40,12 +40,47 @@ final class ParquetReadFailures {
     private ParquetReadFailures() {}
 
     /**
+     * Closes {@code releasable} via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} rather than
+     * replacing {@code cause}, without varargs array allocation.
+     */
+    static void closePreservingCause(Throwable cause, @Nullable Releasable releasable) {
+        closeOne(cause, releasable);
+    }
+
+    /**
+     * Closes two releasables via {@link Releasables#close}, adding any thrown
+     * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} and continuing to
+     * the second slot, without varargs array allocation.
+     */
+    static void closePreservingCause(Throwable cause, @Nullable Releasable first, @Nullable Releasable second) {
+        closeOne(cause, first);
+        closeOne(cause, second);
+    }
+
+    /**
      * Closes {@code releasables} via {@link Releasables#close}, adding any thrown
      * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} and continuing
      * through every remaining slot rather than stranding sibling resources or replacing {@code cause}.
      */
     static void closePreservingCause(Throwable cause, Releasable... releasables) {
         closeAll(cause, releasables);
+    }
+
+    /**
+     * Closes {@code consumed} once without allocating a varargs array. If closing fails with a
+     * {@link RuntimeException} or {@link Error}, also closes {@code replacement} preserving the
+     * close failure as primary, and rethrows it.
+     */
+    static void closeConsumedOrReleaseReplacement(Releasable replacement, @Nullable Releasable consumed) {
+        Throwable failure = closeOne(null, consumed);
+        if (failure != null) {
+            closeOne(failure, replacement);
+            if (failure instanceof Error err) {
+                throw err;
+            }
+            throw (RuntimeException) failure;
+        }
     }
 
     /**
@@ -56,7 +91,7 @@ final class ParquetReadFailures {
     static void closeConsumedOrReleaseReplacement(Releasable replacement, Releasable... consumed) {
         Throwable failure = closeAll(null, consumed);
         if (failure != null) {
-            closeAll(failure, replacement);
+            closeOne(failure, replacement);
             if (failure instanceof Error err) {
                 throw err;
             }
@@ -67,14 +102,20 @@ final class ParquetReadFailures {
     @Nullable
     private static Throwable closeAll(@Nullable Throwable primary, Releasable... releasables) {
         for (Releasable releasable : releasables) {
-            try {
-                Releasables.close(releasable);
-            } catch (RuntimeException | Error cleanupFailure) {
-                if (primary == null) {
-                    primary = cleanupFailure;
-                } else if (cleanupFailure != primary) {
-                    primary.addSuppressed(cleanupFailure);
-                }
+            primary = closeOne(primary, releasable);
+        }
+        return primary;
+    }
+
+    @Nullable
+    private static Throwable closeOne(@Nullable Throwable primary, @Nullable Releasable releasable) {
+        try {
+            Releasables.close(releasable);
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (primary == null) {
+                primary = cleanupFailure;
+            } else if (cleanupFailure != primary) {
+                primary.addSuppressed(cleanupFailure);
             }
         }
         return primary;

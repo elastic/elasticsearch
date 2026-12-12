@@ -28,13 +28,14 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -78,7 +79,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -757,6 +757,42 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         }
     }
 
+    private static LimitedBreaker closeFaultBreaker(
+        AtomicInteger closeReleases,
+        int throwAtRelease,
+        AtomicBoolean threw,
+        @org.elasticsearch.core.Nullable String extraFrameSuffix,
+        String message
+    ) {
+        return new LimitedBreaker("close-fault", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                super.addWithoutBreaking(bytes);
+                if (bytes < 0) {
+                    boolean match = StackWalker.getInstance().walk(frames -> {
+                        boolean[] flags = new boolean[2];
+                        flags[1] = extraFrameSuffix == null;
+                        frames.forEach(f -> {
+                            if (f.getClassName().endsWith("ParquetReadFailures")
+                                && f.getMethodName().equals("closeConsumedOrReleaseReplacement")) {
+                                flags[0] = true;
+                            }
+                            if (extraFrameSuffix != null
+                                && f.getClassName().endsWith(extraFrameSuffix)
+                                && f.getMethodName().equals("closeInternal")) {
+                                flags[1] = true;
+                            }
+                        });
+                        return flags[0] && flags[1];
+                    });
+                    if (match && closeReleases.incrementAndGet() == throwAtRelease && threw.compareAndSet(false, true)) {
+                        throw new AssertionError(message);
+                    }
+                }
+            }
+        };
+    }
+
     public void testStitchAndGatherCloseErrorReleasesOnceWithoutDoubleClose() throws IOException {
         byte[] data = writeMultiRowGroupFile(2000);
         StorageObject so = createStorageObject(data);
@@ -767,70 +803,10 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         long pos1 = fullFooter.getBlocks().get(0).getRowCount() + 1L;
         long pos2 = fullFooter.getBlocks().get(0).getRowCount() + fullFooter.getBlocks().get(1).getRowCount() + 1L;
 
-        AtomicLong used = new AtomicLong();
         AtomicInteger closeReleases = new AtomicInteger();
         AtomicBoolean threwOnMiddleChunk = new AtomicBoolean();
-        CircuitBreaker middleChunkCloseErrorBreaker = new CircuitBreaker() {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                used.addAndGet(bytes);
-            }
-
-            @Override
-            public void addWithoutBreaking(long bytes) {
-                used.addAndGet(bytes);
-                if (bytes < 0) {
-                    boolean inCloseConsumed = StackWalker.getInstance()
-                        .walk(
-                            frames -> frames.anyMatch(
-                                f -> f.getClassName().endsWith("ParquetReadFailures")
-                                    && f.getMethodName().equals("closeConsumedOrReleaseReplacement")
-                            )
-                        );
-                    if (inCloseConsumed && closeReleases.incrementAndGet() == 2 && threwOnMiddleChunk.compareAndSet(false, true)) {
-                        throw new AssertionError("middle chunk close boom");
-                    }
-                }
-            }
-
-            @Override
-            public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-            @Override
-            public void setLimitAndOverhead(long limit, double overhead) {}
-
-            @Override
-            public long getUsed() {
-                return used.get();
-            }
-
-            @Override
-            public long getLimit() {
-                return Long.MAX_VALUE;
-            }
-
-            @Override
-            public double getOverhead() {
-                return 1.0;
-            }
-
-            @Override
-            public long getTrippedCount() {
-                return 0;
-            }
-
-            @Override
-            public String getName() {
-                return CircuitBreaker.REQUEST;
-            }
-
-            @Override
-            public Durability getDurability() {
-                return Durability.TRANSIENT;
-            }
-        };
-
-        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(middleChunkCloseErrorBreaker).build();
+        LimitedBreaker breaker = closeFaultBreaker(closeReleases, 2, threwOnMiddleChunk, null, "middle chunk close boom");
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {
             AssertionError err = expectThrows(
@@ -840,7 +816,40 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             assertEquals("middle chunk close boom", err.getMessage());
             assertTrue("expected middle chunk close failure to trigger", threwOnMiddleChunk.get());
             assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
-            assertEquals("all bucket blocks and replacement must be released", 0L, middleChunkCloseErrorBreaker.getUsed());
+            assertEquals("all bucket blocks and replacement must be released", 0L, breaker.getUsed());
+        }
+
+        // Verify stitchAndGather's single-source closeConsumedOrReleaseReplacement(filtered, toClose)
+        // uses fixed-arity close without allocating a Releasable[] varargs array.
+        AtomicBoolean checkedToClose = new AtomicBoolean();
+        LimitedBreaker singleCloseCheckBreaker = new LimitedBreaker("single-close-check", ByteSizeValue.ofMb(64)) {
+            final AtomicInteger closes = new AtomicInteger();
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                super.addWithoutBreaking(bytes);
+                if (bytes < 0
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("ParquetReadFailures")
+                                    && f.getMethodName().equals("closeConsumedOrReleaseReplacement")
+                            )
+                        )
+                    && closes.incrementAndGet() == 4) {
+                    checkedToClose.set(true);
+                    PageColumnReaderCorrectnessTests.assertNoParquetReadFailuresVarargsOnStack();
+                }
+            }
+        };
+        BlockFactory checkFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(singleCloseCheckBreaker).build();
+        ParquetFormatReader checkReader = new ParquetFormatReader(checkFactory);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, checkReader, fullFooter, ErrorPolicy.PERMISSIVE)) {
+            try (Block result = extractor.extract("v", new long[] { pos0, pos1, pos2 }, checkFactory)) {
+                assertEquals(3, result.getPositionCount());
+            }
+            assertTrue("expected closeConsumedOrReleaseReplacement(filtered, toClose) to run", checkedToClose.get());
+            assertEquals(0L, singleCloseCheckBreaker.getUsed());
         }
     }
 
@@ -849,78 +858,10 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         StorageObject so = createStorageObject(data);
         ParquetMetadata fullFooter = loadFooter(so);
 
-        AtomicLong used = new AtomicLong();
         AtomicInteger closeReleases = new AtomicInteger();
         AtomicBoolean threwOnMiddleChunk = new AtomicBoolean();
-        CircuitBreaker middleChunkCloseErrorBreaker = new CircuitBreaker() {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                used.addAndGet(bytes);
-            }
-
-            @Override
-            public void addWithoutBreaking(long bytes) {
-                used.addAndGet(bytes);
-                if (bytes < 0) {
-                    boolean inVectorCloseDuringConsumedClose = StackWalker.getInstance().walk(frames -> {
-                        boolean[] flags = new boolean[2];
-                        frames.forEach(f -> {
-                            if (f.getClassName().endsWith("ParquetReadFailures")
-                                && f.getMethodName().equals("closeConsumedOrReleaseReplacement")) {
-                                flags[0] = true;
-                            }
-                            if (f.getClassName().endsWith("Vector") && f.getMethodName().equals("closeInternal")) {
-                                flags[1] = true;
-                            }
-                        });
-                        return flags[0] && flags[1];
-                    });
-                    if (inVectorCloseDuringConsumedClose
-                        && closeReleases.incrementAndGet() == 2
-                        && threwOnMiddleChunk.compareAndSet(false, true)) {
-                        throw new AssertionError("middle list chunk close boom");
-                    }
-                }
-            }
-
-            @Override
-            public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-            @Override
-            public void setLimitAndOverhead(long limit, double overhead) {}
-
-            @Override
-            public long getUsed() {
-                return used.get();
-            }
-
-            @Override
-            public long getLimit() {
-                return Long.MAX_VALUE;
-            }
-
-            @Override
-            public double getOverhead() {
-                return 1.0;
-            }
-
-            @Override
-            public long getTrippedCount() {
-                return 0;
-            }
-
-            @Override
-            public String getName() {
-                return CircuitBreaker.REQUEST;
-            }
-
-            @Override
-            public Durability getDurability() {
-                return Durability.TRANSIENT;
-            }
-        };
-
-        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(middleChunkCloseErrorBreaker).build();
+        LimitedBreaker breaker = closeFaultBreaker(closeReleases, 2, threwOnMiddleChunk, "Vector", "middle list chunk close boom");
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {
             AssertionError err = expectThrows(
@@ -930,7 +871,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             assertEquals("middle list chunk close boom", err.getMessage());
             assertTrue("expected middle list chunk close failure to trigger", threwOnMiddleChunk.get());
             assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
-            assertEquals("all list chunks and replacement must be released", 0L, middleChunkCloseErrorBreaker.getUsed());
+            assertEquals("all list chunks and replacement must be released", 0L, breaker.getUsed());
         }
     }
 
@@ -939,65 +880,8 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         StorageObject so = createStorageObject(data);
         ParquetMetadata fullFooter = loadFooter(so);
 
-        AtomicLong used = new AtomicLong();
         AtomicBoolean threwOnConcat = new AtomicBoolean();
-        CircuitBreaker concatErrorBreaker = new CircuitBreaker() {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                boolean inConcat = StackWalker.getInstance()
-                    .walk(
-                        frames -> frames.anyMatch(
-                            f -> f.getClassName().endsWith("BlockChunks") && f.getMethodName().equals("concatKeepInputs")
-                        )
-                    );
-                if (inConcat && threwOnConcat.compareAndSet(false, true)) {
-                    throw new OutOfMemoryError("list concat OOM");
-                }
-                used.addAndGet(bytes);
-            }
-
-            @Override
-            public void addWithoutBreaking(long bytes) {
-                used.addAndGet(bytes);
-            }
-
-            @Override
-            public void circuitBreak(String fieldName, long bytesNeeded) {}
-
-            @Override
-            public void setLimitAndOverhead(long limit, double overhead) {}
-
-            @Override
-            public long getUsed() {
-                return used.get();
-            }
-
-            @Override
-            public long getLimit() {
-                return Long.MAX_VALUE;
-            }
-
-            @Override
-            public double getOverhead() {
-                return 1.0;
-            }
-
-            @Override
-            public long getTrippedCount() {
-                return 0;
-            }
-
-            @Override
-            public String getName() {
-                return CircuitBreaker.REQUEST;
-            }
-
-            @Override
-            public Durability getDurability() {
-                return Durability.TRANSIENT;
-            }
-        };
-
+        LimitedBreaker concatErrorBreaker = PageColumnReaderCorrectnessTests.concatErrorBreaker(threwOnConcat, "list concat OOM");
         BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(concatErrorBreaker).build();
         ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {

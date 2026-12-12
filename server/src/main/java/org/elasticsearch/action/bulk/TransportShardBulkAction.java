@@ -592,15 +592,22 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     ) {
         final var mapperService = primary.mapperService();
         final long initialMappingVersion = mapperService.mappingVersion();
+        final String resultId = result.getId();
         try {
-            if (mapperService.isNoOpUpdate(result.getRequiredMappingUpdate())) {
-                context.resetForNoopMappingUpdateRetry(mapperService.mappingVersion());
+            final MappingLookup mappings = mapperService.mappingLookup();
+            if (result.getRequiredDynamicMappingUpdate().isStaleUpdate(mappings)) {
+                context.resetForNoopMappingUpdateRetry(mappings);
+                return true;
+            }
+            if (mapperService.validateDynamicMappingUpdate(result.getRequiredMappingUpdate())) {
+                // make sure we use the latest mappings
+                context.resetForNoopMappingUpdateRetry(mapperService.mappingLookup());
                 return true;
             }
         } catch (Exception e) {
             logger.info(() -> format("%s mapping update rejected by primary", primary.shardId()), e);
-            assert result.getId() != null;
-            onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+            assert resultId != null;
+            onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
             return true;
         }
 
@@ -611,6 +618,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         final ActionListener<Void> mappingUpdateListener = new ActionListener<>() {
             @Override
             public void onResponse(Void v) {
+                mapperService.onDynamicMappingUpdateAccepted();
                 context.markAsRequiringMappingUpdate();
                 waitForMappingUpdate.accept(ActionListener.runAfter(new ActionListener<>() {
                     @Override
@@ -621,6 +629,20 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
                     @Override
                     public void onFailure(Exception e) {
+                        if (e instanceof MapperException) {
+                            // the wait only fails with a MapperException when it times out, which means that
+                            // the master accepted the update without the mapping version changing. It is
+                            // possible that this is due to the DocumentParser incorrectly sending an update
+                            // when it should have marked it as a no-op, so we log it for later inspection.
+                            logger.warn(
+                                () -> format(
+                                    "%s timed out waiting for the mapping version to change after the master accepted "
+                                        + "a dynamic mapping update: %s",
+                                    primary.shardId(),
+                                    mappingUpdate
+                                )
+                            );
+                        }
                         context.failOnMappingUpdate(e);
                     }
                 }, () -> itemDoneListener.onResponse(null)), initialMappingVersion);
@@ -628,7 +650,10 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
             @Override
             public void onFailure(Exception e) {
-                onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+                if (isRejectedMappingUpdate(e)) {
+                    mapperService.onDynamicMappingUpdateRejected();
+                }
+                onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
                 // Requesting mapping update failed, so we don't have to wait for a cluster state update
                 assert context.isInitial();
                 itemDoneListener.onResponse(null);

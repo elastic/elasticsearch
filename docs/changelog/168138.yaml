@@ -1,0 +1,5 @@
+area: Mapping
+issues: []
+pr: 168138
+summary: Rework dynamic mapping `isNoOpUpdate` check on primaries
+type: bug

@@ -62,6 +62,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_orders}: only {@code id}.</li>
  *     <li>{@code ne_lookup}: a lookup index with {@code id} and nested {@code items}.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
+ *     <li>{@code ne_text}: nested {@code items} with {@code note}, a {@code text} field that reports the {@code standard} analyzer,
+ *     {@code legacy}, a {@code text} field that reports none, and {@code gapped}, one with a {@code position_increment_gap} of 7.</li>
  *     <li>{@code ne_ts}: a time-series index with nested {@code items}.</li>
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
@@ -458,6 +460,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_text", resolution("ne_text", textIndex()))
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -487,6 +490,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.parts.pn", "keyword"),
             field("events", "nested"),
             field("events.start", "long")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse textIndex() {
+        return index(
+            "ne_text",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer("standard")
+                .indexAnalyzerPositionIncrementGap(100)
+                .build(),
+            field("items.legacy", "text"),
+            new IndexFieldCapabilitiesBuilder("items.gapped", "text").indexAnalyzer("standard").indexAnalyzerPositionIncrementGap(7).build()
         );
     }
 

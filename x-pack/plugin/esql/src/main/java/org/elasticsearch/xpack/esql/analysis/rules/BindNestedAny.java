@@ -25,6 +25,8 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -121,8 +123,35 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         Inputs inputs = inputs(nested, input, reads, schema);
-        Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
+        Expression bound = searchChildrenPerRow(nested, body).transformUp(
+            Attribute.class,
+            attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute)
+        );
         return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+    }
+
+    /**
+     * Makes each full-text function of {@code body} search the values of the child it names row by row, as the analyzer the mapping
+     * gives the child: the children are read in memory wherever Lucene does not run the search. A child that no row-by-row search
+     * can stand in for, or anything else than a child, is an error.
+     */
+    private static Expression searchChildrenPerRow(NestedAny nested, Expression body) {
+        return body.transformUp(SingleFieldFullTextFunction.class, function -> {
+            String analyzer = function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField
+                ? FullTextFunction.nestedChildAnalyzer(function, child)
+                : null;
+            if (analyzer == null) {
+                throw error(
+                    nested,
+                    "NESTED_ANY cannot search ["
+                        + function.field().sourceText()
+                        + "] with ["
+                        + function.functionName()
+                        + "]: only a text field whose analyzer all indices report and agree on, or a keyword field, can be searched"
+                );
+            }
+            return function.searchingPerRow(analyzer);
+        });
     }
 
     /** The private nested schema in the plan's output, by name, and the paths of the nested objects it describes. */

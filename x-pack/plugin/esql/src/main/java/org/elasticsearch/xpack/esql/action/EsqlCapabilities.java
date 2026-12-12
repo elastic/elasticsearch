@@ -4435,6 +4435,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL vector matching with group modifiers ({@code on}/{@code ignoring}/{@code group_left}/{@code group_right})
+         * over operands whose labels stay in a container rather than concrete columns.
+         * Gates csv-spec coverage of those shapes.
+         */
+        PROMQL_BINARY_GROUP_MODIFIER(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),

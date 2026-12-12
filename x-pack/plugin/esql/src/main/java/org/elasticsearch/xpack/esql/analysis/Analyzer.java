@@ -1409,7 +1409,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             errors.add("metadata field [" + ma.name() + "] is not supported by the EQL command; " + hint);
                         }
                     }
-                    // MetadataAttribute.create returned an unresolved expression: unknown name or a wildcard (the EQL
+                    // Left unresolved because no metadata name answers it: an unknown name or a wildcard (the EQL
                     // delegate resolves no custom tags). Read pattern(), not name() — name() throws on an unresolved node.
                     case UnresolvedMetadataAttributeExpression um -> errors.add("unknown metadata field [" + um.pattern() + "]; " + hint);
                     default -> throw new IllegalStateException("Unexpected metadata type: " + metadata.getClass().getName());

@@ -1069,6 +1069,26 @@ public abstract class SimdVecLibrary {
         ashFastScanBulk_raw(codes, tables, pairs, scores);
     }
 
+    /** Applies the five big-endian ASH columns to selected scores and returns their maximum. */
+    @Function("vec_ash_apply_corrections_bulk")
+    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+    abstract float ashApplyCorrectionsBulk(
+        @RawAddress @VectorSegment(
+            countParam = "count",
+            elementBits = AshScoreCorrections.BYTES_PER_VECTOR * Byte.SIZE
+        ) MemorySegment corrections,
+        int count,
+        int mask,
+        int mode,
+        float invQScale,
+        float qOffset,
+        float constantCorrection,
+        float queryDotCentroid,
+        float queryCentroidSqDist,
+        float centroidNormSq,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
+
     // --- Corrections (DiskBBQ) ---
     //
     // The corrections kernels read a caller-described layout rather than a plain vector, so they carry

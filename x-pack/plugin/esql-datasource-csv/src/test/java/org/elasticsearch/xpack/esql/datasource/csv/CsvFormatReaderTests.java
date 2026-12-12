@@ -35,16 +35,13 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
 import org.elasticsearch.xpack.esql.datasources.DrainSimulatingStorageObject;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -92,6 +89,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.lessThan;
@@ -128,7 +126,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testCsvBareNumericDateNanosRejectsNegative() throws Exception {
         StorageObject object = createStorageObject("-1\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.DATE_NANOS));
+        List<DatasetField> readSchema = List.of(datasetColumn("ts", DataType.DATE_NANOS, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "error_mode", "null_field")
         );
@@ -172,7 +170,7 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     private void assertInferredDateNanosRoundTrips(CsvFormatReader reader, String text) throws Exception {
         StorageObject object = createStorageObject(text);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(2, schema.size());
         assertEquals("ts", schema.get(1).name());
         assertEquals(DataType.DATE_NANOS, schema.get(1).dataType());
@@ -212,7 +210,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             """;
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
         StorageObject object = createStorageObject(csv);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
 
         try (
@@ -235,7 +233,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testDeclaredDatetimeColumnStillReadsABareNumberAsAnEpoch() throws Exception {
         StorageObject object = createStorageObject("v:datetime\n42\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(DataType.DATETIME, schema.get(0).dataType());
         try (
             CloseableIterator<Page> it = reader.read(
@@ -259,9 +257,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testRaggedHeaderlessFileInfersFromTheWidestRow() throws Exception {
         StorageObject object = createStorageObject("a\nb,c\n");
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("the widest row decides the column count", 2, schema.size());
-        for (Attribute a : schema) {
+        for (DatasetField a : schema) {
             assertEquals(DataType.KEYWORD, a.dataType());
         }
     }
@@ -286,7 +284,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "schema_sample_size", 2)
         );
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("inferred schema names only columns from the widest sampled row, not from later wider rows", 2, schema.size());
     }
 
@@ -378,9 +376,9 @@ public class CsvFormatReaderTests extends ESTestCase {
             .value();
         String csv = "1,2,3,4\n5,6,7,8\n";
         assertEquals(4, reader.schema(createStorageObject(csv)).size());
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "column1", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "column2", DataType.INTEGER)
+        List<DatasetField> declared = List.of(
+            datasetColumn("column1", DataType.INTEGER, false),
+            datasetColumn("column2", DataType.INTEGER, false)
         );
         assertEquals(2, readRowCount(reader, createStorageObject(csv), declared, null));
     }
@@ -438,7 +436,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testDeclaredBindingChargesWideHeaderToTheBreakerAndReleasesIt() throws Exception {
         int columns = 5_000;
         String csv = header(columns) + "\n" + "1,".repeat(columns - 1) + "1\n";
-        List<Attribute> declared = List.of(new ReferenceAttribute(Source.EMPTY, null, "c7", DataType.LONG));
+        List<DatasetField> declared = List.of(datasetColumn("c7", DataType.LONG, false));
         FormatReadContext context = FormatReadContext.builder().batchSize(10).readSchema(declared).projectedColumns(List.of("c7")).build();
 
         // Roomy breaker: the declared column binds although the file is far past the schema cap, and nothing stays charged.
@@ -477,7 +475,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testPositionalBindingChargesHeaderOfDelimitersToTheBreaker() {
         String csv = ",".repeat(200_000) + "\n1\n";
-        List<Attribute> pinned = List.of(new ReferenceAttribute(Source.EMPTY, null, "c0", DataType.LONG));
+        List<DatasetField> pinned = List.of(datasetColumn("c0", DataType.LONG, false));
         FormatReadContext context = FormatReadContext.builder().batchSize(10).readSchema(pinned).projectedColumns(List.of("c0")).build();
         BigArrays tight = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofKb(256)).withCircuitBreaking();
         CircuitBreaker tightBreaker = tight.breakerService().getBreaker(CircuitBreaker.REQUEST);
@@ -590,7 +588,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         Map<String, Object> config = Map.of("header_row", false, "schema_sample_size", n);
 
         CsvFormatReader typeAtBoundaryReader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(config);
-        List<Attribute> typeAtBoundary = typeAtBoundaryReader.metadata(createStorageObject("1\n2\noops\n")).schema();
+        List<DatasetField> typeAtBoundary = typeAtBoundaryReader.metadata(createStorageObject("1\n2\noops\n")).schema();
         assertEquals(
             "a type anomaly on the last sampled row must be absorbed (widened)",
             DataType.KEYWORD,
@@ -598,7 +596,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         );
 
         CsvFormatReader typePastBoundaryReader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(config);
-        List<Attribute> typePastBoundary = typePastBoundaryReader.metadata(createStorageObject("1\n2\n3\noops\n")).schema();
+        List<DatasetField> typePastBoundary = typePastBoundaryReader.metadata(createStorageObject("1\n2\n3\noops\n")).schema();
         assertEquals(
             "the same type anomaly one row past the sample must not be absorbed",
             DataType.INTEGER,
@@ -606,11 +604,11 @@ public class CsvFormatReaderTests extends ESTestCase {
         );
 
         CsvFormatReader widthAtBoundaryReader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(config);
-        List<Attribute> widthAtBoundary = widthAtBoundaryReader.metadata(createStorageObject("1,a\n2,b\n3,c,extra\n")).schema();
+        List<DatasetField> widthAtBoundary = widthAtBoundaryReader.metadata(createStorageObject("1,a\n2,b\n3,c,extra\n")).schema();
         assertEquals("a width anomaly on the last sampled row must be absorbed (widened)", 3, widthAtBoundary.size());
 
         CsvFormatReader widthPastBoundaryReader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(config);
-        List<Attribute> widthPastBoundary = widthPastBoundaryReader.metadata(createStorageObject("1,a\n2,b\n3,c\n4,d,extra\n")).schema();
+        List<DatasetField> widthPastBoundary = widthPastBoundaryReader.metadata(createStorageObject("1,a\n2,b\n3,c\n4,d,extra\n")).schema();
         assertEquals("the same width anomaly one row past the sample must not be absorbed", 2, widthPastBoundary.size());
     }
 
@@ -624,7 +622,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(4, schema.size());
         assertEquals("id", schema.get(0).name());
@@ -636,8 +634,8 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals("active", schema.get(3).name());
         assertEquals(DataType.BOOLEAN, schema.get(3).dataType());
 
-        for (Attribute attr : schema) {
-            assertEquals(Nullability.TRUE, attr.nullable());
+        for (DatasetField attr : schema) {
+            assertTrue(attr.nullable());
         }
     }
 
@@ -662,7 +660,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testCustomNullValueInferenceUnderNoTrim() throws IOException {
         StorageObject object = createStorageObject("id,score\n1,NA\n2,7\n");
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("null_value", "NA"));
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals("score", schema.get(1).name());
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
     }
@@ -672,15 +670,15 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** Quoted header names (pandas/pyarrow/Excel default) resolve without the quote characters. */
     public void testQuotedHeaderNamesUnquoted() throws IOException {
         StorageObject object = createStorageObject("\"id\",\"a\",\"b\"\n1,-5,10\n");
-        List<Attribute> schema = new CsvFormatReader(blockFactory).schema(object);
-        assertEquals(List.of("id", "a", "b"), schema.stream().map(Attribute::name).toList());
+        List<DatasetField> schema = new CsvFormatReader(blockFactory).schema(object);
+        assertEquals(List.of("id", "a", "b"), schema.stream().map(DatasetField::name).toList());
     }
 
     /** A quoted header field containing the delimiter is ONE column, not silently mis-split. */
     public void testQuotedHeaderEmbeddedDelimiter() throws IOException {
         StorageObject object = createStorageObject("\"a,b\",\"c\"\n1,2\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        assertEquals(List.of("a,b", "c"), reader.schema(object).stream().map(Attribute::name).toList());
+        assertEquals(List.of("a,b", "c"), reader.schema(object).stream().map(DatasetField::name).toList());
         try (CloseableIterator<Page> it = reader.read(object, null, 10)) {
             Page page = it.next();
             assertEquals(2, page.getBlockCount());
@@ -692,13 +690,13 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A trailing delimiter in the header adds no spurious empty-named column (matches String.split / the plain path). */
     public void testQuotedHeaderTrailingDelimiterDropsEmptyColumn() throws IOException {
         StorageObject object = createStorageObject("\"a\",b,\n1,2\n");
-        assertEquals(List.of("a", "b"), new CsvFormatReader(blockFactory).schema(object).stream().map(Attribute::name).toList());
+        assertEquals(List.of("a", "b"), new CsvFormatReader(blockFactory).schema(object).stream().map(DatasetField::name).toList());
     }
 
     /** RFC 4180 doubled-quote inside a quoted name unescapes to a single quote. */
     public void testQuotedHeaderEscapedQuoteInName() throws IOException {
         StorageObject object = createStorageObject("\"i\"\"d\",x\n1,2\n");
-        List<Attribute> schema = new CsvFormatReader(blockFactory).schema(object);
+        List<DatasetField> schema = new CsvFormatReader(blockFactory).schema(object);
         assertEquals("i\"d", schema.get(0).name());
         assertEquals("x", schema.get(1).name());
     }
@@ -706,7 +704,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A leading UTF-8 BOM (Excel/Windows) is stripped from the first column name. */
     public void testLeadingBomStrippedFromHeader() throws IOException {
         StorageObject object = createStorageObject("\uFEFFid,name\n1,alice\n");
-        List<Attribute> schema = new CsvFormatReader(blockFactory).schema(object);
+        List<DatasetField> schema = new CsvFormatReader(blockFactory).schema(object);
         assertEquals("id", schema.get(0).name());
         assertEquals("name", schema.get(1).name());
     }
@@ -719,7 +717,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomStrippedFromHeaderlessFirstRecord() throws Exception {
         StorageObject object = createStorageObject("\uFEFF1,alpha\n2,beta\n3,gamma\n");
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("a BOM must not change the inferred type of the first column", DataType.INTEGER, schema.get(0).dataType());
         try (
             CloseableIterator<Page> it = reader.read(
@@ -742,7 +740,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomDoesNotMaskACommentLine() throws Exception {
         StorageObject object = createStorageObject("\uFEFF// exported by tool\nid:integer,name:keyword\n1,alpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("the comment line must still be a comment behind a BOM", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals("name", schema.get(1).name());
@@ -752,7 +750,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomDoesNotMaskACommentLineTsv() throws Exception {
         StorageObject object = createStorageObject("\uFEFF// exported by tool\nid\tname\n1\talpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory, CsvFormatOptions.TSV, "tsv", List.of("tsv"));
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("the comment line must still be a comment behind a BOM", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals("name", schema.get(1).name());
@@ -773,10 +771,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testLeadingBomStrippedBeforeDeclaredHeaderlessRead() throws Exception {
         StorageObject object = createStorageObject("\uFEFF1,alpha\n2,beta\n3,gamma\n");
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("name", DataType.KEYWORD, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "error_mode", "skip_row", "max_errors", 100)
         );
@@ -791,10 +786,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testLeadingBomStrippedOnBothDirectAndBoxedPaths() throws Exception {
         StorageObject object = createStorageObject("\uFEFF1,alpha\n2,beta\n3,gamma\n");
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("name", DataType.KEYWORD, false));
         for (boolean directBlock : List.of(false, true)) {
             String desc = "directBlock=" + directBlock;
             CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withDirectBlockEnabled(directBlock)
@@ -1130,10 +1122,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // Stream starts with the BOM character, simulating a chunk boundary that happens to fall
         // just before a BOM-prefixed value in the middle of the file.
         StorageObject object = createStorageObject("\uFEFF1,alpha\n2,beta\n");
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("id", DataType.KEYWORD, false), datasetColumn("name", DataType.KEYWORD, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
         FormatReadContext ctx = FormatReadContext.builder()
             .firstSplit(false)
@@ -1155,10 +1144,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testLeadingBomHeaderlessDeclaredKeywordColumn() throws Exception {
         StorageObject object = createStorageObject("\uFEFF1,alpha\n2,beta\n3,gamma\n");
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("id", DataType.KEYWORD, false), datasetColumn("name", DataType.KEYWORD, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
         FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).recordAligned(true).batchSize(10).readSchema(declared).build();
         try (CloseableIterator<Page> it = reader.read(object, ctx)) {
@@ -1180,7 +1166,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomBlankLineBeforeHeader() throws Exception {
         StorageObject object = createStorageObject("\uFEFF\nid:integer,name:keyword\n1,alpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("blank line behind BOM must be skipped", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals("name", schema.get(1).name());
@@ -1194,7 +1180,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testBomOnHeaderLineFurtherInIsStrippedByHeaderSplitter() throws Exception {
         StorageObject object = createStorageObject("// x\n\uFEFFid:integer,name:keyword\n1,alpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
@@ -1226,7 +1212,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // so it is skipped and id/name are resolved from the real header. Header uses TAB delimiter.
         StorageObject object = createStorageObject("\uFEFF\t\nid:integer\tname:keyword\n1\talpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory, CsvFormatOptions.TSV, "tsv", List.of("tsv"));
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("tab-only line behind BOM must be skipped", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
@@ -1241,7 +1227,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomCommentContainingDelimiterIsSkipped() throws Exception {
         StorageObject object = createStorageObject("\uFEFF// exported by tool, v2\nid,name\n1,alpha\n2,beta\n3,gamma\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("comment with delimiter must be skipped", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals("name", schema.get(1).name());
@@ -1256,7 +1242,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLeadingBomCommentContainingColonIsSkipped() throws Exception {
         StorageObject object = createStorageObject("\uFEFF// generated: 2026-01-05 10:30:00\nid:integer,name:keyword\n1,alpha\n");
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals("comment with colon must be skipped", 2, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
@@ -1276,7 +1262,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // typed/untyped would be a format error unrelated to this check).
         StorageObject object = createStorageObject("a\\,b,c\nval1,val2\n");
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("mode", "escaped"));
-        List<String> names = reader.schema(object).stream().map(Attribute::name).toList();
+        List<String> names = reader.schema(object).stream().map(DatasetField::name).toList();
         assertEquals("escaped delimiter in header must not split the column name", List.of("a\\,b", "c"), names);
     }
 
@@ -1287,7 +1273,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("delimiter", "\t", "mode", "quoted")
         );
         // The quoted first name contains a tab; it must stay one column.
-        assertEquals(List.of("i\td", "c"), reader.schema(object).stream().map(Attribute::name).toList());
+        assertEquals(List.of("i\td", "c"), reader.schema(object).stream().map(DatasetField::name).toList());
     }
 
     public void testTypedSchemaTextAndTxtAliasesMapToKeyword() throws IOException {
@@ -1299,7 +1285,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("a", schema.get(0).name());
@@ -1319,7 +1305,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("id", schema.get(0).name());
@@ -1618,7 +1604,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals("column_name", schema.get(0).name());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
@@ -1629,7 +1615,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         // The quoted name is unwrapped (its internal colon is NOT a type annotation), so it resolves to
         // host:port — not the literal "host:port" with quote characters the naive split used to produce.
@@ -1731,7 +1717,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("domain", schema.get(0).name());
@@ -1785,7 +1771,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("pkg", schema.get(0).name());
@@ -1800,7 +1786,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(DataType.VERSION, schema.get(1).dataType());
     }
@@ -2245,7 +2231,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("event", schema.get(0).name());
@@ -2260,7 +2246,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(DataType.DATE_NANOS, schema.get(1).dataType());
     }
@@ -2416,7 +2402,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             ExternalClientException.class,
             () -> reader.schema(createStorageObject(blob + ":long," + blob + ":long\n"))
         );
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("ts", DataType.LONG, false));
         CsvFormatReader declared = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
         Exception binding = expectThrows(
@@ -2997,7 +2983,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 3));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals("id", schema.get(0).name());
         assertEquals(
@@ -4042,7 +4028,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory, CsvFormatOptions.TSV, "tsv", List.of(".tsv"))
             .withConfig(Map.of("header_row", false));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(3, schema.size());
 
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
@@ -4058,7 +4044,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
 
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
@@ -4384,11 +4370,11 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("header_row", false, "schema_sample_size", 400)
         );
 
-        List<Attribute> whole = configured.metadata(createStorageObject(csv.toString())).schema();
+        List<DatasetField> whole = configured.metadata(createStorageObject(csv.toString())).schema();
         assertEquals(3, whole.size());
         assertEquals(DataType.KEYWORD, whole.get(0).dataType());
 
-        List<Attribute> half = configured.withSchemaSampleShare(2).metadata(createStorageObject(csv.toString())).schema();
+        List<DatasetField> half = configured.withSchemaSampleShare(2).metadata(createStorageObject(csv.toString())).schema();
         assertEquals(2, half.size());
         assertEquals(DataType.INTEGER, half.get(0).dataType());
     }
@@ -4807,7 +4793,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = mvcReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(23, schema.size());
 
         int rowCount = 0;
@@ -4894,10 +4880,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         System.arraycopy(bom, 0, bytes, 0, bom.length);
         System.arraycopy(body, 0, bytes, bom.length, body.length);
 
-        List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD)
-        );
+        List<DatasetField> pinned = List.of(datasetColumn("name", DataType.KEYWORD, false), datasetColumn("id", DataType.KEYWORD, false));
         List<String> warnings = new ArrayList<>();
         List<String> rows = new ArrayList<>();
         try (
@@ -4948,10 +4931,10 @@ public class CsvFormatReaderTests extends ESTestCase {
 
         // A pinned schema wider than the file: its columns bind by the header's two names, and the third, which the
         // file does not supply, reads null with a warning rather than failing the read.
-        List<Attribute> wider = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "c", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "a,b", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "z", DataType.KEYWORD)
+        List<DatasetField> wider = List.of(
+            datasetColumn("c", DataType.KEYWORD, false),
+            datasetColumn("a,b", DataType.KEYWORD, false),
+            datasetColumn("z", DataType.KEYWORD, false)
         );
         FormatReader reader = new CsvFormatReader(blockFactory);
         List<String> warnings = new ArrayList<>();
@@ -6592,7 +6575,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
 
@@ -6609,7 +6592,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
 
@@ -6626,7 +6609,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
     }
@@ -6636,7 +6619,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
@@ -6646,7 +6629,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(1, schema.size());
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
@@ -6656,7 +6639,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
 
@@ -6667,7 +6650,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals("name", schema.get(0).name());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
@@ -6680,7 +6663,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
@@ -6691,7 +6674,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(5, schema.size());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
@@ -6724,7 +6707,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
 
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
@@ -6742,7 +6725,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
         assertEquals(DataType.LONG, schema.get(1).dataType());
     }
@@ -6752,7 +6735,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.DOUBLE, schema.get(1).dataType());
     }
 
@@ -6761,7 +6744,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -6770,7 +6753,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -6779,7 +6762,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -6788,7 +6771,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
 
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
@@ -6822,7 +6805,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv.toString());
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
 
@@ -6840,7 +6823,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
         assertEquals(DataType.DATETIME, schema.get(1).dataType());
     }
@@ -6850,7 +6833,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(DataType.BOOLEAN, schema.get(0).dataType());
     }
 
@@ -6863,7 +6846,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(7, schema.size());
         for (int i = 0; i < schema.size(); i++) {
@@ -6886,7 +6869,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("delimiter", "\t", "header_row", false)
         );
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals("col0", schema.get(0).name());
         assertEquals("col1", schema.get(1).name());
@@ -6904,7 +6887,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("delimiter", "\t", "header_row", false)
         );
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(5, schema.size());
         assertEquals("col0", schema.get(0).name());
@@ -6926,7 +6909,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("header_row", false, "column_prefix", "f_")
         );
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
 
         assertEquals(2, schema.size());
         assertEquals("f_0", schema.get(0).name());
@@ -6942,7 +6925,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("header_row", false, "column_prefix", "")
         );
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals("0", schema.get(0).name());
         assertEquals("1", schema.get(1).name());
@@ -6974,7 +6957,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals("col0", schema.get(0).name());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
@@ -7021,8 +7004,8 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(SKIP_ROWS_SESSIONS);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("skip_rows", 2, "header_row", true));
 
-        List<Attribute> schema = reader.schema(object);
-        assertEquals(List.of("state", "ip", "user_agent"), schema.stream().map(Attribute::name).toList());
+        List<DatasetField> schema = reader.schema(object);
+        assertEquals(List.of("state", "ip", "user_agent"), schema.stream().map(DatasetField::name).toList());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
 
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
@@ -7048,7 +7031,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("skip_rows", 2, "header_row", true));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals("state", schema.get(0).name());
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
             assertTrue(iterator.hasNext());
@@ -7113,8 +7096,8 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.of("skip_rows", 2, "header_row", false)
         );
 
-        List<Attribute> schema = reader.schema(object);
-        assertEquals(List.of("col0", "col1", "col2"), schema.stream().map(Attribute::name).toList());
+        List<DatasetField> schema = reader.schema(object);
+        assertEquals(List.of("col0", "col1", "col2"), schema.stream().map(DatasetField::name).toList());
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
             assertTrue(iterator.hasNext());
             Page page = iterator.next();
@@ -7212,10 +7195,10 @@ public class CsvFormatReaderTests extends ESTestCase {
         // Later splits already start in data. skip_rows must not run again or it would eat data rows.
         String csv = "CA,10.0.0.1,Mozilla\nNY,10.0.0.2,Safari\n";
         StorageObject object = createStorageObject(csv);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "state", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "ip", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "user_agent", DataType.KEYWORD)
+        List<DatasetField> schema = List.of(
+            datasetColumn("state", DataType.KEYWORD, false),
+            datasetColumn("ip", DataType.KEYWORD, false),
+            datasetColumn("user_agent", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = ((CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("skip_rows", 2, "header_row", false)
@@ -7242,10 +7225,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             1,Alice
             2,Bob
             """);
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("name", DataType.KEYWORD, false), datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("skip_rows", 2, "header_row", true))
             .withDeclaredProvenanceBinding(true);
         try (
@@ -7282,7 +7262,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> schema = reader.schema(object);
+        List<DatasetField> schema = reader.schema(object);
         assertEquals(2, schema.size());
         assertEquals("col0", schema.get(0).name());
         assertEquals("col1", schema.get(1).name());
@@ -7764,10 +7744,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // recordAligned=true. The reader must NOT skip the first line.
         String csv = "1,Alice\n2,Bob\n3,Charlie\n";
         StorageObject object = createStorageObject(csv);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("name", DataType.KEYWORD, true));
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withSchema(schema);
 
         FormatReadContext ctx = FormatReadContext.builder().batchSize(10).firstSplit(false).recordAligned(true).build();
@@ -7790,10 +7767,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // partial line was already emitted by the previous split, so the reader must drop it.
         String csv = "partial-line-from-previous-split\n2,Bob\n3,Charlie\n";
         StorageObject object = createStorageObject(csv);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("name", DataType.KEYWORD, true));
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withSchema(schema);
 
         // recordAligned defaults to false, matching legacy macro-split semantics.
@@ -7817,10 +7791,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // trailing bracket content as a phantom "record" that corrupts the next real row.
         String csv = "[a\rb],partial\n2,Bob\n3,Charlie\n";
         StorageObject object = createStorageObject(csv);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("name", DataType.KEYWORD, true));
         CsvFormatOptions opts = new CsvFormatOptions(
             ',',
             CsvFormatOptions.DEFAULT.quoteChar(),
@@ -7867,10 +7838,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             """;
         StorageObject object = createStorageObject(csv);
 
-        List<Attribute> bound = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> bound = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader baseReader = new CsvFormatReader(blockFactory);
         FormatReader boundReader = baseReader.withSchema(bound);
 
@@ -7897,10 +7865,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         String csv = "1,Alice\n2,Bob\n";
         StorageObject object = createStorageObject(csv);
 
-        List<Attribute> bound = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD)
-        );
+        List<DatasetField> bound = List.of(datasetColumn("col0", DataType.LONG, false), datasetColumn("col1", DataType.KEYWORD, false));
         FormatReader headerless = new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
         FormatReader bound2 = headerless.withSchema(bound);
 
@@ -7943,9 +7908,9 @@ public class CsvFormatReaderTests extends ESTestCase {
             """;
         StorageObject object = createStorageObject(csv);
 
-        List<Attribute> projectedAttrs = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
+        List<DatasetField> projectedAttrs = List.of(
+            datasetColumn("id", DataType.LONG, false),
+            datasetColumn("name", DataType.KEYWORD, false)
         );
         FormatReader boundReader = new CsvFormatReader(blockFactory).withSchema(projectedAttrs);
 
@@ -8193,10 +8158,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         }
         StorageObject object = createStorageObject(csv.toString());
 
-        List<Attribute> bound = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD)
-        );
+        List<DatasetField> bound = List.of(datasetColumn("col0", DataType.LONG, false), datasetColumn("col1", DataType.KEYWORD, false));
         FormatReader headerless = new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "multi_value_syntax", "NONE", "multiline_fields", true)
         );
@@ -8397,10 +8359,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testLongUnparseableValueIsTruncatedInWarningAndException() throws Exception {
         int length = 2_000_000;
         StorageObject object = createStorageObject("id:long,tag:keyword\n1,ok\n" + "Z".repeat(length) + ",bad\n2,ok\n");
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "tag", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("tag", DataType.KEYWORD, false));
         // The frame around the value is well under 64 chars. Under fail_fast the row excerpt (itself capped) and
         // the hint come on top. A value embedded whole overshoots either bound.
         int warningBound = ErrorExcerpts.MAX_EXCERPT_CHARS + 64;
@@ -8454,10 +8413,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testBracketElementFailureRemovesElementUnderNullField() throws Exception {
         StorageObject object = createStorageObject("id:long,vals:long\n1,[1,oops,3]\n2,[oops,nope]\n3,[4,5]\n4,[6,bad],extra\n");
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "vals", DataType.LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("vals", DataType.LONG, false));
         for (boolean directBlock : List.of(false, true)) {
             String desc = "directBlock=" + directBlock;
             // max_errors 3: one per bad cell (rows 1 and 2) plus the too-wide row 4. Charging per element would be 4.
@@ -8519,10 +8475,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** {@code skip_row} keeps dropping the whole row at the first bad bracket element. */
     public void testBracketElementFailureDropsRowUnderSkipRow() throws Exception {
         StorageObject object = createStorageObject("id:long,vals:long\n1,[1,oops,3]\n2,[4,5]\n");
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "vals", DataType.LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("vals", DataType.LONG, false));
         for (boolean directBlock : List.of(false, true)) {
             Map<String, Object> config = Map.of(
                 "header_row",
@@ -8548,9 +8501,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredProvenanceBindingAgreesWithPositionalWhenDeclarationIsInFileOrder() throws Exception {
         StorageObject object = createStorageObject("7,alpha\n8,beta\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col0", DataType.LONG, false),
+            datasetColumn("col1", DataType.KEYWORD, false)
         );
         for (boolean binding : List.of(false, true)) {
             CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
@@ -8573,10 +8526,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A headered declaration binds the column its `path` NAMES, not the one sitting at its declaration position. */
     public void testStrictHeaderedPathBindsByHeaderName() throws Exception {
         StorageObject object = createStorageObject("id,junk,ts\n42,x,2013-07-14 20:38:47\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.DATETIME),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("ts", DataType.DATETIME, false), datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", true, "datetime_format", "yyyy-MM-dd HH:mm:ss")
         ).withDeclaredProvenanceBinding(true);
@@ -8601,9 +8551,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testStrictHeaderedPathBindsAgainstTypedHeaderName() throws Exception {
         StorageObject object = createStorageObject("emp_no:integer,first_name:keyword\n1,Alice\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("first_name", DataType.KEYWORD, false),
+            datasetColumn("emp_no", DataType.LONG, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
@@ -8633,15 +8583,12 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testMetadataReturnsFileOrderNamesForADeclaredConfiguredReader() throws Exception {
         // File order deliberately differs from the declared order below.
         StorageObject object = createStorageObject("first_name,emp_no,salary\nAlice,1,100\n");
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("salary", DataType.LONG, false), datasetColumn("emp_no", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
             .withSchema(declared);
 
-        List<String> names = reader.metadata(object).schema().stream().map(Attribute::name).toList();
+        List<String> names = reader.metadata(object).schema().stream().map(DatasetField::name).toList();
         assertEquals("metadata must describe the file, not the declaration", List.of("first_name", "emp_no", "salary"), names);
         assertEquals("the header columns must describe the file", names, reader.fileHeaderColumns(object));
     }
@@ -8654,9 +8601,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testNonFirstChunkBindsDeclaredSchemaFromCarriedHeaderColumns() throws Exception {
         // A chunk from the middle of the file: data rows only, no header in front of it.
         StorageObject object = createStorageObject("1,Alice\n2,Bob\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("first_name", DataType.KEYWORD, false),
+            datasetColumn("emp_no", DataType.LONG, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
@@ -8691,7 +8638,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testCarriedHeaderColumnsAreNormalisedLikeTheFirstChunk() throws Exception {
         StorageObject object = createStorageObject("1\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "value", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("value", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
         try (
@@ -8723,9 +8670,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testCarriedHeaderColumnsBindByNameNotPosition() throws Exception {
         // File order is first_name,emp_no — the reverse of the declaration's order.
         StorageObject object = createStorageObject("Alice,1\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("emp_no", DataType.LONG, false),
+            datasetColumn("first_name", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
@@ -8756,10 +8703,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testNonRecordAlignedSplitDropsLeadingPartialRecordUnderPinnedSchema() throws Exception {
         // The split starts in the middle of "1,alice": "ice" is the tail of a record the previous split owns.
         StorageObject object = createStorageObject("ice\n2,bob\n3,carol\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("name", DataType.KEYWORD, false), datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         List<String> names = new ArrayList<>();
         List<Long> ids = new ArrayList<>();
@@ -8796,9 +8740,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      * {@code col<N>} to field N must drop it too: read as a row it would be a record the previous split already emitted.
      */
     public void testNonRecordAlignedHeaderlessSplitDropsLeadingPartialRecordUnderDeclaredSchema() throws Exception {
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col1", DataType.KEYWORD, false),
+            datasetColumn("col0", DataType.LONG, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
@@ -8807,9 +8751,9 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /** As above, for a headerless schema inferred from the file, which binds by position. */
     public void testNonRecordAlignedHeaderlessSplitDropsLeadingPartialRecordUnderInferredSchema() throws Exception {
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col0", DataType.LONG, false),
+            datasetColumn("col1", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
         assertNonAlignedSplitReadsOnlyWholeRecords(reader, readSchema, 0, 1);
@@ -8819,8 +8763,12 @@ public class CsvFormatReaderTests extends ESTestCase {
      * Reads a byte-range split starting inside {@code "1,alice"} (the previous split's record) under a strict policy, so
      * a partial record read as a row would fail the read rather than be skipped quietly.
      */
-    private void assertNonAlignedSplitReadsOnlyWholeRecords(CsvFormatReader reader, List<Attribute> readSchema, int idBlock, int nameBlock)
-        throws Exception {
+    private void assertNonAlignedSplitReadsOnlyWholeRecords(
+        CsvFormatReader reader,
+        List<DatasetField> readSchema,
+        int idBlock,
+        int nameBlock
+    ) throws Exception {
         StorageObject object = createStorageObject("ice\n2,bob\n3,carol\n");
         List<String> names = new ArrayList<>();
         List<Long> ids = new ArrayList<>();
@@ -8858,7 +8806,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testNonFirstChunkWithoutCarriedHeaderColumnsFailsLoudly() throws Exception {
         StorageObject object = createStorageObject("1,Alice\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("emp_no", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
         IllegalStateException e = expectThrows(
@@ -8874,7 +8822,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A narrow declaration may name a column far to the right of a wide file — the classic ClickBench shape. */
     public void testDeclaredPathBindsColumnBeyondDeclarationWidth() throws Exception {
         StorageObject object = createStorageObject("a,b,c,d,e,f,g,h,i,999\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "col9", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("col9", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
         try (
@@ -8893,7 +8841,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A declared name the header does not carry reads null with one warning — the declaration over-claims, it is not an error. */
     public void testDeclaredNameMissingFromHeaderReadsNullWithWarning() throws Exception {
         StorageObject object = createStorageObject("id,ts\n42,7\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "nope", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("nope", DataType.LONG, false));
         List<String> warnings = new ArrayList<>();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
@@ -8925,10 +8873,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testPinnedSchemaBindsAReorderedHeaderedFileByName() throws Exception {
         String csv = "name,id\nalice,1\nbob,2\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         StorageObject firstSplit = createStorageObject(csv);
         try (
@@ -8969,10 +8914,7 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /** A column the schema names and the file's header lacks reads null with one warning, for a schema of any provenance. */
     public void testPinnedSchemaColumnMissingFromHeaderReadsNullWithWarning() throws Exception {
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "nope", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("ts", DataType.LONG, false), datasetColumn("nope", DataType.LONG, false));
         for (boolean declared : List.of(false, true)) {
             List<String> warnings = new ArrayList<>();
             CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
@@ -9002,7 +8944,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A headerless declared name that is not {@code col<N>} names no physical column, so it reads null with a warning. */
     public void testHeaderlessDeclaredNameNotAColumnPositionReadsNullWithWarning() throws Exception {
         StorageObject object = createStorageObject("42,7\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "EventTime", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("EventTime", DataType.LONG, false));
         List<String> warnings = new ArrayList<>();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
@@ -9029,7 +8971,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A non-canonical headerless index ({@code col007} — inference names field 7 exactly {@code col7}) reads null. */
     public void testHeaderlessNonCanonicalIndexReadsNull() throws Exception {
         StorageObject object = createStorageObject("a,b,c,d,e,f,g,h\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "col007", DataType.KEYWORD));
+        List<DatasetField> readSchema = List.of(datasetColumn("col007", DataType.KEYWORD, false));
         List<String> warnings = new ArrayList<>();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
@@ -9055,7 +8997,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** A headerless index beyond the cap ({@code col500000000}) reads null without sizing a huge array or overflowing. */
     public void testHeaderlessIndexBeyondCapReadsNull() throws Exception {
         StorageObject object = createStorageObject("42,7\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "col500000000", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("col500000000", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
         try (
@@ -9073,7 +9015,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** Duplicate header names make by-name binding ambiguous; a declared read rejects them, as inference does. */
     public void testDuplicateHeaderNameRejected() {
         StorageObject object = createStorageObject("id,ts,id\n1,2,3\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("ts", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true);
         Exception e = expectThrows(
@@ -9105,11 +9047,11 @@ public class CsvFormatReaderTests extends ESTestCase {
             Map.<String, Object>of("header_row", true, "multi_value_syntax", "NONE", "mode", "quoted", "escape", "\\")
         )) {
             CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(config);
-            List<String> inferred = reader.metadata(createStorageObject(csv)).schema().stream().map(Attribute::name).toList();
+            List<String> inferred = reader.metadata(createStorageObject(csv)).schema().stream().map(DatasetField::name).toList();
             assertEquals(config.toString(), inferred, reader.fileHeaderColumns(createStorageObject(csv)));
-            List<Attribute> reversed = new ArrayList<>();
+            List<DatasetField> reversed = new ArrayList<>();
             for (int i = inferred.size() - 1; i >= 0; i--) {
-                reversed.add(new ReferenceAttribute(Source.EMPTY, null, inferred.get(i), DataType.KEYWORD));
+                reversed.add(datasetColumn(inferred.get(i), DataType.KEYWORD, false));
             }
             List<String> values = new ArrayList<>();
             try (
@@ -9139,7 +9081,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", true, "multi_value_syntax", "NONE", "mode", "quoted", "escape", "\\", "error_mode", "skip_row")
         );
-        List<String> inferred = reader.metadata(createStorageObject(csv)).schema().stream().map(Attribute::name).toList();
+        List<String> inferred = reader.metadata(createStorageObject(csv)).schema().stream().map(DatasetField::name).toList();
         assertEquals(inferred, reader.fileHeaderColumns(createStorageObject(csv)));
     }
 
@@ -9161,7 +9103,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testNonFirstChunkOfAFileWithoutColumnsReadsNoRows() throws Exception {
         StorageObject object = createStorageObject("# one\n# two\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("emp_no", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true, "comment", "#"));
         try (
             CloseableIterator<Page> it = reader.read(
@@ -9218,10 +9160,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testHeaderBindingByProvenanceBindsAnInferredSchemaByPosition() throws Exception {
         String content = "b,a\n2,1\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
         assertEquals("by name", List.of("1", "2"), firstRow(reader, content, readSchema, true));
@@ -9242,10 +9181,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * the query, so it needs no header columns: an older coordinator hands none.
      */
     public void testHeaderBindingByProvenanceReadsALaterSplitWithoutHeaderColumns() throws Exception {
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withHeaderBindingByProvenance(true);
 
         assertEquals(List.of("2", "1"), firstRow(reader, "2,1\n", readSchema, false));
@@ -9259,10 +9195,10 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testWidthFloorComesFromTheFileNotAWiderSiblingsSchema() throws Exception {
         // The pinned schema is three columns wide; this file's own header is two.
-        List<Attribute> anchorSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "extra", DataType.KEYWORD)
+        List<DatasetField> anchorSchema = List.of(
+            datasetColumn("id", DataType.KEYWORD, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("extra", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withHeaderBindingByProvenance(true);
         // An informational sink is present on every production read, and the width-only binding this path builds
@@ -9299,10 +9235,10 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testWidthMessageNamesEachBoundAfterItsOwnSource() throws Exception {
         // Pinned three columns wide, over a file whose own header is two: the limit is the schema's, the floor the file's.
-        List<Attribute> anchorSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "extra", DataType.KEYWORD)
+        List<DatasetField> anchorSchema = List.of(
+            datasetColumn("id", DataType.KEYWORD, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("extra", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withHeaderBindingByProvenance(true);
 
@@ -9323,9 +9259,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testAFileWiderThanThePinnedSchemaRefusesBothWays() throws Exception {
         // Pinned two columns wide, over a file whose own header is three.
-        List<Attribute> narrowSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
+        List<DatasetField> narrowSchema = List.of(
+            datasetColumn("id", DataType.KEYWORD, false),
+            datasetColumn("name", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withHeaderBindingByProvenance(true);
 
@@ -9347,7 +9283,8 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /** A first split that binds only the file's header width: an inferred schema over a headered file, gate on. */
-    private CloseableIterator<Page> widthOnlyBoundRead(CsvFormatReader reader, String csv, List<Attribute> readSchema) throws IOException {
+    private CloseableIterator<Page> widthOnlyBoundRead(CsvFormatReader reader, String csv, List<DatasetField> readSchema)
+        throws IOException {
         return reader.read(
             new TrackingStorageObject(csv),
             FormatReadContext.builder().firstSplit(true).recordAligned(true).batchSize(10).readSchema(readSchema).build()
@@ -9363,10 +9300,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * message.
      */
     public void testShortRowOnACutSplitAlsoNamesMultilineFields() throws Exception {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         // What a cut inside a three-line quoted value hands the next split: its tail lines, each one field wide.
         String tailOfAQuotedValue = "xxxx\n1,alice\n";
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
@@ -9454,10 +9388,10 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testLaterSplitToldNoHeaderColumnsStatesNoWidth() throws Exception {
         // Three columns wide, the width first_file_wins took from a sibling; this file's rows carry two.
-        List<Attribute> anchorSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "extra", DataType.KEYWORD)
+        List<DatasetField> anchorSchema = List.of(
+            datasetColumn("id", DataType.KEYWORD, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("extra", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = new CsvFormatReader(blockFactory).withHeaderBindingByProvenance(true);
 
@@ -9495,10 +9429,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("trim_spaces", false, "multiline_fields", true)
         );
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         assertEquals(
             "declared, gate on",
             List.of(),
@@ -9507,7 +9438,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals("inferred, gate on", List.of(), rowsOfFirstSplit(reader.withHeaderBindingByProvenance(true), content, readSchema));
     }
 
-    private List<String> rowsOfFirstSplit(CsvFormatReader reader, String content, List<Attribute> readSchema) throws IOException {
+    private List<String> rowsOfFirstSplit(CsvFormatReader reader, String content, List<DatasetField> readSchema) throws IOException {
         List<String> rows = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.read(
@@ -9528,7 +9459,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         return rows;
     }
 
-    private List<String> firstRow(CsvFormatReader reader, String content, List<Attribute> readSchema, boolean firstSplit)
+    private List<String> firstRow(CsvFormatReader reader, String content, List<DatasetField> readSchema, boolean firstSplit)
         throws IOException {
         try (
             CloseableIterator<Page> it = reader.read(
@@ -9582,10 +9513,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testFirstSplitReadsItsHeaderFromItsRowStream() throws Exception {
         TrackingStorageObject object = new TrackingStorageObject("# note\n".repeat(50_000) + "id,name\n1,alice\n2,bob\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("name", DataType.KEYWORD, false), datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true, "comment", "#"));
         List<Long> ids = new ArrayList<>();
         try (
@@ -9618,10 +9546,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         List<String> columns = reader.fileHeaderColumns(new TrackingStorageObject(content));
         assertEquals("the header ends at the line break", 3, columns.size());
         assertEquals(List.of("id", "name"), columns.subList(0, 2));
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         List<String> rows = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.read(
@@ -9648,10 +9573,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testFirstSplitHandedItsHeaderColumnsOpensOnlyTheRowStream() throws Exception {
         TrackingStorageObject object = new TrackingStorageObject("id,name\n1,alice\n2,bob\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("name", DataType.KEYWORD, false), datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
         long rows = 0;
         try (
@@ -9683,7 +9605,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testBindingFailureAbortsTheStreamInsteadOfDrainingIt() throws Exception {
         TrackingStorageObject object = new TrackingStorageObject("id,id\n1,2\n" + "3,4\n".repeat(10_000));
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.LONG, false));
         CsvFormatReader reader = new CsvFormatReader(blockFactory);
 
         Exception e = expectThrows(
@@ -9705,7 +9627,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testSplitOfAFileWithoutColumnsAbortsItsStream() throws Exception {
         TrackingStorageObject object = new TrackingStorageObject("# one\n# two\n");
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, null, "emp_no", DataType.LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("emp_no", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true, "comment", "#"));
         try (
             CloseableIterator<Page> it = reader.read(
@@ -9794,9 +9716,9 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject("9110818468285196899,x,2013-07-14 20:38:47\n");
         // Declaration ORDER deliberately differs from the file's column order; `path` is what reconciles them.
         // Physical names are what the reader receives after PhysicalNames.translateSchema.
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.DATETIME),  // declared ts, path: col2
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG)       // declared id, path: col0
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col2", DataType.DATETIME, false),  // declared ts, path: col2
+            datasetColumn("col0", DataType.LONG, false)       // declared id, path: col0
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "datetime_format", "yyyy-MM-dd HH:mm:ss")
@@ -9824,7 +9746,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /**
      * Reads the fixture and returns the surviving row count; warnings land in the thread context for drainWarnings().
      */
-    private int readRowCount(CsvFormatReader reader, StorageObject object, List<Attribute> readSchema, List<String> projected)
+    private int readRowCount(CsvFormatReader reader, StorageObject object, List<DatasetField> readSchema, List<String> projected)
         throws Exception {
         FormatReadContext.Builder context = FormatReadContext.builder()
             .firstSplit(true)
@@ -9851,11 +9773,11 @@ public class CsvFormatReaderTests extends ESTestCase {
             .withDeclaredProvenanceBinding(declared);
     }
 
-    private static List<Attribute> idTagsScore() {
+    private static List<DatasetField> idTagsScore() {
         return List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "score", DataType.INTEGER)
+            datasetColumn("id", DataType.INTEGER, false),
+            datasetColumn("tags", DataType.KEYWORD, false),
+            datasetColumn("score", DataType.INTEGER, false)
         );
     }
 
@@ -10206,9 +10128,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testDeclaredHeaderlessRowIsNotMeasuredAgainstTheMapping() throws Exception {
         // Rows: full (3), short (2), wider than the declaration (4). None of them is a width fault.
         StorageObject object = createStorageObject("1,x,10\n2,y\n3,z,30,SURPLUS\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col0", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.INTEGER, false)
         );
         for (boolean directBlock : List.of(false, true)) {
             String desc = "directBlock=" + directBlock;
@@ -10305,10 +10227,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredBindingAcceptsFileWiderThanDeclaration() throws Exception {
         String csv = "a,b,c,d\n1,2,3,4\n5,6,7,8\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "c", DataType.INTEGER)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.INTEGER, false), datasetColumn("c", DataType.INTEGER, false));
         for (boolean directBlock : List.of(false, true)) {
             CsvFormatReader reader = declaredReader(true, directBlock, skipRowConfig());
             int rows = readRowCount(reader, createStorageObject(csv), readSchema, List.of("a", "c"));
@@ -10324,11 +10243,11 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredBindingBoundIsHeaderWidthNotDeclarationWidth() throws Exception {
         String csv = "a,b\nx,y,z\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "spare1", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "spare2", DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("a", DataType.KEYWORD, false),
+            datasetColumn("b", DataType.KEYWORD, false),
+            datasetColumn("spare1", DataType.KEYWORD, false),
+            datasetColumn("spare2", DataType.KEYWORD, false)
         );
         for (boolean directBlock : List.of(false, true)) {
             CsvFormatReader reader = declaredReader(true, directBlock, skipRowConfig());
@@ -10394,10 +10313,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         // "counted the trailing empty" from "dropped it". Against a 3-column header both rules accept the row and
         // the test cannot discriminate.
         String csv = "a,b\nx,y,\n";
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         Map<String, Object> config = Map.of(
             "header_row",
             true,
@@ -10429,10 +10345,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testMultipleCoercionFailuresOnOneRowChargeOneError() throws Exception {
         String csv = "id:integer,score:integer\nnope,alsonope\n7,8\n";
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "score", DataType.INTEGER)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("score", DataType.INTEGER, false));
         for (boolean directBlock : List.of(false, true)) {
             String desc = "directBlock=" + directBlock;
             CsvFormatReader reader = declaredReader(true, directBlock, skipRowConfig());
@@ -10456,14 +10369,11 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testRowWidthVerdictDoesNotDependOnDeclarationWidth() throws Exception {
         String csv = "a,b\nx,y,\n";
-        List<Attribute> exact = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
-        List<Attribute> wider = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "spare", DataType.KEYWORD)
+        List<DatasetField> exact = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
+        List<DatasetField> wider = List.of(
+            datasetColumn("a", DataType.KEYWORD, false),
+            datasetColumn("b", DataType.KEYWORD, false),
+            datasetColumn("spare", DataType.KEYWORD, false)
         );
         Map<String, Object> config = Map.of(
             "header_row",
@@ -10503,11 +10413,11 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredBindingWiderDeclarationMatchesInferenceOnTrailingDelimiterRow() throws Exception {
         String csv = "a,b\nx,y,\n";
-        List<Attribute> wideDeclaration = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "spare1", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "spare2", DataType.KEYWORD)
+        List<DatasetField> wideDeclaration = List.of(
+            datasetColumn("a", DataType.KEYWORD, false),
+            datasetColumn("b", DataType.KEYWORD, false),
+            datasetColumn("spare1", DataType.KEYWORD, false),
+            datasetColumn("spare2", DataType.KEYWORD, false)
         );
         // The configurations below reach different tokenizers, which count this row's fields differently against the
         // same bound: the BRACKETS walkers fabricate a trailing present-empty field, while Jackson counts the physical
@@ -10562,10 +10472,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredBindingRowWidthValidationThroughQuotedWalker() throws Exception {
         String csv = "a,b\n\"x\",y,z\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         CsvFormatReader reader = declaredReader(true, true, skipRowConfig());
         int rows = readRowCount(reader, createStorageObject(csv), readSchema, List.of("a", "b"));
         List<String> warnings = drainWarnings();
@@ -10617,9 +10524,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testHeaderlessDeclaredBindingStaysPermissive() throws Exception {
         String csv = "1,2,3\n4,5,6,7,8\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col0", DataType.INTEGER, false),
+            datasetColumn("col1", DataType.INTEGER, false)
         );
         Map<String, Object> config = Map.of("header_row", false, "error_mode", "skip_row", "max_errors", 100);
         for (boolean directBlock : List.of(false, true)) {
@@ -10637,10 +10544,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testDeclaredBindingRowWidthOnNonFirstSplit() throws Exception {
         String csv = "x,y,z\n";
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         for (boolean directBlock : List.of(false, true)) {
             CsvFormatReader reader = declaredReader(true, directBlock, skipRowConfig());
             int rows = 0;
@@ -10708,9 +10612,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** By-name binding through the bracket multi-value walker: declared out of file order, bound to the right cells. */
     public void testDeclaredProvenanceBindingThroughBracketWalker() throws Exception {
         StorageObject object = createStorageObject("100,[a,b]\n200,[c]\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD), // declared first, names raw field 1
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG)      // declared second, names raw field 0
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col1", DataType.KEYWORD, false), // declared first, names raw field 1
+            datasetColumn("col0", DataType.LONG, false)      // declared second, names raw field 0
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
             Map.of("header_row", false, "multi_value_syntax", "brackets")
@@ -10737,9 +10641,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** By-name binding through the ALL-stripe harvest path (statsColumnScope ALL): the harvest reads each raw field. */
     public void testDeclaredProvenanceBindingThroughAllStripeScope() throws Exception {
         StorageObject object = createStorageObject("7,alpha,3.5\n8,beta,4.5\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.DOUBLE),  // declared first, raw field 2
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG)      // declared second, raw field 0
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col2", DataType.DOUBLE, false),  // declared first, raw field 2
+            datasetColumn("col0", DataType.LONG, false)      // declared second, raw field 0
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
@@ -10775,9 +10679,9 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testAbsentDeclaredColumnThroughAllStripeScope() throws Exception {
         StorageObject object = createStorageObject("7,alpha,3.5\n8,beta,4.5\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "note", DataType.KEYWORD)   // no col<N> name: binds ABSENT_FIELD
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col0", DataType.LONG, false),
+            datasetColumn("note", DataType.KEYWORD, false)   // no col<N> name: binds ABSENT_FIELD
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false))
             .withDeclaredProvenanceBinding(true);
@@ -10805,9 +10709,9 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** By-name binding through the direct-to-block walker (direct-block enabled, projected stats scope). */
     public void testDeclaredProvenanceBindingThroughDirectBlockWalker() throws Exception {
         StorageObject object = createStorageObject("11,gamma\n12,delta\n");
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD), // declared first, raw field 1
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.LONG)      // declared second, raw field 0
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("col1", DataType.KEYWORD, false), // declared first, raw field 1
+            datasetColumn("col0", DataType.LONG, false)      // declared second, raw field 0
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withDirectBlockEnabled(true)
             .withConfig(Map.of("header_row", false, "multi_value_syntax", "none"))
@@ -10846,10 +10750,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject object = createStorageObject(csv);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> boundSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.LONG, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> boundSchema = List.of(datasetColumn("col1", DataType.KEYWORD, true), datasetColumn("col2", DataType.LONG, true));
         FormatReadContext ctx = FormatReadContext.builder().batchSize(10).readSchema(boundSchema).build();
 
         try (CloseableIterator<Page> iterator = reader.read(object, ctx)) {
@@ -10902,10 +10803,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         StorageObject fileBObject = createStorageObject(fileB);
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", false));
 
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.LONG, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> readSchema = List.of(datasetColumn("col1", DataType.KEYWORD, true), datasetColumn("col2", DataType.LONG, true));
         FormatReadContext ctx = FormatReadContext.builder().batchSize(10).readSchema(readSchema).build();
 
         try (CloseableIterator<Page> iterator = reader.read(fileBObject, ctx)) {
@@ -11157,7 +11055,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     private void withFirstPageDeclaredSchema(FormatReader reader, String csv, Consumer<Page> asserts) throws IOException {
         StorageObject object = createStorageObject(csv);
-        List<Attribute> declared = reader.metadata(object).schema();
+        List<DatasetField> declared = reader.metadata(object).schema();
         FormatReadContext ctx = FormatReadContext.builder()
             .firstSplit(true)
             .recordAligned(true)
@@ -11337,7 +11235,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             2,
             """;
         FormatReader reader = new CsvFormatReader(blockFactory);
-        List<Attribute> schema = reader.metadata(createStorageObject(csv)).schema();
+        List<DatasetField> schema = reader.metadata(createStorageObject(csv)).schema();
         assertEquals(DataType.KEYWORD, schema.get(1).dataType());
         withFirstPage(reader, csv, page -> {
             assertEquals(2, page.getPositionCount());
@@ -12376,7 +12274,7 @@ public class CsvFormatReaderTests extends ESTestCase {
             }
         };
 
-        List<Attribute> ranged = new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
+        List<DatasetField> ranged = new CsvFormatReader(blockFactory).withSchemaSampleBytes(budget).schema(object);
         assertEquals(DataType.LONG, ranged.get(0).dataType());
         assertEquals("schema sampling must not open an unranged GET", 0, wholeOpens[0]);
         assertEquals(0L, ranges.get(0)[0]);
@@ -12385,7 +12283,7 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals(budget, ranges.get(1)[0]);
         assertThat(ranges.get(1)[1], Matchers.lessThanOrEqualTo((long) budget));
 
-        List<Attribute> covered = new CsvFormatReader(blockFactory).withSchemaSampleBytes(bytes.length)
+        List<DatasetField> covered = new CsvFormatReader(blockFactory).withSchemaSampleBytes(bytes.length)
             .schema(createStorageObject(csv.toString()));
         assertEquals(covered.get(0).dataType(), ranged.get(0).dataType());
     }
@@ -12639,28 +12537,9 @@ public class CsvFormatReaderTests extends ESTestCase {
         // Non-first splits do not have a header to discover from; pre-bind the schema so the iterator
         // can skip schema inference. Production callers do this via the planner's withSchema(...)
         // call for both record-aligned and macro-split non-first reads.
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> schema = null;
+        List<DatasetField> schema = null;
         if (firstSplit == false) {
-            schema = List.of(
-                new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-                    org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-                    null,
-                    "id",
-                    org.elasticsearch.xpack.esql.core.type.DataType.LONG,
-                    org.elasticsearch.xpack.esql.core.expression.Nullability.TRUE,
-                    null,
-                    false
-                ),
-                new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-                    org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-                    null,
-                    "name",
-                    org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD,
-                    org.elasticsearch.xpack.esql.core.expression.Nullability.TRUE,
-                    null,
-                    false
-                )
-            );
+            schema = List.of(datasetColumn("id", DataType.LONG, true), datasetColumn("name", DataType.KEYWORD, true));
             reader = reader.withSchema(schema);
         }
         FormatReadContext.Builder ctxBuilder = FormatReadContext.builder()
@@ -12995,11 +12874,11 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     // --- declared unsigned_long reads ---
 
-    private static List<Attribute> declared(String name, DataType type) {
-        return List.of(new ReferenceAttribute(Source.EMPTY, null, name, type));
+    private static List<DatasetField> declared(String name, DataType type) {
+        return List.of(datasetColumn(name, type, false));
     }
 
-    private static FormatReadContext declaredCtx(List<Attribute> schema) {
+    private static FormatReadContext declaredCtx(List<DatasetField> schema) {
         return FormatReadContext.builder().firstSplit(true).recordAligned(true).batchSize(10).readSchema(schema).build();
     }
 
@@ -13051,10 +12930,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /** An absent/empty cell nulls the cell exactly as it does for a declared long — no special arm. */
     public void testDeclaredUnsignedLongNullsEmptyCell() throws IOException {
         // Two columns so the empty trailing cell is unambiguous — a blank line would be a skipped row, not a cell.
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "k", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, null, "v", DataType.UNSIGNED_LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("k", DataType.KEYWORD, false), datasetColumn("v", DataType.UNSIGNED_LONG, false));
         FormatReader reader = new CsvFormatReader(blockFactory);
         try (CloseableIterator<Page> it = reader.read(createStorageObject("k,v\nrow1,\nrow2,7\n"), declaredCtx(schema))) {
             assertTrue(it.hasNext());
@@ -13122,10 +12998,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * channel every other declared type uses, so this confirms unsigned_long is wired into it, not special-cased.
      */
     public void testDeclaredUnsignedLongBadValueSkipRowDropsTheRow() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "v", DataType.UNSIGNED_LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("v", DataType.UNSIGNED_LONG, false));
         FormatReader reader = new CsvFormatReader(blockFactory).withConfig(Map.of("error_mode", "skip_row", "max_errors", 100));
         try (CloseableIterator<Page> it = reader.read(createStorageObject("id,v\n1,5\n2,-1\n3,7\n"), declaredCtx(schema))) {
             assertTrue(it.hasNext());
@@ -13150,7 +13023,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     public void testTypedHeaderAcceptsUnsignedLongAliases() throws IOException {
         for (String spelling : List.of("unsigned_long", "UNSIGNED_LONG", "ul", "UL")) {
             CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("typed_header", true));
-            List<Attribute> schema = reader.metadata(createStorageObject("v:" + spelling + "\n18446744073709551615\n")).schema();
+            List<DatasetField> schema = reader.metadata(createStorageObject("v:" + spelling + "\n18446744073709551615\n")).schema();
             assertEquals("spelling [" + spelling + "]", DataType.UNSIGNED_LONG, schema.get(0).dataType());
         }
     }

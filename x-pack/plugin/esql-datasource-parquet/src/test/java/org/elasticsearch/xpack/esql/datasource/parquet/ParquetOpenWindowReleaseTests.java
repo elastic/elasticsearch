@@ -63,6 +63,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
@@ -201,7 +202,11 @@ public class ParquetOpenWindowReleaseTests extends ESTestCase {
         ).withIoWatermark(watermark);
         return reader.read(
             storage,
-            FormatReadContext.builder().projectedColumns(CATEGORY_ONLY).readSchema(List.of(category)).batchSize(64).build()
+            FormatReadContext.builder()
+                .projectedColumns(CATEGORY_ONLY)
+                .readSchema(List.of(datasetColumn("category", DataType.KEYWORD, false)))
+                .batchSize(64)
+                .build()
         );
     }
 

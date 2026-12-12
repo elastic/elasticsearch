@@ -42,6 +42,7 @@ public class ParquetReaderStatusTests extends AbstractWireSerializingTestCase<Pa
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
+            randomNonNegativeLong(),
             randomBoolean(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
@@ -87,6 +88,7 @@ public class ParquetReaderStatusTests extends AbstractWireSerializingTestCase<Pa
             instance.rowGroupsTotal(),
             instance.rowGroupsKept(),
             instance.rowGroupsDictionaryFilterSkipped(),
+            instance.rowGroupsBloomFilterSkipped(),
             instance.pageIndexUsed(),
             instance.rowsInKeptRowGroups(),
             instance.rowsAfterPageIndex(),
@@ -110,6 +112,7 @@ public class ParquetReaderStatusTests extends AbstractWireSerializingTestCase<Pa
             4L,
             2L,
             1L,
+            3L,
             false,
             10L,
             8L,
@@ -124,7 +127,7 @@ public class ParquetReaderStatusTests extends AbstractWireSerializingTestCase<Pa
                 "{\"format\":\"parquet\",\"rows_emitted\":100,\"predicate_pushdown_used\":true,"
                     + "\"footer_read_nanos\":5,\"footer_size_bytes\":6,\"footer_cache_hits\":1,\"footer_cache_misses\":2,"
                     + "\"row_groups_in_file\":3,\"row_groups_total\":4,\"row_groups_kept\":2,"
-                    + "\"row_groups_dictionary_filter_skipped\":1,"
+                    + "\"row_groups_dictionary_filter_skipped\":1,\"row_groups_bloom_filter_skipped\":3,"
                     + "\"page_index_used\":false,\"rows_in_kept_row_groups\":10,\"rows_after_page_index\":8,"
                     + "\"late_materialization_enabled\":false,\"late_materialization_used\":false,"
                     + "\"predicate_columns\":[\"host\"],"

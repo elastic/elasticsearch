@@ -256,6 +256,90 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
         }
     }
 
+    /**
+     * The bloom-skip counter counts statistics survivors whose bloom level was gated off, and
+     * never a group the bloom level ran on, including one it dropped.
+     */
+    public void testBloomFilterSkippedCounter() throws IOException {
+        byte[] file = writeFile(true);
+        try (ParquetFileReader reader = open(file)) {
+            List<BlockMetaData> blocks = reader.getRowGroups();
+            Set<String> predicateColumns = Set.of("id");
+            NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmed = PreloadedRowGroupMetadata.preload(
+                reader,
+                new InMemoryStorageObject(file),
+                predicateColumns,
+                breaker
+            ).preWarmedChunks();
+            FilterPredicate absent = FilterApi.eq(FilterApi.longColumn("id"), 2 * RANGE_STRIDE + 1);
+            FilterCompat.Filter filter = FilterCompat.get(absent);
+            boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
+            assertTrue("statistics must keep the group holding the absent value", countTrue(statsSurvivors) > 0);
+
+            ParquetReaderCounters preWarmedCounters = new ParquetReaderCounters();
+            survivingWithCounters(reader, blocks, filter, absent, predicateColumns, preWarmed, statsSurvivors, preWarmedCounters);
+            assertEquals(0L, preWarmedCounters.snapshot().rowGroupsBloomFilterSkipped());
+
+            ParquetReaderCounters seededCounters = new ParquetReaderCounters();
+            survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), statsSurvivors, seededCounters);
+            assertEquals((long) countTrue(statsSurvivors), seededCounters.snapshot().rowGroupsBloomFilterSkipped());
+
+            ParquetReaderCounters unseededCounters = new ParquetReaderCounters();
+            survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), null, unseededCounters);
+            assertEquals((long) countTrue(statsSurvivors), unseededCounters.snapshot().rowGroupsBloomFilterSkipped());
+        }
+    }
+
+    /**
+     * Without a {@code FilterPredicate} parquet-mr filters each gate bucket in one call. The skip
+     * counters still count only groups that survive statistics.
+     */
+    public void testSkippedCountersWithoutPredicateIgnoreStatisticsDrops() throws IOException {
+        byte[] file = writeFile(true);
+        try (ParquetFileReader reader = open(file)) {
+            List<BlockMetaData> blocks = reader.getRowGroups();
+            Set<String> predicateColumns = Set.of("id");
+            FilterPredicate present = FilterApi.eq(FilterApi.longColumn("id"), 2 * RANGE_STRIDE + 2);
+            FilterCompat.Filter filter = FilterCompat.get(present);
+            boolean[] statsSurvivors = statisticsSurvivors(reader, blocks, filter);
+            assertEquals("statistics must keep exactly the group holding the value", 1, countTrue(statsSurvivors));
+
+            ParquetReaderCounters counters = new ParquetReaderCounters();
+            NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> nothingPreWarmed = new TreeMap<>();
+            ParquetFormatReader.computeSurvivingRowGroups(
+                reader,
+                blocks,
+                filter,
+                null,
+                predicateColumns,
+                null,
+                null,
+                nothingPreWarmed,
+                "memory://surviving-row-groups-test.parquet",
+                counters
+            );
+
+            int survivor = indexOfTrue(statsSurvivors);
+            boolean dictionaryGated = ParquetFormatReader.dictionaryFilterLevelApplies(
+                blocks.get(survivor),
+                predicateColumns,
+                nothingPreWarmed
+            ) == false;
+            var snap = counters.snapshot();
+            assertEquals(1L, snap.rowGroupsBloomFilterSkipped());
+            assertEquals(dictionaryGated ? 1L : 0L, snap.rowGroupsDictionaryFilterSkipped());
+        }
+    }
+
+    private static int indexOfTrue(boolean[] flags) {
+        for (int i = 0; i < flags.length; i++) {
+            if (flags[i]) {
+                return i;
+            }
+        }
+        throw new AssertionError("no true flag");
+    }
+
     private static boolean[] statisticsSurvivors(ParquetFileReader reader, List<BlockMetaData> blocks, FilterCompat.Filter filter) {
         List<BlockMetaData> kept = RowGroupFilter.filterRowGroups(List.of(RowGroupFilter.FilterLevel.STATISTICS), filter, blocks, reader);
         boolean[] flags = new boolean[blocks.size()];
@@ -289,6 +373,19 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmed,
         boolean[] statsSurvivors
     ) {
+        return survivingWithCounters(reader, blocks, filter, predicate, predicateColumns, preWarmed, statsSurvivors, null);
+    }
+
+    private static boolean[] survivingWithCounters(
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        FilterCompat.Filter filter,
+        FilterPredicate predicate,
+        Set<String> predicateColumns,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmed,
+        boolean[] statsSurvivors,
+        ParquetReaderCounters counters
+    ) {
         // Dictionary probing is out of scope here: an empty column set per row group skips it in both passes.
         List<Set<String>> noDictionaryColumns = Collections.nCopies(blocks.size(), Set.of());
         return ParquetFormatReader.computeSurvivingRowGroups(
@@ -301,7 +398,7 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             noDictionaryColumns,
             preWarmed,
             "memory://surviving-row-groups-test.parquet",
-            null
+            counters
         );
     }
 

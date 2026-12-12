@@ -5224,6 +5224,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * A child of a nested object that indices map as {@code date} and {@code date_nanos} reads as {@code date_nanos}, as a field
+         * outside a nested object does, for {@code NESTED_EXPAND} and {@code NESTED_ANY}. Nodes without this reject such a child as
+         * ambiguous, so a mixed cluster must not run tests of the new behavior.
+         */
+        NESTED_MIXED_DATE_TYPES(NESTED_EXPAND.isEnabled()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.

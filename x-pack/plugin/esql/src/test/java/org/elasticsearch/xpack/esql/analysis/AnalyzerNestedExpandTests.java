@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -66,6 +67,10 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
  *     {@code short} in both.</li>
+ *     <li>{@code ne_dates}: two indices that map {@code ts} and {@code items.ts} as {@code date} and {@code date_nanos}.</li>
+ *     <li>{@code ne_dates_millis} and {@code ne_dates_nanos}: one index each, mapping them as {@code date} or {@code date_nanos}.</li>
+ *     <li>{@code ne_dates_keyword}: two indices that map them as {@code date} and {@code keyword}.</li>
+ *     <li>{@code ne_dates_three}: three indices that map them as {@code date}, {@code date_nanos} and {@code keyword}.</li>
  * </ul>
  */
 public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
@@ -191,6 +196,81 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             contains("$$items.v$converted_to$long", "$$items.v$converted_to$keyword")
         );
         assertConsistent(plan);
+    }
+
+    public void testDateAndDateNanosChildIsReadAsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates | NESTED_EXPAND items | KEEP items.ts");
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
+        assertThat(expandedField(plan, "items.ts"), instanceOf(UnionTypeEsField.class));
+        assertConsistent(plan);
+    }
+
+    public void testDateAndDateNanosChildIsReadAsDateNanosLikeAnOrdinaryColumn() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates | NESTED_EXPAND items | KEEP ts, items.ts");
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS, DataType.DATE_NANOS));
+    }
+
+    public void testDateAndDateNanosChildCanBeUsedLikeAnOrdinaryColumn() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | NESTED_EXPAND items | WHERE items.ts > \"2020-01-01T00:00:00Z\"::date_nanos | SORT items.ts | KEEP items.ts"
+        );
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
+        assertConsistent(plan);
+    }
+
+    public void testDateAndDateNanosChildCanBeCast() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_dates | NESTED_EXPAND items "
+                + "| EVAL s = TO_STRING(items.ts), n = TO_DATE_NANOS(items.ts), d = TO_DATETIME(items.ts) | KEEP s, n, d"
+        );
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.DATE_NANOS, DataType.DATETIME));
+        assertConsistent(plan);
+    }
+
+    public void testDateChildOfASingleIndexIsADate() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates_millis | NESTED_EXPAND items | KEEP items.ts");
+        assertThat(types(plan.output()), contains(DataType.DATETIME));
+        assertThat(expandedField(plan, "items.ts"), not(instanceOf(UnionTypeEsField.class)));
+    }
+
+    public void testDateNanosChildOfASingleIndexIsDateNanos() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_dates_nanos | NESTED_EXPAND items | KEEP items.ts");
+        assertThat(types(plan.output()), contains(DataType.DATE_NANOS));
+        assertThat(expandedField(plan, "items.ts"), not(instanceOf(UnionTypeEsField.class)));
+    }
+
+    public void testDateAndKeywordChildIsAmbiguousLikeAnOrdinaryColumn() {
+        nestedAnalyzer().error(
+            "FROM ne_dates_keyword | WHERE ts IS NOT NULL",
+            equalTo(
+                "1:31: Cannot use field [ts] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[datetime] in [ne_dates_keyword_a], [keyword] in [ne_dates_keyword_b]"
+            )
+        );
+        nestedAnalyzer().error(
+            "FROM ne_dates_keyword | NESTED_EXPAND items | WHERE items.ts IS NOT NULL",
+            equalTo(
+                "1:53: Cannot use field [items.ts] due to ambiguities being mapped as [2] incompatible types: "
+                    + "[datetime] in [ne_dates_keyword_a], [keyword] in [ne_dates_keyword_b]"
+            )
+        );
+    }
+
+    public void testDateDateNanosAndKeywordChildIsAmbiguousLikeAnOrdinaryColumn() {
+        nestedAnalyzer().error(
+            "FROM ne_dates_three | WHERE ts IS NOT NULL",
+            equalTo(
+                "1:29: Cannot use field [ts] due to ambiguities being mapped as [3] incompatible types: "
+                    + "[date_nanos] in [ne_dates_three_b], [datetime] in [ne_dates_three_a], [keyword] in [ne_dates_three_c]"
+            )
+        );
+        nestedAnalyzer().error(
+            "FROM ne_dates_three | NESTED_EXPAND items | WHERE items.ts IS NOT NULL",
+            equalTo(
+                "1:51: Cannot use field [items.ts] due to ambiguities being mapped as [3] incompatible types: "
+                    + "[date_nanos] in [ne_dates_three_b], [datetime] in [ne_dates_three_a], [keyword] in [ne_dates_three_c]"
+            )
+        );
     }
 
     public void testMatchOnExpandedChildIsRejected() {
@@ -458,6 +538,22 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex("ne_dates", resolution("ne_dates", datesIndex("ne_dates_a", "date"), datesIndex("ne_dates_b", "date_nanos")))
+            .addIndex("ne_dates_millis", resolution("ne_dates_millis", datesIndex("ne_dates_millis", "date")))
+            .addIndex("ne_dates_nanos", resolution("ne_dates_nanos", datesIndex("ne_dates_nanos", "date_nanos")))
+            .addIndex(
+                "ne_dates_keyword",
+                resolution("ne_dates_keyword", datesIndex("ne_dates_keyword_a", "date"), datesIndex("ne_dates_keyword_b", "keyword"))
+            )
+            .addIndex(
+                "ne_dates_three",
+                resolution(
+                    "ne_dates_three",
+                    datesIndex("ne_dates_three_a", "date"),
+                    datesIndex("ne_dates_three_b", "date_nanos"),
+                    datesIndex("ne_dates_three_c", "keyword")
+                )
+            )
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",
@@ -501,6 +597,17 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             field("items.v", vType),
             field("items.n", nType),
             field("items.small", "short")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse datesIndex(String name, String tsType) {
+        return index(
+            name,
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("ts", tsType),
+            field("items", "nested"),
+            field("items.ts", tsType)
         );
     }
 
@@ -561,6 +668,11 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         plan.forEachDown(NestedExpand.class, found::add);
         assertThat(found, not(empty()));
         return found.getFirst();
+    }
+
+    private static EsField expandedField(LogicalPlan plan, String name) {
+        List<Attribute> expanded = expand(plan).expanded();
+        return ((FieldAttribute) expanded.get(names(expanded).indexOf(name))).field();
     }
 
     private static List<String> names(List<Attribute> attributes) {

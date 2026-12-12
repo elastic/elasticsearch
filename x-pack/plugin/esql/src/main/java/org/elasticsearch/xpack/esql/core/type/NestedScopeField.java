@@ -102,6 +102,11 @@ public final class NestedScopeField extends EsField {
         return leaf;
     }
 
+    /** This field with {@code leaf} as the field ordinary resolution makes of it, and the type of that leaf. */
+    public NestedScopeField withLeaf(EsField leaf) {
+        return new NestedScopeField(getName(), leaf.getDataType(), getProperties(), path, kind, conflict, leaf);
+    }
+
     @Override
     public EsField withProperties(Map<String, EsField> properties) {
         return new NestedScopeField(getName(), getDataType(), properties, path, kind, conflict, leaf);

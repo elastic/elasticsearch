@@ -14,6 +14,7 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
@@ -92,7 +93,8 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.SHARES_COUNTERS),
-        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     /** Every declared instance field must be classified: immutable/config, or shared-mutable. */
@@ -215,6 +217,19 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         assertSame(receiver, receiver.withConfigTrackingConsumedKeys(Map.of()).value());
     }
 
+    /**
+     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
+     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
+     * would fill the column's channel with nulls that read as "no elements".
+     */
+    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+        NdJsonFormatReader receiver = new NdJsonFormatReader(null, BLOCK_FACTORY);
+        assertSame(receiver, receiver.withElementReads(List.of()));
+        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+        assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
+    }
+
     private static List<Method> witherMethods() {
         List<Method> methods = new java.util.ArrayList<>();
         for (Method m : NdJsonFormatReader.class.getMethods()) {
@@ -259,6 +274,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
             case "withDeclaredTypeColumns" -> new Object[] { Set.of("a") };
             case "withDeclaredProvenanceBinding" -> new Object[] { true };
             case "withHeaderBindingByProvenance" -> new Object[] { true };
+            case "withElementReads" -> new Object[] { List.of() };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

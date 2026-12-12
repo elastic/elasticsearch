@@ -37,9 +37,6 @@ import static org.hamcrest.Matchers.instanceOf;
  */
 public class D4Q8PackedScorerTests extends BaseVectorizationTests {
 
-    /** The most vectors a {@link BulkMask} can select from, so the largest bulk scored at once. */
-    private static final int MAX_BULK_SIZE = Integer.SIZE;
-
     private final DirectoryType directoryType;
 
     public D4Q8PackedScorerTests(DirectoryType directoryType) {
@@ -81,11 +78,20 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
                 IndexInput scalarInput = in.clone();
                 AshBlockScorer scalarScorer = defaultProvider().getVectorScorerFactory().newAshD4Q8Scorer(scalarInput, nDims);
                 assertThat(scalarScorer, instanceOf(D4Q8PackedScorer.class));
-                assertThat(
-                    panamaProvider().getVectorScorerFactory().newAshD4Q8Scorer(in.clone(), nDims),
-                    instanceOf(D4Q8PackedScorer.class)
-                );
                 assertScoresMatchReference(scalarScorer, scalarInput, q8, levels, nDims, numVectors);
+            }
+        }
+    }
+
+    /** The Panama provider has no D4Q8 kernel of its own, so it gives the scalar scorer. */
+    public void testPanamaProviderGivesScalarScorer() throws IOException {
+        try (Directory dir = newParametrizedDirectory(directoryType)) {
+            try (IndexOutput out = dir.createOutput("rows.bin", IOContext.DEFAULT)) {
+                CodecUtil.writeFooter(out);
+            }
+            try (IndexInput in = dir.openInput("rows.bin", IOContext.DEFAULT)) {
+                AshBlockScorer scorer = panamaProvider().getVectorScorerFactory().newAshD4Q8Scorer(in, AshD4Q8.PAD_DIMS);
+                assertThat(scorer, instanceOf(D4Q8PackedScorer.class));
             }
         }
     }
@@ -99,9 +105,9 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
         int numVectors
     ) throws IOException {
         String name = scorer.getClass().getSimpleName();
-        float[] scores = new float[MAX_BULK_SIZE];
+        float[] scores = new float[Integer.SIZE];
         for (int start = 0; start < numVectors;) {
-            int count = Math.min(randomIntBetween(1, MAX_BULK_SIZE), numVectors - start);
+            int count = Math.min(randomIntBetween(1, Integer.SIZE), numVectors - start);
             int mask = BulkMask.all(count);
             if (randomBoolean()) {
                 scorer.scoreBulk(q8, count, scores);

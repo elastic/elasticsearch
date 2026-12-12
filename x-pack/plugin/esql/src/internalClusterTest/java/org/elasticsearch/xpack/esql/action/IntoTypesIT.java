@@ -1,0 +1,227 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
+import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.into.IntoTestTypes.TypeCase;
+import org.elasticsearch.xpack.spatial.SpatialPlugin;
+import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
+import org.elasticsearch.xpack.versionfield.VersionFieldPlugin;
+import org.junit.Before;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.into.IntoTestTypes.TYPES;
+import static org.elasticsearch.xpack.esql.into.IntoTestTypes.WITHOUT_BATCH_SUPPORT;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThan;
+
+public class IntoTypesIT extends AbstractEsqlIntegTestCase {
+
+    private static final String SOURCE = "types-source";
+
+    /** What ES|QL reads from each field of the only document of the source, by the name of the field. */
+    private final Map<String, Object> sourceValues = new LinkedHashMap<>();
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopyNoNullElements(
+            super.nodePlugins(),
+            SpatialPlugin.class,
+            UnsignedLongMapperPlugin.class,
+            VersionFieldPlugin.class,
+            AggregateMetricMapperPlugin.class,
+            AnalyticsPlugin.class,
+            MapperExtrasPlugin.class
+        );
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        Settings.Builder settings = Settings.builder().put(super.nodeSettings(nodeOrdinal, otherSettings));
+        if (BatchIndexingEnabled.FEATURE_FLAG.isEnabled()) {
+            // The setting is rejected while the feature flag is off, which would fail the cluster before the tests can be skipped.
+            settings.put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true);
+        }
+        return settings.build();
+    }
+
+    @Before
+    public void createSource() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        assertAcked(
+            indicesAdmin().prepareCreate(SOURCE)
+                .setSettings(Settings.builder().put("index.number_of_shards", 1))
+                .setMapping(mapping("strict", TYPES))
+        );
+        String document = TYPES.stream()
+            .map(type -> "\"" + type.name() + "\": " + type.value())
+            .collect(Collectors.joining(", ", "{", "}"));
+        client().prepareIndex(SOURCE).setSource(document, XContentType.JSON).get();
+        refresh(SOURCE);
+        String names = TYPES.stream().map(TypeCase::name).collect(Collectors.joining(", "));
+        try (EsqlQueryResponse source = run("FROM " + SOURCE + " | KEEP " + names)) {
+            List<Object> values = getValuesList(source).getFirst();
+            for (int i = 0; i < TYPES.size(); i++) {
+                sourceValues.put(TYPES.get(i).name(), values.get(i));
+            }
+        }
+    }
+
+    public void testStandardIndex() {
+        assertEveryTypeIsWritten("standard", "strict");
+    }
+
+    public void testColumnarIndex() {
+        assertEveryTypeIsWritten("columnar", "strict");
+    }
+
+    public void testStandardIndexWithDynamicTrue() {
+        assertEveryTypeIsWritten("standard", "true");
+    }
+
+    public void testColumnarIndexWithDynamicTrue() {
+        assertEveryTypeIsWritten("columnar", "true");
+    }
+
+    // The first write adds the fields to the mapping, so the second write finds them mapped already; both must write the same values.
+    public void testColumnarIndexWithDynamicTrueWritesTheSameColumnsTwice() {
+        String destination = "types-columnar-dynamic-true";
+        assertAcked(
+            indicesAdmin().prepareCreate(destination)
+                .setSettings(Settings.builder().put("index.mode", "columnar").put("index.number_of_shards", 1))
+                .setMapping(mapping("true", List.of()))
+        );
+        writeColumns(destination, "flattened", "keyword");
+        writeColumns(destination, "flattened", "keyword");
+        try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP flattened.a, keyword")) {
+            assertThat(getValuesList(readBack), equalTo(List.of(List.of("b", "hello"), List.of("b", "hello"))));
+        }
+    }
+
+    // A dynamic destination takes its mapping from the first point it sees, so both orders must be accepted.
+    public void testGeoPointsOfBothCardinalitiesInDynamicDestinations() {
+        String source = "geo-mixed";
+        assertAcked(indicesAdmin().prepareCreate(source).setMapping("{\"properties\": {\"p\": {\"type\": \"geo_point\"}}}"));
+        client().prepareIndex(source).setId("1").setSource("{\"p\": \"POINT(1 2)\"}", XContentType.JSON).get();
+        client().prepareIndex(source).setId("2").setSource("{\"p\": [\"POINT(3 4)\", \"POINT(5 6)\"]}", XContentType.JSON).get();
+        refresh(source);
+        for (String indexMode : List.of("standard", "columnar")) {
+            for (String order : List.of("ASC", "DESC")) {
+                String destination = "geo-" + indexMode + "-" + order.toLowerCase(Locale.ROOT);
+                assertAcked(
+                    indicesAdmin().prepareCreate(destination)
+                        .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
+                        .setMapping("{\"dynamic\": \"true\"}")
+                );
+                try (
+                    EsqlQueryResponse written = run(
+                        "FROM " + source + " METADATA _id | SORT _id " + order + " | LIMIT 10 | KEEP p | INTO " + destination
+                    )
+                ) {
+                    // total, created, updated, version_conflicts, failures, failure_details
+                    assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(2L, 2L, 0L, 0L, 0L, null))));
+                }
+            }
+        }
+    }
+
+    private static String mappingJson(TypeCase type) {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            return Strings.toString(builder.map(type.mapping()));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static String mapping(String dynamic, List<TypeCase> fields) {
+        String properties = fields.stream().map(type -> "\"" + type.name() + "\": " + mappingJson(type)).collect(Collectors.joining(", "));
+        return Strings.format("{\"dynamic\": \"%s\", \"properties\": {%s}}", dynamic, properties);
+    }
+
+    private void assertEveryTypeIsWritten(String indexMode, String dynamic) {
+        // Every type is written before the test asserts, so that a failure lists all the types that cannot be written, and not only
+        // the first.
+        Map<String, String> problems = new LinkedHashMap<>();
+        for (TypeCase type : TYPES) {
+            if (indexMode.equals("columnar") && WITHOUT_BATCH_SUPPORT.contains(type.type())) {
+                continue;
+            }
+            try {
+                writeAndCheck(type, "types-" + indexMode + "-" + dynamic + "-" + type.name(), indexMode, dynamic);
+            } catch (Exception | AssertionError e) {
+                problems.put(type.name(), ExceptionsHelper.stackTrace(e));
+            }
+        }
+        assertThat(problems, equalTo(Map.of()));
+    }
+
+    private void writeColumns(String destination, String... names) {
+        try (EsqlQueryResponse written = run("FROM " + SOURCE + " | KEEP " + String.join(", ", names) + " | INTO " + destination)) {
+            // total, created, updated, version_conflicts, failures, failure_details
+            assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(1L, 1L, 0L, 0L, 0L, null))));
+        }
+    }
+
+    private void writeAndCheck(TypeCase type, String destination, String indexMode, String dynamic) {
+        assertAcked(
+            indicesAdmin().prepareCreate(destination)
+                .setSettings(Settings.builder().put("index.mode", indexMode).put("index.number_of_shards", 1))
+                .setMapping(mapping(dynamic, dynamic.equals("strict") ? List.of(type) : List.of()))
+        );
+        writeColumns(destination, type.name());
+        refresh(destination);
+        if (dynamic.equals("true")) {
+            // The mapping is inferred from the value, so it need not be the type of the source field; the value must only be there.
+            try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP " + type.name() + "*")) {
+                assertThat(getValuesList(readBack).getFirst().stream().anyMatch(Objects::nonNull), equalTo(true));
+            }
+            return;
+        }
+        if (indexMode.equals("columnar") && type.type() == DataType.GEO_POINT) {
+            // A columnar index keeps a geo_point in the 32 bits per coordinate of its doc values, so the point is not exactly the one
+            // that was written; the source index reads it back unquantized.
+            try (
+                EsqlQueryResponse distance = run(
+                    "FROM " + destination + " | EVAL d = ST_DISTANCE(geo_point, TO_GEOPOINT(\"POINT(1 2)\")) | KEEP d"
+                )
+            ) {
+                assertThat((Double) getValuesList(distance).getFirst().getFirst(), lessThan(1.0));
+            }
+        } else {
+            try (EsqlQueryResponse readBack = run("FROM " + destination + " | KEEP " + type.name())) {
+                assertThat(getValuesList(readBack), equalTo(List.of(List.of(sourceValues.get(type.name())))));
+            }
+        }
+    }
+}

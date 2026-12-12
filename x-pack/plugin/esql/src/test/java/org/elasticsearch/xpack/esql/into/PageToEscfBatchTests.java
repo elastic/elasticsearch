@@ -10,12 +10,15 @@ package org.elasticsearch.xpack.esql.into;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexSource;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
+import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -24,6 +27,7 @@ import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
@@ -32,11 +36,13 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
 
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -292,11 +298,189 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    public void testDoubleRangeRendersAsString() throws IOException {
-        try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(1)) {
+    public void testDoubleRangeIsAnObjectWithAnExclusiveUpperBoundAndNullForAnOpenBound() throws IOException {
+        try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(4)) {
             b.appendDoubleRange(1.0, 2.0);
-            List<Map<String, Object>> maps = rows(List.of(DataType.DOUBLE_RANGE), b.build());
-            assertThat(maps, equalTo(List.of(Map.of("c0", "1.0..2.0"))));
+            b.appendDoubleRange(1.5, Double.POSITIVE_INFINITY);
+            b.appendDoubleRange(Double.NEGATIVE_INFINITY, 2.5);
+            b.appendDoubleRange(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY);
+            assertThat(
+                rows(List.of(DataType.DOUBLE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of("c0", Map.of("gte", 1.0, "lt", 2.0)),
+                        Map.of("c0", nullableMap("gte", 1.5, "lt", null)),
+                        Map.of("c0", nullableMap("gte", null, "lt", 2.5)),
+                        Map.of("c0", nullableMap("gte", null, "lt", null))
+                    )
+                )
+            );
+        }
+    }
+
+    public void testDateRangeIsAnObjectWithAnExclusiveUpperBoundAndNullForAnOpenBound() throws IOException {
+        try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(4)) {
+            b.appendLongRange(1_768_480_496_789L, 1_768_566_896_789L);
+            b.appendLongRange(1_768_480_496_789L, Long.MAX_VALUE);
+            b.appendLongRange(Long.MIN_VALUE, 1_768_566_896_789L);
+            b.appendLongRange(Long.MIN_VALUE, Long.MAX_VALUE);
+            assertThat(
+                rows(List.of(DataType.DATE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of("c0", Map.of("gte", "2026-01-15T12:34:56.789Z", "lt", "2026-01-16T12:34:56.789Z")),
+                        Map.of("c0", nullableMap("gte", "2026-01-15T12:34:56.789Z", "lt", null)),
+                        Map.of("c0", nullableMap("gte", null, "lt", "2026-01-16T12:34:56.789Z")),
+                        Map.of("c0", nullableMap("gte", null, "lt", null))
+                    )
+                )
+            );
+        }
+    }
+
+    // The same shape as a single-valued range, so that a dynamic destination accepts both
+    public void testMultiValuedDoubleRangeIsAnArrayOfObjects() throws IOException {
+        try (DoubleRangeBlockBuilder b = blockFactory().newDoubleRangeBlockBuilder(1)) {
+            b.beginPositionEntry().appendDoubleRange(1.0, 2.0).appendDoubleRange(3.0, Double.POSITIVE_INFINITY).endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.DOUBLE_RANGE), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(Map.of("gte", 1.0, "lt", 2.0), nullableMap("gte", 3.0, "lt", null)))))
+            );
+        }
+    }
+
+    public void testMultiValuedDateRangeIsAnArrayOfObjects() throws IOException {
+        try (LongRangeBlockBuilder b = blockFactory().newLongRangeBlockBuilder(1)) {
+            b.beginPositionEntry()
+                .appendLongRange(1_768_480_496_789L, 1_768_566_896_789L)
+                .appendLongRange(Long.MIN_VALUE, 0L)
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.DATE_RANGE), b.build()),
+                equalTo(
+                    List.of(
+                        Map.of(
+                            "c0",
+                            List.of(
+                                Map.of("gte", "2026-01-15T12:34:56.789Z", "lt", "2026-01-16T12:34:56.789Z"),
+                                nullableMap("gte", null, "lt", "1970-01-01T00:00:00.000Z")
+                            )
+                        )
+                    )
+                )
+            );
+        }
+    }
+
+    // The same shape as a single-valued point, so that a dynamic destination accepts both
+    public void testMultiValuedGeoPointIsAnArrayOfLatAndLonObjects() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.beginPositionEntry()
+                .appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"))
+                .appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(3 4)"))
+                .endPositionEntry();
+            assertThat(
+                rows(List.of(DataType.GEO_POINT), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(Map.of("lat", 2.0, "lon", 1.0), Map.of("lat", 4.0, "lon", 3.0)))))
+            );
+        }
+    }
+
+    public void testSingleValuedGeoPointIsALatAndLonObject() throws IOException {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(SpatialCoordinateTypes.GEO.wktToWkb("POINT(1 2)"));
+            assertThat(rows(List.of(DataType.GEO_POINT), b.build()), equalTo(List.of(Map.of("c0", Map.of("lat", 2.0, "lon", 1.0)))));
+        }
+    }
+
+    public void testAggregateMetricDoubleIsAnObjectOfItsMetrics() throws IOException {
+        List<AggregateMetricDoubleLiteral> values = List.of(
+            new AggregateMetricDoubleLiteral(1.5, 2.5, 4.0, 2),
+            new AggregateMetricDoubleLiteral(null, null, 3.0, 1)
+        );
+        List<List<String>> leafs = List.of(List.of("c0.min", "c0.max", "c0.sum", "c0.value_count"), List.of("c0.sum", "c0.value_count"));
+        List<Map<String, Object>> sources = List.of(
+            Map.of("min", 1.5, "max", 2.5, "sum", 4.0, "value_count", 2),
+            Map.of("sum", 3.0, "value_count", 1)
+        );
+        for (int i = 0; i < values.size(); i++) {
+            assertThat(leafs(List.of(DataType.AGGREGATE_METRIC_DOUBLE), aggregateMetricDouble(values.get(i))), equalTo(leafs.get(i)));
+            assertThat(
+                rows(List.of(DataType.AGGREGATE_METRIC_DOUBLE), aggregateMetricDouble(values.get(i))),
+                equalTo(List.of(Map.of("c0", sources.get(i))))
+            );
+        }
+    }
+
+    public void testHistogramIsAnObjectOfItsValuesAndCounts() throws IOException {
+        assertThat(leafs(List.of(DataType.HISTOGRAM), histogram()), equalTo(List.of("c0.values", "c0.counts")));
+        assertThat(
+            rows(List.of(DataType.HISTOGRAM), histogram()),
+            equalTo(List.of(Map.of("c0", Map.of("values", List.of(0.1, 0.5), "counts", List.of(3, 7)))))
+        );
+    }
+
+    public void testFlattenedShapes() throws IOException {
+        record Shape(String json, List<String> leafs, Map<String, Object> source) {}
+        List<Shape> shapes = List.of(
+            // A value that has a column form is written as sub-columns
+            new Shape(
+                "{\"a\":\"b\",\"n\":[1,2],\"s\":[\"x\",\"y\"],\"o\":{\"x\":true}}",
+                List.of("c0.a", "c0.n", "c0.s", "c0.o.x"),
+                Map.of("a", "b", "n", List.of(1, 2), "s", List.of("x", "y"), "o", Map.of("x", true))
+            ),
+            new Shape("{\"a\":null,\"b\":1}", List.of("c0.a", "c0.b"), nullableMap("a", null, "b", 1)),
+            new Shape("{\"a\":{},\"b\":1}", List.of("c0.a", "c0.b"), Map.of("a", Map.of(), "b", 1)),
+            // A value that has not is written as one leaf
+            new Shape("{\"a.b\":1}", List.of("c0"), Map.of("a.b", 1)),
+            new Shape("{}", List.of("c0"), Map.of()),
+            new Shape("{\"a\":[1,2.5]}", List.of("c0"), Map.of("a", List.of(1, 2.5)))
+        );
+        for (Shape shape : shapes) {
+            assertThat(shape.json(), leafs(List.of(DataType.FLATTENED), flattened(shape.json())), equalTo(shape.leafs()));
+            assertThat(
+                shape.json(),
+                rows(List.of(DataType.FLATTENED), flattened(shape.json())),
+                equalTo(List.of(Map.of("c0", shape.source())))
+            );
+        }
+    }
+
+    private Block flattened(String json) {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef(json));
+            return b.build();
+        }
+    }
+
+    private Block aggregateMetricDouble(AggregateMetricDoubleLiteral value) {
+        try (AggregateMetricDoubleBlockBuilder b = blockFactory().newAggregateMetricDoubleBlockBuilder(1)) {
+            return b.appendLiteral(value).build();
+        }
+    }
+
+    /** An ES|QL histogram has a count and a value for each bucket. */
+    private Block histogram() throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput(); BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            double[] values = { 0.1, 0.5 };
+            long[] counts = { 3, 7 };
+            for (int i = 0; i < values.length; i++) {
+                out.writeVLong(counts[i]);
+                out.writeLong(Double.doubleToRawLongBits(values[i]));
+            }
+            b.appendBytesRef(out.bytes().toBytesRef());
+            return b.build();
+        }
+    }
+
+    public void testFlattenedBigIntegerIsRejected() {
+        try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(1)) {
+            b.appendBytesRef(new BytesRef("{\"n\":" + oversizedInteger() + "}"));
+            expectThrows(
+                EsqlIllegalArgumentException.class,
+                containsString("big integer"),
+                () -> rows(List.of(DataType.FLATTENED), b.build())
+            );
         }
     }
 
@@ -337,6 +521,27 @@ public class PageToEscfBatchTests extends ComputeTestCase {
 
     public void testEmptyPage() throws IOException {
         assertThat(rows(List.of(DataType.LONG), blockFactory().newConstantNullBlock(0)), equalTo(List.of()));
+    }
+
+    /** The full paths of the leaf columns that the page is written as. */
+    private List<String> leafs(List<DataType> types, Block... blocks) {
+        Page page = new Page(blocks);
+        List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
+        try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
+            PageToEscfBatch.append(builder, page, names, types);
+            try (EscfBatch batch = builder.buildPartition(0)) {
+                return IntStream.range(0, batch.columnCount()).mapToObj(i -> batch.schema().getFullPath(i)).toList();
+            }
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    private static Map<String, Object> nullableMap(String firstKey, Object firstValue, String secondKey, Object secondValue) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put(firstKey, firstValue);
+        map.put(secondKey, secondValue);
+        return map;
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {

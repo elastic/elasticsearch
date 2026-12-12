@@ -3208,13 +3208,13 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * How many of {@code splits} are being read at the same time for most of the scan, which is what the node's
-     * processors are shared between when sizing the parser threads of one split: the drivers ({@code instanceCount}),
-     * but no more than the scan's bytes divided by its largest split's. Equal-sized splits give the driver count. A
-     * scan whose bytes sit mostly in one split gives a number near 1, because the drivers reading the small splits
-     * finish and leave that one running alone; a compressed object cannot be cut into smaller splits, so without this
-     * bound it would be parsed by one thread beside idle processors. Returns 1 when any split does not report a size,
-     * so an unknown size never lowers a split's parser threads.
+     * The number of {@code splits} the node's processors are shared between when sizing the parser threads of one
+     * split: the drivers ({@code instanceCount}), but no more than the scan's bytes divided by its largest split's,
+     * rounded down. Equal-sized splits give the driver count. A scan whose largest split holds more than half its
+     * bytes gives 1, because the drivers reading the small splits finish and leave that one running alone; a
+     * compressed object cannot be cut into smaller splits, so without this bound it would be parsed by one thread
+     * beside idle processors. Also 1, so that a split's parser threads are not lowered, when any split does not report
+     * a size, when no split has any bytes, and when there are no splits.
      */
     static int concurrentExternalSplits(int instanceCount, List<ExternalSplit> splits) {
         long total = 0;
@@ -3230,7 +3230,7 @@ public class LocalExecutionPlanner {
         if (largest == 0) {
             return 1;
         }
-        return (int) Math.min(Math.max(1, instanceCount), Math.ceilDiv(total, largest));
+        return (int) Math.min(Math.max(1, instanceCount), total / largest);
     }
 
     /**

@@ -238,6 +238,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntToLongFunction;
 import java.util.function.Supplier;
 import java.util.stream.LongStream;
 
@@ -766,6 +767,25 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(many.context().parsingParallelism(), equalTo(1));
     }
 
+    /** A split holding most of the scan's bytes keeps every processor, however many drivers read the small ones. */
+    public void testExternalSourceParsingParallelismKeepsProcessorsForDominantSplit() throws IOException {
+        int processors = EsExecutors.allocatedProcessors(Settings.EMPTY);
+        assumeTrue("needs more than one processor for the division to be observable", processors > 1);
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            QueryPragmas.EMPTY,
+            4,
+            FormatReader.NO_LIMIT,
+            null,
+            null,
+            null,
+            PlanWrap.NONE,
+            split -> split == 0 ? 1_000_000_000L : 10L
+        );
+        assertThat(planned.context().parallelism(), equalTo(4));
+        assertThat(planned.context().parsingParallelism(), equalTo(processors));
+    }
+
     public void testConcurrentExternalSplitsEqualSizesIsDriverCount() {
         int splits = randomIntBetween(1, 64);
         int drivers = randomIntBetween(1, splits);
@@ -777,8 +797,10 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testConcurrentExternalSplitsSkewedSizesFollowsTheLargest() {
         List<ExternalSplit> splits = sizedSplits(1_000, 15);
         splits.add(sizedSplit(1_000_000_000, 15));
-        assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, splits), equalTo(2));
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, splits), equalTo(1));
         assertThat(LocalExecutionPlanner.concurrentExternalSplits(16, List.of(sizedSplit(1_000_000_000, 0))), equalTo(1));
+        // Two splits of nearly the same size are not two splits' worth of the larger one, so the bound rounds down.
+        assertThat(LocalExecutionPlanner.concurrentExternalSplits(2, List.of(sizedSplit(10, 0), sizedSplit(9, 1))), equalTo(1));
         // Three times the largest split's bytes in total: three splits' worth of work in flight, whatever the driver count.
         List<ExternalSplit> threeToOne = sizedSplits(100, 20);
         threeToOne.add(sizedSplit(1_000, 20));
@@ -4293,6 +4315,31 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         @Nullable ListingContinuation listingContinuation,
         PlanWrap wrap
     ) throws IOException {
+        return planExternalSourceWithSplits(
+            extraNodeSettings,
+            queryPragmas,
+            splitCount,
+            pushedLimit,
+            pushedFilter,
+            rowsPerSplit,
+            listingContinuation,
+            wrap,
+            split -> 10L
+        );
+    }
+
+    /** As above, with each split's length in bytes given by {@code splitLength} from its ordinal. */
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter,
+        @Nullable Long rowsPerSplit,
+        @Nullable ListingContinuation listingContinuation,
+        PlanWrap wrap,
+        IntToLongFunction splitLength
+    ) throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         SourceOperatorFactoryProvider provider = capturingProvider(captured);
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
@@ -4304,12 +4351,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             StoragePath path = StoragePath.of("s3://test-bucket/data/part-" + i + ".csv");
             splits.add(
                 rowsPerSplit == null
-                    ? new FileSplit("file", path, 0, 10, ".csv", Map.of(), Map.of())
+                    ? new FileSplit("file", path, 0, splitLength.applyAsLong(i), ".csv", Map.of(), Map.of())
                     : FileSplit.withSplitStats(
                         "file",
                         path,
                         0,
-                        10,
+                        splitLength.applyAsLong(i),
                         ".csv",
                         Map.of(),
                         Map.of(),

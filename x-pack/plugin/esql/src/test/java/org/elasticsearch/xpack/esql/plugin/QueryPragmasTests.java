@@ -115,11 +115,13 @@ public class QueryPragmasTests extends ESTestCase {
 
     public void testParsingParallelismSharesProcessorsBetweenConcurrentSplits() {
         int processors = EsExecutors.allocatedProcessors(Settings.EMPTY);
-        int concurrentSplits = randomIntBetween(1, 2 * processors);
+        assumeTrue("needs more than one processor for the division to be observable", processors > 1);
+        int concurrentSplits = randomIntBetween(2, 2 * processors);
         assertThat(
             new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, concurrentSplits),
             equalTo(Math.ceilDiv(processors, concurrentSplits))
         );
+        assertThat(new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, 1), equalTo(processors));
         assertThat(new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, 2 * processors), equalTo(1));
         QueryPragmas explicit = new QueryPragmas(Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 3).build());
         assertThat(explicit.parsingParallelism(Settings.EMPTY, concurrentSplits), equalTo(3));

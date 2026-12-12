@@ -9,9 +9,7 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.es95;
 
-import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.FieldInfo;
-import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.VectorEncoding;
@@ -247,13 +245,11 @@ public class ES950DiskBBQVectorsReader extends IVFVectorsReader<ES950DiskBBQVect
         }
         int dimension = fieldInfo.getVectorDimension();
         int numCentroids = entry.numCentroids();
-        final int numVectors;
+        final KnnVectorValues vectorValues;
         if (fieldInfo.getVectorEncoding() == VectorEncoding.BYTE) {
-            ByteVectorValues bvv = getByteVectorValues(fieldInfo.name);
-            numVectors = bvv != null ? bvv.size() : 0;
+            vectorValues = getByteVectorValues(fieldInfo.name);
         } else {
-            FloatVectorValues fvv = getFloatVectorValues(fieldInfo.name);
-            numVectors = fvv != null ? fvv.size() : 0;
+            vectorValues = getFloatVectorValues(fieldInfo.name);
         }
         int[] clusterSizes = new int[numCentroids];
 
@@ -261,7 +257,7 @@ public class ES950DiskBBQVectorsReader extends IVFVectorsReader<ES950DiskBBQVect
         IndexInput centroidsSlice = null;
         boolean success = false;
         try (IndexInput centroidSlice = entry.centroidSlice(ivfCentroids); IndexInput postingSlice = entry.postingListSlice(ivfClusters)) {
-            long[] postingOffsets = readPostingListOffsets(centroidSlice, numVectors, numCentroids, dimension);
+            long[] postingOffsets = readPostingListOffsets(entry, vectorValues, centroidSlice, rawCentroidsSize);
 
             // First pass: read cluster sizes only (from the posting slice).
             for (int c = 0; c < numCentroids; c++) {
@@ -283,28 +279,6 @@ public class ES950DiskBBQVectorsReader extends IVFVectorsReader<ES950DiskBBQVect
                 centroidsSlice.close();
             }
         }
-    }
-
-    private static long[] readPostingListOffsets(IndexInput centroidSlice, int numVectors, int numCentroids, int dimension)
-        throws IOException {
-        long[] offsets = new long[numCentroids];
-        int bitsRequired = DirectWriter.bitsRequired(numCentroids);
-        long sizeLookup = DirectWriter.bytesRequired(numVectors, bitsRequired);
-        centroidSlice.seek(sizeLookup);
-        int numParents = centroidSlice.readVInt();
-        long rawCentroidsSize = (long) numCentroids * dimension * Float.BYTES;
-        long offsetTableEntrySize = numParents == 0 ? 2L * Long.BYTES : 2L * Long.BYTES + Integer.BYTES;
-        long offsetTableStart = centroidSlice.length() - rawCentroidsSize - offsetTableEntrySize * numCentroids;
-
-        centroidSlice.seek(offsetTableStart);
-        for (int i = 0; i < numCentroids; i++) {
-            offsets[i] = centroidSlice.readLong();
-            centroidSlice.readLong();
-            if (numParents > 0) {
-                centroidSlice.readInt();
-            }
-        }
-        return offsets;
     }
 
     public static class NextFieldEntry extends FieldEntry {

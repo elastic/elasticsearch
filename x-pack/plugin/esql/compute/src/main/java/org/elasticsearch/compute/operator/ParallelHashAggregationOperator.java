@@ -19,6 +19,7 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.PartitionedAggregationBlock;
+import org.elasticsearch.compute.data.SharedDictionaryReleases;
 import org.elasticsearch.compute.operator.exchange.ExchangeBuffer;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -383,14 +384,20 @@ public final class ParallelHashAggregationOperator implements Operator {
                         return;
                     }
                     driverContext.meteredCpu(() -> {
-                        Page p;
-                        while ((p = in.pollPage()) != null) {
-                            worker.processOnePage(p);
+                        // These closes run off the driving Driver.run, on this worker's thread.
+                        SharedDictionaryReleases.activate(worker.releases);
+                        try {
+                            Page p;
+                            while ((p = in.pollPage()) != null) {
+                                worker.processOnePage(p);
+                            }
+                            if (in.isFinished()) {
+                                worker.splitLastInput();
+                            }
+                            worker.updateStatus();
+                        } finally {
+                            SharedDictionaryReleases.deactivate();
                         }
-                        if (in.isFinished()) {
-                            worker.splitLastInput();
-                        }
-                        worker.updateStatus();
                     });
                 } finally {
                     // Outside the measurement: once the lock is released the driver thread can close the worker, which
@@ -461,6 +468,8 @@ public final class ParallelHashAggregationOperator implements Operator {
         private boolean closed = false;
         private final AtomicLong runsCount = new AtomicLong();
         final AtomicBoolean scheduled = new AtomicBoolean();
+        /** Page closes on this worker's thread. Not the driving driver's buffer: workers run concurrently. */
+        final SharedDictionaryReleases releases = new SharedDictionaryReleases();
 
         long splitCount;
         long splitNanos;
@@ -559,6 +568,7 @@ public final class ParallelHashAggregationOperator implements Operator {
             if (lock.tryLock()) {
                 if (closed == false) {
                     closed = true;
+                    releases.flush();
                     updateStatus();
                     emitter.close();
                     op.close();

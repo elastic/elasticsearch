@@ -22,6 +22,7 @@ import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.common.util.BytesRefArray;
+import org.elasticsearch.compute.data.AbstractBlockRefCounted;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefArrayUtils;
@@ -73,7 +74,9 @@ import java.util.function.IntConsumer;
  * bytes are copied into a {@link BytesRefArray} once per chunk, wrapped in one
  * {@link BytesRefVector} on the parent {@link BlockFactory}, and made thread-safe at birth
  * via {@link BytesRefVector#allowPassingToDifferentDriver()}. The reader holds the creation
- * ref; each emitted ordinal block {@code incRef}s the same vector. The shallow vector size is
+ * ref; each emitted ordinal block {@code incRef}s the same vector. Driver threads coalesce the
+ * matching releases ({@link AbstractBlockRefCounted#enableBatchedReleases()}) so concurrent page
+ * closes do not bounce that vector's ref-count line once per page. The shallow vector size is
  * charged to the root breaker, not a driver-local {@code LocalCircuitBreaker}. Pages can be
  * buffered and consumed on a different driver thread (see {@code AsyncExternalSourceOperatorFactory})
  * without per-batch wrappers. UUID-typed columns skip the ordinal path because their values
@@ -2067,6 +2070,9 @@ final class PageColumnReader implements Releasable {
             // so a later throw in this try cannot double-close it.
             array = null;
             vector.allowPassingToDifferentDriver();
+            if (vector instanceof AbstractBlockRefCounted counted) {
+                counted.enableBatchedReleases();
+            }
             cachedDictVector = vector;
             cachedDictVectorSource = dictionary;
             success = true;
@@ -2086,7 +2092,10 @@ final class PageColumnReader implements Releasable {
         BytesRefVector toRelease = cachedDictVector;
         cachedDictVector = null;
         cachedDictVectorSource = null;
-        if (toRelease != null) {
+        if (toRelease instanceof AbstractBlockRefCounted counted) {
+            // Lets driver buffers still holding page releases count it towards their byte cap.
+            counted.releaseOwnerReference();
+        } else if (toRelease != null) {
             toRelease.decRef();
         }
     }

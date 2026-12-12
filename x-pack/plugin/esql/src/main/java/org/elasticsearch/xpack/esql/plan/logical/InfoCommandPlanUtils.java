@@ -31,7 +31,8 @@ public final class InfoCommandPlanUtils {
 
     /**
      * Ensures the TS source relation beneath an info command requests {@code _doc} metadata. A name the user wrote is read
-     * through {@link MetadataAttribute#metadataName}, as the parser hands it over unresolved.
+     * through {@link MetadataAttribute#metadataName}, since the parser can hand it over unresolved (a pattern, a tag, an unknown
+     * name).
      */
     public static LogicalPlan injectDocAttribute(Source source, LogicalPlan input) {
         return input.transformDown(r -> {

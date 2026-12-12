@@ -306,8 +306,7 @@ public class AnalyzerTests extends AnalyzerTestCase {
         );
         var analyzer = analyzer().addIndex("missing", IndexResolution.notFound("missing")).buildAnalyzer();
         VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
-        assertThat(e.getMessage(), startsWith("Found 1 problem\n"));
-        assertThat(e.getMessage(), containsString("Unknown index [missing]"));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: Unknown index [missing]"));
     }
 
     /**

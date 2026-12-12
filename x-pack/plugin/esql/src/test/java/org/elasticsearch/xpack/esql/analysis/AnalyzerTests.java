@@ -47,6 +47,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.RLikePatternList;
@@ -117,6 +118,7 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -286,6 +288,26 @@ public class AnalyzerTests extends AnalyzerTestCase {
     public void testUnresolvedIndexWithKnownMetadataReportsOnlyTheIndex() {
         analyzer().addIndex("missing", IndexResolution.notFound("missing"))
             .error("FROM missing METADATA _index", equalTo("Found 1 problem\nline 1:1: Unknown index [missing]"));
+    }
+
+    /**
+     * A known {@code METADATA} name that reaches the analyzer unresolved is typed there, so a missing index next to it still reports
+     * only itself.
+     */
+    public void testUnresolvedIndexTypesKnownMetadataName() {
+        UnresolvedRelation relation = new UnresolvedRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing"),
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX)),
+            IndexMode.STANDARD,
+            null,
+            "FROM"
+        );
+        var analyzer = analyzer().addIndex("missing", IndexResolution.notFound("missing")).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), startsWith("Found 1 problem\n"));
+        assertThat(e.getMessage(), containsString("Unknown index [missing]"));
     }
 
     /**

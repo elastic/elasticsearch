@@ -18,6 +18,7 @@ import org.elasticsearch.script.Script;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.aggregations.support.ValuesSource;
 import org.elasticsearch.search.aggregations.support.ValuesSourceConfig;
 import org.elasticsearch.search.aggregations.support.ValuesSourceRegistry;
@@ -113,6 +114,7 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
                         IndexReader reader,
                         int size,
                         LongConsumer addRequestCircuitBreakerBytes,
+                        boolean queryMatchesNoDocs,
                         CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
 
                         final ValuesSource.Numeric vs = (ValuesSource.Numeric) compositeValuesSourceConfig.valuesSource();
@@ -167,9 +169,10 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
                     IndexReader reader,
                     int size,
                     LongConsumer addRequestCircuitBreakerBytes,
+                    boolean queryMatchesNoDocs,
                     CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
 
-                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader) {
+                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader && queryMatchesNoDocs == false) {
                         ValuesSource.Bytes.WithOrdinals vs = (ValuesSource.Bytes.WithOrdinals) compositeValuesSourceConfig.valuesSource();
                         long maxOrd;
                         try {
@@ -222,8 +225,9 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
     @Override
     public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
         if (script() == null) {
-            long cardinality = fieldCardinalityResolver.applyAsLong(field());
-            return cardinality != -1 && cardinality <= TermsAggregationBuilder.KEY_ORDER_CONCURRENCY_THRESHOLD;
+            long limit = TermsAggregationBuilder.KEY_ORDER_CONCURRENCY_THRESHOLD + 1;
+            long cardinality = FieldCardinalityResolver.cardinality(fieldCardinalityResolver, field(), limit);
+            return cardinality != -1 && cardinality < limit;
         }
         return false;
     }

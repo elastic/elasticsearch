@@ -19,6 +19,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
@@ -100,6 +101,7 @@ import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
@@ -963,7 +965,16 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
                     new NoneCircuitBreakerService(),
                     null
                 );
-                assertEquals(3, DefaultSearchContext.getFieldCardinality(low, reader));
+                long lowValueCount = 0;
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    lowValueCount += leaf.reader().getSortedSetDocValues("low").getValueCount();
+                }
+                assertEquals(lowValueCount, DefaultSearchContext.getFieldCardinality(low, reader));
+                assertThat(lowValueCount, greaterThanOrEqualTo(3L));
+                // each segment is below the limit: exact count
+                assertEquals(3, DefaultSearchContext.getFieldCardinality(low, reader, 4));
+                // one segment reaches the limit: the sum
+                assertEquals(numDocs, DefaultSearchContext.getFieldCardinality(high, reader, 2));
             }
         }
     }

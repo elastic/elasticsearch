@@ -16,6 +16,7 @@ import org.elasticsearch.search.aggregations.BucketOrder;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregatorFactory.ExecutionMode;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -164,6 +165,24 @@ public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder>
             default -> fail();
         }
         return orders;
+    }
+
+    public void testSupportsParallelCollectionWithExactCardinality() {
+        TermsAggregationBuilder terms = new TermsAggregationBuilder("terms").field("field");
+        FieldCardinalityResolver resolver = new FieldCardinalityResolver() {
+            @Override
+            public long applyAsLong(String field) {
+                return 100;
+            }
+
+            @Override
+            public long cardinality(String field, long limit) {
+                // the default shard size for a size of 10
+                assertEquals(25, limit);
+                return 3;
+            }
+        };
+        assertTrue(terms.supportsParallelCollection(resolver));
     }
 
     public void testSupportsParallelCollection() {

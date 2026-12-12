@@ -273,8 +273,8 @@ public class AnalyzerEqlTests extends ESTestCase {
             .error(
                 "EQL eql_test \"process where true\" METADATA _score",
                 equalTo(
-                    "Found 1 problem\nline 1:1: "
-                        + "metadata field [_score] is not supported by the EQL command; supported metadata fields are [_id, _index, _source]"
+                    "Found 1 problem\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]"
                 )
             );
         analyzer().addIndex(INDEX, "mapping-eql_test.json")

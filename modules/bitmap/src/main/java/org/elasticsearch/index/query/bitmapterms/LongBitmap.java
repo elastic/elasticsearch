@@ -11,20 +11,17 @@ package org.elasticsearch.index.query.bitmapterms;
 
 import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.RamUsageEstimator;
-import org.roaringbitmap.longlong.LongIterator;
-import org.roaringbitmap.longlong.Roaring64NavigableMap;
+import org.roaringbitmap.longlong.PeekableLongIterator;
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 
 /**
- * This wraps {@link Roaring64NavigableMap} to make a 64-bit roaring bitmap safe to hand to a
+ * This wraps {@link Roaring64Bitmap} to make a 64-bit roaring bitmap safe to hand to a
  * {@link org.apache.lucene.search.Query}, which must be immutable because it is shared across
- * concurrent per-segment search threads and cached. Only read methods are exposed, and
- * {@link Roaring64NavigableMap#getLongCardinality()} — documented as a mutator, since it caches
- * cumulative cardinalities and structurally removes empty buckets — is called once during
- * construction, along with the other derived values.
+ * concurrent per-segment search threads and cached. Only read methods are exposed.
  * <p>
  * Values are ordered as unsigned longs, matching the wire format read by
  * {@link #deserializePortable}. Callers comparing them against signed longs from the index must
@@ -34,11 +31,11 @@ public final class LongBitmap implements BitmapValues {
 
     private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(LongBitmap.class);
 
-    private final Roaring64NavigableMap bitmap;
+    private final Roaring64Bitmap bitmap;
 
     /*
-     * Derived values are frozen at construction: getLongCardinality() mutates the bitmap, and the
-     * others are O(buckets) per call on a structure the query cache probes repeatedly.
+     * Derived values are frozen at construction: they are O(containers) per call on a structure the
+     * query cache probes repeatedly.
      */
     private final long cardinality;
     private final long first;
@@ -46,11 +43,8 @@ public final class LongBitmap implements BitmapValues {
     private final long ramBytesUsed;
     private final int hashCode;
 
-    private LongBitmap(Roaring64NavigableMap bitmap) {
+    private LongBitmap(Roaring64Bitmap bitmap) {
         this.bitmap = bitmap;
-        // Read cardinality first, and keep it first: the portable bytes may legally contain a bucket
-        // whose 32-bit bitmap is empty, and this call is what prunes those. Reading first()/last()
-        // ahead of it would hit such a bucket and throw.
         this.cardinality = bitmap.getLongCardinality();
         if (cardinality == 0) {
             this.first = 0;
@@ -60,8 +54,8 @@ public final class LongBitmap implements BitmapValues {
             this.last = bitmap.last();
         }
         this.ramBytesUsed = SHALLOW_SIZE + bitmap.getLongSizeInBytes();
-        // Delegates to the backing TreeMap, which hashes every bucket's bitmap. The query cache hashes
-        // its keys on every probe, so pay this once rather than per lookup.
+        // Hashes every container. The query cache hashes its keys on every probe, so pay this once
+        // rather than per lookup.
         this.hashCode = bitmap.hashCode();
     }
 
@@ -71,9 +65,10 @@ public final class LongBitmap implements BitmapValues {
      * an 8-byte little-endian bucket count, then per bucket a 4-byte little-endian key holding the
      * high 32 bits followed by a standard 32-bit RoaringBitmap serialization of the low 32 bits.
      * <p>
-     * {@code Roaring64NavigableMap#serializePortable}, CRoaring's
-     * {@code roaring64_bitmap_portable_serialize}, Go's {@code roaring64.Bitmap#WriteTo} and
-     * pyroaring's {@code BitMap64#serialize} all emit these bytes. Java's plain
+     * {@code Roaring64NavigableMap#serializePortable}, {@code Roaring64Bitmap#serializePortable},
+     * CRoaring's {@code roaring64_bitmap_portable_serialize}, Go's {@code roaring64.Bitmap#WriteTo}
+     * and pyroaring's {@code BitMap64#serialize} all emit these bytes, with bucket keys in ascending
+     * order, which is the only order accepted here. Java's plain
      * {@code Roaring64NavigableMap#serialize} does <em>not</em>: it writes a legacy layout unless the
      * class-wide static {@code SERIALIZATION_MODE} has been flipped, so Java clients must call
      * {@code serializePortable}.
@@ -82,10 +77,10 @@ public final class LongBitmap implements BitmapValues {
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
      */
     public static LongBitmap deserializePortable(byte[] bytes) throws IOException {
-        Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
+        Roaring64Bitmap bitmap = new Roaring64Bitmap();
         ByteArrayInputStream in = new ByteArrayInputStream(bytes);
-        // deserializePortable, never deserialize: the latter dispatches on the class-wide static
-        // SERIALIZATION_MODE, which defaults to the legacy layout.
+        // deserializePortable, never deserialize: the latter reads Roaring64Bitmap's own layout, not
+        // the cross-language format clients send.
         bitmap.deserializePortable(new DataInputStream(in));
         // The reader stops at the end of the bitmap and ignores anything after it. These bytes come
         // from a search request, so reject leftovers instead of silently accepting bitmap + garbage.
@@ -99,8 +94,7 @@ public final class LongBitmap implements BitmapValues {
 
     /** Builds a bitmap holding {@code values}. */
     public static LongBitmap bitmapOf(long... values) {
-        Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
-        bitmap.add(values);
+        Roaring64Bitmap bitmap = Roaring64Bitmap.bitmapOf(values);
         return new LongBitmap(bitmap);
     }
 
@@ -156,8 +150,8 @@ public final class LongBitmap implements BitmapValues {
     }
 
     /**
-     * Always declines, which {@link BitmapValues#coversRange} permits, because the current implementation
-     * {@link Roaring64NavigableMap} exposes no range-containment method.
+     * Always declines, which {@link BitmapValues#coversRange} permits, because {@link Roaring64Bitmap}
+     * exposes no range-containment method.
      */
     @Override
     public boolean coversRange(long min, long max) {
@@ -167,81 +161,58 @@ public final class LongBitmap implements BitmapValues {
     /** @return a iterator over the values, in ascending unsigned order */
     @Override
     public PeekableIterator iterator() {
-        return new LongValuesIterator(bitmap.getLongIterator());
+        return new LongValuesIterator(bitmap.getLongIterator(), hasNegativeValues());
     }
 
-    /**
-     * A forward-only iterator over a {@link LongBitmap}'s values in ascending unsigned order.
-     * <p>
-     * A iterator never rewinds, so total work stays bounded by the cardinality. What it costs is the
-     * per-seek complexity: {@link #advanceTo} is O(values skipped) where a bucket-indexed
-     * representation would be O(log buckets). That shows up when a large bitmap is matched against a
-     * segment holding a narrow, high slice of the value space — the shape monotonically increasing
-     * ids produce.
-     */
+    /** A forward-only iterator over a {@link LongBitmap}'s values in ascending unsigned order. */
     private static final class LongValuesIterator implements PeekableIterator {
 
-        private final LongIterator values;
-        private long next;
-        private boolean hasNext;
+        private final PeekableLongIterator values;
+        private final boolean hasNegativeValues;
 
-        LongValuesIterator(LongIterator values) {
+        LongValuesIterator(PeekableLongIterator values, boolean hasNegativeValues) {
             this.values = values;
-            fetch();
+            this.hasNegativeValues = hasNegativeValues;
         }
 
         @Override
         public boolean hasNext() {
-            return hasNext;
+            return values.hasNext();
         }
 
         @Override
         public long peek() {
-            return next;
+            return values.peekNext();
         }
 
         @Override
         public void encodePeek(byte[] dest) {
-            NumericUtils.longToSortableBytes(next, dest, 0);
+            NumericUtils.longToSortableBytes(values.peekNext(), dest, 0);
         }
 
         @Override
         public long next() {
-            long value = next;
-            fetch();
-            return value;
+            return values.next();
         }
 
         /**
-         * Compares as signed, which is only equivalent to the bitmap's unsigned order when every
-         * value is non-negative — callers must have rejected bitmaps failing
+         * The library seeks in unsigned order, which only agrees with the signed order of the index
+         * when every value is non-negative &mdash; callers must have rejected bitmaps failing
          * {@link LongBitmap#hasNegativeValues()}. Under that precondition a negative {@code target}
-         * is below every remaining value and correctly advances nothing.
-         * <p>
-         * This walks values one at a time because nothing in {@link Roaring64NavigableMap}'s public API
-         * can position an iterator: {@link LongIterator} has no {@code advanceIfNeeded}, there is no
-         * {@code getLongIteratorFrom}, and the per-bucket 32-bit bitmaps that could seek are behind a
-         * package-private accessor. Note that {@code rankLong}/{@code select} <em>do</em> binary-search
-         * the buckets, and are pure reads once the constructor has populated the cumulative caches —
-         * but they only locate a value, so driving iteration through them would make every sequential
-         * step O(log buckets), which costs a merge scan more than the walk it replaces.
-         * <p>
-         * <b>If a future RoaringBitmap release gives {@link Roaring64NavigableMap} a peekable iterator
-         * or a {@code getLongIteratorFrom(long)}, or exposes its buckets, rewrite this method to use
-         * it</b> — everything else here can stay as it is, and {@link IntBitmap}'s iterator shows the
-         * shape to copy.
+         * is below every remaining value and must advance nothing, where the library would read it
+         * as a huge unsigned value and exhaust the iterator.
          */
         @Override
         public void advanceTo(long target) {
-            while (hasNext && next < target) {
-                fetch();
-            }
-        }
-
-        private void fetch() {
-            hasNext = values.hasNext();
-            if (hasNext) {
-                next = values.next();
+            assert hasNegativeValues == false : "seeking requires a bitmap without negative values";
+            if (target > 0) {
+                values.advanceIfNeeded(target);
+                // RoaringBitmap (up to at least 1.6.32) leaves the iterator in place when the target lies
+                // past its last container. Only that container's values can remain below the target, so
+                // stepping over them finishes the seek, and costs nothing when the library got it right.
+                while (values.hasNext() && values.peekNext() < target) {
+                    values.next();
+                }
             }
         }
     }

@@ -118,6 +118,14 @@ public class LongBitmapTests extends ESTestCase {
         expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated));
     }
 
+    /** Every client writes buckets in ascending key order; anything else is malformed and must be rejected. */
+    public void testUnorderedOrRepeatedBucketKeysRejected() {
+        RoaringBitmap lows = RoaringBitmap.bitmapOf(5);
+        for (int[] keys : new int[][] { { 2, 1 }, { 1, 1 } }) {
+            expectThrows(IOException.class, () -> LongBitmap.deserializePortable(portableBytes(keys, new RoaringBitmap[] { lows, lows })));
+        }
+    }
+
     /**
      * The portable format orders values as unsigned, so a value with its sign bit set sorts last
      * even though it is a negative signed long. The merge-scan queries compare against signed
@@ -177,6 +185,132 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(iterator.next(), equalTo(20L));
     }
 
+    public void testIteratorAdvanceToBetweenBuckets() {
+        LongBitmap bitmap = LongBitmap.bitmapOf(1L, 3L << 32, (3L << 32) + 7, 9L << 32);
+
+        // No bucket holds the target, so the first value of the next bucket up is pending
+        LongBitmap.PeekableIterator iterator = bitmap.iterator();
+        iterator.advanceTo((2L << 32) + 5);
+        assertThat(iterator.next(), equalTo(3L << 32));
+
+        // The target's bucket exists but holds nothing that high
+        iterator.advanceTo((3L << 32) + 8);
+        assertThat(iterator.next(), equalTo(9L << 32));
+        assertThat(iterator.hasNext(), equalTo(false));
+    }
+
+    /** Seeking past the last container must exhaust the iterator, whichever container the target lands beyond. */
+    public void testIteratorAdvanceToPastTheLastContainer() {
+        for (long[] values : new long[][] { { 0 }, { 5 }, { 1L << 32 }, { 3, (1L << 32) + 7 } }) {
+            for (long target : new long[] { 1L << 16, 1L << 32, (1L << 32) + (1L << 16), 1L << 33 }) {
+                if (target > values[values.length - 1]) {
+                    LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(values).iterator();
+                    iterator.advanceTo(target);
+                    assertThat(Arrays.toString(values) + " advanceTo " + target, iterator.hasNext(), equalTo(false));
+                }
+            }
+        }
+    }
+
+    public void testIteratorAdvanceToMatchesLinearScan() {
+        long[] values = new long[randomIntBetween(1, 2000)];
+        for (int i = 0; i < values.length; i++) {
+            // Few buckets with clustered low halves, so seeks land inside, between and past buckets
+            values[i] = ((long) randomIntBetween(0, 20) << 32) | randomClusteredLow();
+        }
+        long[] sorted = Arrays.stream(values).distinct().sorted().toArray();
+        LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(values).iterator();
+        int position = 0;
+        while (position < sorted.length) {
+            assertThat(iterator.hasNext(), equalTo(true));
+            assertThat(iterator.peek(), equalTo(sorted[position]));
+            if (randomBoolean()) {
+                iterator.next();
+                position++;
+            } else {
+                long target = ((long) randomIntBetween(0, 22) << 32) | randomClusteredLow();
+                iterator.advanceTo(target);
+                while (position < sorted.length && sorted[position] < target) {
+                    position++;
+                }
+            }
+        }
+        assertThat(iterator.hasNext(), equalTo(false));
+    }
+
+    /** A low half clustered near 0, around 2^31 or just below 2^32, so seeks cross the unsigned midpoint. */
+    private static long randomClusteredLow() {
+        return randomFrom(0L, 0x7FFF_0000L, 0xFFFC_0000L) + randomIntBetween(0, 200_000);
+    }
+
+    /** The library's own 64-bit bitmap, fed the same portable bytes, is the reference for iteration and seeks. */
+    public void testAgreesWithRoaring64NavigableMap() throws IOException {
+        Roaring64NavigableMap reference = new Roaring64NavigableMap();
+        int count = randomIntBetween(1, 5000);
+        for (int i = 0; i < count; i++) {
+            reference.addLong(((long) randomIntBetween(0, 50) << 32) | (randomInt() & 0xFFFFFFFFL));
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            reference.serializePortable(out);
+        }
+        LongBitmap bitmap = LongBitmap.deserializePortable(bytes.toByteArray());
+        long[] expected = reference.toArray();
+
+        assertThat(bitmap.cardinality(), equalTo(reference.getLongCardinality()));
+        assertThat(bitmap.first(), equalTo(reference.first()));
+        assertThat(bitmap.last(), equalTo(reference.last()));
+        assertThat(drain(bitmap.iterator()), equalTo(Arrays.stream(expected).boxed().toList()));
+        for (int i = 0; i < 20; i++) {
+            long target = ((long) randomIntBetween(0, 52) << 32) | (randomInt() & 0xFFFFFFFFL);
+            LongBitmap.PeekableIterator iterator = bitmap.iterator();
+            iterator.advanceTo(target);
+            assertThat(drain(iterator), equalTo(Arrays.stream(expected).filter(value -> value >= target).boxed().toList()));
+        }
+    }
+
+    public void testAdvanceToAssertsNoNegativeValues() {
+        LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(5L, -1L).iterator();
+        assertThat(iterator.next(), equalTo(5L));
+        expectThrows(AssertionError.class, () -> iterator.advanceTo(7L));
+    }
+
+    /** Low halves are unsigned even though the seek API accepts an int. */
+    public void testIteratorAdvanceToUnsignedLowBoundaries() throws IOException {
+        long[] values = { 0, 0x7FFFFFFFL, 0x80000000L, 0xFFFFFFFEL, 0xFFFFFFFFL, 1L << 32, Long.MAX_VALUE };
+        for (LongBitmap bitmap : List.of(LongBitmap.bitmapOf(values), LongBitmap.deserializePortable(serializePortable(values)))) {
+            for (long target : new long[] { 0, 1, 0x7FFFFFFFL, 0x80000000L, 0x80000001L, 0xFFFFFFFFL, 1L << 32, Long.MAX_VALUE }) {
+                LongBitmap.PeekableIterator iterator = bitmap.iterator();
+                iterator.advanceTo(target);
+                assertThat(drain(iterator), equalTo(Arrays.stream(values).filter(value -> value >= target).boxed().toList()));
+                iterator.advanceTo(Long.MAX_VALUE);
+                assertFalse(iterator.hasNext());
+            }
+        }
+    }
+
+    /** Exercise the library's bitmap and run container seek implementations using portable input. */
+    public void testIteratorAdvanceToDenseAndRunContainers() throws IOException {
+        for (boolean optimize : new boolean[] { false, true }) {
+            RoaringBitmap lows = new RoaringBitmap();
+            lows.add(0L, 10_000L);
+            lows.add(0x80000000L, 0x80000000L + 10_000);
+            lows.add(0xFFFF0000L, 1L << 32);
+            if (optimize) {
+                assertTrue(lows.runOptimize());
+            }
+            LongBitmap bitmap = LongBitmap.deserializePortable(
+                portableBytes(new int[] { 0, 2 }, new RoaringBitmap[] { lows, RoaringBitmap.bitmapOf(7) })
+            );
+            List<Long> expected = drain(bitmap.iterator());
+            for (long target : new long[] { 5000, 10_000, 0x80000000L, 0x80000000L + 5000, 0xFFFF8000L, 0xFFFFFFFFL, 1L << 32 }) {
+                LongBitmap.PeekableIterator iterator = bitmap.iterator();
+                iterator.advanceTo(target);
+                assertThat(drain(iterator), equalTo(expected.stream().filter(value -> value >= target).toList()));
+            }
+        }
+    }
+
     public void testIteratorsAreIndependent() {
         LongBitmap bitmap = LongBitmap.bitmapOf(1L, 2L, 3L);
         LongBitmap.PeekableIterator first = bitmap.iterator();
@@ -187,11 +321,7 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(second.peek(), equalTo(2L));
     }
 
-    /**
-     * {@code Roaring64NavigableMap#getLongCardinality} is a documented mutator, so the wrapper reads
-     * it once during construction. Repeated reads of the derived values must stay stable, and iterators
-     * taken after them must still see every value.
-     */
+    /** Repeated reads of the derived values must stay stable, and iterators taken after them must still see every value. */
     public void testDerivedValuesAreStable() throws IOException {
         LongBitmap bitmap = LongBitmap.deserializePortable(serializePortable(3L, 1L << 32, Long.MAX_VALUE));
         for (int i = 0; i < 3; i++) {
@@ -204,10 +334,8 @@ public class LongBitmapTests extends ESTestCase {
     }
 
     /**
-     * The portable format permits a bucket holding an empty 32-bit bitmap. Reading the cardinality is
-     * what prunes those, so it has to happen before {@code first()}/{@code last()} &mdash; otherwise the
-     * leading empty bucket is what those read, and it has no first or last value. Guards the ordering
-     * inside the constructor.
+     * The portable format permits a bucket holding an empty 32-bit bitmap, which has no first or last
+     * value and must not surface in {@code first()}/{@code last()} or stall iteration.
      */
     public void testEmptyBucketAheadOfNonEmptyBucket() throws IOException {
         byte[] bytes = portableBytes(new int[] { 0, 1 }, new RoaringBitmap[] { new RoaringBitmap(), RoaringBitmap.bitmapOf(5) });
@@ -219,6 +347,31 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(bitmap.first(), equalTo(expected));
         assertThat(bitmap.last(), equalTo(expected));
         assertThat(drain(bitmap.iterator()), equalTo(List.of(expected)));
+    }
+
+    /** Empty buckets in the middle and at the end must be skipped by iteration and by seeks alike. */
+    public void testEmptyBucketsInTheMiddleAndAtTheEnd() throws IOException {
+        long low = 5L;
+        long high = (2L << 32) + 7;
+        byte[] bytes = portableBytes(
+            new int[] { 0, 1, 2, 3 },
+            new RoaringBitmap[] { RoaringBitmap.bitmapOf(5), new RoaringBitmap(), RoaringBitmap.bitmapOf(7), new RoaringBitmap() }
+        );
+
+        LongBitmap bitmap = LongBitmap.deserializePortable(bytes);
+        assertThat(bitmap.cardinality(), equalTo(2L));
+        assertThat(bitmap.first(), equalTo(low));
+        assertThat(bitmap.last(), equalTo(high));
+        assertThat(drain(bitmap.iterator()), equalTo(List.of(low, high)));
+        assertThat(bitmap, equalTo(LongBitmap.bitmapOf(low, high)));
+
+        LongBitmap.PeekableIterator iterator = bitmap.iterator();
+        iterator.advanceTo(1L << 32);
+        assertThat(iterator.next(), equalTo(high));
+
+        iterator = bitmap.iterator();
+        iterator.advanceTo(3L << 32);
+        assertThat(iterator.hasNext(), equalTo(false));
     }
 
     public void testEqualsAndHashCode() {

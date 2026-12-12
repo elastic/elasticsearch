@@ -17,11 +17,11 @@ esplugin {
 }
 
 dependencies {
-  implementation("org.roaringbitmap:RoaringBitmap:1.6.15")
+  implementation("org.roaringbitmap:RoaringBitmap:1.6.31")
 
   heapPressureTestImplementation project(':test:framework')
   heapPressureTestImplementation project(':test:test-clusters')
-  heapPressureTestImplementation("org.roaringbitmap:RoaringBitmap:1.6.15")
+  heapPressureTestImplementation("org.roaringbitmap:RoaringBitmap:1.6.31")
 }
 
 restResources {

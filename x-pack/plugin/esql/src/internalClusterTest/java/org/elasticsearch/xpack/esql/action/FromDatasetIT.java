@@ -6956,6 +6956,84 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(documentsReadBy("FROM drift_pq_declared_ffw | STATS c = COUNT(x)"), equalTo(4L));
     }
 
+    /**
+     * A declared integer over a later file storing booleans, which no conversion reads as integers. The reader then
+     * follows the error mode, and an aggregate on the column must do what a read of it does rather than answer from
+     * the files' statistics.
+     */
+    public void testFirstFileWinsDeclaredColumnNothingConvertsFollowsTheErrorMode() throws Exception {
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        Path dir = createTempDir();
+        writeParquet(dir.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(dir.resolve("part-b.parquet"), "message m { required boolean x; }", 2, 1024, (g, i) -> g.add("x", i == 0));
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("integer", null)))
+        );
+        putFirstFileWinsGlob("bool_declared_fail_fast", dir, "parquet", Map.of("error_mode", "fail_fast"), mapping);
+        putFirstFileWinsGlob("bool_declared_skip_row", dir, "parquet", Map.of("error_mode", "skip_row"), mapping);
+        putFirstFileWinsGlob("bool_declared_null_field", dir, "parquet", Map.of("error_mode", "null_field"), mapping);
+
+        // Twice: the second run plans from the per-file metadata the first one cached.
+        for (int run = 0; run < 2; run++) {
+            Exception failure = expectThrows(
+                Exception.class,
+                () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | STATS c = COUNT(x)"), TIMEOUT).close()
+            );
+            assertThat(failure.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+        }
+        Exception filtered = expectThrows(
+            Exception.class,
+            () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | WHERE x IS NOT NULL | STATS c = COUNT(*)"), TIMEOUT).close()
+        );
+        assertThat(filtered.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+
+        List<String> dropWarnings = collectWarningsContaining("FROM bool_declared_skip_row | STATS c = COUNT(x)", "the query");
+        assertThat(dropWarnings, hasItem(containsString("part-b.parquet")));
+        assertThat(dropWarnings, hasItem(containsString("skipping the file's rows")));
+        List<String> filteredDropWarnings = collectWarningsContaining(
+            "FROM bool_declared_skip_row | WHERE x IS NOT NULL | STATS c = COUNT(*)",
+            "the query"
+        );
+        assertThat(filteredDropWarnings, hasItem(containsString("skipping the file's rows")));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | WHERE x IS NOT NULL | STATS c = COUNT(*)"), equalTo(List.of(2L)));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(List.of(2L)));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | STATS mn = MIN(x), mx = MAX(x)"), equalTo(List.of(1, 2)));
+        // The scan reads part-a's two rows; part-b's are dropped before they are counted.
+        assertThat(documentsReadBy("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(2L));
+
+        // Only null_field reads the column as nulls, so only there do the files' statistics answer the count.
+        assertThat(columnValues("FROM bool_declared_null_field | KEEP x"), containsInAnyOrder(1, 2, null, null));
+        assertThat(firstRowOf("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(List.of(2L)));
+        assertThat(documentsReadBy("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(0L));
+    }
+
+    /**
+     * The same drift on an undeclared column. The reader reads a later file's column it cannot read as the anchor's
+     * type as nulls under every error mode, so the files' statistics answer the count under every mode.
+     */
+    public void testFirstFileWinsUndeclaredDriftIsAnsweredFromStatisticsInEveryErrorMode() throws Exception {
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        Path int64Later = createTempDir();
+        writeParquet(int64Later.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(int64Later.resolve("part-b.parquet"), "message m { required int64 x; }", 2, 1024, (g, i) -> g.add("x", (long) i));
+        Path unconvertible = createTempDir();
+        writeParquet(unconvertible.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(unconvertible.resolve("part-b.parquet"), "message m { required boolean x; }", 2, 1024, (g, i) -> g.add("x", i == 0));
+        for (String mode : List.of("fail_fast", "skip_row", "null_field")) {
+            for (Map.Entry<String, Path> fixture : Map.of("int64", int64Later, "bool", unconvertible).entrySet()) {
+                String dataset = "undeclared_" + fixture.getKey() + "_" + mode;
+                putFirstFileWinsGlob(dataset, fixture.getValue(), "parquet", Map.of("error_mode", mode));
+                assertThat(dataset, columnValues("FROM " + dataset + " | KEEP x"), containsInAnyOrder(1, 2, null, null));
+                assertThat(
+                    dataset,
+                    firstRowOf("FROM " + dataset + " | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
+                    equalTo(List.of(1, 2, 2L))
+                );
+                assertThat(dataset, documentsReadBy("FROM " + dataset + " | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(0L));
+            }
+        }
+    }
+
     // dataset and fork
 
     public void testForkOverTwoDatasets() throws Exception {

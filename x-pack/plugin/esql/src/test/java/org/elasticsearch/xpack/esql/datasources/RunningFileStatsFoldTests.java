@@ -189,6 +189,17 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             true,
             Set.of("x")
         );
+        // Nothing converts this pair. An undeclared column reads as nulls; a declared one only under null_field.
+        for (Set<String> declared : List.of(Set.<String>of(), Set.of("x"))) {
+            assertFirstFileWinsMatches(
+                List.of(
+                    file("file:///part-a.parquet", DataType.BOOLEAN, 0L, 1L, 2L),
+                    file("file:///part-b.parquet", DataType.INTEGER, -10L, 20L, 2L)
+                ),
+                true,
+                declared
+            );
+        }
         assertFirstFileWinsMatches(
             List.of(file("file:///part-a.csv", DataType.INTEGER, 1L, 2L, 2L), file("file:///part-b.csv", DataType.LONG, -10L, 20L, 2L)),
             false,
@@ -262,14 +273,31 @@ public class RunningFileStatsFoldTests extends ESTestCase {
     }
 
     private void assertFirstFileWinsMatches(List<SourceMetadata> files, boolean implicitNulls, Set<String> declared) {
-        Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(files, implicitNulls, declared);
-        Map<String, DataType> anchorTypes = ExternalSourceResolver.attributesToTypeMap(files.get(0).schema());
-        for (int[] order : orders(files.size())) {
-            RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(anchorTypes, implicitNulls, declared);
-            for (int index : order) {
-                fold.accept(index, files.get(index));
+        // Under null_field and under any other mode, the running fold matches the batch fold.
+        for (boolean declaredUnconvertibleReadsNull : new boolean[] { true, false }) {
+            Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(
+                files,
+                implicitNulls,
+                declared,
+                declaredUnconvertibleReadsNull
+            );
+            Map<String, DataType> anchorTypes = ExternalSourceResolver.attributesToTypeMap(files.get(0).schema());
+            for (int[] order : orders(files.size())) {
+                RunningFileStatsFold fold = RunningFileStatsFold.firstFileWins(
+                    anchorTypes,
+                    implicitNulls,
+                    declared,
+                    declaredUnconvertibleReadsNull
+                );
+                for (int index : order) {
+                    fold.accept(index, files.get(index));
+                }
+                assertEquals(
+                    "completion order " + Arrays.toString(order) + ", null_field " + declaredUnconvertibleReadsNull,
+                    expected,
+                    fold.finish()
+                );
             }
-            assertEquals("completion order " + Arrays.toString(order), expected, fold.finish());
         }
     }
 

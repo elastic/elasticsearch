@@ -9,6 +9,8 @@ package org.elasticsearch.compute.aggregation;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.bytes.MixHash64;
+import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction.PartitionedState;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -21,6 +23,8 @@ import org.elasticsearch.search.aggregations.metrics.HyperLogLogPlusPlus;
 
 import java.util.Arrays;
 
+import static org.elasticsearch.common.util.PartitionedHashTable.NUM_PARTITIONS;
+import static org.elasticsearch.common.util.PartitionedHashTable.PARTITION_WRITE_BATCH;
 import static org.hamcrest.Matchers.equalTo;
 
 public class CountDistinctStatesTests extends ComputeTestCase {
@@ -36,6 +40,22 @@ public class CountDistinctStatesTests extends ComputeTestCase {
             for (long value : values) {
                 legacy.collect(value);
                 state.collect(value);
+            }
+            assertThat(state.cardinality(), equalTo(legacy.cardinality()));
+        }
+    }
+
+    public void testSingleBytes() {
+        final int precision = randomPrecision();
+        final DriverContext driverContext = driverContext();
+        try (
+            var legacy = new HllStates.SingleState(driverContext, precision);
+            var state = new CountDistinctStates.SingleState(driverContext, precision)
+        ) {
+            for (int i = between(0, 10_000); i > 0; i--) {
+                final BytesRef value = new BytesRef(randomAlphaOfLength(between(0, 3)));
+                legacy.collect(MixHash64.hash64(value));
+                state.collectBytes(value);
             }
             assertThat(state.cardinality(), equalTo(legacy.cardinality()));
         }
@@ -76,6 +96,26 @@ public class CountDistinctStatesTests extends ComputeTestCase {
         try (var state = new CountDistinctStates.GroupingState(driverContext, precision)) {
             collect(state, groups, 0, 1);
             assertCounts(state, expectedCounts(driverContext, precision, groups));
+        }
+    }
+
+    public void testGroupsOfBytes() {
+        final int precision = randomPrecision();
+        final DriverContext driverContext = driverContext();
+        try (
+            var legacy = new HllStates.GroupingState(driverContext, precision);
+            var state = new CountDistinctStates.GroupingState(driverContext, precision)
+        ) {
+            final int groups = between(1, 100);
+            for (int i = between(0, 20_000); i > 0; i--) {
+                final int group = between(0, groups - 1);
+                final BytesRef value = new BytesRef(randomAlphaOfLength(between(0, 3)));
+                legacy.collect(group, MixHash64.hash64(value));
+                state.collectBytes(group, value);
+            }
+            for (int group = 0; group < groups; group++) {
+                assertThat(state.cardinality(group), equalTo(legacy.cardinality(group)));
+            }
         }
     }
 
@@ -138,11 +178,56 @@ public class CountDistinctStatesTests extends ComputeTestCase {
         }
     }
 
+    public void testPartitions() {
+        final int precision = randomPrecision();
+        final DriverContext driverContext = driverContext();
+        final CircuitBreaker breaker = driverContext.breaker();
+        final long[][] groups = randomGroups(precision);
+        final long[] expected = expectedCounts(driverContext, precision, groups);
+        final int parts = between(1, 3);
+        final PartitionedState[] partitioned = new PartitionedState[parts];
+        try {
+            for (int part = 0; part < parts; part++) {
+                try (var state = new CountDistinctStates.GroupingState(driverContext, precision)) {
+                    collect(state, groups, part, parts);
+                    partitioned[part] = split(state, groups.length, breaker);
+                }
+            }
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int count = (groups.length - p + NUM_PARTITIONS - 1) / NUM_PARTITIONS;
+                try (var combined = new CountDistinctStates.GroupingState(driverContext, precision)) {
+                    final boolean reverse = randomBoolean();
+                    final int[] dstIds = new int[count];
+                    for (int i = 0; i < count; i++) {
+                        dstIds[i] = reverse ? count - 1 - i : i;
+                    }
+                    for (int part = 0; part < parts; part++) {
+                        // Only the first part can append, the others combine with the groups that it made
+                        final boolean appendOnly = part == 0 && reverse == false && randomBoolean();
+                        combined.combinePartition(partitioned[part], p, appendOnly, dstIds, count);
+                        partitioned[part].releasePartition(breaker, p);
+                    }
+                    for (int i = 0; i < count; i++) {
+                        assertThat(combined.cardinality(dstIds[i]), equalTo(expected[p + i * NUM_PARTITIONS]));
+                    }
+                }
+            }
+        } finally {
+            for (PartitionedState state : partitioned) {
+                if (state != null) {
+                    state.releaseAll(breaker);
+                }
+            }
+        }
+    }
+
     /** Most groups have no values, so their pages are never allocated. */
     public void testSparseGroups() {
         final int precision = randomPrecision();
         final DriverContext driverContext = driverContext();
-        final long[][] groups = new long[between(5000, 8000)][];
+        final CircuitBreaker breaker = driverContext.breaker();
+        final int batchSize = NUM_PARTITIONS * PARTITION_WRITE_BATCH;
+        final long[][] groups = new long[batchSize + between(NUM_PARTITIONS, 2 * NUM_PARTITIONS)][];
         Arrays.fill(groups, new long[0]);
         for (int i = between(1, 3); i > 0; i--) {
             groups[between(0, groups.length - 1)] = randomValues(precision);
@@ -150,7 +235,8 @@ public class CountDistinctStatesTests extends ComputeTestCase {
         final long[] expected = expectedCounts(driverContext, precision, groups);
         try (
             var state = new CountDistinctStates.GroupingState(driverContext, precision);
-            var merged = new CountDistinctStates.GroupingState(driverContext, precision)
+            var merged = new CountDistinctStates.GroupingState(driverContext, precision);
+            var combined = new CountDistinctStates.GroupingState(driverContext, precision)
         ) {
             collect(state, groups, 0, 1);
             assertCounts(state, expected);
@@ -168,6 +254,21 @@ public class CountDistinctStatesTests extends ComputeTestCase {
                 Releasables.close(intermediate);
             }
             assertCounts(merged, expected);
+
+            final PartitionedState partitioned = split(state, groups.length, breaker);
+            try {
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    final int count = (groups.length - p + NUM_PARTITIONS - 1) / NUM_PARTITIONS;
+                    final int[] dstIds = new int[count];
+                    for (int i = 0; i < count; i++) {
+                        dstIds[i] = p + i * NUM_PARTITIONS;
+                    }
+                    combined.combinePartition(partitioned, p, false, dstIds, count);
+                }
+            } finally {
+                partitioned.releaseAll(breaker);
+            }
+            assertCounts(combined, expected);
         }
     }
 
@@ -241,6 +342,31 @@ public class CountDistinctStatesTests extends ComputeTestCase {
     private static void assertCounts(CountDistinctStates.GroupingState state, long[] expected) {
         for (int group = 0; group < expected.length; group++) {
             assertThat("group " + group, state.cardinality(group), equalTo(expected[group]));
+        }
+    }
+
+    /** Splits the groups of a state round robin over the partitions, a batch at a time as the hash table does. */
+    private static PartitionedState split(CountDistinctStates.GroupingState state, int groups, CircuitBreaker breaker) {
+        final var splitter = state.createPartitioningSplitter(breaker);
+        try {
+            final int batchTotal = NUM_PARTITIONS * PARTITION_WRITE_BATCH;
+            final int[] offsets = new int[NUM_PARTITIONS];
+            for (int batchStart = 0; batchStart < groups; batchStart += batchTotal) {
+                final int batchSize = Math.min(batchTotal, groups - batchStart);
+                final int[] counts = new int[NUM_PARTITIONS];
+                final short[] shiftedIds = new short[batchTotal];
+                for (int i = 0; i < batchSize; i++) {
+                    final int p = (batchStart + i) % NUM_PARTITIONS;
+                    shiftedIds[p * PARTITION_WRITE_BATCH + counts[p]++] = (short) i;
+                }
+                splitter.split(batchStart, shiftedIds, batchSize, counts, offsets.clone());
+                for (int p = 0; p < NUM_PARTITIONS; p++) {
+                    offsets[p] += counts[p];
+                }
+            }
+            return splitter.finish();
+        } finally {
+            splitter.release(breaker);
         }
     }
 }

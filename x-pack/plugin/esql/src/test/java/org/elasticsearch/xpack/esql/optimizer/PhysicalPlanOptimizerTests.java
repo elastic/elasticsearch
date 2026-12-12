@@ -347,7 +347,8 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
     }
 
     private static List<Tuple<String, Map<String, Object>>> settings() {
-        return List.of(new Tuple<>("default", Map.of()));
+        // These tests pin the plans of the filter that stays after the source; LocalPhysicalPlanOptimizerSourcePassTests covers the pass
+        return List.of(new Tuple<>("default", Map.of(QueryPragmas.SOURCE_PASS.getKey(), false)));
     }
 
     public PhysicalPlanOptimizerTests(String name, Configuration config, Supplier<TransportVersion> minimumVersion) {

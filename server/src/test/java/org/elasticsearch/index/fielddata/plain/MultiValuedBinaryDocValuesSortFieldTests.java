@@ -29,7 +29,10 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
@@ -547,6 +550,7 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
      * feed in - and it has to be the same key either way, for every shape a document takes.
      */
     public void testColumnarColumnAgreesWithThePayload() throws IOException {
+        final boolean nulls = randomBoolean();
         final String[][] docs = new String[between(200, 600)][];
         for (int d = 0; d < docs.length; d++) {
             docs[d] = switch (d % 7) {
@@ -554,13 +558,16 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
                 case 1 -> new String[] { "term-" + (d % 5), "term-" + ((d + 3) % 5) };
                 // A value the dictionary will not name, so the extreme is decided by bytes rather than by ordinal.
                 case 2 -> new String[] { "escaped-" + d, "term-1" };
-                case 3 -> new String[] { null, "term-2" };
-                case 4 -> new String[] { null };
+                case 3 -> nulls ? new String[] { null, "term-2" } : new String[] { "term-2" };
+                case 4 -> nulls ? new String[] { null } : null;
                 case 5 -> new String[0];
                 default -> null;
             };
         }
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec()))) {
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec(nulls)))
+        ) {
             for (String[] slots : docs) {
                 final LuceneDocument doc = new LuceneDocument();
                 if (slots != null) {
@@ -618,14 +625,22 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
         return best;
     }
 
-    private static Codec columnarCodec() {
+    private static Codec columnarCodec(boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
         // The type is injected rather than read from a field attribute: these documents are built through
-        // ColumnarBinaryDocValuesField, which is the mapper's field and carries no codec attribute.
+        // ColumnarBinaryDocValuesField, which is the mapper's field and carries no codec attribute. Written in
+        // VERSION_VALUES_LENGTH, the last version with null slots, where the documents hold some.
         final DocValuesFormat columnar = new ColumNARDocValuesFormat(
             (fieldName, fieldType) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
-            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
         );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
@@ -713,7 +728,10 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
             false,
             COLUMNAR_PAYLOAD
         );
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec()))) {
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec(false)))
+        ) {
             w.addDocument(new LuceneDocument());
             try (DirectoryReader reader = DirectoryReader.open(w)) {
                 assertFalse("no document holds the field", sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));

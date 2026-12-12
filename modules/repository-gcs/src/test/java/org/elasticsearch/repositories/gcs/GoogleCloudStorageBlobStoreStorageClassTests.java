@@ -31,6 +31,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.mocksocket.MockHttpServer;
@@ -112,6 +113,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         var clientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             new GoogleCloudStorageClientBuilder(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
         );
         final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);

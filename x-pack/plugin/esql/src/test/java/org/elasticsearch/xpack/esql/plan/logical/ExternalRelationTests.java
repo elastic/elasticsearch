@@ -14,9 +14,11 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -291,7 +293,7 @@ public class ExternalRelationTests extends ESTestCase {
             new SecureString("S3CR3T_DO_NOT_LEAK_SecureString".toCharArray())
         );
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            ExternalSchema.fieldsOf(createAttributes()),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -317,7 +319,7 @@ public class ExternalRelationTests extends ESTestCase {
         // Inline EXTERNAL path: plain String values in config (foldOptionLiterals produces plain strings).
         var config = Map.<String, Object>of("secret_key", "PLAINTEXT_DO_NOT_LEAK_String");
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
-            createAttributes(),
+            ExternalSchema.fieldsOf(createAttributes()),
             "parquet",
             "s3://bucket/data.parquet",
             null,
@@ -426,10 +428,11 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     private static SourceMetadata createMetadataWithSchema(List<Attribute> schema, Map<String, Object> sourceMetadata) {
+        List<DatasetField> columns = ExternalSchema.fieldsOf(schema);
         return new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return schema;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override
@@ -489,10 +492,11 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     private static SourceMetadata createMetadata() {
+        List<DatasetField> columns = ExternalSchema.fieldsOf(createAttributes());
         return new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return createAttributes();
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override

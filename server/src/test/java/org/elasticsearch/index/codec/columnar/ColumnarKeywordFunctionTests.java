@@ -52,6 +52,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 
 import static org.hamcrest.Matchers.instanceOf;
@@ -201,13 +202,14 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
 
     /** BYTE_LENGTH over documents without the field among every other shape, which read as null. */
     public void testByteLengthWithDocumentsWithoutTheField() throws IOException {
+        final boolean nulls = randomBoolean();
         final String[][] docs = new String[between(200, 800)][];
         final List<Object> expected = new ArrayList<>();
         for (int d = 0; d < docs.length; d++) {
             docs[d] = switch (random().nextInt(6)) {
                 case 0 -> null;
                 case 1 -> new String[] { "abc" };
-                case 2 -> new String[] { null, "one-left" };
+                case 2 -> nulls ? new String[] { null, "one-left" } : new String[] { "one-left" };
                 case 3 -> new String[] { "a", "b" };
                 case 4 -> new String[0];
                 default -> new String[] { "term-" + (d % 5) };
@@ -259,14 +261,17 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
      * boundaries fall.
      */
     public void testByteLengthPagesAgreeWithSingleDocuments() throws IOException {
+        final boolean nulls = randomBoolean();
         final String[][] docs = new String[between(400, 1200)][];
         for (int d = 0; d < docs.length; d++) {
             docs[d] = switch (random().nextInt(6)) {
                 case 0 -> null;
-                case 1 -> new String[] { null };
+                case 1 -> nulls ? new String[] { null } : null;
                 case 2 -> new String[] { randomAlphaOfLengthBetween(1, 12), randomAlphaOfLengthBetween(1, 12) };
                 case 3 -> new String[0];
-                case 4 -> new String[] { null, randomAlphaOfLengthBetween(0, 30) };
+                case 4 -> nulls
+                    ? new String[] { null, randomAlphaOfLengthBetween(0, 30) }
+                    : new String[] { randomAlphaOfLengthBetween(0, 30) };
                 default -> new String[] { randomAlphaOfLengthBetween(0, 30) };
             };
         }
@@ -335,7 +340,7 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
     ) throws IOException {
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(false)))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(false, holdsNullSlots(docs))))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     if (slots != null) {
@@ -363,7 +368,7 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
     ) throws IOException {
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(false)))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(false, holdsNullSlots(docs))))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     // A null entry is a document without the field at all.
@@ -397,7 +402,7 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
         List<Object> expected
     ) throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(true)))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(true, false)))) {
                 for (String[] slots : docs) {
                     final Document doc = new Document();
                     if (slots != null) {
@@ -439,15 +444,22 @@ public class ColumnarKeywordFunctionTests extends ESTestCase {
         };
     }
 
-    /** Every doc-values field through the columnar format, which is what makes the field a column. */
-    private static Codec columnarCodec(boolean singleValued) {
+    private static boolean holdsNullSlots(String[][] docs) {
+        return Arrays.stream(docs).anyMatch(slots -> slots != null && Arrays.stream(slots).anyMatch(Objects::isNull));
+    }
+
+    /**
+     * Every doc-values field through the columnar format, which is what makes the field a column. Written in the current
+     * version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last version with null slots, where they hold some.
+     */
+    private static Codec columnarCodec(boolean singleValued, boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
         final DocValuesFormat columnar = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(singleValued)),
-            FormatVersion.CURRENT
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
         );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {

@@ -8,11 +8,8 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -219,7 +216,7 @@ public final class SchemaReconciliation {
 
     private static boolean sameContract(FileSchemaInfo a, FileSchemaInfo b) {
         // The rails that build one contract put the same two instances in every entry, so identity answers first
-        // and the equality walk over attribute lists is the fallback rather than the cost of each comparison.
+        // and the equality walk is the fallback rather than the cost of each comparison.
         return (a.fileSchema() == b.fileSchema() || a.fileSchema().equals(b.fileSchema()))
             && (a.mapping() == b.mapping() || Objects.equals(a.mapping(), b.mapping()));
     }
@@ -290,7 +287,7 @@ public final class SchemaReconciliation {
         if (refMeta == null) {
             throw new IllegalArgumentException("Reference file not found in metadata: " + referenceFile.objectName());
         }
-        List<Attribute> refSchema = refMeta.schema();
+        List<DatasetField> refSchema = refMeta.schema();
         boolean compareByName = fileMetadata.values().stream().allMatch(meta -> "ndjson".equals(meta.sourceType()));
         FileLabels label = new FileLabels(fileMetadata.keySet());
 
@@ -299,7 +296,7 @@ public final class SchemaReconciliation {
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
             SourceMetadata meta = entry.getValue();
-            List<Attribute> fileSchema = meta.schema();
+            List<DatasetField> fileSchema = meta.schema();
             SourceStatistics stats = SourceStatisticsSerializer.fromSource(meta);
 
             validateNoDuplicateColumns(filePath, fileSchema, label);
@@ -309,7 +306,7 @@ public final class SchemaReconciliation {
                 validateStrictMatch(referenceFile, refSchema, filePath, fileSchema, compareByName, label);
             }
 
-            List<Attribute> canonical = interner.canonicalize(fileSchema);
+            List<DatasetField> canonical = interner.canonicalize(fileSchema);
             ColumnMapping mapping;
             if (compareByName) {
                 mapping = interner.intern(computeMapping(refSchema, canonical));
@@ -328,9 +325,9 @@ public final class SchemaReconciliation {
 
     private static void validateStrictMatch(
         StoragePath refPath,
-        List<Attribute> refSchema,
+        List<DatasetField> refSchema,
         StoragePath filePath,
-        List<Attribute> fileSchema,
+        List<DatasetField> fileSchema,
         boolean compareByName,
         Function<StoragePath, String> label
     ) {
@@ -353,8 +350,8 @@ public final class SchemaReconciliation {
             return;
         }
         for (int i = 0; i < refSchema.size(); i++) {
-            Attribute refAttr = refSchema.get(i);
-            Attribute fileAttr = fileSchema.get(i);
+            DatasetField refAttr = refSchema.get(i);
+            DatasetField fileAttr = fileSchema.get(i);
             if (refAttr.name().equals(fileAttr.name()) == false) {
                 throw new IllegalArgumentException(
                     "["
@@ -377,17 +374,17 @@ public final class SchemaReconciliation {
 
     private static void validateStrictMatchByName(
         StoragePath refPath,
-        List<Attribute> refSchema,
+        List<DatasetField> refSchema,
         StoragePath filePath,
-        List<Attribute> fileSchema,
+        List<DatasetField> fileSchema,
         Function<StoragePath, String> label
     ) {
-        Map<String, Attribute> fileAttributes = new HashMap<>();
-        for (Attribute fileAttr : fileSchema) {
+        Map<String, DatasetField> fileAttributes = new HashMap<>();
+        for (DatasetField fileAttr : fileSchema) {
             fileAttributes.put(fileAttr.name(), fileAttr);
         }
-        for (Attribute refAttr : refSchema) {
-            Attribute fileAttr = fileAttributes.get(refAttr.name());
+        for (DatasetField refAttr : refSchema) {
+            DatasetField fileAttr = fileAttributes.get(refAttr.name());
             if (fileAttr == null) {
                 throw new IllegalArgumentException(
                     "["
@@ -444,9 +441,9 @@ public final class SchemaReconciliation {
 
     private static void validateStrictTypeMatch(
         StoragePath refPath,
-        Attribute refAttr,
+        DatasetField refAttr,
         StoragePath filePath,
-        Attribute fileAttr,
+        DatasetField fileAttr,
         Function<StoragePath, String> label
     ) {
         if (refAttr.dataType() != fileAttr.dataType()) {
@@ -539,16 +536,16 @@ public final class SchemaReconciliation {
 
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
-            List<Attribute> fileSchema = entry.getValue().schema();
+            List<DatasetField> fileSchema = entry.getValue().schema();
 
             validateNoDuplicateColumns(filePath, fileSchema, label);
 
-            for (Attribute attr : fileSchema) {
+            for (DatasetField attr : fileSchema) {
                 String name = attr.name();
                 contributions.computeIfAbsent(name, ColumnContributions::new).add(filePath, attr.dataType());
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
-                    boolean attrNullable = attr.nullable() == Nullability.TRUE;
+                    boolean attrNullable = attr.nullable();
                     unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
                     if (unified.size() > maxFields) {
                         throw ExternalClientException.schemaTooWide(
@@ -564,7 +561,7 @@ public final class SchemaReconciliation {
                     if (existing.type != attr.dataType()) {
                         existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
                     }
-                    boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
+                    boolean fileIsNullable = attr.nullable();
                     existing.nullable = existing.nullable || fileIsNullable;
                 }
             }
@@ -576,7 +573,7 @@ public final class SchemaReconciliation {
         // Mark columns as nullable when missing from any file
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             Set<String> fileColumnNames = new HashSet<>();
-            for (Attribute attr : entry.getValue().schema()) {
+            for (DatasetField attr : entry.getValue().schema()) {
                 fileColumnNames.add(attr.name());
             }
             for (Map.Entry<String, MergeEntry> ue : unified.entrySet()) {
@@ -586,19 +583,18 @@ public final class SchemaReconciliation {
             }
         }
 
-        List<Attribute> unifiedSchema = new ArrayList<>(unified.size());
+        List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
         for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
             String name = e.getKey();
             MergeEntry me = e.getValue();
-            Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false));
+            unifiedSchema.add(DatasetField.value(name, me.type, me.nullable));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
             SourceMetadata meta = entry.getValue();
-            List<Attribute> fileSchema = meta.schema();
+            List<DatasetField> fileSchema = meta.schema();
             Map<String, DataType> inferredTypes = null;
             if (readsColumnsAtReconciledType(meta.sourceType())) {
                 // Text readers parse each token at the pinned read type, so pin every widened column
@@ -607,7 +603,7 @@ public final class SchemaReconciliation {
                 // the sample never saw, which would otherwise null-fill or abort the read before the
                 // ColumnMapping cast could run. See readsColumnsAtReconciledType for why this is
                 // scoped to sample-inferring text formats.
-                List<Attribute> prePin = fileSchema;
+                List<DatasetField> prePin = fileSchema;
                 fileSchema = pinToReconciledTypes(fileSchema, unified);
                 if (fileSchema != prePin) {
                     // At least one column was pinned above its inferred type. Carry the pre-pin (inferred) types
@@ -621,7 +617,7 @@ public final class SchemaReconciliation {
             }
             SourceStatistics stats = SourceStatisticsSerializer.fromSource(meta);
 
-            List<Attribute> canonical = interner.canonicalize(fileSchema);
+            List<DatasetField> canonical = interner.canonicalize(fileSchema);
             ColumnMapping mapping = interner.intern(computeMapping(unifiedSchema, canonical));
             perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, inferredTypes));
         }
@@ -629,7 +625,7 @@ public final class SchemaReconciliation {
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
     }
 
-    static ColumnMapping computeMapping(List<Attribute> unifiedSchema, List<Attribute> fileSchema) {
+    static ColumnMapping computeMapping(List<DatasetField> unifiedSchema, List<DatasetField> fileSchema) {
         Map<String, Integer> fileColumnIndex = new LinkedHashMap<>();
         Map<String, DataType> fileColumnType = new LinkedHashMap<>();
         for (int i = 0; i < fileSchema.size(); i++) {
@@ -642,7 +638,7 @@ public final class SchemaReconciliation {
         boolean anyCasts = false;
 
         for (int i = 0; i < unifiedSchema.size(); i++) {
-            Attribute unifiedAttr = unifiedSchema.get(i);
+            DatasetField unifiedAttr = unifiedSchema.get(i);
             Integer localIdx = fileColumnIndex.get(unifiedAttr.name());
             if (localIdx == null) {
                 globalToLocal[i] = -1;
@@ -691,16 +687,16 @@ public final class SchemaReconciliation {
      * at its reconciled type} replaced by an attribute of that reconciled type, preserving the column
      * name and nullability. Returns the input list unchanged when no column needs pinning.
      */
-    private static List<Attribute> pinToReconciledTypes(List<Attribute> fileSchema, Map<String, MergeEntry> unified) {
-        List<Attribute> pinned = null;
+    private static List<DatasetField> pinToReconciledTypes(List<DatasetField> fileSchema, Map<String, MergeEntry> unified) {
+        List<DatasetField> pinned = null;
         for (int i = 0; i < fileSchema.size(); i++) {
-            Attribute attr = fileSchema.get(i);
+            DatasetField attr = fileSchema.get(i);
             MergeEntry unifiedEntry = unified.get(attr.name());
             if (unifiedEntry != null && shouldPinAtReconciledType(attr.dataType(), unifiedEntry.type)) {
                 if (pinned == null) {
                     pinned = new ArrayList<>(fileSchema);
                 }
-                pinned.set(i, new ReferenceAttribute(Source.EMPTY, null, attr.name(), unifiedEntry.type, attr.nullable(), null, false));
+                pinned.set(i, DatasetField.value(attr.name(), unifiedEntry.type, attr.nullable()));
             }
         }
         return pinned != null ? pinned : fileSchema;
@@ -711,9 +707,9 @@ public final class SchemaReconciliation {
      * (inferred) column types before {@link #pinToReconciledTypes} retypes them, so downstream code can
      * recover which columns were pinned.
      */
-    private static Map<String, DataType> typeMap(List<Attribute> schema) {
+    private static Map<String, DataType> typeMap(List<DatasetField> schema) {
         Map<String, DataType> types = new HashMap<>(schema.size());
-        for (Attribute attr : schema) {
+        for (DatasetField attr : schema) {
             types.put(attr.name(), attr.dataType());
         }
         return types;
@@ -746,9 +742,9 @@ public final class SchemaReconciliation {
         return reconciled == DataType.KEYWORD || reconciled == DataType.LONG || reconciled == DataType.DOUBLE;
     }
 
-    private static void validateNoDuplicateColumns(StoragePath filePath, List<Attribute> schema, Function<StoragePath, String> label) {
+    private static void validateNoDuplicateColumns(StoragePath filePath, List<DatasetField> schema, Function<StoragePath, String> label) {
         Set<String> seen = new HashSet<>();
-        for (Attribute attr : schema) {
+        for (DatasetField attr : schema) {
             if (seen.add(attr.name()) == false) {
                 throw new IllegalArgumentException(
                     "File [" + label.apply(filePath) + "] contains duplicate column name [" + attr.name() + "]."

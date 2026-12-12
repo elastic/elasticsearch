@@ -65,9 +65,11 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 
@@ -261,11 +263,16 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         type.setDocValuesType(DocValuesType.BINARY);
         type.freeze();
         final int docs = between(50, 400);
+        final String[][] all = new String[docs][];
+        for (int d = 0; d < docs; d++) {
+            all[d] = slots.apply(d);
+        }
+        final boolean nullSlots = Arrays.stream(all).anyMatch(doc -> Arrays.stream(doc).anyMatch(Objects::isNull));
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(Framing.PAYLOAD)))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(Framing.PAYLOAD, nullSlots)))) {
                 for (int d = 0; d < docs; d++) {
                     final List<BytesRef> refs = new ArrayList<>();
-                    for (String slot : slots.apply(d)) {
+                    for (String slot : all[d]) {
                         refs.add(slot == null ? null : new BytesRef(slot));
                     }
                     final Document doc = new Document();
@@ -493,7 +500,7 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
     /** Indexes {@code values} as one columnar segment in {@code framing} and hands over its leaf. */
     private void withSegment(String[] values, Framing framing, CheckedConsumer<LeafReaderContext, IOException> check) throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(framing)))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(framing, false)))) {
                 for (String value : values) {
                     final Document doc = new Document();
                     if (value != null) {
@@ -696,15 +703,18 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         }
     }
 
-    /** Every doc-values field through the columnar format, which is what makes the field a column. */
-    private static Codec columnarCodec(Framing framing) {
+    /**
+     * Every doc-values field through the columnar format, which is what makes the field a column. Written in the current
+     * version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last version with null slots, where they hold some.
+     */
+    private static Codec columnarCodec(Framing framing, boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
         final DocValuesFormat columnar = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(framing == Framing.SINGLE_VALUED)),
-            FormatVersion.CURRENT
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
         );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {

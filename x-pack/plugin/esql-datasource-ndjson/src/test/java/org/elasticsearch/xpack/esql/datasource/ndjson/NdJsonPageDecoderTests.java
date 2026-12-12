@@ -23,11 +23,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -818,7 +818,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     public void testPoisonedArrayWithRefusedReopenRollsBackCleanly() throws IOException {
         String ndjson = "{\"a.b\":\"notanumber\",\"a\":[{\"b\":1,\"c\":\"alsobad\"}],\"id\":10}\n"
             + "{\"a.b\":2,\"a\":[{\"c\":3}],\"id\":20}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)
@@ -1192,7 +1192,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
     }
 
-    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<Attribute> projection) {
+    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
         ParsingException e = expectThrows(ParsingException.class, () -> {
             try (Page page = decodePage(ndjson, projection)) {
                 assertNull("unreachable: the repeat must fail before a page is returned", page);
@@ -1413,11 +1413,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes) throws IOException {
         return decodePage(ndjson, attributes, ErrorPolicy.STRICT);
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes, ErrorPolicy errorPolicy) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes, ErrorPolicy errorPolicy) throws IOException {
         try (
             NdJsonPageDecoder decoder = new NdJsonPageDecoder(
                 new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
@@ -1667,7 +1667,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         return messages;
     }
 
-    private static Attribute attribute(String name, DataType type) {
+    private static DatasetField attribute(String name, DataType type) {
         return NdJsonSchemaInferrer.attribute(name, type, true);
     }
 
@@ -1906,7 +1906,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         String ndjson = "{\"a\":[{\"b\":1,\"c\":\"bad\"},{\"b\":2,\"c\":3}],\"id\":10}\n"
             + "{\"a\":[{\"b\":4,\"c\":\"bad\"}],\"a.c\":5,\"id\":20}\n"
             + "{\"a.c\":6,\"a\":[{\"b\":7,\"c\":\"bad\"}],\"id\":30}\n";
-        List<Attribute> attributes = List.of(
+        List<DatasetField> attributes = List.of(
             attribute("a.b", DataType.LONG),
             attribute("a.c", DataType.LONG),
             attribute("id", DataType.LONG)

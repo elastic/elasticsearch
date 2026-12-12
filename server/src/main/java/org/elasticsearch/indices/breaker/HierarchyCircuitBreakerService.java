@@ -254,12 +254,19 @@ public class HierarchyCircuitBreakerService extends CircuitBreakerService {
             REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING,
             (limit, overhead) -> updateCircuitBreakerSettings(CircuitBreaker.REQUEST, limit, overhead)
         );
-        clusterSettings.addAffixUpdateConsumer(
-            CIRCUIT_BREAKER_LIMIT_SETTING,
-            CIRCUIT_BREAKER_OVERHEAD_SETTING,
-            (name, updatedValues) -> updateCircuitBreakerSettings(name, updatedValues.v1(), updatedValues.v2()),
-            (s, t) -> {}
-        );
+        // Watch the concrete keys so an explicit affix default is distinguishable from an absent setting.
+        for (BreakerSettings defaults : customBreakers) {
+            String name = defaults.getName();
+            var limit = CIRCUIT_BREAKER_LIMIT_SETTING.getConcreteSettingForNamespace(name);
+            var overhead = CIRCUIT_BREAKER_OVERHEAD_SETTING.getConcreteSettingForNamespace(name);
+            clusterSettings.addSettingsUpdateConsumer(current -> {
+                BreakerSettings updated = BreakerSettings.updateFromSettings(defaults, current);
+                updateCircuitBreakerSettings(name, ByteSizeValue.ofBytes(updated.getLimit()), updated.getOverhead());
+            }, List.of(limit, overhead), current -> {
+                limit.get(current);
+                overhead.get(current);
+            });
+        }
         clusterSettings.addSettingsUpdateConsumer(USE_REAL_MEMORY_USAGE_SETTING, this::updateUseRealMemorySetting);
 
         this.overLimitStrategyFactory = overLimitStrategyFactory;

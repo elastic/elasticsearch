@@ -30,10 +30,6 @@ import java.util.Objects;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate.Grouping.WITHOUT;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.finite;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.open;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.subtract;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.union;
 
 /**
  * Represents a PromQL aggregate function call that operates across multiple time series.
@@ -177,41 +173,30 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
     }
 
     /**
-     * Translates {@code AcrossSeriesAggregate} to an ESQL {@code Aggregate}. The schema transposed below the
-     * aggregate names every column the subtree must expose, so the child translates once and the aggregate's own
-     * columns are read off the returned schema. Only {@code AcrossSeriesAggregate} creates plan-level aggregation
-     * nodes; within-series aggregates and function calls lower to expressions.
+     * Translates {@code AcrossSeriesAggregate} to an ESQL {@code Aggregate} grouping by step and a key derived from the series'
+     * label container: the labels {@code by} keeps, or every label but the ones {@code without} leaves out. Only
+     * {@code AcrossSeriesAggregate} creates plan-level aggregation nodes; within-series aggregates and function calls lower to
+     * expressions.
      */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        List<String> keys = TranslationContext.mapFinite(groupings());
-        if (grouping() == WITHOUT) {
-            keys = context.withoutLabels(keys, child());
-        }
-        TranslationSchema childRequired = switch (grouping()) {
-            case BY -> finite(keys);
-            // without (K) declares its own packing, every label but K, which keeps one row per remaining label set even
-            // for an empty K, and widens every pending one by K
-            case WITHOUT -> union(subtract(context.required(), keys), open(keys));
-            case NONE -> TranslationSchema.EMPTY;
-        };
-        TranslationContext childTranslation = context.withRequired(childRequired);
-        IntermediateResult ir = childTranslation.translate(child());
+        IntermediateResult ir = context.translate(child());
         if (ir.kind().constant) {
             return ir;
         }
-        TranslationSchema schema = switch (grouping()) {
-            case BY -> finite(TranslationContext.mapFinite(output()));
-            case WITHOUT -> context.regroupWithout(ir.schema(), keys);
-            case NONE -> TranslationSchema.EMPTY;
+        // by keeps the labels it lists of the series' container; without leaves them out, and the metric name with them
+        Expression key = switch (grouping()) {
+            case BY -> context.keep(ir.container(), TranslationContext.mapFinite(output()));
+            case WITHOUT -> context.without(ir.container(), context.withoutLabels(TranslationContext.mapFinite(groupings())));
+            case NONE -> null;
         };
 
         var promqlCtx = new PromqlContext(context.time(), AggregateFunction.NO_WINDOW, ir.step(), context.configuration());
         Expression function = buildEsqlFunction(ir.value(), promqlCtx);
         // A raw operand collapses once, with the operator's function fused into the per-series aggregate; a table regroups.
         IntermediateResult result = ir.kind().afterInitialAggregation
-            ? context.regroup(ir, schema, grouping() == WITHOUT, function)
-            : context.collapse(ir, schema, function);
+            ? context.regroup(ir, key, function)
+            : context.collapse(ir, key, function);
         // A count is at least 1 for an element. A group none of whose series has a value - every series of an operator
         // left without a partner, say - is no element in Prometheus, not a count of 0.
         if (function instanceof Count) {

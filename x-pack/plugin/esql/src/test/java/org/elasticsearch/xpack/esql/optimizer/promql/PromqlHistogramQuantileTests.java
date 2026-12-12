@@ -10,8 +10,8 @@ package org.elasticsearch.xpack.esql.optimizer.promql;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -30,7 +30,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -264,14 +263,6 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
             "sum without (instance) (request_duration_seconds_bucket)"
         )) {
             String query = "PROMQL index=prom_hist step=1m result=(histogram_quantile(0.9, " + buckets + "))";
-            if (containerFunctions() == false) {
-                var e = expectThrows(VerificationException.class, () -> planHistogramPromql(query, false));
-                assertThat(
-                    e.getMessage(),
-                    containsString("histogram_quantile over topk, bottomk, limitk, limit_ratio or a WITHOUT aggregate is not supported")
-                );
-                continue;
-            }
             LogicalPlan translated = planHistogramPromql(query, false);
             assertThat(query, collectQuantiles(translated), hasSize(1));
             assertThat(query, leftOutOfLabelContainer(translated), equalTo(List.of(HistogramFunctionCall.LE_LABEL)));
@@ -282,14 +273,6 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
     /** A native histogram has no {@code le} to regroup by: a {@code without} merges the histograms and the function reads one. */
     public void testExpHistogramQuantileOverWithout() {
         String query = "PROMQL index=exp_histo step=1m result=(histogram_quantile(0.9, sum without (instance) (responseTime)))";
-        if (containerFunctions() == false) {
-            var e = expectThrows(VerificationException.class, () -> planExpHistogramPromql(query, false));
-            assertThat(
-                e.getMessage(),
-                containsString("histogram_quantile over topk, bottomk, limitk, limit_ratio or a WITHOUT aggregate is not supported")
-            );
-            return;
-        }
         LogicalPlan translated = planExpHistogramPromql(query, false);
         List<HistogramPercentile> percentiles = new ArrayList<>();
         translated.forEachExpressionDown(HistogramPercentile.class, percentiles::add);
@@ -344,9 +327,9 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
 
     /** The labels the plan leaves out of the label container where it derives the {@code _timeseries} the buckets regroup by. */
     private static List<String> leftOutOfLabelContainer(LogicalPlan plan) {
-        return plan.collect(Eval.class)
-            .stream()
-            .flatMap(eval -> eval.fields().stream())
+        List<Alias> containers = new ArrayList<>();
+        plan.forEachExpressionDown(Alias.class, containers::add);
+        return containers.stream()
             .filter(field -> field.name().equals(MetadataAttribute.TIMESERIES) && field.child() instanceof TimeSeriesMetadataFilter)
             .flatMap(field -> field.child().children().stream().skip(1))
             .map(key -> BytesRefs.toString(key.fold(FoldContext.small())))

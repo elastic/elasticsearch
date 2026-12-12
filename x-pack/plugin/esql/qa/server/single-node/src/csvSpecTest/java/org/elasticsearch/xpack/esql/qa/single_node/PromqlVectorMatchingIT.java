@@ -164,10 +164,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * the client's, under an aggregation over the match too.
      */
     public void testManyToManyMatchingFails() throws IOException {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assertPromqlError("PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) network.eth0.rx)", "found a duplicate row");
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(sum without (pod) (network.eth0.tx * on (cluster) network.eth0.rx))",
@@ -194,10 +190,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      */
     public void testIgnoringLabellessVsOpaque() throws IOException {
         assumeTrue(
-            "PromQL time series metadata functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
-        assumeTrue(
             "opaque operands match on their time series metadata",
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_BINARY_GROUP_MODIFIER.capabilityName()))
         );
@@ -213,10 +205,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
 
     /** Fuzz repro: {@code label_replace} over opaque {@code group_left} keeps includes and derives dst. */
     public void testLabelReplaceOverOpaqueGroupLeft() throws IOException {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assumeTrue(
             "PromQL label functions required",
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.capabilityName()))
@@ -244,10 +232,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * rows as a default {@code or} whose right operand leaves out the left one's clusters.
      */
     public void testOrWithOnKeepsUnmatchedRightSeries() throws IOException {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         requirePromqlUnion();
         assumeTrue(
             "PromQL set operator matching is required",

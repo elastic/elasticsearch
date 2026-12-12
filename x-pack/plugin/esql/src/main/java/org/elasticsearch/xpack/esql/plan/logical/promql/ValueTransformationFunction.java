@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Represents a PromQL function call that performs element-wise transformations on an instant vector.
@@ -37,55 +36,29 @@ import java.util.Objects;
  * </pre>
  */
 public final class ValueTransformationFunction extends PromqlFunctionCall {
-    private final boolean enableTsMetaFunctions;
-
-    /**
-     * A value transform, which drops the metric name only where the plan uses the label container functions, see
-     * {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves {@code enableTsMetaFunctions} once for the whole command.
-     */
-    public ValueTransformationFunction(
-        Source source,
-        LogicalPlan child,
-        PromqlFunctionDefinition definition,
-        List<Expression> parameters,
-        boolean enableTsMetaFunctions
-    ) {
+    /** A value transform drops the metric name, as Prometheus does. */
+    public ValueTransformationFunction(Source source, LogicalPlan child, PromqlFunctionDefinition definition, List<Expression> parameters) {
         super(source, child, definition, parameters);
-        this.enableTsMetaFunctions = enableTsMetaFunctions;
-    }
-
-    public boolean enableTsMetaFunctions() {
-        return enableTsMetaFunctions;
     }
 
     @Override
     protected NodeInfo<PromqlFunctionCall> info() {
-        return NodeInfo.create(this, ValueTransformationFunction::new, child(), definition(), parameters(), enableTsMetaFunctions);
+        return NodeInfo.create(this, ValueTransformationFunction::new, child(), definition(), parameters());
     }
 
     @Override
     public ValueTransformationFunction replaceChild(LogicalPlan newChild) {
-        return new ValueTransformationFunction(source(), newChild, definition(), parameters(), enableTsMetaFunctions);
+        return new ValueTransformationFunction(source(), newChild, definition(), parameters());
     }
 
     @Override
     public List<Attribute> output() {
-        return enableTsMetaFunctions ? PromqlLabels.withoutMetricName(child().output()) : child().output();
+        return PromqlLabels.withoutMetricName(child().output());
     }
 
     @Override
     protected boolean dropsMetricName() {
-        return enableTsMetaFunctions;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(super.hashCode(), enableTsMetaFunctions);
-    }
-
-    @Override
-    public boolean equals(Object obj) {
-        return super.equals(obj) && enableTsMetaFunctions == ((ValueTransformationFunction) obj).enableTsMetaFunctions;
+        return true;
     }
 
     @Override

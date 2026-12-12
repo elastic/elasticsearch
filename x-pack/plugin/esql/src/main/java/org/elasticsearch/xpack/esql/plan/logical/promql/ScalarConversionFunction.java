@@ -66,18 +66,16 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
      */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        // The result has no labels, so the child's label set is irrelevant: it exposes none.
-        IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
+        // The result has no labels.
+        IntermediateResult child = context.translate(child());
         if (readsOnlyTheStep(child, context)) {
             // A constant vector has no element where a filter comparison fails, and scalar() of no element is NaN.
             Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
             Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
-            return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
+            return new IntermediateResult(child.plan(), null, value, child.step(), child.pendingFilter());
         }
         var scalarExpr = new Scalar(source(), child.value());
-        return child.kind().afterInitialAggregation
-            ? context.regroup(child, TranslationSchema.EMPTY, false, scalarExpr)
-            : context.collapse(child, TranslationSchema.EMPTY, scalarExpr);
+        return child.kind().afterInitialAggregation ? context.regroup(child, null, scalarExpr) : context.collapse(child, null, scalarExpr);
     }
 
     /** Whether the child's value is a constant or an expression of the step, not yet aggregated. */

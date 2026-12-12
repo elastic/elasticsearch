@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -37,7 +36,6 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWitho
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
@@ -51,6 +49,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -62,27 +61,23 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
-import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
-import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryComparison;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryOperator;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinarySet;
 import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorMatch;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
-import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,33 +86,31 @@ import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.expression.predicate.Predicates.combineAndNullable;
 import static org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels.PROMETHEUS_LABELS_PREFIX;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.intersect;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.open;
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.project;
 import static org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorMatch.Joining;
 
 /**
  * Shared state and assembly helpers for one PromQL translation. Nodes own their lowering, while this context
- * preserves the existing schema bookkeeping, aggregation boundaries, and command finalization.
+ * keeps the aggregation boundaries, the time series metadata helpers and the command finalization.
  */
 public record TranslationContext(
     PromqlCommand cmd,
     AnalyzerContext analyzer,
     /* Alias for the step bucket expression used in all aggregation groupings. May be null for empty indices. */
     Alias stepBucketAlias,
-    /* The columns the result subtree MUST expose. */
-    TranslationSchema required,
     /* The current evaluation time (default: @timestamp). */
     Expression time,
     /* The roots of the label names in the queried indices, see AbstractTimeSeriesMetadataFunction#roots. */
     List<String> roots,
-    /* The operators found to join their operands, by the columns required of them: one map for the whole translation. */
-    Map<VectorBinaryOperator, Set<TranslationSchema>> joiningOperators
+    /* The operators found to join their operands: one set for the whole translation. */
+    Set<VectorBinaryOperator> joiningOperators
 ) {
     // Sentinel bounds for open-ended range queries (PROMQL step=X without explicit start/end): TStep requires explicit bounds,
     // so pass the widest representable range. EPOCH/MAX_MILLIS_BEFORE_9999 avoid time boundary handling in the engine.
     private static final Instant EPOCH_MIN = Instant.EPOCH;
     private static final Instant EPOCH_MAX = Instant.ofEpochMilli(DateUtils.MAX_MILLIS_BEFORE_9999);
+
+    /** The name of a key keeping labels of the series' container, which a table of label columns groups by. */
+    private static final String KEY = "promql_key";
 
     /** The prefix of the names of the columns the translation derives: the command's output column cannot take one. */
     private static final String RESERVED = "$prom_";
@@ -129,113 +122,63 @@ public record TranslationContext(
     public static final String SIGNATURE = RESERVED + "sig";
 
     /** The name of the time series metadata of all the labels of a series, under which the branches of a union line up. */
-    private static final String LABELS = RESERVED + "labels";
+    public static final String LABELS = RESERVED + "labels";
+
+    /** The name of the series key of a collapse on a node that predates the time series metadata functions; see {@link #collapseSeries}. */
+    public static final String SERIES_BELOW_FUNCTIONS = RESERVED + "series";
 
     /**
-     * Whether {@code name} is a column the translation keeps to itself where it uses the time series metadata functions: the
-     * time series metadata, or a column it derives. A label written as a column of that name, as a relabel writes its
-     * destination, would take its place.
+     * Whether {@code name} is a column the translation keeps to itself: the time series metadata, or a column it derives. A label
+     * written as a column of that name, as a relabel writes its destination, would take its place.
      */
     public static boolean isReserved(String name) {
         return MetadataAttribute.isTimeSeriesAttributeName(name) || name.startsWith(RESERVED);
     }
 
-    /** The command exposes every label of the result series: the full open label space. */
+    /** The translation of a command, its operators found to join nowhere yet. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(
             cmd,
             analyzer,
             null,
-            open(),
             null,
             AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()),
-            new IdentityHashMap<>()
+            Collections.newSetFromMap(new IdentityHashMap<>())
         );
     }
 
     /**
-     * The translation of a child whose result drops the metric name, as most Prometheus functions and operators do: every
-     * packing the enclosing translation requires leaves {@code __name__} out, and a {@code __name__} it requires by name reads
-     * as absent. With the time series metadata functions on every source: where it stores no name the branches of an {@code or}
-     * write the one they read where it is required, as Prometheus' series carry it.
+     * {@code result} as a node dropping the metric name exposes it: its time series metadata leaves {@code __name__} out, where the
+     * series hold one: the source stores it, a relabel writes it, or {@code operands} hold a union of metrics.
      */
-    public TranslationContext withoutMetricName() {
-        if (enableTsMetaFunctions() == false) {
-            return this;
-        }
-        return withRequired(TranslationSchema.subtract(required, List.of(LabelMatcher.NAME)));
-    }
-
-    /**
-     * A child's {@code result} as the node dropping the metric name exposes it: the {@code __name__} column and every packing
-     * holding {@code __name__} leave its schema, whatever the child kept to compute its value - a {@code topk} below ranks by
-     * the full series identity. The upward counterpart of {@link #withoutMetricName()}.
-     */
-    public IntermediateResult withoutMetricName(IntermediateResult result) {
-        if (enableTsMetaFunctions() == false) {
-            return result;
-        }
-        TranslationSchema schema = intersect(result.schema(), List.of(LabelMatcher.NAME));
-        assert result.schema().isOpen() == false || required.isOpen() == false || schema.isOpen()
-            : "invariant: a child translated without the metric name must carry a packing without it when one is required, got "
-                + result.schema();
-        return reshape(result, schema);
-    }
-
-    /**
-     * {@code table} under the narrower {@code schema}. With the time series metadata functions a table carries one time series
-     * metadata column, the finest packing of its schema: when the finest packing changes, the time series metadata is rewritten
-     * to leave the further labels out and replaces the one it came from, and when no packing is left it is dropped. A raw table
-     * has no time series metadata yet, and its collapse builds the right one.
-     */
-    private IntermediateResult reshape(IntermediateResult table, TranslationSchema schema) {
-        Set<String> from = table.schema().finestSkip();
-        Set<String> to = schema.finestSkip();
-        Attribute metadata = from == null ? null : packed(table, from);
-        if (enableTsMetaFunctions() == false || metadata == null || to != null && to.equals(from)) {
-            return table.with(table.plan(), schema, table.value());
-        }
-        if (to == null) {
-            var output = new ArrayList<NamedExpression>(table.plan().output());
-            output.remove(metadata);
-            return table.with(new Project(cmd.source(), table.plan(), output), schema, table.value());
-        }
-        NamedExpression packing = packing(table, to);
-        assert packing instanceof Alias : "invariant: packing " + to + " must be derived from the time series metadata " + from;
-        LogicalPlan plan = new Eval(cmd.source(), table.plan(), List.of((Alias) packing));
-        var output = new ArrayList<NamedExpression>(plan.output());
-        output.remove(metadata);
-        return table.with(new Project(cmd.source(), plan, output), schema, table.value());
+    public IntermediateResult withoutMetricName(IntermediateResult result, List<LogicalPlan> operands) {
+        // where no series of the query holds a metric name there is none to drop; each branch of a union of metrics writes its own
+        boolean named = dropsMetricName() || operands.stream().anyMatch(PromqlCommand::holdsUnionOfMetrics);
+        Expression container = named ? without(result.container(), List.of(LabelMatcher.NAME)) : result.container();
+        return result.with(result.plan(), container, result.value());
     }
 
     /**
      * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop, or
-     * the series of a query whose relabel writes one, and only with the time series metadata functions, as an {@code or} matches
-     * its branches on the labels without it.
+     * the series of a query whose relabel writes one, as an {@code or} matches its branches on the labels without it.
      */
     public boolean dropsMetricName() {
-        return (cmd.storesMetricName() || cmd.writesMetricName()) && enableTsMetaFunctions();
-    }
-
-    /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
-    public TranslationContext withRequired(TranslationSchema childRequired) {
-        return new TranslationContext(cmd, analyzer, stepBucketAlias, childRequired, time, roots, joiningOperators);
+        return cmd.storesMetricName() || cmd.writesMetricName();
     }
 
     /**
-     * Whether {@code operator} is known to join its operands under the columns required here. An operator composed over an
-     * aggregate its operands share learns only from its translated operands that they share none, and the join it falls back to
-     * translates them again, as pipelines of their own. Each operator below meets the same question in each of the two
-     * translations, so without this memory every operator of a chain translates its operand twice and the work doubles with
-     * each operand. The outcome depends on the operator and on the columns required of it alone.
+     * Whether {@code operator} is known to join its operands. An operator composed over an aggregate its operands share learns
+     * only from its translated operands that they share none, and the join it falls back to translates them again. Each operator
+     * below meets the same question in each of the two translations, so without this memory every operator of a chain translates
+     * its operand twice and the work doubles with each operand.
      */
     public boolean joins(VectorBinaryOperator operator) {
-        return joiningOperators.getOrDefault(operator, Set.of()).contains(required);
+        return joiningOperators.contains(operator);
     }
 
-    /** Remembers that {@code operator} joins its operands under the columns required here, see {@link #joins}. */
+    /** Remembers that {@code operator} joins its operands, see {@link #joins}. */
     public void joining(VectorBinaryOperator operator) {
-        joiningOperators.computeIfAbsent(operator, o -> new HashSet<>()).add(required);
+        joiningOperators.add(operator);
     }
 
     /**
@@ -244,13 +187,7 @@ public record TranslationContext(
      */
     public IntermediateResult translate(LogicalPlan node) {
         if (node instanceof PromqlPlan promql) {
-            IntermediateResult table = promql.translate(this);
-            assert enableTsMetaFunctions() == false || timeSeriesMetadataColumns(table.plan()).size() <= 1
-                : "invariant: a table carries at most one time series metadata column, got "
-                    + timeSeriesMetadataColumns(table.plan())
-                    + " from "
-                    + node;
-            return table;
+            return promql.translate(this);
         }
         throw new QlIllegalArgumentException("Unsupported PromQL plan node: {}", node);
     }
@@ -260,26 +197,14 @@ public record TranslationContext(
     }
 
     /**
-     * The labels a {@code without (labels)} over {@code child} leaves out: the listed ones and the metric name, which
-     * Prometheus drops from every {@code without} grouping, where the child can hold one: the source stores it, the child
-     * outputs a label of that name, or, with the time series metadata functions, the branches of an {@code or} below write it.
+     * The labels a {@code without (labels)} leaves out: the listed ones and the metric name, which Prometheus drops from every
+     * {@code without} grouping, where it is held: the source stores it, or the branches of an {@code or} below write it.
      */
-    public List<String> withoutLabels(List<String> labels, LogicalPlan child) {
-        boolean holdsMetricName = cmd.storesMetricName()
-            || enableTsMetaFunctions()
-            || child.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)));
-        if (holdsMetricName == false || labels.contains(LabelMatcher.NAME)) {
+    public List<String> withoutLabels(List<String> labels) {
+        if (labels.contains(LabelMatcher.NAME)) {
             return labels;
         }
         return Stream.concat(labels.stream(), Stream.of(LabelMatcher.NAME)).toList();
-    }
-
-    /**
-     * Whether the translation may read and rewrite labels in a {@code _timeseries} with the time series metadata functions: only
-     * in a snapshot build, and only when every node knows them. See {@link PromqlCommand#enableTsMetaFunctions}.
-     */
-    public boolean enableTsMetaFunctions() {
-        return PromqlCommand.enableTsMetaFunctions(analyzer.minimumVersion());
     }
 
     public Attribute stepAttr() {
@@ -288,34 +213,32 @@ public record TranslationContext(
 
     /**
      * The step a function of the evaluation time, as {@code time()}, reads. A branch translated on its own defines its step
-     * under an id of its own, so with the time series metadata functions it is the step of this branch. Without them it is the
-     * command's, which only the top branch defines. The reference is typed whether or not the step is bound yet, as the
+     * under an id of its own, so it is the step of this branch. The reference is typed whether or not the step is bound yet, as the
      * functions reading it ask for its type.
      */
     public Attribute evaluationStep() {
         Attribute step = cmd.stepAttribute();
-        return enableTsMetaFunctions() && stepBucketAlias != null ? step.withId(stepBucketAlias.id()) : step;
+        return stepBucketAlias != null ? step.withId(stepBucketAlias.id()) : step;
     }
 
     /** Translates one merge branch with its own step bucket and evaluation time. */
     public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId) {
         Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
         Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime, branch) : null;
-        var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots, joiningOperators);
+        var run = new TranslationContext(cmd, analyzer, step, branchTime, roots, joiningOperators);
         return run.translateIntermediate(branch, valueId);
     }
 
     /** Finishes the command, including independently translated union branches and the declared output projection. */
     public LogicalPlan translateFinal() {
-        if (enableTsMetaFunctions() && cmd.valueColumnName().startsWith(RESERVED)) {
+        if (cmd.valueColumnName().startsWith(RESERVED)) {
             // A column the translation derives stands beside the value while a node works: a value of its name would shadow it.
             throw new VerificationException("column name [{}] is reserved [{}]", cmd.valueColumnName(), cmd.sourceText());
         }
         if (cmd.promqlPlan() instanceof VectorBinaryOperator op) {
             VectorMatch match = op.match();
             if (match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) {
-                IntermediateResult matched = op.translate(this);
-                return doTranslateFinal(emitTimeSeriesAlias(matched, new NameId()), false);
+                return doTranslateFinal(op.translate(this), false);
             }
         }
 
@@ -323,107 +246,32 @@ public record TranslationContext(
         // cannot compose as a single-value sub-expression.
         // PromQL `or` is left-associative, so flatten the top-level chain into independent branches.
         var branches = new ArrayList<LogicalPlan>();
-        if (cmd.flattensUnion(enableTsMetaFunctions())) {
+        if (cmd.flattensUnion()) {
             flattenUnion(cmd.promqlPlan(), branches);
         }
 
         if (branches.size() <= 1) {
             IntermediateResult intermediateResult = translateIntermediate(cmd.promqlPlan(), cmd.stepId(), cmd.valueId());
-            // A fresh id: the command projection binds the declared _timeseries to it by name.
-            LogicalPlan plan = emitTimeSeriesAlias(intermediateResult, new NameId());
-            return doTranslateFinal(plan, intermediateResult.kind().constant);
+            return doTranslateFinal(intermediateResult, intermediateResult.kind().constant);
         }
         // Compile every branch as its own module (own step/value ids, own shifted evaluation timestamp), then link.
-        var intermediateResultPlan = doTranslateUnion(
-            branches,
-            branches.stream().map(b -> translateIntermediate(b, new NameId(), new NameId())).toList()
-        );
-        return doTranslateFinal(intermediateResultPlan, false);
+        var union = doTranslateUnion(branches, branches.stream().map(b -> translateIntermediate(b, new NameId(), new NameId())).toList());
+        return doTranslateFinal(union, false);
     }
 
     /* Shared by every `final` translation root */
-    private LogicalPlan doTranslateFinal(LogicalPlan plan, boolean localRelation) {
-        plan = emitNullsFilter(cmd.source(), emitFinalProjection(plan), cmd.valueAttribute());
+    private LogicalPlan doTranslateFinal(IntermediateResult table, boolean localRelation) {
+        LogicalPlan plan = emitNullsFilter(cmd.source(), emitFinalProjection(table), cmd.valueAttribute());
         return localRelation ? plan : emitByStepFilter(plan);
     }
 
     /**
-     * The time series metadata columns {@code plan} outputs. With the time series metadata functions a table carries one, as
-     * {@code _timeseries}: a node changing its labels replaces it rather than adding another. Time series metadata is
-     * {@code _timeseries} or a value derived from one by leaving labels out of it or writing labels into it. A node may hold
-     * more of them while it works, as a key to group by or the time series metadata of the operands it joins, but not in its result.
+     * The union of independently translated branches. Every branch lines up as its value, its step and its time series metadata,
+     * with the metric name its series carry where it stores none: a series has the same columns whichever branch it comes
+     * from. A series groups by its step and its signature, every label it has without the metric name, as Prometheus' or
+     * leaves it out, and the lowest branch stays. A branch without series, as absent of a constant, adds none.
      */
-    private static List<Attribute> timeSeriesMetadataColumns(LogicalPlan plan) {
-        Set<NameId> derived = new HashSet<>();
-        plan.forEachUp(node -> node.forEachExpression(Alias.class, alias -> {
-            if (isTimeSeriesMetadata(alias.child(), derived)) {
-                derived.add(alias.id());
-            }
-        }));
-        return plan.output().stream().filter(attribute -> isTimeSeriesMetadata(attribute, derived)).toList();
-    }
-
-    private static boolean isTimeSeriesMetadata(Expression expression, Set<NameId> derived) {
-        return switch (expression) {
-            case Attribute attribute -> derived.contains(attribute.id()) || MetadataAttribute.isTimeSeriesAttribute(attribute);
-            case TimeSeriesWithout without -> true;
-            case TimeSeriesMetadataFilter filter -> true;
-            case TimeSeriesMetadataSet set -> true;
-            default -> false;
-        };
-    }
-
-    /**
-     * A finished table exposes its packing under the canonical {@code _timeseries} name. Packings travel under
-     * their derived names so nodes can tell them apart; the one surviving at a root is whatever the enclosing
-     * regroups left, and the command declares it as {@code _timeseries}. With the time series metadata functions it is
-     * the time series metadata of the labels not output as columns, in the form the source holds it, and the table already
-     * carries it as {@code _timeseries}.
-     */
-    private LogicalPlan emitTimeSeriesAlias(IntermediateResult table, NameId id) {
-        Set<String> skip = table.schema().finestSkip();
-        if (skip == null || (skip.isEmpty() && enableTsMetaFunctions() == false)) {
-            return table.plan();
-        }
-        Attribute packed = packed(table, skip);
-        assert packed != null : "invariant: packing " + skip + " must be carried by the finished table, got " + table.plan().output();
-        Expression value = packed;
-        if (enableTsMetaFunctions()) {
-            // A label the table outputs as a column of its own is left out of _timeseries, so each label shows once; a
-            // sort_by_label key is a column only to sort by. A label the command outputs that the table holds in its packing
-            // alone stays there.
-            var sortKeys = new HashSet<String>();
-            for (SortByLabelFunction sort : cmd.promqlPlan().collect(SortByLabelFunction.class)) {
-                sort.usableSortLabels().forEach(label -> sortKeys.add(mapFinite(label)));
-            }
-            var promoted = new TreeSet<String>();
-            for (Attribute attribute : cmd.output()) {
-                String name = attribute.name();
-                String label = mapFinite(attribute);
-                if (MetadataAttribute.isTimeSeriesAttributeName(name) == false
-                    && name.equals(cmd.valueColumnName()) == false
-                    && name.equals(cmd.stepColumnName()) == false
-                    && skip.contains(label) == false
-                    && sortKeys.contains(label) == false
-                    && find(table.plan().output(), label) != null) {
-                    promoted.add(label);
-                }
-            }
-            value = unset(packed, promoted.stream());
-        }
-        if (value == packed && (skip.isEmpty() || enableTsMetaFunctions())) {
-            // The packing of every label is _timeseries itself, and no label is left out of it.
-            return table.plan();
-        }
-        return new Eval(cmd.source(), table.plan(), List.of(new Alias(cmd.source(), MetadataAttribute.TIMESERIES, value, id)));
-    }
-
-    /**
-     * Union combinator over independently translated tabular results.
-     * {@link UnionAll} aligns columns by name and null-fills the missing ones, then
-     * {@link TopNBy} keeps single row per {@code (step, labelset)} group ordered by incoming IR order.
-     */
-    private LogicalPlan doTranslateUnion(List<LogicalPlan> branches, List<IntermediateResult> intermediateResults) {
+    private IntermediateResult doTranslateUnion(List<LogicalPlan> branches, List<IntermediateResult> intermediateResults) {
         // Already validated against max_branch_count_per_merge by PromqlCommand.verify.
         int maxBranches = analyzer.maxBranchCountPerMerge();
         assert intermediateResults.size() <= maxBranches
@@ -432,110 +280,21 @@ public record TranslationContext(
                 + "] must be <= the max_branch_count_per_merge limit ["
                 + maxBranches
                 + "]";
-
-        if (enableTsMetaFunctions() && intermediateResults.stream().anyMatch(branch -> branch.schema().isOpen())) {
-            return doTranslateTimeSeriesMetadataUnion(branches, intermediateResults);
-        }
-        var source = cmd.source();
-        // The columns of the result, by label: the value, the step and the labels the command outputs.
-        Set<String> declared = Set.copyOf(mapFinite(cmd.output()));
-        var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
-        var columnNamesByLabel = new HashMap<String, String>();
-        // The packings a branch derives from its _timeseries, which already keys the series. Named by its schema, not by the
-        // name prefix: a label may be named like one, as count_values("_timeseries$bucket", ...) outputs.
-        var packings = new HashSet<String>();
-        boolean someHoldSeries = branches.stream().anyMatch(branch -> holdsNoSeries(branch) == false);
-        for (int i = 0; i < intermediateResults.size(); i++) {
-            // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
-            var ir = intermediateResults.get(i);
-            for (Set<String> skip : ir.schema().skips()) {
-                if (skip.isEmpty() == false && enableTsMetaFunctions() == false) {
-                    packings.add(mapOpen(skip));
-                }
-            }
-            if (enableTsMetaFunctions() && someHoldSeries && holdsNoSeries(branches.get(i))) {
-                // A branch without series adds none: it leaves the union, as in the union over time series metadata below.
-                continue;
-            }
-            NameId signatureId = null;
-            if (enableTsMetaFunctions()) {
-                // No branch carries time series metadata here: each matches on the metadata of its label columns, where an
-                // empty label is an absent one, without the metric name, as Prometheus' or leaves it out.
-                Alias signature = new Alias(source, SIGNATURE, unset(timeSeriesMetadata(ir), Stream.of(LabelMatcher.NAME)));
-                ir = ir.with(new Eval(source, ir.plan(), List.of(signature)), ir.schema(), ir.value());
-                signatureId = signature.id();
-            }
-            LogicalPlan branchPlan = emitNullsFilter(source, emitTimeSeriesAlias(ir, new NameId()), ir.valueColumn());
-            branchPlan = alignLabelColumnNames(branchPlan, columnNamesByLabel);
-            var branchTagExpression = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
-            LogicalPlan tagged = new Eval(source, branchPlan, List.of(branchTagExpression));
-            // Each branch executes as an independent sub plan whose result pages cross an exchange, and the
-            // consumer assumes their layout matches output() exactly. An Eval below (e.g. the value double-cast)
-            // can name-shadow an existing column: the shadowed attribute leaves output() but its channel stays
-            // in the page. An explicit projection pins the page layout to the branch output (see #158164).
-            // It keeps the columns of the result, the signature the dedup keys on and the branch tag. A branch may carry more,
-            // as the values of the operands of a binary operator between two aggregates or the labels a topk partitions by.
-            // They are no part of a series: kept, they would key the dedup below, null in every other branch, and no row would
-            // meet one of another branch.
-            List<Attribute> columns = new ArrayList<>();
-            for (Attribute attribute : tagged.output()) {
-                if (attribute.id().equals(branchTagExpression.id())
-                    || attribute.id().equals(signatureId)
-                    || declared.contains(mapFinite(attribute))) {
-                    columns.add(attribute);
-                }
-            }
-            branchPlans.add(new Project(source, tagged, columns));
-        }
-
-        // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
-        // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
-        List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
-        var union = new UnionAll(source, branchPlans, unionOutput);
-
-        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. With the
-        // time series metadata functions a series groups by its step and its signature, which holds every label it has, without
-        // the metric name where results drop it, as Prometheus' or leaves it out: translateFinal flattens no operand
-        // outputting it, so each holds one series per label set.
-        var groupings = new ArrayList<Expression>();
-        Attribute branchAttr = null;
-        for (Attribute attr : unionOutput) {
-            String name = attr.name();
-            if (name.equals(cmd.branchColumnName())) {
-                branchAttr = attr;
-            } else if (enableTsMetaFunctions()) {
-                if (name.equals(SIGNATURE) || name.equals(cmd.stepColumnName())) {
-                    groupings.add(attr);
-                }
-            } else if (packings.contains(name) == false && name.equals(cmd.valueColumnName()) == false) {
-                groupings.add(attr);
-            }
-        }
-        var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-        return new TopNBy(source, union, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
-    }
-
-    /**
-     * The union of branches of which one carries labels in time series metadata, with the time series metadata functions. Its
-     * branches carry the labels of one series in different ways: an aggregate by labels as columns, a selector in its time
-     * series metadata, a {@code vector(...)} in neither. Lined up as they are, the same series would be two rows that differ in
-     * their columns, and over a range two series, one for the steps each branch feeds. So every branch lines up as its value,
-     * its step and the time series metadata of all its labels, and the result reads the labels the command declares out of
-     * that metadata and leaves the others in {@code _timeseries}, as a join does: a series has the same columns whichever
-     * branch it comes from.
-     */
-    private LogicalPlan doTranslateTimeSeriesMetadataUnion(List<LogicalPlan> branches, List<IntermediateResult> intermediateResults) {
         var source = cmd.source();
         var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
         boolean someHoldSeries = branches.stream().anyMatch(branch -> holdsNoSeries(branch) == false);
+        boolean legacy = belowLabelContainerFunctions();
         for (int i = 0; i < intermediateResults.size(); i++) {
             var ir = intermediateResults.get(i);
             if (someHoldSeries && holdsNoSeries(branches.get(i))) {
-                // A branch without series, as absent of a constant, adds none: it leaves the union, which lines up the columns
-                // of the branches it holds.
                 continue;
             }
-            Alias labels = new Alias(source, LABELS, withMetricName(timeSeriesMetadata(ir), branches.get(i)));
+            // A node that predates the time series metadata functions lines the branches up on their own labels, as before them.
+            Alias labels = new Alias(
+                source,
+                LABELS,
+                legacy ? timeSeriesMetadata(ir) : withMetricName(timeSeriesMetadata(ir), branches.get(i))
+            );
             Alias branchTag = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
             // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
             LogicalPlan plan = new Eval(source, emitNullsFilter(source, ir.plan(), ir.valueColumn()), List.of(labels, branchTag));
@@ -547,22 +306,14 @@ public record TranslationContext(
         Attribute step = unionOutput.get(1);
         Attribute labels = unionOutput.get(2);
         Attribute branchAttr = unionOutput.get(3);
-        // Left-preferring dedup: a series groups by its step and its signature, every label it has without the metric name, and
-        // the lowest branch stays.
-        Alias signature = new Alias(source, SIGNATURE, unset(labels, Stream.of(LabelMatcher.NAME)));
-        LogicalPlan plan = new Eval(source, new UnionAll(source, branchPlans, unionOutput), List.of(signature));
+        // below the time series metadata functions the dedup keys on every label, as it did before them
+        Alias signature = new Alias(source, SIGNATURE, legacy ? labels : unset(labels, Stream.of(LabelMatcher.NAME)));
+        LogicalPlan plan = matchKey(new Eval(source, new UnionAll(source, branchPlans, unionOutput), List.of(signature)), signature);
+        Attribute key = plan instanceof PackDims pack ? pack.packed() : container(signature);
         var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-        List<Expression> groupings = List.of(step, signature.toAttribute());
-        plan = new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        plan = new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), List.of(step, key));
         plan = new Project(source, plan, List.of(value, step, labels));
-        var declared = new TreeSet<String>();
-        for (Attribute attribute : cmd.promqlPlan().output()) {
-            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
-                declared.add(mapFinite(attribute));
-            }
-        }
-        TranslationSchema wanted = new TranslationSchema(declared, required.skips());
-        return emitTimeSeriesAlias(fromTimeSeriesMetadata(plan, labels, wanted, declared, value, step), new NameId());
+        return new IntermediateResult(plan, labels, value, step, null, Kind.AFTER_INITIAL_AGGREGATE);
     }
 
     /**
@@ -574,39 +325,6 @@ public record TranslationContext(
     }
 
     /**
-     * {@link UnionAll} aligns columns by name, but one label can travel under two column names: a stored label of a
-     * passthrough mapping as its concrete field ({@code labels.job}) and a derived label under the bare label name
-     * ({@code job}). Renames a branch's label column to the name an earlier branch used for the same label (see
-     * {@link #mapFinite}), recording the names of labels first seen in this branch, so the union lines up and dedups one
-     * column per label. A branch whose column names already agree is returned unchanged.
-     */
-    private LogicalPlan alignLabelColumnNames(LogicalPlan branch, Map<String, String> columnNamesByLabel) {
-        List<Attribute> output = branch.output();
-        Set<String> outputNames = null;
-        List<Alias> renames = new ArrayList<>();
-        for (Attribute attribute : output) {
-            String name = columnNamesByLabel.putIfAbsent(mapFinite(attribute), attribute.name());
-            if (name == null || name.equals(attribute.name())) {
-                continue;
-            }
-            if (outputNames == null) {
-                outputNames = new HashSet<>(Expressions.names(output));
-            }
-            if (outputNames.contains(name) == false) {
-                renames.add(new Alias(attribute.source(), name, attribute));
-            }
-        }
-        if (renames.isEmpty()) {
-            return branch;
-        }
-        var projections = new ArrayList<NamedExpression>(output);
-        for (Alias rename : renames) {
-            projections.set(projections.indexOf(rename.child()), rename.toAttribute());
-        }
-        return new Project(cmd.source(), new Eval(cmd.source(), branch, renames), projections);
-    }
-
-    /**
      * Translates independent query fragment into intermediate result (IR).
      * Think of IR as table
      */
@@ -615,6 +333,7 @@ public record TranslationContext(
 
         var plan = ir.plan();
         var value = ir.value();
+        var container = ir.container();
         // A vector match self-filters each operand's own source with that operand's own @timestamp; a combined outer
         // source-time filter would push one operand's @timestamp across both sources - skip over HashJoin. An `absent`
         // anti join reads the source only through its independently translated presence side, which filters itself.
@@ -629,20 +348,10 @@ public record TranslationContext(
             // TimeSeriesAggregate always applies because InstantSelectors adds implicit last_over_time().
             // TODO: with metric references without last_over_time, a plain Aggregate could do (#141501 discussion).
             if (ir.kind().afterInitialAggregation == false) {
-                IntermediateResult collapsed = collapse(ir.with(plan, ir.schema(), value), ir.schema(), value);
+                IntermediateResult collapsed = collapse(ir.with(plan, ir.container(), value), ir.container(), value);
                 plan = collapsed.plan();
                 value = collapsed.value();
-            }
-            // With the time series metadata functions the comparison filters in place, see VectorBinaryOperator#translateFilter.
-            if (enableTsMetaFunctions() == false && branch instanceof VectorBinaryComparison comparison && comparison.filterMode()) {
-                VectorMatch match = comparison.match();
-                if ((match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) == false) {
-                    // Filter-mode comparison (metric > x): keep the left operand's value, filter rows by the comparison.
-                    // A vector-matched comparison already applied its filter inside the join translation.
-                    ToDouble right = new ToDouble(comparison.right().source(), ((LiteralSelector) comparison.right()).literal());
-                    var condition = comparison.op().asFunction().create(comparison.source(), value, right, configuration());
-                    plan = new Filter(comparison.source(), plan, condition);
-                }
+                container = collapsed.container();
             }
         }
 
@@ -655,7 +364,7 @@ public record TranslationContext(
         }
 
         Kind kind = ir.kind().constant ? Kind.CONSTANT : Kind.AFTER_INITIAL_AGGREGATE;
-        return new IntermediateResult(plan, ir.schema(), valueAlias.toAttribute(), ir.step(), null, kind);
+        return new IntermediateResult(plan, container, valueAlias.toAttribute(), ir.step(), null, kind);
     }
 
     /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
@@ -669,7 +378,7 @@ public record TranslationContext(
         var plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
         var step = plan.output().getFirst();
         var value = result.value().transformUp(Attribute.class, attr -> attr.semanticEquals(stepAttr) ? step : attr);
-        return new IntermediateResult(plan, result.schema(), value, step, result.pendingFilter(), Kind.CONSTANT);
+        return new IntermediateResult(plan, result.container(), value, step, result.pendingFilter(), Kind.CONSTANT);
     }
 
     /**
@@ -678,217 +387,202 @@ public record TranslationContext(
      */
     public IntermediateResult eval(IntermediateResult t, Expression value) {
         if (t.kind().afterInitialAggregation == false) {
-            return t.with(t.plan(), t.schema(), value);
+            return t.with(t.plan(), t.container(), value);
         }
         Alias alias = new Alias(value.source(), cmd.valueColumnName(), value);
-        return t.with(new Eval(cmd.source(), t.plan(), List.of(alias)), t.schema(), alias.toAttribute());
+        return t.with(new Eval(cmd.source(), t.plan(), List.of(alias)), t.container(), alias.toAttribute());
     }
 
     /**
-     * The table a {@code without} regroup exposes: the child columns surviving the dropped labels. Under a packed
-     * column the labels are derived columns, so only those the enclosing translation asks for are carried; a finite
-     * child keeps every remaining label because they are its label set.
+     * The initial aggregate: a raw table collapsed to one row per step and value of {@code key}, its time series metadata, by the
+     * innermost {@link TimeSeriesAggregate}, {@code function} applied in it, and of the containers {@code keys} besides. Without a
+     * key the table collapses to a row per step. Passing the table's own value collapses it as is.
      */
-    public TranslationSchema regroupWithout(TranslationSchema child, List<String> keys) {
-        TranslationSchema schema = intersect(child, keys);
-        assert child.isOpen() == false || schema.isOpen()
-            : "invariant: required [" + required + "] must declare a packed column excluding " + keys + ", got " + child;
-        return schema.isOpen() ? project(schema, required.labels()) : schema;
+    public IntermediateResult collapse(IntermediateResult input, Expression key, Expression function, Alias... keys) {
+        return collapse(input, key, key == null ? null : containerName(key), function, keys);
     }
 
     /**
-     * The initial aggregate: a raw table collapsed to one row per step and schema column by the innermost
-     * {@link TimeSeriesAggregate}, {@code function} applied in it. Passing the table's own value collapses it as is.
+     * The collapse of a raw table to one row per series, which a relabel writes the label of. A node that predates the label
+     * container functions groups it by the labels read off the series alone, as before them: the scalarize rule drops the series
+     * key nothing reads.
      */
-    public IntermediateResult collapse(IntermediateResult input, TranslationSchema schema, Expression function) {
+    public IntermediateResult collapseSeries(IntermediateResult input) {
+        boolean droppable = belowLabelContainerFunctions() && input.container() instanceof TimeSeriesWithout;
+        String name = droppable ? SERIES_BELOW_FUNCTIONS : input.container() == null ? null : containerName(input.container());
+        return collapse(input, input.container(), name, input.value());
+    }
+
+    private IntermediateResult collapse(IntermediateResult input, Expression key, String keyName, Expression function, Alias... keys) {
         assert input.kind().afterInitialAggregation == false : "invariant: a collapse takes a raw table";
-        Alias value = new Alias(function.source(), cmd.valueColumnName(), function);
-        return table(emitCollapse(input, schema, value), input, schema, value);
-    }
-
-    /**
-     * An aggregate over a collapsed table: regrouped by {@code schema} with {@code function} as the value. The regroup
-     * packs its dimensions first when the schema is open or the operator asks for it ({@code packed}).
-     */
-    public IntermediateResult regroup(IntermediateResult input, TranslationSchema schema, boolean packed, Expression function) {
-        assert input.kind().afterInitialAggregation : "invariant: a regroup takes a collapsed table";
-        Alias value = new Alias(function.source(), cmd.valueColumnName(), function);
-        return table(emitRegroup(input, schema, value, schema.isOpen() || packed), input, schema, value);
-    }
-
-    private static IntermediateResult table(LogicalPlan plan, IntermediateResult input, TranslationSchema schema, Alias value) {
-        return new IntermediateResult(plan, schema, value.toAttribute(), input.step(), input.pendingFilter(), Kind.AFTER_INITIAL_AGGREGATE);
-    }
-
-    /**
-     * The innermost aggregate owns the physical {@code _timeseries} grouping and materializes every packed column in
-     * the schema over that column's own skip set.
-     */
-    private LogicalPlan emitCollapse(IntermediateResult input, TranslationSchema schema, Alias value) {
         Source source = cmd.promqlPlan().source();
-        LogicalPlan plan = input.plan();
-        boolean groupsBySeries = schema.isOpen() || schema.labels().isEmpty() == false;
-        Expression agg = value.child();
+        Expression agg = function;
         // TranslateTimeSeriesAggregate splits this node into two phases, replacing inner TimeSeriesAggregateFunctions
         // (e.g. LastOverTime) with references to phase-1 results; the phase-2 expression must remain a valid
         // AggregateFunction inside the Aggregate node:
         // Sum(LastOverTime(m)) -> Sum(ref) -- Sum survives, no wrap needed
         // LastOverTime(m) -> ref -- bare ref, needs Values(ref)
         // Mul(LastOverTime(m), 8) -> Mul(ref, 8) -- not an agg, needs Values(Mul(ref,8))
-        // Guarded by groupsBySeries because without any series grouping (e.g. constants like vector(5))
+        // Guarded by the key because without any series grouping (e.g. constants like vector(5))
         // TranslateTimeSeriesAggregate passes Literals straight to phase 1.
-        boolean wrapWithValues = (agg instanceof AggregateFunction == false) || (agg instanceof TimeSeriesAggregateFunction);
-        if (groupsBySeries && wrapWithValues) {
-            value = value.replaceChild(new Values(agg.source(), agg));
+        if (key != null && ((agg instanceof AggregateFunction == false) || (agg instanceof TimeSeriesAggregateFunction))) {
+            agg = new Values(agg.source(), agg);
         }
-
-        // Every packing is materialized under its derived name, finest first, and every label the relation has is a
-        // key too. Every column is functionally dependent on the finest packing, so grouping by all of them
-        // preserves per-series granularity while making the full schema available to the surrounding query.
-        // With the time series metadata functions the finest packing is the table's one time series metadata column, as _timeseries: a node
-        // needing a coarser one leaves more labels out of it where it uses it (see #packing).
-        var groupKeys = new ArrayList<NamedExpression>();
-        var outKeys = new ArrayList<NamedExpression>();
-        var derived = new ArrayList<Alias>();
-        Set<String> finest = null;
-        for (Set<String> skip : finestFirst(schema.skips())) {
-            if (finest != null && enableTsMetaFunctions()) {
-                assert skip.containsAll(finest) : "invariant: packing " + skip + " must leave out the labels of " + finest;
-                continue;
-            }
-            // A node dropping the metric name leaves it out of the packings it requires, which a relation mapping no __name__
-            // holds for no series: the time series metadata keeps its identity there.
-            List<Expression> excluded = skip.stream()
-                .filter(label -> LabelMatcher.NAME.equals(label) == false || find(plan.output(), label) != null)
-                .<Expression>map(label -> {
-                    Attribute resolved = find(plan.output(), label);
-                    return resolved != null ? resolved : mapToRef(label);
-                })
-                .toList();
-            Alias packing = new Alias(source, packingName(skip), new TimeSeriesWithout(source, excluded));
-            groupKeys.add(packing);
-            outKeys.add(packing.toAttribute());
-            if (finest == null) {
-                finest = skip;
-            }
+        Alias value = new Alias(function.source(), cmd.valueColumnName(), agg);
+        List<Alias> grouped = new ArrayList<>();
+        if (key != null) {
+            grouped.add(new Alias(source, keyName, key));
         }
-        for (String label : schema.labels()) {
-            Attribute carrier = carrier(input, label);
-            if (carrier != null) {
-                groupKeys.add(carrier);
-                outKeys.add(carrier);
-            } else if (find(plan.output(), label) != null) {
-                // the relation holds a label a node below dropped: absent from every series, like Prometheus
-                derived.add(emitNullExpression(mapToRef(label)));
-            }
-        }
-
+        grouped.addAll(Arrays.asList(keys));
         LogicalPlan collapse = new TimeSeriesAggregate(
             source,
-            plan,
-            groupings(stepBucketAlias, groupKeys),
-            aggregates(value, input.step(), outKeys),
+            input.plan(),
+            groupings(stepBucketAlias, grouped),
+            aggregates(value, input.step(), grouped.stream().map(TranslationContext::container).toList()),
             null,
             time,
             TimeSeriesAggregate.Origin.PROMQL_COMMAND,
             false
         );
-        return derived.isEmpty() ? collapse : new Eval(source, collapse, derived);
+        Attribute container = key == null ? null : container(grouped.getFirst());
+        return new IntermediateResult(
+            collapse,
+            container,
+            value.toAttribute(),
+            input.step(),
+            input.pendingFilter(),
+            Kind.AFTER_INITIAL_AGGREGATE
+        );
     }
 
     /**
-     * The packing of every label of {@code table} but {@code skip}: the table's own column for it, or null when it lacks
-     * one. With the time series metadata functions a table carries one time series metadata column, its finest packing, and every coarser
-     * packing is that time series metadata with the further labels left out of it, defined where it is used in place of it.
+     * An aggregate over a collapsed table: regrouped by step and the value of {@code key}, its time series metadata, and by
+     * {@code columns} of the table, with {@code function} as the value. Without a key it regroups by step alone.
      */
-    public NamedExpression packing(IntermediateResult table, Set<String> skip) {
-        Attribute carried = packed(table, skip);
-        if (carried != null || enableTsMetaFunctions() == false) {
-            return carried;
-        }
-        Set<String> finest = table.schema().finestSkip();
-        Attribute metadata = finest == null ? null : packed(table, finest);
-        if (metadata == null || skip.containsAll(finest) == false) {
-            return null;
-        }
-        var extra = new TreeSet<>(skip);
-        extra.removeAll(finest);
-        return new Alias(cmd.source(), packingName(skip), unset(metadata, extra.stream()));
-    }
-
-    /**
-     * The packing of every label of {@code table} but {@code skip} as a key to group by, beside the table's time series metadata:
-     * a node ranking within the key still outputs every label of the rows it keeps. With the time series metadata functions a key
-     * the table does not carry is derived from its one time series metadata column under a name of its own, where {@link #packing}
-     * defines it in place of the time series metadata.
-     */
-    public NamedExpression signature(IntermediateResult table, Set<String> skip) {
-        NamedExpression packing = packing(table, skip);
-        return packing instanceof Alias derived ? new Alias(derived.source(), SIGNATURE, derived.child()) : packing;
-    }
-
-    /**
-     * The name the packing of every label but {@code skip} travels under. With the time series metadata functions a table carries
-     * one time series metadata column, always as {@code _timeseries}: a node leaving more labels out of it replaces it.
-     */
-    private String packingName(Set<String> skip) {
-        return enableTsMetaFunctions() ? MetadataAttribute.TIMESERIES : mapOpen(skip);
-    }
-
-    /** The attribute carrying the packing of every label of {@code table} but {@code skip}, or null when the table lacks it. */
-    public Attribute packed(IntermediateResult table, Set<String> skip) {
-        if (enableTsMetaFunctions() && skip.equals(table.schema().finestSkip()) == false) {
-            return null;
-        }
-        return table.packed(packingName(skip));
-    }
-
-    /**
-     * The column carrying {@code label} in {@code input}, or null when the table lacks it. A node dropping the metric name
-     * leaves {@code __name__} in the plan below - the relation still holds it, or the column of a relabel that wrote one -
-     * but not in its schema; it reads as absent.
-     */
-    public Attribute carrier(IntermediateResult input, String label) {
-        if (LabelMatcher.NAME.equals(label) && enableTsMetaFunctions() && input.schema().holds(label) == false) {
-            return null;
-        }
-        return input.label(label);
-    }
-
-    /**
-     * The time series metadata of every label of a finished table. Each label column is written over the table's finest
-     * packing, as a relabel can give a column a value the packing does not hold, and a null column is an absent label.
-     */
-    public Expression timeSeriesMetadata(IntermediateResult table) {
+    public IntermediateResult regroup(IntermediateResult input, Expression key, Expression function, Attribute... columns) {
+        assert input.kind().afterInitialAggregation : "invariant: a regroup takes a collapsed table";
         Source source = cmd.source();
-        Set<String> finest = table.schema().finestSkip();
-        Expression metadata = finest == null ? Literal.keyword(source, "{}") : packed(table, finest);
-        for (String label : table.schema().labels()) {
-            Attribute column = table.label(label);
-            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD)
-                : DataType.isString(column.dataType()) ? column
-                : new ToString(source, column, configuration());
-            metadata = new TimeSeriesMetadataSet(
-                source,
-                metadata,
-                Literal.keyword(source, labelName(label)),
-                value,
-                labelPath(label),
-                roots
-            );
-        }
-        return metadata;
+        Expression agg = function instanceof AggregateFunction ? function : new Values(function.source(), function);
+        Alias value = new Alias(function.source(), cmd.valueColumnName(), agg);
+        List<Alias> keys = key == null ? List.of() : List.of(new Alias(source, containerName(key), key));
+        var grouped = new ArrayList<NamedExpression>(keys);
+        grouped.addAll(Arrays.asList(columns));
+        Attribute step = input.step();
+        LogicalPlan plan = new Aggregate(
+            source,
+            input.plan(),
+            groupings(step, grouped),
+            aggregates(value, step, grouped.stream().map(e -> e instanceof Alias alias ? container(alias) : e.toAttribute()).toList())
+        );
+        Attribute container = keys.isEmpty() ? null : container(keys.getFirst());
+        return new IntermediateResult(plan, container, value.toAttribute(), step, input.pendingFilter(), Kind.AFTER_INITIAL_AGGREGATE);
     }
 
     /**
-     * {@code metadata} of the series of {@code branch}, an operand of an {@code or}, with the metric name they carry in
-     * Prometheus, where the enclosing translation requires it: the operands of one {@code or} carry different ones, which a
-     * source storing none, as where the metric is a field, does not hold. Unchanged where the name is not required, or not
-     * known, as where the branch drops it or its own labels hold one.
+     * The name a table's time series metadata {@code key} takes: the one of the container it regroups by, or {@code _timeseries},
+     * unless it keeps some labels alone, which the scalarize rule reads as the columns of those labels and drops where nothing
+     * reads it whole.
      */
-    public Expression withMetricName(Expression metadata, LogicalPlan branch) {
-        String name = required.holds(LabelMatcher.NAME) ? PromqlLabels.metricName(branch) : null;
-        return name == null ? metadata : VectorBinaryOperator.withMetricName(this, metadata, name);
+    private static String containerName(Expression key) {
+        if (key instanceof Attribute container) {
+            return container.name();
+        }
+        return key instanceof TimeSeriesMetadataFilter filter && filter.exclude() == false
+            ? TemporaryNameGenerator.locallyUniqueTemporaryName(KEY)
+            : MetadataAttribute.TIMESERIES;
+    }
+
+    /** The series of a raw table: the time series metadata of all their labels, which a collapse groups by. */
+    public Expression series() {
+        return new TimeSeriesWithout(cmd.source(), List.of());
+    }
+
+    /**
+     * {@code container} leaving {@code labels} out as well; null without labels. The series' own container leaves them out of
+     * the series it groups by, and a node dropping the metric name leaves it out of a relation that holds it: one mapping no
+     * {@code __name__} holds it for no series, and the container keeps its identity there.
+     */
+    public Expression without(Expression container, Collection<String> labels) {
+        if (container == null || labels.isEmpty()) {
+            return container;
+        }
+        if (container instanceof TimeSeriesWithout raw) {
+            var excluded = new ArrayList<>(raw.children());
+            for (String label : labels) {
+                Attribute resolved = find(cmd.child().output(), label);
+                if (resolved == null && LabelMatcher.NAME.equals(label)) {
+                    continue;
+                }
+                Expression left = resolved != null ? resolved : mapToRef(label);
+                if (excluded.stream().noneMatch(e -> e instanceof Attribute a && mapFinite(a).equals(label))) {
+                    excluded.add(left);
+                }
+            }
+            return new TimeSeriesWithout(raw.source(), excluded);
+        }
+        return unset(container, labels.stream());
+    }
+
+    /** {@code container} keeping {@code labels} alone. */
+    public Expression keep(Expression container, Collection<String> labels) {
+        List<Expression> names = labels.stream()
+            .map(this::labelName)
+            .distinct()
+            .<Expression>map(l -> Literal.keyword(cmd.source(), l))
+            .toList();
+        return new TimeSeriesMetadataFilter(
+            cmd.source(),
+            container == null ? Literal.keyword(cmd.source(), "{}") : container,
+            names,
+            false,
+            roots
+        );
+    }
+
+    /** {@code container} with {@code label} written as {@code value}, as the source holds it. */
+    public Expression set(Expression container, String label, Expression value) {
+        Literal key = Literal.keyword(cmd.source(), labelName(label));
+        Expression labels = container == null ? Literal.keyword(cmd.source(), "{}") : withoutWrite(container, key);
+        return new TimeSeriesMetadataSet(cmd.source(), labels, key, value, labelPath(label), roots);
+    }
+
+    /** {@code container} without an earlier write of {@code key} among the writes on top of it, which a new write of it hides. */
+    private static Expression withoutWrite(Expression container, Literal key) {
+        if (container instanceof TimeSeriesMetadataSet set) {
+            Expression below = withoutWrite(set.children().getFirst(), key);
+            return set.key().equals(key) ? below
+                : below == set.children().getFirst() ? set
+                : set.replaceChildren(List.of(below, set.key(), set.value()));
+        }
+        return container;
+    }
+
+    /** The value of {@code label} of the series of {@code container}, null where they have none. */
+    public Expression read(Expression container, String label) {
+        if (container == null) {
+            return new Literal(cmd.source(), null, DataType.KEYWORD);
+        }
+        Literal key = Literal.keyword(cmd.source(), labelName(label));
+        if (container instanceof TimeSeriesMetadataSet set && set.key().equals(key) && set.value() instanceof Attribute written) {
+            // the label just written is the column written
+            return written;
+        }
+        return new TimeSeriesMetadataPath(cmd.source(), container, key, roots);
+    }
+
+    /** The time series metadata of a finished table: an empty one where its series have no labels. */
+    public Expression timeSeriesMetadata(IntermediateResult table) {
+        return table.container() == null ? Literal.keyword(cmd.source(), "{}") : table.container();
+    }
+
+    /**
+     * {@code labels} of the series of {@code branch}, an operand of an {@code or}, with the metric name they carry in Prometheus:
+     * the operands of one {@code or} carry different ones, which a source storing none, as where the metric is a field, does
+     * not hold. Unchanged where the name is not known, as where the branch drops it or its own labels hold one.
+     */
+    public Expression withMetricName(Expression labels, LogicalPlan branch) {
+        String name = PromqlLabels.metricName(branch);
+        return name == null ? labels : VectorBinaryOperator.withMetricName(this, labels, name);
     }
 
     /**
@@ -931,51 +625,48 @@ public record TranslationContext(
     }
 
     /**
-     * A finished table over {@code plan}, whose labels are in the time series metadata {@code metadata}: every label column {@code wanted}
-     * names reads its values out of it, and its finest packing, the table's one time series metadata column, leaves its labels out of
-     * it in place of {@code metadata}. The {@code promoted} labels, the ones a node declares as its own columns, stand beside
-     * the packing of every other label, which takes the place of a whole-label-set packing, so a label shows once. Where
-     * another packing is asked for too, the time series metadata keeps the labels that one holds. Where {@code wanted} asks for no
-     * packing the table carries no time series metadata, only its label columns.
+     * Whether a node of the cluster predates the time series metadata functions. Every plan such a cluster runs has to be the one it
+     * ran before them, and the nodes below left out what only the functions can express: a code path that has no form without
+     * them is kept under this condition, in this class and nowhere else, so that it goes in one piece when those nodes leave the
+     * version window.
      */
-    public IntermediateResult fromTimeSeriesMetadata(
-        LogicalPlan plan,
-        Attribute metadata,
-        TranslationSchema wanted,
-        Set<String> promoted,
-        Attribute value,
-        Attribute step
-    ) {
-        Source source = cmd.source();
-        var columns = new ArrayList<Alias>();
-        var skips = new LinkedHashSet<Set<String>>();
-        for (Set<String> skip : wanted.skips()) {
-            skips.add(skip.isEmpty() ? promoted : skip);
+    public boolean belowLabelContainerFunctions() {
+        return analyzer.minimumVersion().supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN) == false;
+    }
+
+    /**
+     * {@code plan} keyed by the signature {@code signature}, as a side of a join matches on or a union dedups on. A node that
+     * predates the time series metadata functions keys by a pack of it, a value a multivalued label is one value of, as before them:
+     * the scalarize rule reads the labels of the signature into the pack. Otherwise the signature, one value, is the key.
+     */
+    public LogicalPlan matchKey(LogicalPlan plan, Alias signature) {
+        if (belowLabelContainerFunctions() == false) {
+            return plan;
         }
-        if (skips.isEmpty() == false) {
-            // The one time series metadata column serves every packing asked for, each leaving more labels out of it: it leaves out only
-            // the labels all of them do. A topk without over a match asks for two that neither holds the labels of the other.
-            Set<String> finest = new TreeSet<>(skips.iterator().next());
-            skips.forEach(finest::retainAll);
-            skips.add(finest);
-            columns.add(new Alias(source, packingName(finest), unset(metadata, finest.stream())));
+        Attribute packed = new ReferenceAttribute(cmd.source(), null, PackDims.PACKED_FIELD_NAME, DataType.KEYWORD);
+        return new PackDims(cmd.source(), plan, List.of(signature.toAttribute()), packed);
+    }
+
+    /** The keyword column an alias of {@code plan} defines under {@code id}; null where none does. */
+    private static Attribute written(LogicalPlan plan, NameId id) {
+        List<Alias> definitions = new ArrayList<>();
+        plan.forEachExpressionDown(Alias.class, alias -> {
+            if (alias.id().equals(id)) {
+                definitions.add(alias);
+            }
+        });
+        return definitions.isEmpty() ? null : container(definitions.getFirst());
+    }
+
+    /**
+     * The keyword column {@code alias} defines, time series metadata or a label's value, under its id even while what it reads is
+     * unresolved: an attribute taken from an unresolved alias is never bound again once a join, a pack or a projection holds it.
+     */
+    public static Attribute container(Alias alias) {
+        if (alias.resolved()) {
+            return alias.toAttribute();
         }
-        for (String label : wanted.labels()) {
-            columns.add(
-                new Alias(source, label, new TimeSeriesMetadataPath(source, metadata, Literal.keyword(source, labelName(label)), roots))
-            );
-        }
-        LogicalPlan evaluated = new Eval(source, plan, columns);
-        var output = new ArrayList<NamedExpression>(evaluated.output());
-        output.remove(metadata);
-        return new IntermediateResult(
-            new Project(source, evaluated, output),
-            new TranslationSchema(wanted.labels(), skips),
-            value,
-            step,
-            null,
-            Kind.AFTER_INITIAL_AGGREGATE
-        );
+        return new ReferenceAttribute(alias.source(), null, alias.name(), DataType.KEYWORD, Nullability.TRUE, alias.id(), true);
     }
 
     /**
@@ -1011,100 +702,71 @@ public record TranslationContext(
     }
 
     /**
-     * Regroups an already-aggregated table. Every regroup first resolves its physical schema and null-fills missing
-     * grouping columns. A packed regroup additionally packs dimensions before aggregation to prevent multi-valued
-     * dimensions from splitting rows and double-counting, then unpacks them afterwards.
+     * Projects the table to the command's declared output: its value and step, re-aliased under the declared ids, each label the
+     * command declares read out of the table's time series metadata, and {@code _timeseries}, the container of every other label: a
+     * label the command outputs as a column of its own is left out of it, so each label shows once. A sort_by_label key is a
+     * column only to sort by.
      */
-    private LogicalPlan emitRegroup(IntermediateResult input, TranslationSchema schema, Alias value, boolean requiresPacking) {
-        Source source = cmd.source();
-        Attribute step = input.step();
-        LogicalPlan plan = input.plan();
-        if (value.child() instanceof AggregateFunction == false) {
-            value = value.replaceChild(new Values(value.child().source(), value.child()));
+    private LogicalPlan emitFinalProjection(IntermediateResult table) {
+        LogicalPlan plan = table.plan();
+        var sortKeys = new HashSet<String>();
+        for (SortByLabelFunction sort : cmd.promqlPlan().collect(SortByLabelFunction.class)) {
+            sort.usableSortLabels().forEach(label -> sortKeys.add(mapFinite(label)));
         }
-        List<Attribute> available = plan.output();
-
-        var defined = new ArrayList<Alias>();
-        var keys = new ArrayList<Attribute>();
-        for (Set<String> skip : finestFirst(schema.skips())) {
-            NamedExpression packing = packing(input, skip);
-            assert packing != null : "invariant: packing " + skip + " must be carried by the child";
-            if (packing instanceof Alias alias) {
-                defined.add(alias);
-            }
-            keys.add(packing.toAttribute());
-            if (enableTsMetaFunctions()) {
-                // the finest packing is the result's one time series metadata column
-                break;
+        var promoted = new TreeSet<String>();
+        for (Attribute attribute : cmd.output()) {
+            if (isLabel(attribute) && sortKeys.contains(mapFinite(attribute)) == false) {
+                promoted.add(mapFinite(attribute));
             }
         }
-        for (String label : schema.labels()) {
-            Attribute carrier = carrier(input, label);
-            if (carrier == null) {
-                // a declared label the child lacks is absent from every series: grouped under null, like Prometheus
-                defined.add(emitNullExpression(mapToRef(label)));
-                carrier = defined.getLast().toAttribute();
-            }
-            keys.add(carrier);
-        }
-
-        if (defined.isEmpty() == false) {
-            plan = new Eval(source, plan, defined);
-        }
-
-        if (requiresPacking == false) {
-            return new Aggregate(source, plan, groupings(step, keys), aggregates(value, step, keys));
-        }
-        // TranslateTimeSeriesAggregate unpacks the inner TSA's dimensions and this regroup re-packs them.
-        if (keys.isEmpty()) {
-            return new Aggregate(source, plan, groupings(step, List.of()), aggregates(value, step, List.of()));
-        }
-        Attribute packedAttribute = PackDims.newPackedAttribute(source);
-        PackDims packDims = new PackDims(source, plan, keys, packedAttribute);
-        Alias packedGrouping = PackDims.newPackedGrouping(source, packedAttribute);
-        Aggregate agg = new Aggregate(
-            source,
-            packDims,
-            groupings(step, List.of(packedGrouping)),
-            aggregates(value, step, List.of(packedGrouping.toAttribute()))
-        );
-        List<Attribute> unpackedDims = keys.stream()
-            .<Attribute>map(
-                dim -> new ReferenceAttribute(dim.source(), null, dim.name(), dim.dataType().noText(), Nullability.TRUE, dim.id(), false)
-            )
-            .toList();
-        UnpackDims unpackDims = new UnpackDims(source, agg, packedGrouping.toAttribute(), unpackedDims);
-        List<NamedExpression> projections = new ArrayList<>(List.of(value.toAttribute(), step));
-        projections.addAll(unpackedDims);
-        return new Project(source, unpackDims, projections);
-    }
-
-    /** Projects the plan to the command's declared output, re-aliasing columns that match by name but not by id. */
-    private LogicalPlan emitFinalProjection(LogicalPlan plan) {
-        var lookupMap = new HashMap<String, Attribute>();
-        for (var attr : plan.output()) {
-            lookupMap.put(attr.name(), attr);
-        }
-        // Under a passthrough mapping the plan carries the concrete field (`labels.job`) while the command declares
-        // the label alone, so fall back to the canonical name.
-        for (var attr : plan.output()) {
-            lookupMap.putIfAbsent(mapFinite(attr), attr);
-        }
-        var projected = new ArrayList<>(cmd.output());
+        var projected = new ArrayList<NamedExpression>();
         var evals = new ArrayList<Alias>();
-        for (int i = 0; i < projected.size(); i++) {
-            var attr = projected.get(i);
-            var lookupAttr = lookupMap.get(attr.name());
-            if (lookupAttr != null && lookupAttr.semanticEquals(attr) == false) {
-                var alias = new Alias(lookupAttr.source(), attr.name(), lookupAttr, attr.id());
+        for (Attribute attribute : cmd.output()) {
+            Expression column;
+            if (attribute.name().equals(cmd.valueColumnName())) {
+                column = table.value();
+            } else if (attribute.name().equals(cmd.stepColumnName())) {
+                column = table.step();
+            } else if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                column = without(timeSeriesMetadata(table), promoted);
+            } else {
+                // a label a node wrote as a column of its own, as a relabel or count_values does, is that column
+                Attribute written = find(plan.output(), mapFinite(attribute));
+                if (written != null && written.resolved() == false) {
+                    // a column found by the name of an alias still unresolved: the alias defines it under its own id
+                    written = written(plan, attribute.id());
+                }
+                column = written != null && written.id().equals(attribute.id()) ? written : read(table.container(), mapFinite(attribute));
+                var converter = attribute.resolved() && attribute.dataType() != DataType.KEYWORD
+                    ? EsqlDataTypeConverter.converterFunctionFactory(attribute.dataType())
+                    : null;
+                if (column instanceof TimeSeriesMetadataPath && converter != null) {
+                    // the container holds the text of a label; the command declares it of the type the source stores it as
+                    column = converter.apply(attribute.source(), column, configuration());
+                }
+            }
+            if (column instanceof Attribute existing && existing.id().equals(attribute.id())) {
+                // a column under the declared id already: renamed where it carries another name or is internal, never defined again
+                boolean declared = existing.name().equals(attribute.name()) && existing.synthetic() == attribute.synthetic();
+                projected.add(declared ? existing : new Alias(attribute.source(), attribute.name(), existing, attribute.id()));
+            } else {
+                Alias alias = new Alias(attribute.source(), attribute.name(), column, attribute.id());
                 evals.add(alias);
-                projected.set(i, alias.toAttribute());
+                projected.add(alias.toAttribute());
             }
         }
         if (evals.isEmpty() == false) {
             plan = new Eval(cmd.source(), plan, evals);
         }
         return new Project(cmd.source(), plan, projected);
+    }
+
+    /** Whether the command outputs {@code attribute} as a label of its own: not its value, step or time series metadata. */
+    private boolean isLabel(Attribute attribute) {
+        String name = attribute.name();
+        return name.equals(cmd.valueColumnName()) == false
+            && name.equals(cmd.stepColumnName()) == false
+            && MetadataAttribute.isTimeSeriesAttributeName(name) == false;
     }
 
     /** Keeps only steps within the query range; steps are anchored at {@code start} and offset-independent. */
@@ -1195,12 +857,12 @@ public record TranslationContext(
     }
 
     /**
-     * The plan whose selectors give the window a {@code branch} reads. With the time series metadata functions an instant query
-     * evaluates every branch on its own, as Prometheus does: a range selector of one operand neither widens nor narrows what
-     * another looks back for. Otherwise the branches share the widest window of the command.
+     * The plan whose selectors give the window a {@code branch} reads. An instant query evaluates every branch on its own, as
+     * Prometheus does: a range selector of one operand neither widens nor narrows what another looks back for. Otherwise the
+     * branches share the widest window of the command.
      */
     private LogicalPlan windowed(LogicalPlan branch) {
-        return cmd.isInstantQuery() && enableTsMetaFunctions() ? branch : cmd.promqlPlan();
+        return cmd.isInstantQuery() ? branch : cmd.promqlPlan();
     }
 
     private boolean canCreateStepBucket() {
@@ -1246,18 +908,18 @@ public record TranslationContext(
     // -- core --
 
     /**
-     * The single value flowing through the compiler: a table - an ESQL plan together with its defined columns. The
-     * {@link TranslationSchema} names the label columns and the plan carries them; value and step are the two
-     * columns every table has. Every AST node translates to one and the stitching operations (joins, unions,
-     * regroups, the command coda) compose them by their declared columns. Mid-descent the value is a (possibly not
-     * yet materialized) expression parents compose into larger expressions; a finished table's value is a defined
-     * column ({@link #valueColumn()}).
+     * The single value flowing through the compiler: a table - an ESQL plan together with its value, its step and its label
+     * container. The container is an expression parents compose, as the value is: a raw table's is the series' own,
+     * {@link TimeSeriesWithout} of the labels it leaves out, which the collapse groups by; an aggregated table's reads its
+     * {@code _timeseries} column. Every node reads the labels it needs out of it with {@link TimeSeriesMetadataPath}, keeps or
+     * leaves labels out with {@link TimeSeriesMetadataFilter} and writes them with {@link TimeSeriesMetadataSet}; the scalarize
+     * rule turns what it can into columns. A table without labels, as a scalar, has none.
      */
     public record IntermediateResult(
         /* Output ESQL plan: the source relation (cmd.child()) with this node's operators stacked on top. */
         LogicalPlan plan,
-        /* The label columns this subtree exposes; the plan carries them under their canonical or derived names. */
-        TranslationSchema schema,
+        /* The time series metadata of the table's series, null where they have none. */
+        Expression container,
         /* This node's numeric value: an expression mid-descent, a defined column once aggregated. */
         Expression value,
         /* The step column. */
@@ -1285,55 +947,27 @@ public record TranslationContext(
         }
 
         /** A raw input whose value may still contain per-series aggregate expressions. */
-        public IntermediateResult(LogicalPlan plan, TranslationSchema schema, Expression value, Attribute step) {
-            this(plan, schema, value, step, null, Kind.BEFORE_INITIAL_AGGREGATE);
+        public IntermediateResult(LogicalPlan plan, Expression container, Expression value, Attribute step) {
+            this(plan, container, value, step, null, Kind.BEFORE_INITIAL_AGGREGATE);
         }
 
         /** A raw input carrying a selector predicate until source filtering or aggregate assembly consumes it. */
-        public IntermediateResult(LogicalPlan plan, TranslationSchema schema, Expression value, Attribute step, Expression selectorFilter) {
-            this(plan, schema, value, step, selectorFilter, Kind.BEFORE_INITIAL_AGGREGATE);
+        public IntermediateResult(LogicalPlan plan, Expression container, Expression value, Attribute step, Expression selectorFilter) {
+            this(plan, container, value, step, selectorFilter, Kind.BEFORE_INITIAL_AGGREGATE);
         }
 
-        /** This table rebuilt around a new plan, schema and value, keeping its other properties. */
-        public IntermediateResult with(LogicalPlan plan, TranslationSchema schema, Expression value) {
-            return new IntermediateResult(plan, schema, value, step, pendingFilter, kind);
+        /** This table rebuilt around a new plan, container and value, keeping its other properties. */
+        public IntermediateResult with(LogicalPlan plan, Expression container, Expression value) {
+            return new IntermediateResult(plan, container, value, step, pendingFilter, kind);
         }
 
         /** The value as a defined column; only valid on a finished table. */
         public Attribute valueColumn() {
             return (Attribute) value;
         }
-
-        /** The attribute carrying a label in this table's plan, or null when the table lacks it. */
-        public Attribute label(String name) {
-            return find(plan.output(), name);
-        }
-
-        /**
-         * The attribute carrying a packing in this table's plan, or null when the table lacks it. Looked up by its column name,
-         * not as a label: a label of the same name, as {@code labels._timeseries}, is not the packing.
-         */
-        private Attribute packed(String name) {
-            for (Attribute attribute : plan.output()) {
-                if (attribute.name().equals(name)) {
-                    return attribute;
-                }
-            }
-            return null;
-        }
     }
 
     // -- helpers --
-
-    /** The canonical name exposed at a finished command's boundary. */
-    public static String mapOpen() {
-        return mapOpen(Set.of());
-    }
-
-    /** The existing internal name distinguishing packings with different exclusions. */
-    public static String mapOpen(Set<String> skip) {
-        return MetadataAttribute.TIMESERIES + (skip.isEmpty() ? "" : "$" + String.join("$", new TreeSet<>(skip)));
-    }
 
     /** Canonical label names in declaration order, without duplicates. */
     public static List<String> mapFinite(Collection<? extends Attribute> attributes) {
@@ -1349,11 +983,6 @@ public record TranslationContext(
     /** A missing label's reference, subsequently defined as null by its consumer. */
     public static Attribute mapToRef(String name) {
         return new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
-    }
-
-    /** The skip sets of a schema ordered finest first: the grain-fixing packing leads, coarser variants follow. */
-    public static List<Set<String>> finestFirst(Set<Set<String>> skips) {
-        return skips.stream().sorted(Comparator.comparingInt(Set::size)).toList();
     }
 
     /** A null-valued column under the attribute's own name and id, typed like the attribute (keyword when unresolved). */

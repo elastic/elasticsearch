@@ -245,7 +245,8 @@ public class PromqlPlanSortByLabelTests extends AbstractPromqlPlanOptimizerTests
         for (Eval eval : plan.collect(Eval.class)) {
             for (Alias field : eval.fields()) {
                 if (field.child() instanceof Literal literal && literal.value() == null) {
-                    names.add(field.name());
+                    // a label declared as a field is written under a name of its own and renamed by the projection
+                    names.add(field.name().replaceAll("^\\$\\$(.*)\\$temp_name\\$\\d+$", "$1"));
                 }
             }
         }

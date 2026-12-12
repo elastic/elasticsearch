@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168874
+summary: Reject grouping on a prefixed relabel destination
+type: bug

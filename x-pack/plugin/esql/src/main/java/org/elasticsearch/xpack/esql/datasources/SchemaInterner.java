@@ -85,14 +85,14 @@ public final class SchemaInterner {
     }
 
     /**
-     * Bytes of one file's private attribute list: {@link HeapEstimates#columnBytes} per column, which includes the
-     * column name, plus the list shell. Charged on a resolve-scoped run for the gather, not on {@code queryHeld}.
+     * Bytes of one file's private attribute list: {@link HeapEstimates#fieldBytes} per column, which includes the
+     * column name and its children, plus the list shell. Charged on a resolve-scoped run for the gather, not on {@code queryHeld}.
      * Not a measured deep size.
      */
     static long privateListBytes(List<DatasetField> columns) {
         long bytes = SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns.size();
         for (int i = 0; i < columns.size(); i++) {
-            bytes += HeapEstimates.columnBytes(columns.get(i).name().length());
+            bytes += HeapEstimates.fieldBytes(columns.get(i));
         }
         return bytes;
     }
@@ -154,7 +154,7 @@ public final class SchemaInterner {
         if (existing != null) {
             return existing;
         }
-        retain(HeapEstimates.columnBytes(raw.name().length()));
+        retain(HeapEstimates.fieldBytes(raw));
         columns.put(raw, raw);
         return raw;
     }

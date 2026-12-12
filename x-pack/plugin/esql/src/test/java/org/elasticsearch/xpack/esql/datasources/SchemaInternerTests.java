@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.equalTo;
@@ -183,6 +184,34 @@ public class SchemaInternerTests extends ESTestCase {
         interner.intern(new ColumnMapping(new int[] { 0, 1, 2, 3, 4, 5 }, null));
         interner.intern(interner.canonicalize(wide));
         assertThat(reservation.queryHeld(), equalTo(0L));
+    }
+
+    public void testChildrenAreCharged() {
+        DatasetField bare = attribute("items", DataType.UNSUPPORTED, true);
+        DatasetField described = withChildren("items");
+        long childBytes = 0;
+        for (DatasetField child : described.children().values()) {
+            childBytes += HeapEstimates.fieldBytes(child);
+        }
+        assertThat(
+            SchemaInterner.privateListBytes(List.of(described)) - SchemaInterner.privateListBytes(List.of(bare)),
+            equalTo(childBytes)
+        );
+
+        ExternalPlanningReservation bareReservation = new ExternalPlanningReservation(requestBreaker("1mb"));
+        new SchemaInterner(bareReservation, 0L).canonicalize(List.of(bare));
+        ExternalPlanningReservation describedReservation = new ExternalPlanningReservation(requestBreaker("1mb"));
+        new SchemaInterner(describedReservation, 0L).canonicalize(List.of(described));
+        assertThat(describedReservation.queryHeld() - bareReservation.queryHeld(), equalTo(childBytes));
+    }
+
+    private static DatasetField withChildren(String name) {
+        return new DatasetField(
+            name,
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, true))
+        );
     }
 
     private static DatasetField attribute(String name, DataType type, boolean nullable) {

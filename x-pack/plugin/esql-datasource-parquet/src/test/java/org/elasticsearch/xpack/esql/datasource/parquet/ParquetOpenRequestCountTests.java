@@ -28,6 +28,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.internal.hadoop.metadata.IndexReference;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.io.api.Binary;
@@ -245,6 +246,46 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
             result.status().rowGroupsDictionaryFilterSkipped()
         );
         assertEquals(0L, result.syncGets());
+    }
+
+    /**
+     * STATISTICS drops the first row group: the page-index GET must start at the first surviving
+     * group's index, not at the dropped group's. A coalesced GET may still cover dropped-group
+     * index bytes that sit between survivors, so only the start is pinned.
+     */
+    public void testDroppedFirstRowGroupTrimsPageIndexGet() throws Exception {
+        byte[] file = multiRgFile();
+        assertThat(rowGroupCount(file), greaterThanOrEqualTo(2));
+        int firstGroupRows = firstRowGroupRows(file);
+        OpenResult result = open(
+            file,
+            new ParquetPushedExpressions(List.of(gt(startAttr(), firstGroupRows - 1))),
+            List.of("start", "action"),
+            vpcSchema(),
+            true
+        );
+        assertThat(result.status().rowGroupsTotal(), greaterThan(result.status().rowGroupsKept()));
+        assertThat(result.status().rowGroupsKept(), greaterThan(0L));
+        List<long[]> droppedSpans = pageIndexSpans(file, 0);
+        assertThat(droppedSpans.size(), greaterThan(0));
+        for (long[] get : result.asyncRanges()) {
+            for (long[] span : droppedSpans) {
+                assertFalse(
+                    "GET starts inside the dropped row group page index "
+                        + describeRanges(List.of(span))
+                        + ": "
+                        + describeRanges(result.asyncRanges()),
+                    get[0] >= span[0] && get[0] < span[0] + span[1]
+                );
+            }
+        }
+        boolean survivorIndexFetched = false;
+        for (long[] get : result.asyncRanges()) {
+            for (long[] span : pageIndexSpans(file, 1)) {
+                survivorIndexFetched |= overlaps(get, span);
+            }
+        }
+        assertTrue("surviving row group page index is fetched " + describeRanges(result.asyncRanges()), survivorIndexFetched);
     }
 
     /**
@@ -621,6 +662,23 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
             }
         }
         throw new AssertionError("no value column");
+    }
+
+    private List<long[]> pageIndexSpans(byte[] file, int rowGroup) throws IOException {
+        List<long[]> spans = new ArrayList<>();
+        try (ParquetFileReader reader = openMeta(file)) {
+            for (ColumnChunkMetaData col : reader.getRowGroups().get(rowGroup).getColumns()) {
+                IndexReference columnIndex = col.getColumnIndexReference();
+                if (columnIndex != null) {
+                    spans.add(new long[] { columnIndex.getOffset(), columnIndex.getLength() });
+                }
+                IndexReference offsetIndex = col.getOffsetIndexReference();
+                if (offsetIndex != null) {
+                    spans.add(new long[] { offsetIndex.getOffset(), offsetIndex.getLength() });
+                }
+            }
+        }
+        return spans;
     }
 
     private ParquetFileReader openMeta(byte[] file) throws IOException {

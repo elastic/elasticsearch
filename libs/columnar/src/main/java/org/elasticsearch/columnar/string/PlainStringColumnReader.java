@@ -88,16 +88,18 @@ public final class PlainStringColumnReader extends StringColumnReader {
     }
 
     private ColumnIterator presenceWithin(PlainSkipQuery query) throws IOException {
-        return skipper == null ? iterator() : presenceWithin(query, newBoundsReader());
+        if (skipper == null) {
+            return iterator();
+        }
+        final PlainSkipKind.Reader bounds = newBoundsReader();
+        return skipper.kind() != ChunkRangeSkip.ID || SkipUsage.isWorthIt(bounds, query) ? presenceWithin(query, bounds) : iterator();
     }
 
     private ColumnIterator presenceForAnyOf(NavigableSet<BytesRef> terms) throws IOException {
         if (skipper == null || skipper.kind() != ChunkRangeSkip.ID) {
             return iterator();
         }
-        final PlainSkipQuery query = PlainSkipQuery.terms(terms);
-        final PlainSkipKind.Reader bounds = newBoundsReader();
-        return SkipUsage.isWorthIt(bounds, query) ? presenceWithin(query, bounds) : iterator();
+        return presenceWithin(PlainSkipQuery.terms(terms));
     }
 
     private PlainSkipKind.Reader newBoundsReader() throws IOException {

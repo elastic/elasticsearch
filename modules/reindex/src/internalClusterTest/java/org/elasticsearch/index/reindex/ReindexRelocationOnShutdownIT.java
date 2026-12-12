@@ -29,6 +29,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
+import org.elasticsearch.reindex.ReindexSettings;
 import org.elasticsearch.reindex.RethrottleRequestBuilder;
 import org.elasticsearch.reindex.TransportReindexAction;
 import org.elasticsearch.reindex.management.ReindexManagementPlugin;
@@ -130,6 +131,11 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
 
         ensureStableCluster(3);
 
+        // Randomly send every doc in a bulk of its own, so relocation has to wait for the last bulk of a page
+        if (randomBoolean()) {
+            updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1b"));
+        }
+
         // Exceed the default cap so Status#total accuracy across relocation is meaningfully exercised.
         final int numDocs = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO + randomIntBetween(
             1,
@@ -205,6 +211,12 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         final var reportedTotal = (Integer) responseMap.get(BulkByPaginatedSearchTask.Status.TOTAL_FIELD);
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
+        // The destination index starts empty, so every first write is a create and a doc written twice would count as an update
+        assertEquals(
+            "relocated reindex must not write any doc twice",
+            0,
+            ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue()
+        );
 
         // Asserts that the reindexing task is relocated to another node and succeeds
         assertBusy(() -> {

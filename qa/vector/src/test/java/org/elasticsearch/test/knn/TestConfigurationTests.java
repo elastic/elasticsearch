@@ -478,6 +478,58 @@ public class TestConfigurationTests extends ESTestCase {
         }
     }
 
+    /** A sweep that mixes raw and quantized scores would silently benchmark the same IVF scorer twice. */
+    public void testExactQuantizedRejectsIvf() throws Exception {
+        String json = """
+            {
+              "doc_vectors": ["/path/to/docs"],
+              "dimensions": 128,
+              "index_type": "ivf",
+              "quantize_bits": 4,
+              "exact": [true],
+              "exact_quantized": [false, true]
+            }
+            """;
+
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), json)) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> TestConfiguration.fromXContent(parser));
+            assertThat(e.getMessage(), containsString("exact_quantized is not supported for index_type: ivf"));
+        }
+    }
+
+    /** ASH can derive its bit width, so the IVF restriction also applies without explicit quantize_bits. */
+    public void testExactQuantizedRejectsIvfInSearchParams() throws Exception {
+        String json = """
+            {
+              "doc_vectors": ["/path/to/docs"],
+              "dimensions": 128,
+              "index_type": "ivf",
+              "quantization_type": "ash",
+              "exact": [true],
+              "search_params": [{"exact_quantized": false}, {"exact_quantized": true}]
+            }
+            """;
+
+        try (XContentParser parser = createParser(XContentType.JSON.xContent(), json)) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> TestConfiguration.fromXContent(parser));
+            assertThat(e.getMessage(), containsString("exact_quantized is not supported for index_type: ivf"));
+        }
+    }
+
+    /** With search_params, the top-level value is only a default. */
+    public void testSearchParamsCanDisableExactQuantizedForIvf() throws Exception {
+        TestConfiguration config = new TestConfiguration.Builder().setDocVectors(List.of("/path/to/docs"))
+            .setDimensions(128)
+            .setIndexType("ivf")
+            .setQuantizeBits(4)
+            .setExact(List.of(true))
+            .setExactQuantized(List.of(true))
+            .setSearchParams(List.of(new SearchParameters.Builder().setExactQuantized(false)))
+            .build();
+
+        assertFalse(config.searchParams().getFirst().exactQuantized());
+    }
+
     public void testDatasetConfigInvalidDistributionThrows() throws Exception {
         String json = """
             {

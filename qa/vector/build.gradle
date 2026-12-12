@@ -212,11 +212,9 @@ tasks.register("checkVec", JavaExec) {
   nativeLibraryPath.configure(it, configurations.runtimeClasspath)
   def heapSize = System.getProperty("bench.heap", "16g")
   jvmArgs "-Xms${heapSize}", "-Xmx${heapSize}", '-Djava.util.concurrent.ForkJoinPool.common.parallelism=8', '-XX:+UnlockDiagnosticVMOptions', '-XX:+DebugNonSafepoints', '-XX:+HeapDumpOnOutOfMemoryError'
-  System.properties.each { k, v ->
-    if (k.startsWith("es.") || k.startsWith("bench.") || k == "java.io.tmpdir") {
-      systemProperty k, v
-    }
-  }
+  systemProperties(providers.systemPropertiesPrefixedBy("es.").get())
+  systemProperties(providers.systemPropertiesPrefixedBy("bench.").get())
+  systemProperty "java.io.tmpdir", System.getProperty("java.io.tmpdir")
   if (buildParams.getRuntimeJavaVersion().map { it.majorVersion.toInteger() }.get() >= 21) {
     jvmArgs '--add-modules=jdk.incubator.vector', '--enable-native-access=ALL-UNNAMED',
       '-Dorg.apache.lucene.vectorization.upperJavaFeatureVersion=' + buildParams.getRuntimeJavaVersion().map { it.majorVersion }.get()

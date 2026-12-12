@@ -4867,11 +4867,6 @@ public class InternalEngine extends Engine {
         final Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1.0f);
         final StoredFieldLoader storedFieldLoader = StoredFieldLoader.fromSpecSequential(new StoredFieldsSpec(false, true, Set.of("_id")));
         final boolean columnar = engineConfig.getMapperService().mappingLookup().isColumnarId();
-        // Only strict-columnar indices with the feature on perform in-place doc-values updates, so only there can a live document's
-        // effective identity differ from its base _seq_no/_primary_term. Elsewhere base is already effective and the extra read is skipped.
-        final boolean inPlaceDocValuesUpdates = engineConfig.getIndexSettings().getMode().isStrictColumnar()
-            && FieldMapper.DOC_VALUES_UPDATABLE_FEATURE_FLAG.isEnabled();
-        final long[] effectiveSeqNoAndTerm = new long[2];
         for (LeafReaderContext leaf : directoryReader.leaves()) {
             final Scorer scorer = weight.scorer(leaf);
             if (scorer == null) {
@@ -4923,37 +4918,16 @@ public class InternalEngine extends Engine {
                     }
                     uid = Uid.encodeId(id);
                 }
-                // A live document updated in place keeps the original op's seq_no/primary_term and records the update's identity in the
-                // companion columns. Read the effective identity so this entry matches what resolveDocVersion loads from Lucene. These
-                // live entries are dropped by the trailing refresh before the shard serves traffic, so this is a consistency measure, not
-                // a reachable stale read. Tombstones are never updated in place, so their base identity is already effective.
-                final long effectiveSeqNo;
-                final long effectivePrimaryTerm;
-                if (inPlaceDocValuesUpdates && isTombstone == false) {
-                    SeqNoFieldMapper.readEffectiveSeqNoAndTerm(leaf.reader(), docId, effectiveSeqNoAndTerm);
-                    effectiveSeqNo = effectiveSeqNoAndTerm[0];
-                    effectivePrimaryTerm = effectiveSeqNoAndTerm[1];
-                } else {
-                    effectiveSeqNo = seqNo;
-                    effectivePrimaryTerm = primaryTerm;
-                }
                 try (Releasable ignored = versionMap.acquireLock(uid)) {
                     final VersionValue curr = versionMap.getUnderLock(uid);
-                    if (curr == null
-                        || compareOpToVersionMapOnSeqNo(id, effectiveSeqNo, effectivePrimaryTerm, curr) == OpVsLuceneDocStatus.OP_NEWER) {
+                    if (curr == null || compareOpToVersionMapOnSeqNo(id, seqNo, primaryTerm, curr) == OpVsLuceneDocStatus.OP_NEWER) {
                         if (isTombstone) {
                             // use 0L for the start time so we can prune this delete tombstone quickly
                             // when the local checkpoint advances (i.e., after a recovery completed).
                             final long startTime = 0L;
-                            versionMap.putDeleteUnderLock(
-                                uid,
-                                new DeleteVersionValue(dv.docVersion(docId), effectiveSeqNo, effectivePrimaryTerm, startTime)
-                            );
+                            versionMap.putDeleteUnderLock(uid, new DeleteVersionValue(dv.docVersion(docId), seqNo, primaryTerm, startTime));
                         } else {
-                            versionMap.putIndexUnderLock(
-                                uid,
-                                new IndexVersionValue(null, dv.docVersion(docId), effectiveSeqNo, effectivePrimaryTerm)
-                            );
+                            versionMap.putIndexUnderLock(uid, new IndexVersionValue(null, dv.docVersion(docId), seqNo, primaryTerm));
                         }
                     }
                 }

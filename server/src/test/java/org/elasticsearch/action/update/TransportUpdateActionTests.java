@@ -760,7 +760,7 @@ public class TransportUpdateActionTests extends ESTestCase {
         // The real UpdateHelper needs a live shard and engine to look the document up, so it's stubbed to return the scenario's result.
         // The result is built per call because a fixed return value would keep the map reachable from the stub.
         final UpdateHelper updateHelper = mock(UpdateHelper.class, withSettings().stubOnly());
-        when(updateHelper.prepare(any(), any(), any(), any(), any())).thenAnswer(invocation -> resultFactory.get());
+        when(updateHelper.prepare(any(), any(), any(), any(), any(), anyBoolean())).thenAnswer(invocation -> resultFactory.get());
 
         // A real IndexShard, IndexService and MapperService need a started node, so they're mocks that expose only the calls
         // TransportUpdateAction makes. The settings, metadata and mapping lookup they return are real.

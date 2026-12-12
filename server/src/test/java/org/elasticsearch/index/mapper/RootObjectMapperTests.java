@@ -1155,4 +1155,28 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         MapperService mapperService = createMapperService(topMapping(b -> b.field("enabled", false)));
         assertFalse(mapperService.documentMapper().mapping().getRoot().isEnabled());
     }
+
+    public void testColumnarReservesDocValuesUpdatePreImageFieldNames() {
+        // The _dvp_v_/_dvp_p_ companion columns for in-place doc-values updates exist only on columnar indices, so a user field with
+        // one of those names (which merge would then prune as a pre-image) is rejected there.
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+            for (String reserved : List.of("_dvp_v_foo", "_dvp_p_foo")) {
+                Exception e = expectThrows(
+                    Exception.class,
+                    () -> createMapperService(settings, mapping(b -> b.startObject(reserved).field("type", "long").endObject()))
+                );
+                assertThat(
+                    e.getMessage(),
+                    containsString("[" + reserved + "] uses a field-name prefix reserved for in-place doc-values updates")
+                );
+            }
+        }
+    }
+
+    public void testNonColumnarAllowsDocValuesUpdatePreImageFieldNames() throws Exception {
+        // The reservation is specific to columnar indices; a non-columnar index writes no pre-image columns, so the name is free.
+        MapperService mapperService = createMapperService(mapping(b -> b.startObject("_dvp_v_foo").field("type", "long").endObject()));
+        assertNotNull(mapperService.mappingLookup().getMapper("_dvp_v_foo"));
+    }
 }

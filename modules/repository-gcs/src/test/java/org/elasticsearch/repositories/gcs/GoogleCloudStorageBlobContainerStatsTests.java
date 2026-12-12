@@ -37,6 +37,7 @@ import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -151,6 +152,7 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
             new GoogleCloudStorageClientsManager(
                 clusterService,
                 clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
                 TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
             )
         );

@@ -784,6 +784,17 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             }
             totals = new StringColumnValues.Totals(numDocsWithField, numValues, numNullSlots, minLength, maxLength, oneSlotADocument);
         }
+        if (totals.numNullSlots() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS)) {
+            throw new IllegalStateException(
+                "field ["
+                    + field.name
+                    + "] holds ["
+                    + totals.numNullSlots()
+                    + "] null slots, which format version ["
+                    + writeVersion.version()
+                    + "] cannot write"
+            );
+        }
 
         StringColumnMetadata metadata = StringColumnWriter.write(
             maxDoc,

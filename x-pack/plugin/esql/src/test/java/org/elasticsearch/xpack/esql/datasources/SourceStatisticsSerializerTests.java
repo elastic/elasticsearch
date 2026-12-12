@@ -8,10 +8,10 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 
@@ -1393,7 +1393,7 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         };
         SourceMetadata withTyped = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return List.of();
             }
 
@@ -1419,7 +1419,7 @@ public class SourceStatisticsSerializerTests extends ESTestCase {
         cached.put(SourceStatisticsSerializer.STATS_READABLE_UNIT_COUNT, 1L);
         SourceMetadata cacheHit = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return List.of();
             }
 

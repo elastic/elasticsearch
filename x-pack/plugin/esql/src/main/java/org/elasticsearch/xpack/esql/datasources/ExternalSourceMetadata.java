@@ -6,7 +6,7 @@
  */
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 
 import java.util.List;
@@ -48,7 +48,7 @@ public interface ExternalSourceMetadata extends SourceMetadata {
      * @deprecated Use {@link #schema()} instead
      */
     @Deprecated
-    default List<Attribute> attributes() {
+    default List<DatasetField> attributes() {
         return schema();
     }
 
@@ -71,7 +71,7 @@ public interface ExternalSourceMetadata extends SourceMetadata {
      * Implementations should override either this method or {@link #attributes()}.
      */
     @Override
-    default List<Attribute> schema() {
+    default List<DatasetField> schema() {
         // This will be overridden by implementations
         throw new UnsupportedOperationException("Implementation must override either schema() or attributes()");
     }

@@ -39,6 +39,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
@@ -598,7 +599,10 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
     }
 
     private static void index(Directory dir, List<List<String>> docs, boolean singleValued) throws IOException {
-        final Codec codec = singleValued ? ColumnarTestUtils.singleValuedStringCodec() : columnarCodec(ColumnarFieldType.STRING);
+        final boolean nulls = docs.stream().anyMatch(slots -> slots != null && slots.stream().anyMatch(Objects::isNull));
+        final Codec codec = singleValued
+            ? ColumnarTestUtils.singleValuedStringCodec()
+            : columnarCodec(ColumnarTestUtils.formatFor(field -> ColumnarFieldType.STRING, nulls));
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setMergePolicy(new LogDocMergePolicy());
         final FieldType type = columnarBinaryFieldType();
         try (IndexWriter writer = new IndexWriter(dir, iwc)) {

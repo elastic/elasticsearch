@@ -679,7 +679,7 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
         if (field.dataType() == DataType.DATETIME || field.dataType() == DataType.DATE_NANOS) {
             var preparedRounding = getDateRounding(toEvaluator.foldCtx());
-            return DateTrunc.evaluator(field.dataType(), source(), toEvaluator.apply(field), preparedRounding);
+            return DateTrunc.evaluator(field.dataType(), source(), toEvaluator.apply(field), preparedRounding, toEvaluator.timeSeries());
         }
         if (field.dataType().isNumeric()) {
             double roundTo = getNumberRoundTo(toEvaluator.foldCtx());

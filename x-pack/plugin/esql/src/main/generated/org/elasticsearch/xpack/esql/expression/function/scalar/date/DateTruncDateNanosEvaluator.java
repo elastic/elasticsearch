@@ -7,6 +7,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.date;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
+import java.util.function.Function;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.Rounding;
 import org.elasticsearch.compute.data.Block;
@@ -32,15 +33,18 @@ public final class DateTruncDateNanosEvaluator implements ExpressionEvaluator {
 
   private final Rounding.Prepared rounding;
 
+  private final DateTrunc.LastBucket lastBucket;
+
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public DateTruncDateNanosEvaluator(Source source, ExpressionEvaluator fieldVal,
-      Rounding.Prepared rounding, DriverContext driverContext) {
+      Rounding.Prepared rounding, DateTrunc.LastBucket lastBucket, DriverContext driverContext) {
     this.source = source;
     this.fieldVal = fieldVal;
     this.rounding = rounding;
+    this.lastBucket = lastBucket;
     this.driverContext = driverContext;
   }
 
@@ -79,7 +83,7 @@ public final class DateTruncDateNanosEvaluator implements ExpressionEvaluator {
         }
         long fieldVal = fieldValBlock.getLong(fieldValBlock.getFirstValueIndex(p));
         try {
-          result.appendLong(DateTrunc.processDateNanos(fieldVal, this.rounding));
+          result.appendLong(DateTrunc.processDateNanos(fieldVal, this.rounding, this.lastBucket));
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -94,7 +98,7 @@ public final class DateTruncDateNanosEvaluator implements ExpressionEvaluator {
       position: for (int p = 0; p < positionCount; p++) {
         long fieldVal = fieldValVector.getLong(p);
         try {
-          result.appendLong(DateTrunc.processDateNanos(fieldVal, this.rounding));
+          result.appendLong(DateTrunc.processDateNanos(fieldVal, this.rounding, this.lastBucket));
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -128,16 +132,19 @@ public final class DateTruncDateNanosEvaluator implements ExpressionEvaluator {
 
     private final Rounding.Prepared rounding;
 
-    public Factory(Source source, ExpressionEvaluator.Factory fieldVal,
-        Rounding.Prepared rounding) {
+    private final Function<DriverContext, DateTrunc.LastBucket> lastBucket;
+
+    public Factory(Source source, ExpressionEvaluator.Factory fieldVal, Rounding.Prepared rounding,
+        Function<DriverContext, DateTrunc.LastBucket> lastBucket) {
       this.source = source;
       this.fieldVal = fieldVal;
       this.rounding = rounding;
+      this.lastBucket = lastBucket;
     }
 
     @Override
     public DateTruncDateNanosEvaluator get(DriverContext context) {
-      return new DateTruncDateNanosEvaluator(source, fieldVal.get(context), rounding, context);
+      return new DateTruncDateNanosEvaluator(source, fieldVal.get(context), rounding, lastBucket.apply(context), context);
     }
 
     @Override

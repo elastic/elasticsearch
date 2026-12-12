@@ -92,7 +92,23 @@ public final class EvalMapper {
         @Nullable AnalysisRegistry analysisRegistry,
         @Nullable PlannerSettings plannerSettings
     ) {
-        EvaluatorMapper.ToEvaluator ctx = toEvaluatorContext(foldCtx, layout, shardContexts, analysisRegistry, plannerSettings);
+        return toEvaluator(foldCtx, exp, layout, shardContexts, analysisRegistry, plannerSettings, false);
+    }
+
+    /**
+     * As above, for an expression that runs below a time-series aggregation if {@code timeSeries}, see
+     * {@link EvaluatorMapper.ToEvaluator#timeSeries}.
+     */
+    public static ExpressionEvaluator.Factory toEvaluator(
+        FoldContext foldCtx,
+        Expression exp,
+        Layout layout,
+        IndexedByShardId<? extends ShardContext> shardContexts,
+        @Nullable AnalysisRegistry analysisRegistry,
+        @Nullable PlannerSettings plannerSettings,
+        boolean timeSeries
+    ) {
+        EvaluatorMapper.ToEvaluator ctx = toEvaluatorContext(foldCtx, layout, shardContexts, analysisRegistry, plannerSettings, timeSeries);
         ExpressionEvaluator.Factory wrapped = DictionaryEvaluation.maybeWrap(exp, layout, ctx);
         if (wrapped != null) {
             return wrapped;
@@ -128,10 +144,27 @@ public final class EvalMapper {
         @Nullable AnalysisRegistry analysisRegistry,
         @Nullable PlannerSettings plannerSettings
     ) {
+        return toEvaluatorContext(foldCtx, layout, shardContexts, analysisRegistry, plannerSettings, false);
+    }
+
+    /** As above, for expressions that run below a time-series aggregation if {@code timeSeries}. */
+    public static EvaluatorMapper.ToEvaluator toEvaluatorContext(
+        FoldContext foldCtx,
+        Layout layout,
+        IndexedByShardId<? extends ShardContext> shardContexts,
+        @Nullable AnalysisRegistry analysisRegistry,
+        @Nullable PlannerSettings plannerSettings,
+        boolean timeSeries
+    ) {
         return new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {
-                return toEvaluator(foldCtx, expression, layout, shardContexts, analysisRegistry, plannerSettings);
+                return toEvaluator(foldCtx, expression, layout, shardContexts, analysisRegistry, plannerSettings, timeSeries);
+            }
+
+            @Override
+            public boolean timeSeries() {
+                return timeSeries;
             }
 
             @Override
@@ -182,6 +215,11 @@ public final class EvalMapper {
             @Override
             public FoldContext foldCtx() {
                 return parent.foldCtx();
+            }
+
+            @Override
+            public boolean timeSeries() {
+                return parent.timeSeries();
             }
 
             @Override

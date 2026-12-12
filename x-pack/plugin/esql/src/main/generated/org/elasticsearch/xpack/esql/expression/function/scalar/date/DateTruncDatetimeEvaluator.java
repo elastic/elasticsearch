@@ -7,6 +7,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.date;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
+import java.util.function.Function;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.Rounding;
 import org.elasticsearch.compute.data.Block;
@@ -32,15 +33,18 @@ public final class DateTruncDatetimeEvaluator implements ExpressionEvaluator {
 
   private final Rounding.Prepared rounding;
 
+  private final DateTrunc.LastBucket lastBucket;
+
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public DateTruncDatetimeEvaluator(Source source, ExpressionEvaluator fieldVal,
-      Rounding.Prepared rounding, DriverContext driverContext) {
+      Rounding.Prepared rounding, DateTrunc.LastBucket lastBucket, DriverContext driverContext) {
     this.source = source;
     this.fieldVal = fieldVal;
     this.rounding = rounding;
+    this.lastBucket = lastBucket;
     this.driverContext = driverContext;
   }
 
@@ -78,7 +82,7 @@ public final class DateTruncDatetimeEvaluator implements ExpressionEvaluator {
               continue position;
         }
         long fieldVal = fieldValBlock.getLong(fieldValBlock.getFirstValueIndex(p));
-        result.appendLong(DateTrunc.processDatetime(fieldVal, this.rounding));
+        result.appendLong(DateTrunc.processDatetime(fieldVal, this.rounding, this.lastBucket));
       }
       return result.build();
     }
@@ -88,7 +92,7 @@ public final class DateTruncDatetimeEvaluator implements ExpressionEvaluator {
     try(LongVector.FixedBuilder result = driverContext.blockFactory().newLongVectorFixedBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
         long fieldVal = fieldValVector.getLong(p);
-        result.appendLong(p, DateTrunc.processDatetime(fieldVal, this.rounding));
+        result.appendLong(p, DateTrunc.processDatetime(fieldVal, this.rounding, this.lastBucket));
       }
       return result.build();
     }
@@ -118,16 +122,19 @@ public final class DateTruncDatetimeEvaluator implements ExpressionEvaluator {
 
     private final Rounding.Prepared rounding;
 
-    public Factory(Source source, ExpressionEvaluator.Factory fieldVal,
-        Rounding.Prepared rounding) {
+    private final Function<DriverContext, DateTrunc.LastBucket> lastBucket;
+
+    public Factory(Source source, ExpressionEvaluator.Factory fieldVal, Rounding.Prepared rounding,
+        Function<DriverContext, DateTrunc.LastBucket> lastBucket) {
       this.source = source;
       this.fieldVal = fieldVal;
       this.rounding = rounding;
+      this.lastBucket = lastBucket;
     }
 
     @Override
     public DateTruncDatetimeEvaluator get(DriverContext context) {
-      return new DateTruncDatetimeEvaluator(source, fieldVal.get(context), rounding, context);
+      return new DateTruncDatetimeEvaluator(source, fieldVal.get(context), rounding, lastBucket.apply(context), context);
     }
 
     @Override

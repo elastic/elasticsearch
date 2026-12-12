@@ -15,7 +15,6 @@ import java.time.Instant;
 import java.time.Period;
 import java.time.ZoneOffset;
 
-import static org.elasticsearch.xpack.esql.expression.function.scalar.date.DateTrunc.processDatetime;
 import static org.hamcrest.Matchers.containsString;
 
 /**
@@ -98,15 +97,10 @@ public class DateTruncRoundingTests extends ESTestCase {
     }
 
     public void testDateTruncFunction() {
-        long ts = toMillis("2023-02-17T10:25:33.38Z");
-
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> processDatetime(ts, createUtcRounding(Period.ofDays(-1)))
-        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> createUtcRounding(Period.ofDays(-1)));
         assertThat(e.getMessage(), containsString("Zero or negative time interval is not supported"));
 
-        e = expectThrows(IllegalArgumentException.class, () -> processDatetime(ts, createUtcRounding(Duration.ofHours(-1))));
+        e = expectThrows(IllegalArgumentException.class, () -> createUtcRounding(Duration.ofHours(-1)));
         assertThat(e.getMessage(), containsString("Zero or negative time interval is not supported"));
     }
 

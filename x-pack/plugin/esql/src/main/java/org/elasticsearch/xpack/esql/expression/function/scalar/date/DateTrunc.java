@@ -47,6 +47,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.common.Rounding.RoundingConvention.UP;
+import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
@@ -65,12 +66,28 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
 
     @FunctionalInterface
     public interface DateTruncFactoryProvider {
-        ExpressionEvaluator.Factory apply(Source source, ExpressionEvaluator.Factory lhs, Rounding.Prepared rounding);
+        ExpressionEvaluator.Factory apply(Source source, ExpressionEvaluator.Factory lhs, Rounding.Prepared rounding, boolean timeSeries);
     }
 
     private static final Map<DataType, DateTruncFactoryProvider> evaluatorMap = Map.ofEntries(
-        Map.entry(DATETIME, DateTruncDatetimeEvaluator.Factory::new),
-        Map.entry(DATE_NANOS, DateTruncDateNanosEvaluator.Factory::new)
+        Map.entry(
+            DATETIME,
+            (source, lhs, rounding, timeSeries) -> new DateTruncDatetimeEvaluator.Factory(
+                source,
+                lhs,
+                rounding,
+                context -> new LastBucket(timeSeries)
+            )
+        ),
+        Map.entry(
+            DATE_NANOS,
+            (source, lhs, rounding, timeSeries) -> new DateTruncDateNanosEvaluator.Factory(
+                source,
+                lhs,
+                rounding,
+                context -> new LastBucket(timeSeries)
+            )
+        )
     );
     private final Expression interval;
     private final Expression timestampField;
@@ -161,8 +178,12 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
     }
 
     @Evaluator(extraName = "Datetime")
-    static long processDatetime(long fieldVal, @Fixed Rounding.Prepared rounding) {
-        return rounding.round(fieldVal);
+    static long processDatetime(
+        long fieldVal,
+        @Fixed Rounding.Prepared rounding,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) LastBucket lastBucket
+    ) {
+        return lastBucket.round(rounding, fieldVal);
     }
 
     /**
@@ -170,9 +191,56 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
      * evaluator returns null with a warning.
      */
     @Evaluator(extraName = "DateNanos", warnExceptions = IllegalArgumentException.class)
-    static long processDateNanos(long fieldVal, @Fixed Rounding.Prepared rounding) {
+    static long processDateNanos(
+        long fieldVal,
+        @Fixed Rounding.Prepared rounding,
+        @Fixed(includeInToString = false, scope = THREAD_LOCAL) LastBucket lastBucket
+    ) {
         // Currently, ES|QL doesn’t support rounding to sub-millisecond values, so it’s safe to cast before rounding.
-        return DateUtils.toNanoSeconds(rounding.round(DateUtils.toMilliSeconds(fieldVal)));
+        return DateUtils.toNanoSeconds(lastBucket.round(rounding, DateUtils.toMilliSeconds(fieldVal)));
+    }
+
+    /**
+     * The bucket of the previous row. Rows sorted by time, like those of a time series, mostly fall into the bucket of the row
+     * before, and checking that costs less than rounding, which may take time zone rules or calendar math. Every value strictly
+     * between the floor and the ceiling of a bucket, and its key, round to the key when rounding down as well as up. One per
+     * evaluator, as it changes from row to row.
+     */
+    static final class LastBucket {
+        /**
+         * Only below a time-series aggregation, where the rows of a series arrive sorted by time. Elsewhere a bucket may
+         * change on every row, and checking the previous one makes every row wait for the row before.
+         */
+        private final boolean enabled;
+        private long key;
+        /** Empty until the first value: no value lies above {@code Long.MAX_VALUE}, and the key isn't a bucket's yet. */
+        private long floor = Long.MAX_VALUE;
+        private long ceiling = Long.MIN_VALUE;
+
+        LastBucket(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        long round(Rounding.Prepared rounding, long utcMillis) {
+            if (enabled == false) {
+                return rounding.round(utcMillis);
+            }
+            if ((utcMillis > floor && utcMillis < ceiling) || (utcMillis == key && floor <= key)) {
+                return key;
+            }
+            long rounded = rounding.round(utcMillis);
+            if (rounded == key) {
+                // The same bucket twice in a row: its bounds are worth computing. A bucket per row, like a second of
+                // one-second data, never gets here and costs one comparison more than rounding.
+                floor = rounding.roundingFloor(rounded);
+                ceiling = rounding.roundingCeiling(rounded);
+            } else {
+                key = rounded;
+                floor = Long.MAX_VALUE;
+                ceiling = Long.MIN_VALUE;
+            }
+            return rounded;
+        }
     }
 
     @Override
@@ -214,9 +282,9 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
         }
         Rounding.Prepared rounding = createRounding(interval, zone, null, null);
         if (parsed.nanos()) {
-            return new Literal(source, processDateNanos(parsed.epoch(), rounding), DATE_NANOS);
+            return new Literal(source, processDateNanos(parsed.epoch(), rounding, new LastBucket(false)), DATE_NANOS);
         }
-        return new Literal(source, processDatetime(parsed.epoch(), rounding), DATETIME);
+        return new Literal(source, processDatetime(parsed.epoch(), rounding, new LastBucket(false)), DATETIME);
     }
 
     /**
@@ -391,16 +459,23 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
                 "Function [" + sourceText() + "] has invalid interval [" + interval.sourceText() + "]. " + e.getMessage()
             );
         }
-        return evaluator(dataType(), source(), fieldEvaluator, createRounding(foldedInterval, zoneId(), null, null));
+        return evaluator(
+            dataType(),
+            source(),
+            fieldEvaluator,
+            createRounding(foldedInterval, zoneId(), null, null),
+            toEvaluator.timeSeries()
+        );
     }
 
     public static ExpressionEvaluator.Factory evaluator(
         DataType forType,
         Source source,
         ExpressionEvaluator.Factory fieldEvaluator,
-        Rounding.Prepared rounding
+        Rounding.Prepared rounding,
+        boolean timeSeries
     ) {
-        return evaluatorMap.get(forType).apply(source, fieldEvaluator, rounding);
+        return evaluatorMap.get(forType).apply(source, fieldEvaluator, rounding, timeSeries);
     }
 
     public Bucket timeBucketSpecRef() {

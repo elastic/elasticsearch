@@ -127,7 +127,7 @@ public class Latest extends AggregateFunction implements OnlySurrogateExpression
 
     @Override
     public Expression surrogate() {
-        return new Last(source(), field(), timestamp());
+        return new Last(source(), field(), timestamp(), filter(), window());
     }
 
     @Override

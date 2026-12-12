@@ -12,8 +12,8 @@ package org.elasticsearch.simdvec;
 import java.util.Random;
 
 /**
- * Scalar references for the ASH code layouts, such as {@link AshFastScan}, computed from unpacked levels (one unsigned level
- * per byte, vector after vector) rather than packed codes.
+ * Scalar references for the ASH code layouts, {@link AshFastScan} and {@link AshD4Q8}, computed from unpacked levels (one
+ * unsigned level per byte, vector after vector) rather than packed codes.
  */
 public final class AshTestUtils {
 
@@ -43,6 +43,15 @@ public final class AshTestUtils {
                 nibble |= levels[offset + m * dimsPerGroup + s] << (s * bitsPerDim);
             }
             sum += tables[m * AshFastScan.TABLE_ENTRIES + nibble];
+        }
+        return sum;
+    }
+
+    /** The {@link AshD4Q8} raw score of a vector's levels: their dot product with the int8 query {@code q8}. */
+    public static long d4q8Dot(byte[] levels, int offset, int nDims, byte[] q8) {
+        long sum = 0;
+        for (int j = 0; j < nDims; j++) {
+            sum += (long) q8[j] * levels[offset + j];
         }
         return sum;
     }

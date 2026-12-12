@@ -34,6 +34,7 @@ import org.elasticsearch.simdvec.internal.Int8VectorScorer;
 import org.elasticsearch.simdvec.internal.Int8VectorScorerSupplier;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92NativeInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
+import org.elasticsearch.simdvec.internal.vectorization.D4Q8PackedScorer;
 import org.elasticsearch.simdvec.internal.vectorization.ES970AshBBQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.NativeAshFastScanScorer;
@@ -119,6 +120,11 @@ final class Native22VectorScorerFactory implements VectorScorerFactory {
         IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
         unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
         return NativeAshFastScanScorer.create(unwrappedInput, nDims, bitsPerDim);
+    }
+
+    @Override
+    public AshBlockScorer newAshD4Q8Scorer(IndexInput input, int nDims) {
+        return new D4Q8PackedScorer(input, nDims);
     }
 
     @Override

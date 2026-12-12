@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -1939,8 +1940,11 @@ public class StatementParserTests extends AbstractStatementParserTests {
      * The parsed plan prints with its {@code METADATA} names unresolved, as {@code EXPLAIN} and the anonymized failure log print it.
      */
     public void testParsedPlanWithMetadataPrints() {
-        String printed = query("FROM x METADATA _index, _bogus, _ind*").toString();
-        assertThat(printed, containsString("_index,_bogus,_ind*"));
+        LogicalPlan plan = query("FROM x METADATA _index, _bogus, _ind*");
+        assertThat(plan.toString(), containsString("_index,_bogus,_ind*"));
+        String json = PlanJsonLog.toJsonOrNull(plan);
+        assertThat(json, notNullValue());
+        assertThat(json, containsString("_bogus"));
     }
 
     public void testMetadataFieldMultipleDeclarations() {

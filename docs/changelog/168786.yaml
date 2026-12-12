@@ -1,0 +1,5 @@
+area: CAT APIs
+issues: [166490]
+pr: 168786
+summary: Show selected failure-store indices in `/_cat/indices`
+type: bug

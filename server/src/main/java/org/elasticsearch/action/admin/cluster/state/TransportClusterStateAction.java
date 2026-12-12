@@ -284,21 +284,20 @@ public class TransportClusterStateAction extends TransportLocalClusterStateActio
                     pBuilder = ProjectMetadata.builder(project.id());
                     String[] indices = indexNameExpressionResolver.concreteIndexNames(project, request);
                     for (String filteredIndex : indices) {
+                        IndexMetadata indexMetadata = project.index(filteredIndex);
+                        if (indexMetadata != null) {
+                            pBuilder.put(indexMetadata, false);
+                        }
                         // If the requested index is part of a data stream then that data stream should also be included:
                         IndexAbstraction indexAbstraction = project.getIndicesLookup().get(filteredIndex);
                         if (indexAbstraction.getParentDataStream() != null) {
                             DataStream dataStream = indexAbstraction.getParentDataStream();
-                            // Also the IMD of other backing indices need to be included, otherwise the cluster state api
-                            // can't create a valid cluster state instance:
+                            // Include the regular backing indices needed to validate the data stream, even if it was
+                            // selected through one of its failure indices.
                             for (Index backingIndex : dataStream.getIndices()) {
                                 pBuilder.put(project.index(backingIndex), false);
                             }
                             pBuilder.put(dataStream);
-                        } else {
-                            IndexMetadata indexMetadata = project.index(filteredIndex);
-                            if (indexMetadata != null) {
-                                pBuilder.put(indexMetadata, false);
-                            }
                         }
                     }
                 } else {

@@ -40,10 +40,9 @@ class NdJsonUtils {
      *       unambiguous and still merge into a multivalue, as {@code {"a":{"b":1},"a.b":2}} does, and
      *       so do repeats across the elements of an array or across records.
      *       <p>
-     *       The cost is a per-name insert into a per-object seen-set, paid on every read. That is the
-     *       price of agreeing with ingest; the alternative, tracking only projected names, is cheaper
-     *       but would both miss duplicates confined to unprojected fields and make the drop depend on
-     *       the projection.</li>
+     *       Jackson's detector costs a per-name insert into a per-object seen-set. Schema inference
+     *       pays that here; {@link NdJsonPageDecoder} reads through {@link #DECODE_JSON_FACTORY} and
+     *       applies the same rule itself.</li>
      *   <li>{@link StreamReadFeature#AUTO_CLOSE_SOURCE} disabled - schema inference may call
      *       {@link JsonParser#close()} while recovering from malformed JSON; that must not close a
      *       wrapping codec stream (e.g. bzip2) that is still being read.</li>
@@ -82,17 +81,17 @@ class NdJsonUtils {
     /**
      * The factory {@link NdJsonPageDecoder} reads records with: {@link #JSON_FACTORY} without Jackson's
      * {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}. The decoder enforces the same rule itself, on every name it
-     * reads, including the names inside subtrees it skips undecoded, and raises the same {@code JsonParseException}
-     * with the same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's
-     * detector allocates and fills a fresh {@code HashSet} for every object holding more than two names; the decoder
-     * already resolves each name to a per-node slot, so it can check repeats with one array read per name.
+     * reads, including the names inside subtrees it skips undecoded, and raises a {@code JsonParseException} with the
+     * same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's detector
+     * allocates and fills a fresh {@code HashSet} for every object holding more than two names; the decoder already
+     * resolves each name to a per-node slot, so it can check repeats with one array read per name.
+     * <p>
+     * One thing differs. Jackson's detector fires as soon as a name is read, and the decoder's check runs once the
+     * tokeniser has also read the start of that name's value. A line whose repeated name is followed by something the
+     * tokeniser cannot read, {@code {"a":1,"a":tru}} say, is still rejected, but as malformed rather than as a
+     * duplicate.
      */
-    static final JsonFactory DECODE_JSON_FACTORY = new JsonFactoryBuilder().disable(StreamReadFeature.AUTO_CLOSE_SOURCE)
-        .enable(StreamReadFeature.USE_FAST_DOUBLE_PARSER)
-        .disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-        .disable(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
-        .disable(JsonFactory.Feature.INTERN_FIELD_NAMES)
-        .build();
+    static final JsonFactory DECODE_JSON_FACTORY = JSON_FACTORY.rebuild().disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build();
 
     /**
      * Whether {@code name} addresses a path of nested field names rather than one literal name, which is to say

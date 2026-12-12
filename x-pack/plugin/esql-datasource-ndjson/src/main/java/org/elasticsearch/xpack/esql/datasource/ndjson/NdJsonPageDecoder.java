@@ -387,6 +387,9 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private final BytesRef keywordScratch = new BytesRef(BytesRef.EMPTY_BYTES);
 
+    /** Per nesting depth, the names of the object open there in the value {@link #skipValue} is walking. */
+    private NameScope[] skipScopes = new NameScope[8];
+
     /** No-declared-date-formats, no-sink convenience (tests and callers that need neither feature). */
     NdJsonPageDecoder(
         InputStream input,
@@ -1024,8 +1027,8 @@ public class NdJsonPageDecoder implements Closeable {
      * record's shape that has no one interpretation. That is the "structural row error" case in
      * {@link ErrorPolicy.Mode#NULL_FIELD}'s per-value contract, so the row drops under that mode too, which is
      * also what indexing the record would do (ingest rejects the whole document). Unlike the lazily-validated
-     * string-length limit below, Jackson checks every name the tokeniser reads, including names in subtrees the
-     * projection skips undecoded, so this drop is projection-independent and must NOT set
+     * string-length limit below, the check covers every name in the record, including names in subtrees the
+     * projection skips undecoded (see {@link #skipValue}), so this drop is projection-independent and must NOT set
      * {@link #projectionDependentDrop}.
      * <p>
      * Three of the four limits enabled by default -- number length, field-name length and nesting depth -- are
@@ -1109,13 +1112,11 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * Whether a {@link JsonParseException} is Jackson's duplicate-field rejection (see
-     * {@code NdJsonUtils#JSON_FACTORY}) rather than a syntax error.
+     * Whether a {@link JsonParseException} is a duplicate-field rejection rather than a syntax error.
      * <p>
-     * Jackson raises both as a bare {@link JsonParseException} with no type to tell them apart, so this matches
-     * its message. Only the label depends on the match: should a Jackson upgrade reword the message, the line
-     * still drops under exactly the same policy and is merely named "malformed JSON" instead. {@code NdJsonPageDecoderTests}
-     * asserts the text so that upgrade reddens a test rather than quietly renaming the failure.
+     * The decoder raises its own ({@link #duplicateField}) with the message Jackson's
+     * {@code STRICT_DUPLICATE_DETECTION} uses, and both are a bare {@link JsonParseException} with no type to
+     * tell them apart from a syntax error, so this matches the message. Only the label depends on the match.
      */
     private static boolean isDuplicateFieldFailure(JsonParseException e) {
         String message = e.getOriginalMessage();
@@ -1679,12 +1680,12 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * Total number of {@code children.get(String)} (HashMap) fallback lookups across the decoder
-     * tree on this decoder's lifetime. Each {@link BlockDecoder#decodeObject} field probes the
-     * per-object identity cache first; the HashMap is consulted only on identity-cache miss (i.e.
-     * the first time a given canonicalised {@code String} instance is seen by this object's
-     * decoder). Once a name is cached, repeat occurrences across pages cost a single identity
-     * compare. Package-private for tests that assert the cache is effective.
+     * Total number of field names, across the decoder tree and this decoder's lifetime, that missed the
+     * identity cache and were resolved by a hash lookup instead. Each {@link BlockDecoder#decodeObject} field
+     * probes the per-node identity cache first; the miss path runs the first time a given canonicalised
+     * {@code String} instance is seen by that node, and for every name once the cache is full. Once a name is
+     * cached, repeat occurrences across pages cost a single identity compare. Package-private for tests that
+     * assert the cache is effective.
      */
     long hashMapFallbacks() {
         return hashMapFallbacks;
@@ -1694,8 +1695,7 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Size of the root {@code BlockDecoder}'s identity cache, or {@code 0} when the cache has
-     * not been allocated (no JSON object decoded yet, or the root decoder has {@code null}
-     * children). Package-private so tests can pin the bound semantics on dynamic-key inputs
+     * not been allocated (no JSON object decoded yet). Package-private so tests can pin the bound semantics on dynamic-key inputs
      * where the cache is intentionally capped rather than allowed to grow with each new field
      * name on the wire.
      */
@@ -1748,14 +1748,14 @@ public class NdJsonPageDecoder implements Closeable {
         Map<String, BlockDecoder> children;
         /**
          * Identity-keyed cache of field-name {@link String} instances previously seen by this
-         * object's decoder, mapped to either a child {@link BlockDecoder} (projected) or
-         * {@link #unprojected} (unprojected). Lazily allocated on the first field probe so
-         * leaf decoders (which never call {@link #decodeObject}) pay nothing.
+         * object's decoder, mapped to the name's {@link FieldNameSlot}, which carries the child
+         * {@link BlockDecoder} it resolves to or {@link #unprojected}. Lazily allocated on the first field
+         * probe so leaf decoders (which never call {@link #decodeObject}) pay nothing.
          * <p>
          * Correctness rests on Jackson's {@link com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer}
          * (enabled by default; {@code JsonFactory.Feature#CANONICALIZE_FIELD_NAMES}) returning the
          * <em>same</em> {@code String} instance for repeat occurrences of a name across pages — and
-         * on the {@link NdJsonUtils#JSON_FACTORY} root canonicalizer being shared so subsequent
+         * on the {@link NdJsonUtils#DECODE_JSON_FACTORY} root canonicalizer being shared so subsequent
          * parsers from the same factory inherit those instances. A name that hash-collides with a
          * different identity falls through to the slow HashMap lookup and re-primes the cache; the
          * code is therefore safe even when an instance does turn over (e.g. canonicaliser rehash).
@@ -1765,7 +1765,7 @@ public class NdJsonPageDecoder implements Closeable {
         /**
          * Equality-keyed twin of {@link #identityCache}: the slot of every literal name this node has seen, so two
          * distinct {@code String} instances of one name always share a slot, which the duplicate check depends on.
-         * Bounded by the same cap; a name past it has no slot and is checked through {@link #overflowSeen}.
+         * Bounded by the same cap; a name past it has no slot and is checked through {@link #overflowNames}.
          */
         @Nullable
         HashMap<String, FieldNameSlot> slotsByName;
@@ -1773,9 +1773,9 @@ public class NdJsonPageDecoder implements Closeable {
         int[] seenInObject = new int[0];
         /** Incremented for every object this node decodes, so {@link #seenInObject} needs no clearing. */
         int objectStamp;
-        /** Names without a slot (past the cap) seen in the object stamped {@link #overflowStamp}. */
+        /** Names without a slot (past the cap) read in the object stamped {@link #overflowStamp}. */
         @Nullable
-        HashSet<String> overflowSeen;
+        NameScope overflowNames;
         int overflowStamp;
         /**
          * A value of the JSON array filling this column's open entry failed under {@code null_field} and was dropped
@@ -1896,6 +1896,16 @@ public class NdJsonPageDecoder implements Closeable {
         /**
          * The slot for {@code fieldName} on this node, created on first sight, or {@code null} once the node holds
          * {@link #identityCacheMaxEntries()} slots and this name is not among them.
+         * <p>
+         * The identity cache in front avoids the {@link String#hashCode}/{@link HashMap#get} pair on repeat
+         * occurrences of the same canonicalised {@code String} instance; a miss is counted in
+         * {@link #hashMapFallbacks()} so tests can pin that the cache is doing its job. Both maps stop growing at
+         * the cap, which keeps dynamic-key inputs (per-tenant column names, event ids embedded as JSON keys) from
+         * growing them without bound: the names already held keep their slots and the rest pay a hash lookup per
+         * occurrence.
+         * <p>
+         * There is no shortcut for a node without children. Nothing under it is projected, but its names still
+         * have to be checked for repeats, and the slots are what makes that check one array read.
          */
         @Nullable
         private FieldNameSlot lookupSlot(String fieldName) {
@@ -1950,7 +1960,10 @@ public class NdJsonPageDecoder implements Closeable {
         private int beginObjectScope() {
             int stamp = ++objectStamp;
             if (stamp == 0) {
+                // The counter wrapped. Forget every stamp handed out so far, or an object from 2^32 objects ago
+                // could pass for this one.
                 Arrays.fill(seenInObject, 0);
+                overflowStamp = 0;
                 stamp = objectStamp = 1;
             }
             return stamp;
@@ -1958,11 +1971,11 @@ public class NdJsonPageDecoder implements Closeable {
 
         /**
          * Rejects a name already read in the current object, as Jackson's {@code STRICT_DUPLICATE_DETECTION} does: same
-         * exception type and message, so {@link #onNdjsonLineParseError} classifies and handles it unchanged. A node is
-         * never decoded inside itself, so one stamp per node is enough.
+         * exception type and message, so {@link #onNdjsonLineParseError} classifies and handles it unchanged. A node's
+         * objects are decoded one after another, never one inside another, since a name only ever resolves to a node
+         * further down the tree, so one stamp per node is enough.
          */
-        private void rejectRepeat(JsonParser parser, @Nullable FieldNameSlot slot, String fieldName, int stamp)
-            throws JsonParseException {
+        private void rejectRepeat(JsonParser parser, @Nullable FieldNameSlot slot, String fieldName, int stamp) throws JsonParseException {
             if (slot != null) {
                 if (seenInObject[slot.id] == stamp) {
                     throw duplicateField(parser, fieldName);
@@ -1970,14 +1983,14 @@ public class NdJsonPageDecoder implements Closeable {
                 seenInObject[slot.id] = stamp;
                 return;
             }
-            if (overflowSeen == null) {
-                overflowSeen = new HashSet<>();
+            if (overflowNames == null) {
+                overflowNames = new NameScope();
             }
             if (overflowStamp != stamp) {
-                overflowSeen.clear();
+                overflowNames.reset();
                 overflowStamp = stamp;
             }
-            if (overflowSeen.add(fieldName) == false) {
+            if (overflowNames.add(fieldName) == false) {
                 throw duplicateField(parser, fieldName);
             }
         }
@@ -2893,17 +2906,21 @@ public class NdJsonPageDecoder implements Closeable {
      * {@link JsonParser#skipChildren()} that also rejects a name repeated within any object of the skipped subtree.
      * {@link NdJsonUtils#DECODE_JSON_FACTORY} leaves duplicate detection to the decoder, so a subtree the projection
      * does not decode must still be checked, or whether a record drops would depend on what the query projects.
-     * Allocates only when the value is an object or array.
+     * <p>
+     * The names of each open object are held in {@link #skipScopes}, one {@link NameScope} per nesting depth, reused
+     * for every skipped value this decoder reads. A scope is reset when an object opens at its depth, not when one
+     * closes, so a walk abandoned by an exception leaves nothing for the next one to trip over.
      */
-    private static void skipValue(JsonParser parser) throws IOException {
+    private void skipValue(JsonParser parser) throws IOException {
         JsonToken token = parser.currentToken();
         if (token != JsonToken.START_OBJECT && token != JsonToken.START_ARRAY) {
             return;
         }
-        // One entry per open container: the names read so far for an object, null for an array.
-        ArrayList<HashSet<String>> scopes = new ArrayList<>();
-        scopes.add(token == JsonToken.START_OBJECT ? new HashSet<>() : null);
-        while (scopes.isEmpty() == false) {
+        int depth = 0;
+        if (token == JsonToken.START_OBJECT) {
+            openSkipScope(0);
+        }
+        while (true) {
             token = parser.nextToken();
             if (token == null) {
                 return;
@@ -2911,16 +2928,91 @@ public class NdJsonPageDecoder implements Closeable {
             switch (token) {
                 case FIELD_NAME -> {
                     String name = parser.currentName();
-                    if (scopes.getLast().add(name) == false) {
+                    if (skipScopes[depth].add(name) == false) {
                         throw duplicateField(parser, name);
                     }
                 }
-                case START_OBJECT -> scopes.add(new HashSet<>());
-                case START_ARRAY -> scopes.add(null);
-                case END_OBJECT, END_ARRAY -> scopes.removeLast();
+                case START_OBJECT -> openSkipScope(++depth);
+                // An array takes a depth of its own so the object it sits in keeps its scope, and holds no names.
+                case START_ARRAY -> depth++;
+                case END_OBJECT, END_ARRAY -> {
+                    if (depth-- == 0) {
+                        return;
+                    }
+                }
                 case VALUE_EMBEDDED_OBJECT, VALUE_STRING, VALUE_NUMBER_INT, VALUE_NUMBER_FLOAT, VALUE_TRUE, VALUE_FALSE, VALUE_NULL,
                     NOT_AVAILABLE -> {
                 }
+            }
+        }
+    }
+
+    /** Readies the scope at {@code depth} for an object that has just opened there. */
+    private void openSkipScope(int depth) {
+        if (depth == skipScopes.length) {
+            skipScopes = Arrays.copyOf(skipScopes, depth * 2);
+        }
+        NameScope scope = skipScopes[depth];
+        if (scope == null) {
+            skipScopes[depth] = new NameScope();
+        } else {
+            scope.reset();
+        }
+    }
+
+    /**
+     * The names read so far in one JSON object, kept for reuse by the next object checked in the same place. The
+     * first two names sit in fields, so an object of one or two members never touches the set, and the set is
+     * cleared for the next object rather than allocated again.
+     */
+    private static final class NameScope {
+        /**
+         * A set that held more names than this is dropped on reset rather than cleared: clearing walks the whole
+         * table, so one very wide object would otherwise tax every later object checked here, and pin its names.
+         */
+        static final int MAX_RETAINED_NAMES = 1024;
+
+        @Nullable
+        private String first;
+        @Nullable
+        private String second;
+        @Nullable
+        private HashSet<String> rest;
+        private boolean restInUse;
+
+        /** Records {@code name}; {@code false} if this object has already named it. */
+        boolean add(String name) {
+            if (first == null) {
+                first = name;
+                return true;
+            }
+            if (name.equals(first)) {
+                return false;
+            }
+            if (second == null) {
+                second = name;
+                return true;
+            }
+            if (name.equals(second)) {
+                return false;
+            }
+            if (rest == null) {
+                rest = new HashSet<>();
+            }
+            restInUse = true;
+            return rest.add(name);
+        }
+
+        void reset() {
+            first = null;
+            second = null;
+            if (restInUse) {
+                if (rest.size() > MAX_RETAINED_NAMES) {
+                    rest = null;
+                } else {
+                    rest.clear();
+                }
+                restInUse = false;
             }
         }
     }

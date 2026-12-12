@@ -1294,6 +1294,72 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
+     * The scopes that hold a skipped subtree's names are reused from one skipped value to the next. Names left in
+     * one by an earlier object, including an object whose walk a repeat cut short and one wide enough that its set
+     * is thrown away, must not make a later object at the same depth look like it repeats them.
+     */
+    public void testSkippedSubtreeScopesDoNotCarryNamesBetweenObjects() throws IOException {
+        StringBuilder wide = new StringBuilder("{\"v\":1,\"x\":{\"a\":0");
+        for (int i = 0; i < 3000; i++) {
+            wide.append(",\"k").append(i).append("\":").append(i);
+        }
+        wide.append("}}\n");
+        String four = "\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4},\"z\":[{\"a\":1,\"b\":2,\"c\":3,\"d\":4}]}";
+        String ndjson = "{\"v\":2,"
+            + four
+            + "}\n"
+            + "{\"v\":3,\"x\":{\"y\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"c\":5}}}\n"
+            + "{\"v\":4,"
+            + four
+            + "}\n"
+            + wide
+            + "{\"v\":5,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k2999\":3}}\n"
+            + "{\"v\":6,\"x\":{\"a\":0,\"k1\":1,\"k2\":2,\"k1\":3}}\n";
+        try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+            LongBlock v = page.getBlock(0);
+            assertEquals("only the two records that repeat a name drop", 4, v.getPositionCount());
+            assertEquals(2L, v.getLong(0));
+            assertEquals(4L, v.getLong(1));
+            assertEquals(1L, v.getLong(2));
+            assertEquals(5L, v.getLong(3));
+        }
+        drainWarnings();
+    }
+
+    /**
+     * A repeated name is still rejected when the value after it cannot be read, but the line is then reported for
+     * that second fault: the tokeniser reads the start of a value before the decoder gets to check its name.
+     */
+    public void testRepeatedKeyBeforeUnreadableValueDropsAsMalformed() throws IOException {
+        for (String bad : List.of("{\"v\":2,\"v\":tru}", "{\"v\":2,\"v\" 3}", "{\"v\":2,\"x\":{\"a\":1,\"a\":tru}}")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":5}\n";
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("v", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.PERMISSIVE,
+                    "test://duplicate",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(bad, 2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+            }
+            assertThat(bad, String.join("\n", warnings), Matchers.containsString("row [2]: malformed JSON"));
+            drainWarnings();
+        }
+    }
+
+    /**
      * Names past the per-node slot cap are checked through a fallback set, so a repeat among them is still caught, and
      * it is scoped to one object: the same overflow names on the next record are fine.
      */

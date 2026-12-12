@@ -223,6 +223,10 @@
                       "type": "long",
                       "index": false
                     },
+                    "peak_memory_bytes": {
+                      "type": "long",
+                      "index": false
+                    },
                     "wait_ns": {
                       "type": "long",
                       "index": false

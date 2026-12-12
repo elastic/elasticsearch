@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.fetch;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.OriginalIndices;
@@ -72,6 +73,7 @@ import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -114,6 +116,10 @@ import java.util.stream.IntStream;
 public final class FetchService {
     private static final Logger logger = LogManager.getLogger(FetchService.class);
 
+    /**
+     * A coordinator that knows the peak memory header takes it off a response that succeeded, so it never reaches the client.
+     */
+    private static final TransportVersion SEARCH_PEAK_MEMORY = TransportVersion.fromName("search_peak_memory");
     /**
      * A jumbo size no page reaches, so {@link ValuesSourceReaderOperator} loads each slice as one page.
      */
@@ -173,39 +179,49 @@ public final class FetchService {
 
     /**
      * Sends a fetch request to {@code target}, a node of this cluster, as a child of the task of the query. The response is
-     * read on the search pool, into the block factory of this node. A request to this node is handed over without
+     * read on the search pool, and its pages charge the query. A request to this node is handed over without
      * serialization, through the same handler and the same authorization.
      */
     public void sendFetch(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
-        sendFetch(transportService, blockFactory, target, request, parentTask, listener);
+        // a part of the query its task already coordinates
+        TaskId queryId = new TaskId(clusterService.localNode().getId(), parentTask.getId());
+        QueryScheduler.QueryPart part = searchService.queryPart(queryId, parentTask);
+        sendFetch(transportService, blockFactory, bigArrays, part, target, request, parentTask, listener);
     }
 
     /**
      * {@link #sendFetch(DiscoveryNode, FetchRequest, Task, ActionListener)} without the rest of the service, so the tests of
      * the fetch operator send their requests the same way.
      *
-     * @param blockFactory reads the blocks of the response
+     * @param blockFactory the root block factory of the node
+     * @param part         a part of the query, which the pages of the response charge. Closes once {@code listener} completed, and
+     *                     the query stays tracked until the pages are released.
      */
     static void sendFetch(
         TransportService transportService,
         BlockFactory blockFactory,
+        BigArrays bigArrays,
+        QueryScheduler.QueryPart part,
         DiscoveryNode target,
         FetchRequest request,
         Task parentTask,
         ActionListener<FetchResponse> listener
     ) {
-        transportService.sendChildRequest(
-            target,
-            FETCH_ACTION_NAME,
-            request,
-            parentTask,
-            TransportRequestOptions.EMPTY,
-            new ActionListenerResponseHandler<>(
-                listener,
-                in -> readResponse(in, blockFactory, transportService.getThreadPool().getThreadContext()),
-                transportService.getThreadPool().executor(ThreadPool.Names.SEARCH)
-            )
-        );
+        ActionListener.run(ActionListener.releaseAfter(listener, part), l -> {
+            BlockFactory queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
+            transportService.sendChildRequest(
+                target,
+                FETCH_ACTION_NAME,
+                request,
+                parentTask,
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    l,
+                    in -> readResponse(in, queryBlockFactory, transportService.getThreadPool().getThreadContext()),
+                    transportService.getThreadPool().executor(ThreadPool.Names.SEARCH)
+                )
+            );
+        });
     }
 
     private static FetchResponse readResponse(StreamInput in, BlockFactory blockFactory, ThreadContext threadContext) throws IOException {
@@ -261,6 +277,7 @@ public final class FetchService {
             (request, channel, task) -> execute(
                 request,
                 (CancellableTask) task,
+                channel.getVersion().supports(SEARCH_PEAK_MEMORY),
                 new ChannelActionListener<>(channel, blockFactory.breaker())
             )
         );
@@ -271,7 +288,14 @@ public final class FetchService {
      * the authorization of the request.
      */
     void execute(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
-        new Execution(request, task, listener).start();
+        execute(request, task, true, listener);
+    }
+
+    /**
+     * @param peakMemoryHeader whether a response that succeeds also sends the peak memory in a header, in case it fails to send
+     */
+    void execute(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
+        new Execution(request, task, peakMemoryHeader, listener).start();
     }
 
     /**
@@ -281,6 +305,7 @@ public final class FetchService {
         private final long startNanos = System.nanoTime();
         private final FetchRequest request;
         private final CancellableTask task;
+        private final boolean peakMemoryHeader;
         private final ActionListener<FetchResponse> listener;
         /**
          * The context of each shard the request opened, in request order. A request that fails to open a shard opens no
@@ -296,13 +321,22 @@ public final class FetchService {
          */
         private final QueryLoad load = new QueryLoad();
         private final AtomicBoolean released = new AtomicBoolean();
+        /**
+         * The part of the query the request is, a child of the query's task. Its drivers allocate through the query's breaker,
+         * so the memory of the fetch is the query's.
+         */
+        private final QueryScheduler.QueryPart part;
+        private final BlockFactory queryBlockFactory;
 
-        Execution(FetchRequest request, CancellableTask task, ActionListener<FetchResponse> listener) {
+        Execution(FetchRequest request, CancellableTask task, boolean peakMemoryHeader, ActionListener<FetchResponse> listener) {
             this.request = request;
             this.task = task;
+            this.peakMemoryHeader = peakMemoryHeader;
             this.listener = listener;
             this.contexts = new ArrayList<>(request.shards().size());
             this.indexShards = new ArrayList<>(request.shards().size());
+            this.part = searchService.queryPart(task);
+            this.queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
         }
 
         void start() {
@@ -408,7 +442,12 @@ public final class FetchService {
                 request.clusterAlias(),
                 SplitShardCountSummary.UNSET
             );
-            SearchContext searchContext = searchService.createSearchContext(readerContext, shardRequest, SearchService.NO_TIMEOUT);
+            SearchContext searchContext = searchService.createSearchContext(
+                readerContext,
+                shardRequest,
+                SearchService.NO_TIMEOUT,
+                searchService.queryPart(task)
+            );
             boolean success = false;
             try {
                 // reads the fields as the query phase did, a name under a flattened field included
@@ -520,7 +559,7 @@ public final class FetchService {
             List<List<Page>> pagesBySlice
         ) {
             LocalCircuitBreaker localBreaker = new LocalCircuitBreaker(
-                blockFactory.breaker(),
+                queryBlockFactory.breaker(),
                 localBreakerSettings.overReservedBytes(),
                 localBreakerSettings.maxOverReservedBytes()
             );
@@ -529,8 +568,8 @@ public final class FetchService {
             boolean success = false;
             try {
                 DriverContext driverContext = new DriverContext(
-                    bigArrays,
-                    blockFactory.newChildFactory(localBreaker),
+                    queryBlockFactory.bigArrays(),
+                    queryBlockFactory.newChildFactory(localBreaker),
                     localBreakerSettings,
                     DESCRIPTION
                 );
@@ -598,6 +637,10 @@ public final class FetchService {
                 TimeValue.timeValueNanos(response.tookNanos())
             );
             try {
+                if (peakMemoryHeader) {
+                    // a response that trips the breaker while it is serialized goes back as an error, which carries the header
+                    writePeakMemory();
+                }
                 ActionListener.respondAndRelease(listener, response);
             } finally {
                 release();
@@ -619,20 +662,35 @@ public final class FetchService {
                     new PlanTimeProfile(),
                     0L,
                     load,
+                    part.peakMemoryBytes(),
                     false,
                     null,
                     null
                 );
             }
-            return DriverCompletionInfo.excludingProfiles(drivers, 0L, load, false);
+            return DriverCompletionInfo.excludingProfiles(drivers, 0L, load, part.peakMemoryBytes(), false);
         }
 
+        /**
+         * Fails the request. The peak memory of the query goes in a response header, as the failure can't carry it.
+         */
         private void fail(Exception e) {
             try {
-                listener.onFailure(e);
+                writePeakMemory();
             } finally {
-                release();
+                try {
+                    listener.onFailure(e);
+                } finally {
+                    release();
+                }
             }
+        }
+
+        private void writePeakMemory() {
+            FailedComputeUsageHeader.write(
+                transportService.getThreadPool().getThreadContext(),
+                DriverCompletionInfo.EMPTY.withPeakMemory(part.peakMemoryBytes())
+            );
         }
 
         /**
@@ -644,6 +702,8 @@ public final class FetchService {
             if (released.compareAndSet(false, true) == false) {
                 return;
             }
+            // the pages of the response may outlive it, the query stays tracked until they are released
+            part.close();
             searchService.getFreeContextExecutor().execute(new AbstractRunnable() {
                 @Override
                 protected void doRun() {

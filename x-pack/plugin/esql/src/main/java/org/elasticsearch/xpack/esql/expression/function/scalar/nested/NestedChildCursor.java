@@ -26,12 +26,23 @@ interface NestedChildCursor {
      */
     boolean take(int ordinal, int[][] handles);
 
-    /** Starts loading the fields of the first {@code children} recorded in {@code handles}. */
+    /**
+     * Starts loading the fields of the first {@code children} recorded in {@code handles}. Called only when at least one field is
+     * read.
+     */
     void load(int children, int[][] handles);
 
     /**
-     * The fields of the next loaded children, in the order they were recorded: one block per field, each with between one and all
-     * of the children not yet given. Only called when at least one field is read. The caller owns the blocks.
+     * The fields of the next loaded children, in the order they were recorded: exactly one block per field, every block with the same
+     * position count, between one and all of the children not yet given. Only called when at least one field is read. The caller owns
+     * the blocks.
      */
     Block[] loaded();
+
+    /**
+     * Called exactly once when the expansion this cursor was opened for closes, whether it gave all its rows, was closed early or
+     * failed. A cursor that holds blocks it loaded but has not yet given through {@link #loaded} must release them here, as nobody
+     * will ask for them.
+     */
+    void expansionClosed();
 }

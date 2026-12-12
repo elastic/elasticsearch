@@ -531,6 +531,13 @@ public final class NestedChildren implements Releasable {
         }
 
         /**
+         * Releases nothing: children handed to the reader and not given back stay in the reader, which this source closes, and the
+         * next {@link #open} refuses while they are there.
+         */
+        @Override
+        public void expansionClosed() {}
+
+        /**
          * The first {@code children} of {@code values}, as a constant vector when they are all the same. The reader only
          * splits the children it loads into pages of bounded bytes when their shards and segments are constant and their
          * docs do not decrease.

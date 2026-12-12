@@ -16,6 +16,9 @@ interface NestedChildSource extends Releasable {
     /** Expands the rows of {@code page} into at most {@code maxRows} rows per call. Does not take {@code page}. */
     NestedExpansion expand(Page page, int maxRows);
 
-    /** The rows each expanded row repeats, as a page. Takes {@code page}; the caller owns the result. */
+    /**
+     * The rows each expanded row repeats, as a page. Takes {@code page} and the caller owns the result. If it throws it has not
+     * taken {@code page}, so it must not release it: the caller still owns it and releases it.
+     */
     Page repeated(Page page);
 }

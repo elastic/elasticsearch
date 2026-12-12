@@ -42,7 +42,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
     private final NestedChildSource source;
     private final int pageSize;
 
-    private NestedExpandOperator(String description, NestedChildSource source, int pageSize) {
+    NestedExpandOperator(String description, NestedChildSource source, int pageSize) {
         this.description = description;
         this.source = source;
         this.pageSize = pageSize;
@@ -51,7 +51,17 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
     @Override
     protected ReleasableIterator<Page> receive(Page page) {
         NestedExpansion expansion = source.expand(page, pageSize);
-        return new Expanded(source.repeated(page), expansion);
+        Page repeated = null;
+        try {
+            repeated = source.repeated(page);
+        } finally {
+            if (repeated == null) {
+                // The source did not take the page, which the caller releases when this throws; the expansion is ours to close,
+                // or every later page would find it still open.
+                expansion.close();
+            }
+        }
+        return new Expanded(repeated, expansion);
     }
 
     /** Pages of the rows of {@code page} with its objects. Owns {@code page} until the last rows are given or it is closed. */

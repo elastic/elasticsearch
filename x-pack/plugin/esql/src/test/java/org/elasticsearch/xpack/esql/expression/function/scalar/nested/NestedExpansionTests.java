@@ -10,6 +10,7 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.core.Releasables;
@@ -17,11 +18,14 @@ import org.elasticsearch.core.Releasables;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Expands parents through {@link NestedExpander} over an in-memory {@link NestedChildCursor}, so the rows it gives are checked
@@ -30,7 +34,8 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 public class NestedExpansionTests extends ComputeTestCase {
     /**
      * Parent {@code p} has {@code children[p]} children, child {@code c} of it holds {@code 100 * p + c} in each field, and loaded
-     * children are given in parts of at most {@code part}.
+     * children are given in parts of at most {@code part}. Like a reader, it holds the loaded children as blocks until they are all
+     * given, and releases them when its expansion closes first.
      */
     private static final class FakeCursor implements NestedChildCursor {
         private final BlockFactory blockFactory;
@@ -42,6 +47,8 @@ public class NestedExpansionTests extends ComputeTestCase {
         private long[] pending = new long[0];
         private int given;
         private int loads;
+        private Block[] held;
+        private int closes;
 
         FakeCursor(BlockFactory blockFactory, int[] children, int fields, int part) {
             this.blockFactory = blockFactory;
@@ -74,6 +81,10 @@ public class NestedExpansionTests extends ComputeTestCase {
                 pending[i] = handles[0][i];
             }
             given = 0;
+            held = new Block[fields];
+            for (int f = 0; f < fields; f++) {
+                held[f] = blockFactory.newLongArrayVector(pending, count).asBlock();
+            }
         }
 
         @Override
@@ -86,7 +97,23 @@ public class NestedExpansionTests extends ComputeTestCase {
             for (int f = 0; f < fields; f++) {
                 blocks[f] = blockFactory.newLongArrayVector(values, count).asBlock();
             }
+            if (given == pending.length) {
+                releaseHeld();
+            }
             return blocks;
+        }
+
+        @Override
+        public void expansionClosed() {
+            closes++;
+            releaseHeld();
+        }
+
+        private void releaseHeld() {
+            if (held != null) {
+                Releasables.closeExpectNoException(held);
+                held = null;
+            }
         }
     }
 
@@ -233,6 +260,91 @@ public class NestedExpansionTests extends ComputeTestCase {
             expansion.close();
             assertThat(expansion.hasNext(), is(false));
             expander.expand(children.length, 4, () -> cursor).close();
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** Closing an expansion before its loaded children are all given tells the cursor once, and the cursor releases them. */
+    public void testClosingMidExpansionTellsTheCursorOnceSoItReleasesWhatItHolds() {
+        int[] children = { 4, 0, 6, 3 };
+        DriverContext context = context();
+        FakeCursor cursor = new FakeCursor(context.blockFactory(), children, 2, 1);
+        try (NestedExpander expander = new NestedExpander(context, "test", longs(2), 1)) {
+            NestedExpansion expansion = expander.expand(children.length, 4, () -> cursor);
+            Releasables.closeExpectNoException(expansion.next().fields());
+            assertThat("the cursor still holds the children not yet given", cursor.held, notNullValue());
+            assertThat(cursor.closes, equalTo(0));
+            expansion.close();
+            assertThat(cursor.closes, equalTo(1));
+            assertThat(cursor.held, nullValue());
+            expansion.close();
+            assertThat("closing again does not tell it again", cursor.closes, equalTo(1));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** An expansion that gives every row tells the cursor once, when it is closed. */
+    public void testFullDrainTellsTheCursorOnce() {
+        int[] children = { 2, 0, 3 };
+        DriverContext context = context();
+        FakeCursor cursor = new FakeCursor(context.blockFactory(), children, 1, 2);
+        try (NestedExpander expander = new NestedExpander(context, "test", longs(1), 1)) {
+            NestedExpansion expansion = expander.expand(children.length, 4, () -> cursor);
+            assertThat(expandAll(expansion, 4, new ArrayList<>()), equalTo(expected(children, 1)));
+            assertThat(cursor.closes, equalTo(0));
+            expansion.close();
+            assertThat(cursor.closes, equalTo(1));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A source that fails to repeat the page leaves the page with the operator, which releases it once, and the operator closes the
+     * expansion it opened, so the next page expands.
+     */
+    public void testRepeatingThePageFailingClosesTheExpansionAndReleasesThePageOnce() {
+        int[] children = { 2, 0, 1 };
+        DriverContext context = context();
+        FakeCursor cursor = new FakeCursor(context.blockFactory(), children, 1, Integer.MAX_VALUE);
+        NestedExpander expander = new NestedExpander(context, "test", longs(1), 1);
+        AtomicBoolean fail = new AtomicBoolean(true);
+        NestedChildSource source = new NestedChildSource() {
+            @Override
+            public NestedExpansion expand(Page page, int maxRows) {
+                return expander.expand(page.getPositionCount(), maxRows, () -> cursor);
+            }
+
+            @Override
+            public Page repeated(Page page) {
+                if (fail.getAndSet(false)) {
+                    throw new IllegalStateException("cannot repeat");
+                }
+                return page;
+            }
+
+            @Override
+            public void close() {
+                expander.close();
+            }
+        };
+        try (NestedExpandOperator operator = new NestedExpandOperator("test", source, 10)) {
+            Block first = context.blockFactory().newConstantIntBlockWith(7, children.length);
+            first.incRef();
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> operator.addInput(new Page(first)));
+            assertThat(e.getMessage(), equalTo("cannot repeat"));
+            assertThat(cursor.closes, equalTo(1));
+            assertThat("the operator released the page but not the reference the test kept", first.hasReferences(), is(true));
+            first.decRef();
+            assertThat("and released it only once", first.isReleased(), is(true));
+
+            operator.addInput(new Page(context.blockFactory().newConstantIntBlockWith(7, children.length)));
+            Page out = operator.getOutput();
+            try {
+                assertThat(out.getPositionCount(), equalTo(4));
+                assertThat(out.getBlockCount(), equalTo(2));
+            } finally {
+                out.releaseBlocks();
+            }
         }
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }

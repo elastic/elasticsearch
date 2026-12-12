@@ -42,7 +42,6 @@ final class NestedExpansion implements Releasable {
     private int rows;
     private int children;
     private int nextRow;
-    private int pendingChildren;
     private boolean closed;
 
     private int parent;
@@ -90,12 +89,13 @@ final class NestedExpansion implements Releasable {
             nextRow = rows;
             return new Rows(rowParents, start, rows - start, new Block[0]);
         }
-        if (pendingChildren == 0) {
+        if (children == 0) {
             nextRow = rows;
             return new Rows(rowParents, start, rows - start, nulls(rows - start));
         }
         Block[] loaded = cursor.loaded();
         try {
+            assert loadedAsDocumented(loaded);
             int available = loaded[0].getPositionCount();
             int end = start;
             for (int taken = 0; end < rows && (rowChildren[end] < 0 || taken < available); end++) {
@@ -103,7 +103,6 @@ final class NestedExpansion implements Releasable {
                     taken++;
                 }
             }
-            pendingChildren -= available;
             nextRow = end;
             Block[] fields = fields(loaded, start, end);
             loaded = null;
@@ -113,6 +112,16 @@ final class NestedExpansion implements Releasable {
                 Releasables.closeExpectNoException(loaded);
             }
         }
+    }
+
+    /** One block per field, all with the same position count, as {@link NestedChildCursor#loaded} promises. */
+    private boolean loadedAsDocumented(Block[] loaded) {
+        assert loaded.length == types.length : "expected [" + types.length + "] blocks but the cursor gave [" + loaded.length + "]";
+        for (Block block : loaded) {
+            assert block.getPositionCount() == loaded[0].getPositionCount()
+                : "blocks of [" + block.getPositionCount() + "] and [" + loaded[0].getPositionCount() + "] positions";
+        }
+        return true;
     }
 
     private Block[] nulls(int count) {
@@ -223,7 +232,6 @@ final class NestedExpansion implements Releasable {
             children = parentStartChildren;
             entered = false;
         }
-        pendingChildren = children;
         if (types.length > 0 && children > 0) {
             cursor.load(children, buffers.handles);
         }
@@ -233,7 +241,11 @@ final class NestedExpansion implements Releasable {
     public void close() {
         if (closed == false) {
             closed = true;
-            onClose.run();
+            try {
+                cursor.expansionClosed();
+            } finally {
+                onClose.run();
+            }
         }
     }
 }

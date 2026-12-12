@@ -11,10 +11,10 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.CountDistinctBooleanAggregatorFunctionSupplier;
-import org.elasticsearch.compute.aggregation.CountDistinctBytesRefAggregatorFunctionSupplier;
-import org.elasticsearch.compute.aggregation.CountDistinctDoubleAggregatorFunctionSupplier;
-import org.elasticsearch.compute.aggregation.CountDistinctIntAggregatorFunctionSupplier;
-import org.elasticsearch.compute.aggregation.CountDistinctLongAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.CountDistinctV2BytesRefAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.CountDistinctV2DoubleAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.CountDistinctV2IntAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.CountDistinctV2LongAggregatorFunctionSupplier;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -73,21 +73,21 @@ public class CountDistinct extends UnaryAggregateFunction
     private static final Map<DataType, Function<Integer, AggregatorFunctionSupplier>> SUPPLIERS = Map.ofEntries(
         // Booleans ignore the precision because there are only two possible values anyway
         Map.entry(DataType.BOOLEAN, (precision) -> new CountDistinctBooleanAggregatorFunctionSupplier()),
-        Map.entry(DataType.LONG, CountDistinctLongAggregatorFunctionSupplier::new),
-        Map.entry(DataType.DATETIME, CountDistinctLongAggregatorFunctionSupplier::new),
-        Map.entry(DataType.DATE_NANOS, CountDistinctLongAggregatorFunctionSupplier::new),
-        Map.entry(DataType.INTEGER, CountDistinctIntAggregatorFunctionSupplier::new),
-        Map.entry(DataType.DOUBLE, CountDistinctDoubleAggregatorFunctionSupplier::new),
-        Map.entry(DataType.KEYWORD, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.IP, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.VERSION, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.TEXT, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.TSID_DATA_TYPE, CountDistinctBytesRefAggregatorFunctionSupplier::new),
-        Map.entry(DataType.FLATTENED, CountDistinctBytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.LONG, CountDistinctV2LongAggregatorFunctionSupplier::new),
+        Map.entry(DataType.DATETIME, CountDistinctV2LongAggregatorFunctionSupplier::new),
+        Map.entry(DataType.DATE_NANOS, CountDistinctV2LongAggregatorFunctionSupplier::new),
+        Map.entry(DataType.INTEGER, CountDistinctV2IntAggregatorFunctionSupplier::new),
+        Map.entry(DataType.DOUBLE, CountDistinctV2DoubleAggregatorFunctionSupplier::new),
+        Map.entry(DataType.KEYWORD, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.IP, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.VERSION, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.TEXT, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.TSID_DATA_TYPE, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.FLATTENED, CountDistinctV2BytesRefAggregatorFunctionSupplier::new),
         // Geo-grid types are encoded as long values
-        Map.entry(DataType.GEOHASH, CountDistinctLongAggregatorFunctionSupplier::new),
-        Map.entry(DataType.GEOTILE, CountDistinctLongAggregatorFunctionSupplier::new),
-        Map.entry(DataType.GEOHEX, CountDistinctLongAggregatorFunctionSupplier::new)
+        Map.entry(DataType.GEOHASH, CountDistinctV2LongAggregatorFunctionSupplier::new),
+        Map.entry(DataType.GEOTILE, CountDistinctV2LongAggregatorFunctionSupplier::new),
+        Map.entry(DataType.GEOHEX, CountDistinctV2LongAggregatorFunctionSupplier::new)
     );
 
     private static final int DEFAULT_PRECISION = 3000;

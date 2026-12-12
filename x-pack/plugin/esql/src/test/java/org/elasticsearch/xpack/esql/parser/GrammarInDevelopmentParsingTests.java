@@ -28,6 +28,10 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
     public void testDevelopmentSubqueryJoin() throws Exception {
         parse("row a = 1 | left outer join (row b = 2) on b", "left");
         parse("row a = 1 | inner join (row b = 2) on b", "inner");
+        parse("row a = 1 | left join (row b = 2) on b", "left");
+        parse("row a = 1 | left join idx on b", "left");
+        parse("row a = 1 | join (row b = 2) on b", "join");
+        parse("row a = 1 | join idx on b", "join");
     }
 
     public void testDevelopmentMatch() throws Exception {

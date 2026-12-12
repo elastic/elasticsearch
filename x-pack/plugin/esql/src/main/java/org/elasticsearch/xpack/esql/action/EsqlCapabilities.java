@@ -1253,6 +1253,13 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * The short forms of a JOIN on a subquery: {@code LEFT JOIN} for {@code LEFT OUTER JOIN}, {@code JOIN} for {@code INNER JOIN},
+         * and a bare name for a subquery that only reads it, as in {@code FROM a | JOIN b ON key} for
+         * {@code FROM a | INNER JOIN (FROM b) ON key}. The name can be an index, view, dataset or named subquery, as in {@code FROM}.
+         */
+        JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),

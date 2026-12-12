@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -36,8 +37,10 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWitho
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -47,6 +50,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
+import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -77,6 +81,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -256,7 +261,8 @@ public record TranslationContext(
         if (cmd.promqlPlan() instanceof VectorBinaryOperator op) {
             VectorMatch match = op.match();
             if (match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) {
-                return doTranslateFinal(op.translate(this).plan(), false);
+                IntermediateResult matched = op.translate(this);
+                return doTranslateFinal(emitTimeSeriesAlias(matched, new NameId()), false);
             }
         }
 
@@ -721,6 +727,129 @@ public record TranslationContext(
             return null;
         }
         return input.label(label);
+    }
+
+    /**
+     * The time series metadata of every label of a finished table. Each label column is written over the table's finest
+     * packing, as a relabel can give a column a value the packing does not hold, and a null column is an absent label.
+     */
+    public Expression timeSeriesMetadata(IntermediateResult table) {
+        Source source = cmd.source();
+        Set<String> finest = table.schema().finestSkip();
+        Expression metadata = finest == null ? Literal.keyword(source, "{}") : packed(table, finest);
+        for (String label : table.schema().labels()) {
+            Attribute column = table.label(label);
+            Expression value = column == null ? new Literal(source, null, DataType.KEYWORD)
+                : DataType.isString(column.dataType()) ? column
+                : new ToString(source, column, configuration());
+            metadata = new TimeSeriesMetadataSet(
+                source,
+                metadata,
+                Literal.keyword(source, labelName(label)),
+                value,
+                labelPath(label),
+                roots
+            );
+        }
+        return metadata;
+    }
+
+    /**
+     * The keys of the source field holding {@code label}, the path a label written into time series metadata takes so that it reads
+     * as the source holds it. A passthrough object holds its fields by their names below it, dots and all, as the synthetic
+     * source writes them, and every other object nests at each dot: remote write keeps {@code pod} at {@code [labels, pod]}.
+     * The root aliases of a passthrough object are not source fields, so the longest field name holding the label is the one.
+     * A label no dimension holds, as a relabel writes one, is a field of its own name.
+     */
+    public List<String> labelPath(String label) {
+        String name = labelName(label);
+        String field = null;
+        for (Attribute attribute : cmd.child().output()) {
+            if (attribute instanceof FieldAttribute dimension
+                && dimension.isDimension()
+                && labelName(dimension.fieldName().string()).equals(name)
+                && (field == null || dimension.fieldName().string().length() > field.length())) {
+                field = dimension.fieldName().string();
+            }
+        }
+        if (field == null) {
+            return List.of(name);
+        }
+        List<String> keys = List.of(field.split("\\."));
+        for (IndexResolution resolution : analyzer.indexResolution().values()) {
+            if (resolution.isValid() == false) {
+                continue;
+            }
+            Map<String, EsField> mapping = resolution.get().mapping();
+            for (int i = 0; i < keys.size() - 1 && mapping.get(keys.get(i)) instanceof EsField object; i++) {
+                if (object.isPassthrough()) {
+                    var path = new ArrayList<>(keys.subList(0, i + 1));
+                    path.add(String.join(".", keys.subList(i + 1, keys.size())));
+                    return path;
+                }
+                mapping = object.getProperties();
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * A finished table over {@code plan}, whose labels are in the time series metadata {@code metadata}: every label column {@code wanted}
+     * names reads its values out of it, and its finest packing, the table's one time series metadata column, leaves its labels out of
+     * it in place of {@code metadata}. The {@code promoted} labels, the ones a node declares as its own columns, stand beside
+     * the packing of every other label, which takes the place of a whole-label-set packing, so a label shows once. Where
+     * another packing is asked for too, the time series metadata keeps the labels that one holds. Where {@code wanted} asks for no
+     * packing the table carries no time series metadata, only its label columns.
+     */
+    public IntermediateResult fromTimeSeriesMetadata(
+        LogicalPlan plan,
+        Attribute metadata,
+        TranslationSchema wanted,
+        Set<String> promoted,
+        Attribute value,
+        Attribute step
+    ) {
+        Source source = cmd.source();
+        var columns = new ArrayList<Alias>();
+        var skips = new LinkedHashSet<Set<String>>();
+        for (Set<String> skip : wanted.skips()) {
+            skips.add(skip.isEmpty() ? promoted : skip);
+        }
+        if (skips.isEmpty() == false) {
+            // The one time series metadata column serves every packing asked for, each leaving more labels out of it: it leaves out only
+            // the labels all of them do. A topk without over a match asks for two that neither holds the labels of the other.
+            Set<String> finest = new TreeSet<>(skips.iterator().next());
+            skips.forEach(finest::retainAll);
+            skips.add(finest);
+            columns.add(new Alias(source, packingName(finest), unset(metadata, finest.stream())));
+        }
+        for (String label : wanted.labels()) {
+            columns.add(
+                new Alias(source, label, new TimeSeriesMetadataPath(source, metadata, Literal.keyword(source, labelName(label)), roots))
+            );
+        }
+        LogicalPlan evaluated = new Eval(source, plan, columns);
+        var output = new ArrayList<NamedExpression>(evaluated.output());
+        output.remove(metadata);
+        return new IntermediateResult(
+            new Project(source, evaluated, output),
+            new TranslationSchema(wanted.labels(), skips),
+            value,
+            step,
+            null,
+            Kind.AFTER_INITIAL_AGGREGATE
+        );
+    }
+
+    /**
+     * The double column {@code alias} defines, under its id even while its value is unresolved: an attribute taken from an
+     * unresolved alias is never bound again once a join or a projection holds it.
+     */
+    public static Attribute pinned(Alias alias) {
+        if (alias.resolved()) {
+            return alias.toAttribute();
+        }
+        return new ReferenceAttribute(alias.source(), null, alias.name(), DataType.DOUBLE, Nullability.TRUE, alias.id(), true);
     }
 
     /**

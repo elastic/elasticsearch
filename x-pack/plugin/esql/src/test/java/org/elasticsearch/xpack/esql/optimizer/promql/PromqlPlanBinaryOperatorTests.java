@@ -653,24 +653,114 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
     }
 
-    public void testVectorMatchRejectsOpaqueWithoutOperand() {
-        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql(
-                "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "
-                    + "/ on (cluster) sum by (cluster) (network.eth0.rx))"
-            )
+    /**
+     * A one-to-one match names every label of its result where it lists them, as {@code on (cluster, pod)} does, or where its
+     * left operand names its own: like a {@code by} its table is those label columns and no time series metadata, whatever its
+     * operands carry. A {@code without} over it regroups the remaining columns.
+     */
+    public void testWithoutOverAMatchNamingEveryLabelKeepsTheRemainingLabels() {
+        assumeTrue("a match over raw operands requires the time series metadata functions", containerFunctions());
+        Map<String, List<String>> labels = Map.of(
+            "sum without (pod) (network.eth0.tx / on (cluster, pod) network.eth0.rx)",
+            List.of("cluster"),
+            "sum without (pod) (abs(network.eth0.tx / on (cluster, pod) network.eth0.rx) * 2)",
+            List.of("cluster"),
+            "avg without (cluster) (sum without (region) (network.eth0.tx) / on (cluster, pod) sum by (cluster, pod) (network.eth0.rx))",
+            List.of("pod"),
+            "max without (region) (sum by (cluster, region) (network.eth0.tx) / ignoring (pod) sum without (pod) (network.eth0.rx))",
+            List.of("cluster"),
+            "count without () (network.eth0.tx / on (cluster, pod) network.eth0.rx)",
+            List.of("cluster", "pod"),
+            "sum without (pod) (sum without (region) (network.eth0.tx / on (cluster, pod, region) network.eth0.rx))",
+            List.of("cluster")
         );
+        labels.forEach((query, expected) -> {
+            List<String> names = planPromql("PROMQL index=k8s step=5m result=(" + query + ")").output()
+                .stream()
+                .map(Attribute::name)
+                .toList();
+            assertThat(query, names.subList(0, 2), equalTo(List.of("result", "step")));
+            assertThat(query, names.subList(2, names.size()), containsInAnyOrder(expected.toArray()));
+        });
+    }
+
+    /**
+     * A match naming every label of its result pairs with an operand naming its labels on those columns alone: both sides of
+     * the join are keyed on the same labels, with no time series metadata on one of them.
+     */
+    public void testMatchNamingEveryLabelPairsOnItsLabelColumns() {
+        assumeTrue("a match over raw operands requires the time series metadata functions", containerFunctions());
+        for (String query : List.of(
+            "(network.eth0.tx / on (cluster, pod) network.eth0.rx) + ignoring (region) sum by (cluster, pod) (network.cost)",
+            "(sum by (cluster, pod) (network.eth0.tx) / on (cluster, pod) network.eth0.rx) + sum by (cluster, pod) (network.cost)",
+            "sum by (cluster, pod) (network.cost) - ignoring (region) (network.eth0.tx / on (cluster, pod) network.eth0.rx)"
+        )) {
+            HashJoin join = planPromql("PROMQL index=k8s step=5m result=(" + query + ")").collect(HashJoin.class).getFirst();
+            assertThat(query, keyedLabels(join.left()), containsInAnyOrder("cluster", "pod"));
+            assertThat(query, keyedLabels(join.right()), containsInAnyOrder("cluster", "pod"));
+        }
+    }
+
+    /**
+     * A query that reads a metric no index maps, or holds a constant vector, is not matched on time series metadata yet: a join
+     * cannot take an operand over an unmapped metric as its build side, and a constant vector folds into the aggregate of
+     * the operand beside it as a scalar does. With the time series metadata functions such a query keeps the limits it has
+     * without them.
+     */
+    public void testQueryOverUnmappedMetricOrConstantVectorKeepsItsLimits() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        String concreteLabels = "vector matching requires operands with concrete label sets";
+        String without = "binary expressions with WITHOUT are not supported at this time";
+        Map<String, String> limits = Map.of(
+            "network.eth0.tx * on (cluster) nonexistent_metric",
+            concreteLabels,
+            "nonexistent_metric * on (cluster) group_left () network.eth0.tx",
+            concreteLabels,
+            "network.eth0.tx * on (cluster) sum by (cluster) (nonexistent_metric)",
+            concreteLabels,
+            "sum without (pod) (network.eth0.tx) * scalar(nonexistent_metric)",
+            without,
+            "sum without (pod) (network.eth0.tx) * vector(1)",
+            without,
+            "network.eth0.tx * on (cluster, pod, region) (network.eth0.tx + vector(1))",
+            concreteLabels,
+            "(network.eth0.tx * on (cluster, pod, region) network.eth0.rx) or vector(0)",
+            concreteLabels
+        );
+        for (var limit : limits.entrySet()) {
+            String query = "PROMQL index=k8s step=5m result=(" + limit.getKey() + ")";
+            VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
+            assertThat(query, e.getMessage(), containsString(limit.getValue()));
+        }
+        String promql = "node_memory_MemAvailable_bytes / nonexistent_metric";
+        VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
+        assertThat(
+            e.getMessage(),
+            containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
+        );
+    }
+
+    public void testVectorMatchOpaqueWithoutOperand() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "
+            + "/ on (cluster) sum by (cluster) (network.eth0.rx))";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
         assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 
-    public void testVectorMatchRejectsOpaqueSelectorOperand() {
+    /** Translates as a join of independent pipelines matched on time series metadata, which takes the time series metadata functions. */
+    public void testVectorMatchOpaqueSelectorOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql("PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) / on (cluster) network.eth0.rx)")
-        );
+        String query = "PROMQL index=k8s step=5m result=(sum by (cluster) (network.eth0.tx) / on (cluster) network.eth0.rx)";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
         assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 

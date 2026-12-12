@@ -4758,8 +4758,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * when the name has no match.
      */
     private static Type resolveFieldType(MessageType fullSchema, String name) {
+        String[] path = resolveFieldPath(fullSchema, name);
+        return path == null ? null : fullSchema.getType(path);
+    }
+
+    /**
+     * The schema path of a (possibly dotted) attribute name, under the rule of {@link #resolveFieldType}: a literal
+     * top-level match wins over dotted-path traversal, and a top-level name that itself contains a dot is one path
+     * component. Returns {@code null} when the name has no match.
+     */
+    @Nullable
+    static String[] resolveFieldPath(MessageType fullSchema, String name) {
         if (fullSchema.containsField(name)) {
-            return fullSchema.getType(name);
+            return new String[] { name };
         }
         String[] segments = name.split("\\.");
         int dotIdx = name.indexOf('.');
@@ -4767,6 +4778,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         while (dotIdx >= 0) {
             String topLevel = name.substring(0, dotIdx);
             if (fullSchema.containsField(topLevel)) {
+                String[] path = new String[1 + segments.length - prefixLen];
+                path[0] = topLevel;
                 Type field = fullSchema.getType(topLevel);
                 for (int i = prefixLen; i < segments.length; i++) {
                     if (field.isPrimitive()) {
@@ -4777,8 +4790,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         return null;
                     }
                     field = group.getType(segments[i]);
+                    path[1 + i - prefixLen] = segments[i];
                 }
-                return field;
+                return path;
             }
             dotIdx = name.indexOf('.', dotIdx + 1);
             prefixLen++;
@@ -5123,7 +5137,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /** A group whose fields are not columns of their own: it is one column, whatever it holds. */
-    private static boolean isListMapOrVariant(GroupType group) {
+    static boolean isListMapOrVariant(GroupType group) {
         return isList(group) || isMap(group) || isVariant(group);
     }
 
@@ -5149,7 +5163,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * {@code group} is anything else.
      */
     @Nullable
-    private static GroupType structListElement(GroupType group) {
+    static GroupType structListElement(GroupType group) {
         if (isList(group) == false) {
             // A map or a variant.
             return null;

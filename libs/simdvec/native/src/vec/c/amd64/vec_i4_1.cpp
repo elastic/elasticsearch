@@ -11,6 +11,16 @@
 // The "unpacked" vector has 2*packed_len bytes (high nibbles in [0..packed_len),
 // low nibbles in [packed_len..2*packed_len)). The "packed" vector has packed_len
 // bytes, each holding two 4-bit values.
+//
+// The unpacked vector is read as signed bytes, so the same kernels score both the
+// 4-bit queries of vec_doti4 and the int8 queries of vec_dotd4q8_packed. Only how
+// long the 16-bit accumulators may run before widening differs, see I16_STEPS_*.
+
+// maddubs with int4 values produces at most 15*15+15*15 = 450 per 16-bit lane.
+// Safe to accumulate floor(32767/450) = 72 iterations before signed 16-bit overflow.
+constexpr int I16_STEPS_Q4 = 64;
+// With an int8 query a lane gets at most 2*15*127 = 3810 in magnitude per iteration: 8 iterations.
+constexpr int I16_STEPS_Q8 = 8;
 
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +29,7 @@
 #include "vec_common.h"
 #include "amd64/amd64_vec_common.h"
 
+template <int i16_steps>
 static inline int32_t doti4_inner(const int8_t* query, const int8_t* doc, int32_t packed_len) {
     const __m256i mask_half_byte = _mm256_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
@@ -27,9 +38,7 @@ static inline int32_t doti4_inner(const int8_t* query, const int8_t* doc, int32_
     constexpr int stride = sizeof(__m256i);
     const int blk = packed_len & ~(stride - 1);
 
-    // maddubs with int4 values produces at most 15*15+15*15 = 450 per 16-bit lane.
-    // Safe to accumulate floor(32767/450) = 72 iterations before signed 16-bit overflow.
-    constexpr int chunk = 64 * stride;
+    constexpr int chunk = i16_steps * stride;
 
     int i = 0;
     while (i < blk) {
@@ -48,9 +57,9 @@ static inline int32_t doti4_inner(const int8_t* query, const int8_t* doc, int32_
             __m256i query_high = _mm256_loadu_si256((const __m256i*)(query + i));
             __m256i query_low = _mm256_loadu_si256((const __m256i*)(query + i + packed_len));
 
-            // _mm256_maddubs_epi16 multiplies unsigned*signed byte pairs and horizontally
-            // adds adjacent products into 16-bit results. Both operands are in [0,15] so
-            // signedness doesn't matter. Accumulate in 16-bit; widen to 32-bit after the chunk.
+            // _mm256_maddubs_epi16 multiplies unsigned*signed byte pairs (nibbles * query) and
+            // horizontally adds adjacent products into 16-bit results. Accumulate in 16-bit;
+            // widen to 32-bit after the chunk.
             acc_high16 = _mm256_add_epi16(acc_high16, _mm256_maddubs_epi16(doc_high, query_high));
             acc_low16 = _mm256_add_epi16(acc_low16, _mm256_maddubs_epi16(doc_low, query_low));
         }
@@ -72,14 +81,15 @@ static inline int32_t doti4_inner(const int8_t* query, const int8_t* doc, int32_
 }
 
 EXPORT int32_t vec_doti4(const int8_t* doc, const int8_t* query, int32_t packed_len) {
-    return doti4_inner(query, doc, packed_len);
+    return doti4_inner<I16_STEPS_Q4>(query, doc, packed_len);
 }
 
 template <
     typename TData,
     const int8_t*(*mapper)(const TData*, const int32_t, const int32_t*, const int32_t),
     int batches = 2,
-    int32_t(*out_mapper)(const int32_t*, const int32_t) = compact_output>
+    int32_t(*out_mapper)(const int32_t*, const int32_t) = compact_output,
+    int i16_steps = I16_STEPS_Q4>
 static inline void doti4_bulk_impl(
     const TData* docs,
     const int8_t* query,
@@ -93,7 +103,7 @@ static inline void doti4_bulk_impl(
     const __m256i ones = _mm256_set1_epi16(1);
     constexpr int stride = sizeof(__m256i);
     const int blk = packed_len & ~(stride - 1);
-    constexpr int chunk = 64 * stride;
+    constexpr int chunk = i16_steps * stride;
     const int lines_to_fetch = packed_len / CACHE_LINE_SIZE + 1;
 
     int c = 0;
@@ -156,8 +166,8 @@ static inline void doti4_bulk_impl(
         });
 
         for (; i < packed_len; i++) {
-            uint8_t query_high_val = (uint8_t)query[i];
-            uint8_t query_low_val = (uint8_t)query[i + packed_len];
+            int8_t query_high_val = query[i];
+            int8_t query_low_val = query[i + packed_len];
             apply_indexed<batches>([&](auto I) {
                 uint8_t doc_byte = (uint8_t)current_doc_ptrs[I][i];
                 res[I] += (doc_byte >> 4) * query_high_val;
@@ -175,7 +185,7 @@ static inline void doti4_bulk_impl(
 
     for (; c < count; c++) {
         const int8_t* doc = mapper(docs, c, offsets, pitch);
-        results[out_mapper(offsets, c)] = (f32_t)doti4_inner(query, doc, packed_len);
+        results[out_mapper(offsets, c)] = (f32_t)doti4_inner<i16_steps>(query, doc, packed_len);
     }
 }
 
@@ -194,6 +204,26 @@ EXPORT void vec_doti4_bulk_masked(
 ) {
     const int32_t block_mask = clamp_mask(mask, count);
     doti4_bulk_impl<int8_t, masked_mapper, 2, masked_output>(
+        docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
+}
+
+// four documents per batch measured faster than two for D4Q8, both in and out of cache
+EXPORT void vec_dotd4q8_packed_bulk(const int8_t* docs, const int8_t* query, int32_t packed_len, int32_t count, f32_t* results) {
+    doti4_bulk_impl<int8_t, sequential_mapper, 4, compact_output, I16_STEPS_Q8>(
+        docs, query, packed_len, packed_len, NULL, count, results);
+}
+
+EXPORT void vec_dotd4q8_packed_bulk_masked(
+    const int8_t* docs,
+    const int8_t* query,
+    int32_t packed_len,
+    int32_t pitch,
+    const int32_t mask,
+    int32_t count,
+    f32_t* results
+) {
+    const int32_t block_mask = clamp_mask(mask, count);
+    doti4_bulk_impl<int8_t, masked_mapper, 2, masked_output, I16_STEPS_Q8>(
         docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 

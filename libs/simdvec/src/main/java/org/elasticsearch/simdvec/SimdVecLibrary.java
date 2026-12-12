@@ -1069,6 +1069,48 @@ public abstract class SimdVecLibrary {
         ashFastScanBulk_raw(codes, tables, pairs, scores);
     }
 
+    // --- D4Q8: packed int4 documents x int8 query ---
+    //
+    // The documents are in the packed-nibble layout of vec_doti4, `documentBytes` bytes each, and the query is unpacked like
+    // its query, one byte per dimension, but with the int8 range. The masked variant scores only the documents whose bit is
+    // set in `mask`, at their positions.
+
+    @Function("vec_dotd4q8_packed_bulk")
+    public abstract void dotProductD4Q8PackedBulk(
+        @RawAddress @MatrixSegment(rowsParam = "count", colsParam = "documentBytes", elementBits = Byte.SIZE) MemorySegment dataset,
+        @VectorSegment(countParam = "documentBytes", elementBits = 2 * Byte.SIZE) MemorySegment query,
+        int documentBytes,
+        int count,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
+
+    @Function("vec_dotd4q8_packed_bulk_masked")
+    protected abstract void dotProductD4Q8PackedBulkMasked_raw(
+        @RawAddress @MatrixSegment(rowsParam = "count", colsParam = "pitch", elementBits = Byte.SIZE) MemorySegment dataset,
+        @VectorSegment(countParam = "documentBytes", elementBits = 2 * Byte.SIZE) MemorySegment query,
+        int documentBytes,
+        int pitch,
+        int mask,
+        int count,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE, aligned = true) MemorySegment scores
+    );
+
+    public void dotProductD4Q8PackedBulkMasked(
+        MemorySegment dataset,
+        MemorySegment query,
+        int documentBytes,
+        int pitch,
+        int mask,
+        int count,
+        MemorySegment scores
+    ) {
+        if (pitch < documentBytes) {
+            throw new IllegalArgumentException("Pitch needs to be at least " + documentBytes);
+        }
+        assert BulkMask.validate(mask, count);
+        dotProductD4Q8PackedBulkMasked_raw(dataset, query, documentBytes, pitch, mask, count, scores);
+    }
+
     // --- Corrections (DiskBBQ) ---
     //
     // The corrections kernels read a caller-described layout rather than a plain vector, so they carry

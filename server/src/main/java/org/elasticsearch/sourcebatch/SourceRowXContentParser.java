@@ -154,6 +154,8 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     private byte currentType;
     /** The column of the current scalar double, whose dense column may hold the client's spelling; -1 otherwise. */
     private int scalarDoubleCol = -1;
+    /** The array reader on the current DOUBLE element, whose text is its stored spelling or its canonical rendering. */
+    private ArrayReader doubleElementReader;
     private int cachedInt;
     private long cachedLong;
     private float cachedFloat;
@@ -305,6 +307,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
             case SourceValueType.DOUBLE -> {
                 cachedDouble = row.getDoubleValue(colIdx);
                 scalarDoubleCol = colIdx;
+                doubleElementReader = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -371,6 +374,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = reader.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = reader;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -438,6 +442,7 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
                 currentType = SourceValueType.DOUBLE;
                 cachedDouble = kv.doubleValue();
                 scalarDoubleCol = -1;
+                doubleElementReader = null;
                 currentToken = Token.VALUE_NUMBER;
             }
             case SourceValueType.STRING -> {
@@ -574,8 +579,15 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
      * client's spelling when it stored one and the canonical rendering otherwise (see {@code EscfColumnData#lexicalForms()}).
      * An array element or a key-value value renders canonically; they do not carry spellings yet.
      */
+    /** The current double's text: its stored spelling when the column or the array's child kept one, else its canonical rendering. */
     private String doubleText() {
-        return scalarDoubleCol >= 0 ? row.getStringValue(scalarDoubleCol).string() : Double.toString(cachedDouble);
+        if (scalarDoubleCol >= 0) {
+            return row.getStringValue(scalarDoubleCol).string();
+        }
+        if (doubleElementReader != null) {
+            return doubleElementReader.textValue().string();
+        }
+        return Double.toString(cachedDouble);
     }
 
     @Override

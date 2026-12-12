@@ -130,6 +130,16 @@ public class EscfColumnBuilderTests extends ESTestCase {
         }
     }
 
+    /** The same packed array with and without spellings leaves the same child pages and offsets, so the difference is the sidecar. */
+    public void testRamBytesUsedCountsArraySpellings() {
+        byte[] packed = packedDoubles(1.5, 2.5);
+        try (EscfColumnBuilder spelled = builder(); EscfColumnBuilder plain = builder()) {
+            spelled.addArray(SourceValueType.FIXED_ARRAY, packed, new XContentString.UTF8Bytes[] { utf8("1.50"), utf8("2.50") });
+            plain.addArray(SourceValueType.FIXED_ARRAY, packed);
+            assertThat(spelled.ramBytesUsed() - plain.ramBytesUsed(), greaterThanOrEqualTo((long) "1.502.50".length()));
+        }
+    }
+
     public void testUtf8ValuePromotesToUnion() {
         EscfColumnBuilder b = builder();
         b.addLong(7);
@@ -195,6 +205,45 @@ public class EscfColumnBuilderTests extends ESTestCase {
                 XContentString.UTF8Bytes spelling = laterSpelling ? utf8("2.50") : null;
                 expected.addDouble(2.5, spelling);
                 actual.addDouble(2.5, spelling);
+                assertSameColumnData("later spelling " + laterSpelling, expected.finish(rows + 1), actual.finish(rows + 1));
+            }
+        }
+    }
+
+    /** Some elements carry a spelling, so a discarded row may extend the spellings sidecar, or be the one that creates it. */
+    public void testDiscardRowUndoesDoubleArray() {
+        assertDiscardRowUndoes(EscfColumnBuilderTests::randomDoubleArrayRow, EscfColumnBuilderTests::randomUtf8StringRow);
+    }
+
+    /**
+     * A double array column without spellings gets its spellings sidecar from the first spelled element; discarding that row
+     * leaves no sidecar behind, whether or not a later row creates one again.
+     */
+    public void testDiscardRowUndoesSpelledDoubleArrayThatCreatesSpellings() {
+        for (boolean laterSpelling : new boolean[] { false, true }) {
+            try (EscfColumnBuilder expected = builder(); EscfColumnBuilder actual = builder()) {
+                int rows = between(1, 20);
+                for (int r = 0; r < rows; r++) {
+                    byte[] packed = packedDoubles(randomDouble(), randomDouble());
+                    expected.addArray(SourceValueType.FIXED_ARRAY, packed);
+                    actual.addArray(SourceValueType.FIXED_ARRAY, packed);
+                }
+
+                // add a row to be immediately discarded
+                // This represents a bad row
+                actual.addArray(
+                    SourceValueType.FIXED_ARRAY,
+                    packedDoubles(1.5, 2.5),
+                    new XContentString.UTF8Bytes[] { utf8("1.50"), null }
+                );
+                // Discard the bad row from actual
+                actual.discardRow(rows);
+
+                // Optionally, add another spelling
+                XContentString.UTF8Bytes[] spellings = laterSpelling ? new XContentString.UTF8Bytes[] { null, utf8("3.50") } : null;
+                byte[] packed = packedDoubles(2.5, 3.5);
+                expected.addArray(SourceValueType.FIXED_ARRAY, packed, spellings);
+                actual.addArray(SourceValueType.FIXED_ARRAY, packed, spellings);
                 assertSameColumnData("later spelling " + laterSpelling, expected.finish(rows + 1), actual.finish(rows + 1));
             }
         }
@@ -280,6 +329,23 @@ public class EscfColumnBuilderTests extends ESTestCase {
     private static RowWriter randomUtf8StringRow() {
         String value = randomPageCrossingString();
         return (b, row) -> b.addUtf8String(utf8Value(value));
+    }
+
+    /** A packed array of doubles, some with a spelling the canonical rendering does not produce, as the encoder stores one. */
+    private static RowWriter randomDoubleArrayRow() {
+        double[] values = new double[between(1, 4)];
+        XContentString.UTF8Bytes[] spellings = new XContentString.UTF8Bytes[values.length];
+        boolean spelled = false;
+        for (int i = 0; i < values.length; i++) {
+            values[i] = randomDouble();
+            if (randomBoolean()) {
+                spellings[i] = utf8(Double.toString(values[i]) + "0");
+                spelled = true;
+            }
+        }
+        byte[] packed = packedDoubles(values);
+        XContentString.UTF8Bytes[] forms = spelled ? spellings : null;
+        return (b, row) -> b.addArray(SourceValueType.FIXED_ARRAY, packed, forms);
     }
 
     private static RowWriter randomUtf8StringArrayRow() {
@@ -1089,8 +1155,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(List.of(1L, 2L, 3L), unionArrayLongs(col, 1));
     }
 
-    // A double's stored spelling (#163555) lives in the dense DOUBLE column's sidecar. Part 1 keeps it only there:
-    // a column that is promoted to a union drops its spellings, pinned below until part 2 carries them in union rows.
+    // A double's stored spelling lives in the sidecar of a dense DOUBLE column, or of an ARRAY column's DOUBLE child. A
+    // column that is promoted to a union drops its spellings, pinned below until union rows carry them.
 
     public void testPromotionToUnionDropsTheSpelling() {
         EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
@@ -1165,6 +1231,65 @@ public class EscfColumnBuilderTests extends ESTestCase {
             assertEquals("row " + r, "2.5", col.getStringValue(r).string());
             assertEquals("row " + r, 2.5, col.getDoubleValue(r), 0.0);
         }
+    }
+
+    public void testPackedArrayWithSpellingsBecomesColumnarChildWithSidecar() {
+        long[] bits = { Double.doubleToRawLongBits(12.4), Double.doubleToRawLongBits(1.9) };
+        byte[] spelled = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[2], 2);
+        long[] plainBits = { Double.doubleToRawLongBits(2.5) };
+        byte[] plain = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, plainBits, new Object[1], 1);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addArray(SourceValueType.FIXED_ARRAY, spelled, new XContentString.UTF8Bytes[] { utf8("12.40"), null });
+        b.addArray(SourceValueType.FIXED_ARRAY, plain);
+        EscfColumnData data = b.finish(2);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.DOUBLE, data.child().kind());
+        assertNotNull(data.child().lexicalForms());
+        EscfColumn col = EscfColumn.from(data);
+        ArrayReader row0 = col.getArrayValue(0);
+        assertTrue(row0.next());
+        assertEquals(SourceValueType.DOUBLE, row0.type());
+        assertEquals("12.40", row0.textValue().string());
+        assertEquals(12.4, row0.doubleValue(), 0.0);
+        assertTrue(row0.next());
+        assertEquals("1.9", row0.textValue().string());
+        assertFalse(row0.next());
+        ArrayReader row1 = col.getArrayValue(1);
+        assertTrue(row1.next());
+        assertEquals("2.5", row1.textValue().string());
+        assertEquals(2.5, row1.doubleValue(), 0.0);
+        assertFalse(row1.next());
+    }
+
+    /**
+     * An element appended as raw bits can carry a spelling. One without a spelling still takes its place in the spellings
+     * sidecar once the column has one, so the spellings after it stay with their own elements.
+     */
+    public void testRawBitsArrayElementsCarryTheirSpelling() {
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.beginArray(0);
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(12.4), bytesRef("12.40"));
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(2.5));
+        b.endArray();
+        // a whole row of raw bits without spellings
+        b.addDoubleArray(new long[] { Double.doubleToRawLongBits(3.5) }, 1);
+        b.beginArray(2);
+        b.appendFixedBits(EscfColumnKind.DOUBLE, Double.doubleToRawLongBits(1.9), bytesRef("1.90"));
+        b.endArray();
+        EscfColumn col = EscfColumn.from(b.finish(3));
+        assertEquals(EscfColumnKind.ARRAY, col.kind());
+        assertEquals(List.of("12.40", "2.5"), arrayTexts(col, 0));
+        assertEquals(List.of("3.5"), arrayTexts(col, 1));
+        assertEquals(List.of("1.90"), arrayTexts(col, 2));
+    }
+
+    private static List<String> arrayTexts(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<String> out = new ArrayList<>();
+        while (r.next()) {
+            out.add(r.textValue().string());
+        }
+        return out;
     }
 
     public void testRepeatLastRowLong() {
@@ -1852,6 +1977,14 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     /** A FIXED_ARRAY of FLOAT elements as the encoder packs it: the shared type byte, then the raw LE float bits. */
+    private static byte[] packedDoubles(double... values) {
+        long[] bits = new long[values.length];
+        for (int i = 0; i < values.length; i++) {
+            bits[i] = Double.doubleToRawLongBits(values[i]);
+        }
+        return SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[values.length], values.length);
+    }
+
     private static byte[] packedFloats(float... values) {
         long[] bits = new long[values.length];
         for (int i = 0; i < values.length; i++) {

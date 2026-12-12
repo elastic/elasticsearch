@@ -202,7 +202,7 @@ public class NumberFieldParsingBenchmark {
         public void arrayElemBigInteger(BigInteger value, byte[] srcBuf, int srcOff, int srcLen) {}
 
         @Override
-        public void arrayElemDouble(double value, boolean fitsFloat) {}
+        public void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {}
 
         @Override
         public void arrayElemBoolean(boolean value) {}

@@ -190,4 +190,17 @@ public class InlineArrayReaderTests extends ESTestCase {
         assertFalse(kv.next());
         assertFalse(reader.next());
     }
+
+    public void testTextValueOfDoubleElements() {
+        byte[] elemTypes = { SourceValueType.DOUBLE, SourceValueType.DOUBLE };
+        long[] elemNumeric = { Double.doubleToRawLongBits(0.1), Double.doubleToRawLongBits(1000.0) };
+        byte[] packed = SourceBatchEncodeHelper.packUnionArray(elemTypes, elemNumeric, new Object[2], 2);
+        InlineArrayReader reader = new InlineArrayReader(packed, false);
+        // an inline element keeps no spelling, so its text is the canonical rendering of its value
+        for (String expected : new String[] { "0.1", "1000.0" }) {
+            assertTrue(reader.next());
+            assertEquals(expected, reader.textValue().string());
+        }
+        assertFalse(reader.next());
+    }
 }

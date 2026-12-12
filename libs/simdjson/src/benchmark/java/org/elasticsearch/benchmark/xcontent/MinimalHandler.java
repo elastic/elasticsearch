@@ -101,7 +101,7 @@ final class MinimalHandler implements JsonDocumentHandler {
     }
 
     @Override
-    public void arrayElemDouble(double value, boolean fitsFloat) {
+    public void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
         checksum ^= Double.doubleToRawLongBits(value);
     }
 

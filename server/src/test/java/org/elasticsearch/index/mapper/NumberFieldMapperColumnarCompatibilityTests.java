@@ -389,11 +389,11 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
      * {@link #expectedOutcome} declares — so a shape moving between parity and fallback in either
      * direction fails here.
      *
-     * <p>One cell of that table is asymmetric on purpose: the encoders disagree about
-     * {@link ArrayShape#MIXED_NUMERIC_WIDTH} on floating-point types, because Jackson reports every
-     * JSON float literal as {@code DOUBLE} while simdjson classifies each value on whether it
-     * round-trips through {@code float}. Reconciling them is follow-up work in the encoder, after
-     * which the floating-point entry for that shape reads {@code EQUAL} under both.
+     * <p>The encoders agree on {@link ArrayShape#MIXED_NUMERIC_WIDTH} for floating-point types: Jackson
+     * reports every JSON float literal as {@code DOUBLE}, and while simdjson classifies each value on
+     * whether it round-trips through {@code float}, the packer treats FLOAT and DOUBLE elements as one
+     * class and packs an array mixing them as a fixed array of doubles, so such an array is one fixed
+     * array under both.
      */
     public void testMultiValueShapesAcrossEncoders() throws IOException {
         for (NumberType type : NumberType.values()) {
@@ -510,10 +510,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
             case MIXED_NUMBER_STRING -> Outcome.FALLBACK_UNION;
             case MIXED_NUMERIC_WIDTH -> switch (type) {
                 case LONG -> Outcome.FALLBACK_UNION;
-                case HALF_FLOAT, FLOAT, DOUBLE -> switch (encoder) {
-                    case JACKSON -> Outcome.EQUAL;
-                    case SIMD -> Outcome.FALLBACK_UNION;
-                };
+                case HALF_FLOAT, FLOAT, DOUBLE -> Outcome.EQUAL;
                 case BYTE, SHORT, INTEGER -> throw new AssertionError(shape + " does not apply to " + type);
             };
         };

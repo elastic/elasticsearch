@@ -308,7 +308,9 @@ public final class EscfColumnTransforms {
                     }
                     case SourceValueType.DOUBLE -> {
                         currentDouble = cur.doubleValue();
-                        currentValue = new BytesRef(Double.toString(currentDouble));
+                        // The element's stored spelling when it has one (a columnar array's DOUBLE child), else its
+                        // canonical rendering.
+                        currentValue = utf8(cur.textValue());
                         return true;
                     }
                     case SourceValueType.STRING -> {

@@ -30,8 +30,8 @@ import java.util.Set;
  * A row with elements but neither values nor null ordinals for a field reads that field as null in every element: that is
  * how a field the file does not have is packed. A plain all-null block in place of the composite means no row has elements.
  * <p>
- * Because every sub-block is positioned by parent row, filtering, slicing and serializing the page keep each row with its
- * elements.
+ * Because every sub-block is positioned by parent row, filtering and slicing the page keep each row with its elements. The
+ * block is built and consumed on the same node and must not be sent to another.
  */
 public final class NestedElements {
     /** The element types {@link #unpack} copies: one value per position, copyable by {@link Block.Builder#copyFrom}. */
@@ -47,7 +47,8 @@ public final class NestedElements {
     private NestedElements() {}
 
     /**
-     * Packs the element block. Takes ownership of every argument, and releases them all if packing fails.
+     * Packs the element block. Takes ownership of every argument, and releases them all if packing fails. Because each
+     * block is owned by its slot, the same block instance must not be passed in two slots.
      *
      * @param counts       the element count of each row, never null
      * @param values       per field, the values block
@@ -63,6 +64,12 @@ public final class NestedElements {
             }
             if (counts.nullValuesCount() > 0) {
                 throw new IllegalArgumentException("element counts must not be null");
+            }
+            for (int p = 0; p < counts.getPositionCount(); p++) {
+                int count = counts.getInt(counts.getFirstValueIndex(p));
+                if (count < 0) {
+                    throw new IllegalArgumentException("element count of row [" + p + "] must not be negative, got [" + count + "]");
+                }
             }
             Block[] blocks = new Block[1 + 2 * values.length];
             blocks[0] = counts;
@@ -134,8 +141,11 @@ public final class NestedElements {
         CompositeBlock composite = composite(block);
         int rows = block.getPositionCount();
         int[] firstElement = new int[rows + 1];
-        for (int r = 0; r < rows; r++) {
-            firstElement[r + 1] = firstElement[r] + count(block, r);
+        if (composite != null) {
+            IntBlock counts = composite.getBlock(0);
+            for (int r = 0; r < rows; r++) {
+                firstElement[r + 1] = Math.addExact(firstElement[r], counts.getInt(counts.getFirstValueIndex(r)));
+            }
         }
         Block[] fields = new Block[fieldSlots.length];
         boolean success = false;
@@ -201,14 +211,20 @@ public final class NestedElements {
                                 + "]"
                         );
                     }
-                    int next = rowStart;
-                    int element = 0;
                     int firstNull = nullOrdinals.getFirstValueIndex(r);
+                    // Checked before copying: strictly ascending ordinals below the count consume exactly the row's values.
+                    int previous = -1;
                     for (int n = 0; n < nullCount; n++) {
                         int nullOrdinal = nullOrdinals.getInt(firstNull + n);
-                        if (nullOrdinal < element || nullOrdinal >= elements) {
+                        if (nullOrdinal <= previous || nullOrdinal >= elements) {
                             throw new IllegalStateException("row [" + r + "] has null ordinal [" + nullOrdinal + "] out of order");
                         }
+                        previous = nullOrdinal;
+                    }
+                    int next = rowStart;
+                    int element = 0;
+                    for (int n = 0; n < nullCount; n++) {
+                        int nullOrdinal = nullOrdinals.getInt(firstNull + n);
                         int run = nullOrdinal - element;
                         if (run > 0) {
                             builder.copyFrom(expanded, next, next + run);

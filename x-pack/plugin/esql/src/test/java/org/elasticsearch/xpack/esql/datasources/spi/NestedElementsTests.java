@@ -91,10 +91,12 @@ public class NestedElementsTests extends ComputeTestCase {
             ElementType[] types = { type, type };
             List<List<Object[]>> rows = randomRows(types);
             BlockFactory factory = blockFactory();
-            boolean ordinals = type == ElementType.BYTES_REF && randomBoolean();
-            try (Block block = pack(factory, rows, types, new boolean[2], ordinals)) {
-                assertUnpacksTo(block, rows, types, new int[] { 0, 1 }, factory);
-                assertUnpacksTo(block, rows, new ElementType[] { type }, new int[] { 1 }, factory);
+            boolean[] ordinalChoices = type == ElementType.BYTES_REF ? new boolean[] { false, true } : new boolean[] { false };
+            for (boolean ordinals : ordinalChoices) {
+                try (Block block = pack(factory, rows, types, new boolean[2], ordinals)) {
+                    assertUnpacksTo(block, rows, types, new int[] { 0, 1 }, factory);
+                    assertUnpacksTo(block, rows, new ElementType[] { type }, new int[] { 1 }, factory);
+                }
             }
         }
     }
@@ -233,12 +235,131 @@ public class NestedElementsTests extends ComputeTestCase {
         assertTrue(nullOrdinals.isReleased());
     }
 
+    public void testRefusedPackForNegativeCountReleasesItsArguments() {
+        BlockFactory factory = blockFactory();
+        IntBlock counts = factory.newIntArrayVector(new int[] { 1, -1 }, 2).asBlock();
+        Block values = factory.newConstantNullBlock(2);
+        Block nullOrdinals = factory.newConstantNullBlock(2);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> NestedElements.pack(counts, new Block[] { values }, new Block[] { nullOrdinals })
+        );
+        assertThat(e.getMessage(), containsString("element count of row [1] must not be negative, got [-1]"));
+        assertTrue(counts.isReleased());
+        assertTrue(values.isReleased());
+        assertTrue(nullOrdinals.isReleased());
+    }
+
+    public void testRefusedPackForNonIntNullOrdinalsReleasesItsArguments() {
+        BlockFactory factory = blockFactory();
+        IntBlock counts = factory.newIntArrayVector(new int[] { 1 }, 1).asBlock();
+        Block values = factory.newConstantNullBlock(1);
+        Block nullOrdinals = factory.newLongArrayVector(new long[] { 0 }, 1).asBlock();
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> NestedElements.pack(counts, new Block[] { values }, new Block[] { nullOrdinals })
+        );
+        assertThat(e.getMessage(), containsString("null ordinals of field [0] must be [INT], got [LONG]"));
+        assertTrue(counts.isReleased());
+        assertTrue(values.isReleased());
+        assertTrue(nullOrdinals.isReleased());
+    }
+
+    /** Null ordinals of one row, {@code [2, 0]} on three elements with one value, are not ascending. */
+    public void testDescendingNullOrdinalsAreRefused() {
+        assertNullOrdinalsRefused(3, new int[] { 2, 0 }, "null ordinal [0] out of order");
+    }
+
+    public void testDuplicatedNullOrdinalsAreRefused() {
+        assertNullOrdinalsRefused(3, new int[] { 1, 1 }, "null ordinal [1] out of order");
+    }
+
+    public void testNullOrdinalBeyondTheCountIsRefused() {
+        assertNullOrdinalsRefused(2, new int[] { 5 }, "null ordinal [5] out of order");
+    }
+
+    /** Packs one row of {@code count} elements, one INT value and the given null ordinals, and expects unpacking to refuse it. */
+    private void assertNullOrdinalsRefused(int count, int[] ordinals, String message) {
+        BlockFactory factory = blockFactory();
+        IntBlock counts = factory.newIntArrayVector(new int[] { count }, 1).asBlock();
+        Block values = factory.newIntArrayVector(new int[] { 7 }, 1).asBlock();
+        Block nullOrdinals;
+        try (IntBlock.Builder builder = factory.newIntBlockBuilder(1)) {
+            builder.beginPositionEntry();
+            for (int ordinal : ordinals) {
+                builder.appendInt(ordinal);
+            }
+            builder.endPositionEntry();
+            nullOrdinals = builder.build();
+        }
+        try (Block block = NestedElements.pack(counts, new Block[] { values }, new Block[] { nullOrdinals })) {
+            ElementType[] types = { ElementType.INT };
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> NestedElements.unpack(block, types, new int[] { 0 }, factory)
+            );
+            assertThat(e.getMessage(), containsString(message));
+        }
+    }
+
     public void testUnsupportedTypeIsRefused() {
         BlockFactory factory = blockFactory();
-        try (Block block = pack(factory, randomRows(new ElementType[0]), new ElementType[0], new boolean[0], false)) {
+        try (Block block = oneIntPerField(factory, 1)) {
             ElementType[] types = { ElementType.LONG_RANGE };
-            expectThrows(IllegalArgumentException.class, () -> NestedElements.unpack(block, types, new int[] { 0 }, factory));
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedElements.unpack(block, types, new int[] { 0 }, factory)
+            );
+            assertThat(e.getMessage(), containsString("cannot unpack element fields of type [LONG_RANGE]"));
         }
+    }
+
+    public void testValuesOfAnotherTypeAreRefused() {
+        BlockFactory factory = blockFactory();
+        try (Block block = oneIntPerField(factory, 1)) {
+            ElementType[] types = { ElementType.LONG };
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedElements.unpack(block, types, new int[] { 0 }, factory)
+            );
+            assertThat(e.getMessage(), containsString("element field [0] holds [INT], not [LONG]"));
+        }
+    }
+
+    public void testSlotBeyondTheFieldsIsRefused() {
+        BlockFactory factory = blockFactory();
+        try (Block block = oneIntPerField(factory, 1)) {
+            ElementType[] types = { ElementType.INT };
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedElements.unpack(block, types, new int[] { 1 }, factory)
+            );
+            assertThat(e.getMessage(), containsString("no element field [1] among [1]"));
+        }
+    }
+
+    /** The first field is built before the second fails; the breaker check after each test sees it if it is not released. */
+    public void testRefusedUnpackReleasesTheFieldsItBuilt() {
+        BlockFactory factory = blockFactory();
+        try (Block block = oneIntPerField(factory, 2)) {
+            ElementType[] types = { ElementType.INT, ElementType.LONG };
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedElements.unpack(block, types, new int[] { 0, 1 }, factory)
+            );
+            assertThat(e.getMessage(), containsString("element field [1] holds [INT], not [LONG]"));
+        }
+    }
+
+    /** One row of one element, whose every field holds one INT value. */
+    private static Block oneIntPerField(BlockFactory factory, int fields) {
+        Block[] values = new Block[fields];
+        Block[] nullOrdinals = new Block[fields];
+        for (int f = 0; f < fields; f++) {
+            values[f] = factory.newIntArrayVector(new int[] { f }, 1).asBlock();
+            nullOrdinals[f] = factory.newConstantNullBlock(1);
+        }
+        return NestedElements.pack(factory.newIntArrayVector(new int[] { 1 }, 1).asBlock(), values, nullOrdinals);
     }
 
     private static List<List<Object[]>> randomRows(ElementType[] types) {

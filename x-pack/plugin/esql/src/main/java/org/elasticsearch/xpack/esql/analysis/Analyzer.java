@@ -92,7 +92,6 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
-import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -275,7 +274,6 @@ import java.util.SequencedMap;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -672,7 +670,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         private LogicalPlan resolveIndex(UnresolvedRelation plan, IndexResolution indexResolution, AnalyzerContext context) {
-            List<NamedExpression> requested = typeKnownMetadataNames(plan.metadataFields());
+            List<NamedExpression> requested = MetadataResolution.resolve(plan.metadataFields(), MetadataResolution.INDEX_NAMES);
             List<NamedExpression> metadata = resolveMetadata(requested, context);
             if (indexResolution == null || indexResolution.isValid() == false) {
                 String indexResolutionMessage = indexResolution == null ? "[none specified]" : indexResolution.toString();
@@ -745,67 +743,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * {@code metadata} with each name of {@link MetadataAttribute#ATTRIBUTES_MAP} typed as its {@link MetadataAttribute}, at the
-         * name's own source, and every other item as it is. Returns {@code metadata} itself when there is nothing to type. The rules
-         * that resolve a {@code METADATA} clause against an index call it first, so that their error exits carry a known name typed
-         * and report only the names that are not.
+         * {@code metadata} resolved against an index: a name or pattern that is still unresolved is matched against the names of
+         * {@link MetadataAttribute#ATTRIBUTES_MAP} and the project's tags. Its exact names are expected to be resolved already with
+         * {@link MetadataResolution#INDEX_NAMES}, so that an error exit carries a known name typed and reports only the names that are
+         * not: {@link ResolveTable} and {@link ResolveSubqueryRelationColumns} run that pass themselves, and
+         * {@link InjectOuterMetadataForSubqueries} relies on {@link ResolveSubqueryRelationColumns} having typed the wrapper in the
+         * {@code Initialize} batch.
          */
-        private static List<NamedExpression> typeKnownMetadataNames(List<NamedExpression> metadata) {
-            List<NamedExpression> typed = null;
-            for (int i = 0; i < metadata.size(); i++) {
-                if (metadata.get(i) instanceof UnresolvedMetadataAttributeExpression um && MetadataAttribute.isSupported(um.pattern())) {
-                    if (typed == null) {
-                        typed = new ArrayList<>(metadata);
-                    }
-                    typed.set(i, MetadataAttribute.create(um.source(), um.pattern()));
-                }
-            }
-            return typed == null ? metadata : List.copyOf(typed);
-        }
-
         private static List<NamedExpression> resolveMetadata(List<NamedExpression> metadata, AnalyzerContext context) {
-            LinkedHashMap<String, NamedExpression> resolved = new LinkedHashMap<>();
-            Set<String> allTags = null;
-            for (NamedExpression item : metadata) {
-                switch (item) {
-                    case MetadataAttribute ma -> {
-                        resolved.remove(ma.name());
-                        resolved.put(ma.name(), ma);
-                    }
-                    case UnresolvedMetadataAttributeExpression um -> {
-                        if (allTags == null) {
-                            allTags = context.allowedTags();
-                        }
-                        List<? extends NamedExpression> resolvedItems = tryResolveMetadata(um, allTags);
-                        if (resolvedItems.isEmpty()) {
-                            resolved.put(um.pattern(), um); // unresolved
-                        } else {
-                            for (NamedExpression resolvedItem : resolvedItems) {
-                                resolved.remove(resolvedItem.name()); // last one wins
-                                resolved.put(resolvedItem.name(), resolvedItem);
-                            }
-                        }
-                    }
-                    default -> throw new IllegalStateException("Unexpected metadata type: " + item.getClass().getName());
-                }
+            if (metadata.stream().allMatch(Expression::resolved)) {
+                return metadata;
             }
-            return resolved.values().stream().toList();
-        }
-
-        private static List<NamedExpression> tryResolveMetadata(UnresolvedMetadataAttributeExpression um, Set<String> allowedTags) {
-            Pattern pattern = Pattern.compile(StringUtils.wildcardToJavaPattern(um.pattern(), '\\'));
-            List<String> matchingMetadata = allowedTags.stream().filter(x -> pattern.matcher(x).matches()).sorted().toList();
-            List<NamedExpression> result = new ArrayList<>();
-            for (String item : matchingMetadata) {
-                // See if it's a known metadata attribute (we know the type there)
-                NamedExpression attribute = MetadataAttribute.create(um.source(), item);
-                if (attribute instanceof UnresolvedMetadataAttributeExpression) {
-                    // we don't know the type here, but for now we only have keywords as custom tags
-                    attribute = new MetadataAttribute(um.source(), item, KEYWORD, false);
-                }
-                result.add(attribute);
-            }
-            return result;
+            return MetadataResolution.resolve(metadata, MetadataResolution.indexNamesAndTags(context.allowedTags()));
         }
     }
 
@@ -970,7 +919,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return unresolvedMetadata;
             }
 
-            List<NamedExpression> requested = ResolveTable.typeKnownMetadataNames(unresolvedMetadata.metadataFields());
+            List<NamedExpression> requested = MetadataResolution.resolve(
+                unresolvedMetadata.metadataFields(),
+                MetadataResolution.INDEX_NAMES
+            );
             // Every wrapper passes here once, before the Resolution batch: from here on it carries its known names typed.
             UnresolvedMetadata typed = requested.equals(unresolvedMetadata.metadataFields())
                 ? unresolvedMetadata
@@ -1187,9 +1139,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             List<Attribute> metadata = new ArrayList<>();
             List<NamedExpression> unresolvedMetadata = new ArrayList<>();
-            for (NamedExpression item : resolveMetadata(plan.source(), plan.metadataFields())) {
+            MetadataResolution.Vocabulary dataset = MetadataResolution.dataset(plan.source());
+            for (NamedExpression item : MetadataResolution.resolve(plan.metadataFields(), dataset)) {
                 if (item instanceof ExternalMetadataAttribute resolved) {
                     metadata.add(resolved);
+                } else if (item.resolved() && dataset.answer(item.source(), item.name()).isEmpty() == false) {
+                    // The resolved item expected here is an injected _doc, which a dataset does not answer. A resolved name the
+                    // dataset does answer would otherwise be dropped from the output without a word.
+                    throw new IllegalStateException(
+                        "Unexpected resolved metadata [" + item.name() + "] on a dataset: " + item.getClass().getName()
+                    );
                 } else {
                     unresolvedMetadata.add(item);
                 }
@@ -1211,39 +1170,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List.copyOf(unresolvedMetadata),
                 resolvedSource.declaredReadSpec()
             );
-        }
-
-        /**
-         * Resolves the user's {@code METADATA ...} clause against the names a dataset answers, by exact name; unlike an
-         * index's, a dataset's clause expands no patterns, and the first occurrence of a name wins. Every name in
-         * {@link ExternalMetadataColumns#STANDARD_NAMES} ({@code _index}, {@code _score}, {@code _ignored}, ...) and every
-         * name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
-         * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
-         * {@code _source} are among the standard names and bind to a column that is SQL NULL on every row, because a file
-         * holds no document identity, no document version and no stored source. Any other name is returned as written.
-         */
-        private static List<NamedExpression> resolveMetadata(Source source, List<NamedExpression> requested) {
-            Set<String> bound = new HashSet<>();
-            List<NamedExpression> metadata = new ArrayList<>(requested.size());
-            for (NamedExpression item : requested) {
-                // FROM's parser threads every name through UnresolvedMetadataAttributeExpression (whose name()
-                // throws); the parser's injected _file.* names are plain UnresolvedAttribute, and an injected _doc
-                // is typed. Resolve the textual name from any shape without invoking the throwing accessor.
-                String name = MetadataAttribute.metadataName(item);
-                DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
-                if (type == null) {
-                    type = FileMetadataColumns.COLUMNS.get(name);
-                }
-                if (type == null) {
-                    // A name a dataset does not answer. Forwarded as-is: it already carries the message the
-                    // verifier reports, and forwarding keeps _doc (injected by TS_INFO / METRICS_INFO, never
-                    // typed by the user) on its pass-through path.
-                    metadata.add(item);
-                } else if (bound.add(name)) {
-                    metadata.add(new ExternalMetadataAttribute(source, name, type));
-                }
-            }
-            return metadata;
         }
 
         private static String extractTablePath(Expression tablePath) {
@@ -1304,7 +1230,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         @Override
         protected LogicalPlan rule(UnresolvedEqlRelation plan, AnalyzerContext context) {
-            List<NamedExpression> requested = ResolveTable.typeKnownMetadataNames(plan.metadataFields());
+            List<NamedExpression> requested = MetadataResolution.resolve(plan.metadataFields(), MetadataResolution.INDEX_NAMES);
             IndexResolution resolution = context.indexResolution().get(plan.indexPattern());
             if (resolution == null || resolution.isValid() == false) {
                 // Mirror ResolveTable's invalid branch, including the equal-message short-circuit that avoids a rule loop.

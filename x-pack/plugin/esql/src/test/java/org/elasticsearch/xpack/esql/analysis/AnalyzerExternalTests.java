@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
@@ -635,6 +636,37 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A dataset answers {@code METADATA} names exactly: a pattern that would match a name on an index matches nothing here.
+     */
+    public void testMetadataPatternOnDatasetFiresVerifier() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        datasetError(
+            external(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " METADATA _ind*",
+            equalTo("Found 1 problem\nline 1:" + (DATASET_NAME.length() + 16) + ": Unresolved metadata pattern [_ind*]")
+        );
+    }
+
+    /**
+     * A {@code _doc} the user writes is not a name a dataset answers, and it is still reported under an info command, which
+     * requests {@code _doc} itself only when the user did not.
+     */
+    public void testUserDocMetadataOnDatasetUnderInfoCommandFiresVerifier() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            datasetError(
+                external(),
+                S3_PATH,
+                "FROM " + DATASET_NAME + " METADATA _doc | " + command,
+                containsString("Unresolved metadata pattern [_doc]")
+            );
+        }
+    }
+
+    /**
      * The relation's columns are the dataset's schema, untouched and in order, followed by the {@code METADATA} columns in
      * the order the clause names them, as an index relation's are.
      */
@@ -995,7 +1027,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      */
     public void testDescribeDataColumnAndMetadataOfOneName() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        List<NamedExpression> metadata = List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX));
         for (boolean metadataFirst : List.of(false, true)) {
             Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
             LogicalPlan data = datasetRead(sources, "sales", List.of(datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)), List.of());
@@ -1024,7 +1056,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      */
     public void testDescribeMetadataColumnShadowingADatasetColumn() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        List<NamedExpression> metadata = List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX));
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         LogicalPlan read = datasetRead(
             sources,
@@ -1043,6 +1075,21 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
         assertThat(columns.get(MetadataAttribute.INDEX).role(), equalTo(FieldSemantics.Role.METADATA));
         assertWarnings(Analyzer.shadowedExternalColumnsWarning("sales", List.of(MetadataAttribute.INDEX)));
+    }
+
+    /**
+     * A {@code METADATA} name that reaches a dataset already resolved, though the dataset answers it, fails analysis rather than
+     * being dropped from the relation's columns without a word.
+     */
+    public void testResolvedMetadataNameTheDatasetAnswersFails() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan read = datasetRead(sources, "sales", List.of(datasetColumn("id", LONG, false)), metadata);
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> analyzeUnion(testAnalyzer, List.of(read)));
+        assertThat(e.getMessage(), equalTo("Unexpected resolved metadata [_index] on a dataset: " + MetadataAttribute.class.getName()));
     }
 
     /**

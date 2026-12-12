@@ -496,6 +496,11 @@ The search APIs enable you to search and aggregate data stored in {{es}} indices
 
 ### [Search application](https://www.elastic.co/docs/api/doc/elasticsearch/v9/group/endpoint-search_application)
 
+```{applies_to}
+stack: deprecated 9.7
+serverless: deprecated
+```
+
 The search application APIs enable you to manage tasks and resources related to Search Applications.
 
 | API | Description |

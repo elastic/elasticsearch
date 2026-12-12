@@ -1,0 +1,11 @@
+area: Application
+deprecation:
+  area: Application
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  title: Deprecate Search Applications
+issues: []
+pr: 169240
+summary: Deprecate Search Applications
+type: deprecation

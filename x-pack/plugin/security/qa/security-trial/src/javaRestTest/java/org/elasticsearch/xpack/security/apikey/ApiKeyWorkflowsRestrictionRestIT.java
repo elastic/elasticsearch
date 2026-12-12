@@ -32,6 +32,8 @@ public class ApiKeyWorkflowsRestrictionRestIT extends SecurityOnTrialLicenseRest
     private static final String WORKFLOW_API_KEY_USER = "workflow_api_key_user";
     private static final SecureString PASSWORD = new SecureString("super-secret-password".toCharArray());
     private static final String WORKFLOW_API_KEY_ROLE = "workflow_api_key_role";
+    private static final String SEARCH_APPLICATION_DEPRECATION_MESSAGE =
+        "Search Applications are deprecated and will be removed in a future release.";
 
     @Before
     public void setup() throws IOException {
@@ -136,10 +138,11 @@ public class ApiKeyWorkflowsRestrictionRestIT extends SecurityOnTrialLicenseRest
               }
             }
             """);
+        createSearchApplicationARequest.setOptions(expectWarnings(SEARCH_APPLICATION_DEPRECATION_MESSAGE));
         assertOK(adminClient().performRequest(createSearchApplicationARequest));
-        ObjectPath queryResponseA = assertOKAndCreateObjectPath(
-            performRequestWithApiKey(new Request("GET", "_application/search_application/my-app-a/_search"), apiKeyEncoded)
-        );
+        final Request querySearchApplicationARequest = new Request("GET", "_application/search_application/my-app-a/_search");
+        querySearchApplicationARequest.setOptions(expectWarnings(SEARCH_APPLICATION_DEPRECATION_MESSAGE));
+        ObjectPath queryResponseA = assertOKAndCreateObjectPath(performRequestWithApiKey(querySearchApplicationARequest, apiKeyEncoded));
         assertThat(queryResponseA.evaluate("hits.total.value"), equalTo(4));
         assertThat(queryResponseA.evaluate("hits.hits.0._id"), equalTo("doc1"));
         assertThat(queryResponseA.evaluate("hits.hits.1._id"), equalTo("doc2"));
@@ -174,6 +177,7 @@ public class ApiKeyWorkflowsRestrictionRestIT extends SecurityOnTrialLicenseRest
               }
             }
             """);
+        createSearchApplicationBRequest.setOptions(expectWarnings(SEARCH_APPLICATION_DEPRECATION_MESSAGE));
         assertOK(adminClient().performRequest(createSearchApplicationBRequest));
 
         e = expectThrows(
@@ -267,7 +271,7 @@ public class ApiKeyWorkflowsRestrictionRestIT extends SecurityOnTrialLicenseRest
     }
 
     protected Response performRequestWithApiKey(final Request request, final String encoded) throws IOException {
-        request.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", "ApiKey " + encoded));
+        request.setOptions(request.getOptions().toBuilder().addHeader("Authorization", "ApiKey " + encoded));
         return client().performRequest(request);
     }
 

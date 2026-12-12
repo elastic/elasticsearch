@@ -72,6 +72,8 @@ tasks.named("yamlRestCompatTest") {
 tasks.named("yamlRestCompatTestTransform") { task ->
   // Behavioral Analytics is deprecated with 9.0.0.
   task.addAllowedWarning("Behavioral Analytics is deprecated and will be removed in a future release.")
+  // Search Applications are deprecated with 9.7.0.
+  task.addAllowedWarning("Search Applications are deprecated and will be removed in a future release.")
 }
 
 addQaCheckDependencies(project)

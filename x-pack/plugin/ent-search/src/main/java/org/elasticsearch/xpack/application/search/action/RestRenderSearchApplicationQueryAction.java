@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.application.search.action;
 
 import org.elasticsearch.client.internal.node.NodeClient;
+import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.action.RestToXContentListener;
@@ -34,7 +35,11 @@ public class RestRenderSearchApplicationQueryAction extends EnterpriseSearchBase
 
     @Override
     public List<Route> routes() {
-        return List.of(new Route(POST, ENDPOINT_PATH));
+        return List.of(
+            Route.builder(POST, ENDPOINT_PATH)
+                .deprecatedForRemoval(EnterpriseSearch.SEARCH_APPLICATION_DEPRECATION_MESSAGE, RestApiVersion.V_9)
+                .build()
+        );
     }
 
     @Override

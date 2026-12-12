@@ -157,7 +157,7 @@ Privileges do not grant a fixed set of operations. Each privilege is defined by 
 :   Enables the use of internal {{es}} APIs to initiate and manage SAML authentication on behalf of other users.
 
 
-`manage_search_application`
+`manage_search_application` {applies_to}`stack: deprecated 9.7` {applies_to}`serverless: deprecated`
 :   All CRUD operations on [search applications]({{es-apis}}group/endpoint-search_application).
 
 `manage_search_query_rules`

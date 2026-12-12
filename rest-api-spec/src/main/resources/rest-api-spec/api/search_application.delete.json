@@ -6,6 +6,10 @@
     },
     "stability": "beta",
     "visibility": "public",
+    "deprecated": {
+      "version": "9.7.0",
+      "description": "Search Applications are deprecated and will be removed in a future release."
+    },
     "headers": {
       "accept": [
         "application/json"

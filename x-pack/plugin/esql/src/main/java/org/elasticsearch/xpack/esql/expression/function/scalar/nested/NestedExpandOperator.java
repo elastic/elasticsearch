@@ -43,7 +43,8 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
     /**
      * Expands the elements a dataset reader packed into the column at {@code collectionChannel}, named {@code path}
      * ({@link NestedElements}). Requested field {@code i} is packed field {@code fieldSlots[i]}, of element type {@code types[i]}.
-     * The column stays in the output as nulls.
+     * The column stays in the output, all null. An all-null column reads as rows with no elements, so the plan must not read the
+     * column again after this operator: a second expand of it would give one null row per parent, not an error.
      */
     public record DatasetFactory(int collectionChannel, String path, int[] fieldSlots, ElementType[] types, int pageSize)
         implements

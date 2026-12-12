@@ -19,6 +19,13 @@ import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
  * ({@link NestedElements}). The elements of a page are unpacked once, when its expansion opens, into one block per requested
  * field with one position per element, and released when the expansion closes. The rows each expanded row repeats carry the
  * column as nulls, so the packed elements of a parent are not copied onto every one of its rows.
+ * <p>
+ * Every element of the whole page is unpacked at once and held until the expansion closes, charged to the breaker, so the memory
+ * an expansion holds follows the number of elements in its input page, not the size of the pages it gives.
+ * <p>
+ * After the expand the column is all null, and {@link NestedElements#hasElements} reads an all-null column as rows with no
+ * elements. So whoever plans this operator must ensure nothing downstream reads the column again: a second expand of it, or of
+ * another field packed in it, gives one null row per parent rather than an error.
  */
 final class DatasetNestedChildren implements NestedChildSource {
     static final String BREAKER_LABEL = "nested_elements";
@@ -78,19 +85,27 @@ final class DatasetNestedChildren implements NestedChildSource {
 
     @Override
     public Page repeated(Page page) {
-        Block nulls = context.blockFactory().newConstantNullBlock(page.getPositionCount());
         Block[] blocks = new Block[page.getBlockCount()];
-        for (int b = 0; b < blocks.length; b++) {
-            if (b == channel) {
-                blocks[b] = nulls;
-            } else {
-                blocks[b] = page.getBlock(b);
-                blocks[b].incRef();
+        boolean built = false;
+        try {
+            blocks[channel] = context.blockFactory().newConstantNullBlock(page.getPositionCount());
+            for (int b = 0; b < blocks.length; b++) {
+                if (b != channel) {
+                    Block block = page.getBlock(b);
+                    block.incRef();
+                    blocks[b] = block;
+                }
+            }
+            Page result = new Page(page.batchMetadata(), blocks);
+            built = true;
+            page.releaseBlocks();
+            return result;
+        } finally {
+            if (built == false) {
+                // The page is not taken, so the caller still releases it: release only the null block and the references taken here.
+                Releasables.closeExpectNoException(blocks);
             }
         }
-        Page result = new Page(page.batchMetadata(), blocks);
-        page.releaseBlocks();
-        return result;
     }
 
     /** Walks the unpacked elements of one page. The elements of the parents of a batch are consecutive. */

@@ -11,6 +11,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -428,6 +429,60 @@ public class DatasetNestedChildrenTests extends ComputeTestCase {
         public long getUsed() {
             return used;
         }
+    }
+
+    /** Closing the source a second time, after an expansion, releases nothing twice and leaves nothing charged. */
+    public void testSecondCloseIsHarmless() {
+        BlockFactory factory = blockFactory();
+        DriverContext context = context(factory);
+        int[] slots = { 0, 1 };
+        DatasetNestedChildren source = new DatasetNestedChildren(context, COLLECTION, "items", slots, types(slots));
+        Page page = page(factory, 0, pack(factory, PACKED, PARENTS));
+        try (NestedExpansion expansion = source.expand(page, 2)) {
+            Releasables.closeExpectNoException(expansion.next().fields());
+        } finally {
+            page.releaseBlocks();
+        }
+        source.close();
+        source.close();
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** The repeated rows keep the batch the input page belongs to, which a consumer of batched pages reads. */
+    public void testRepeatedKeepsTheBatchMetadata() {
+        BlockFactory factory = blockFactory();
+        DriverContext context = context(factory);
+        int[] slots = { 0 };
+        BatchMetadata batch = new BatchMetadata(randomNonNegativeLong(), between(0, 10), randomBoolean());
+        Page input = page(factory, 0, pack(factory, PACKED, PARENTS));
+        Page page = new Page(batch, input.getBlock(0), input.getBlock(COLLECTION));
+        try (DatasetNestedChildren source = new DatasetNestedChildren(context, COLLECTION, "items", slots, types(slots))) {
+            Page repeated = source.repeated(page);
+            try {
+                assertThat(repeated.batchMetadata(), equalTo(batch));
+                assertThat(repeated.getBlock(COLLECTION).areAllValuesNull(), is(true));
+            } finally {
+                repeated.releaseBlocks();
+            }
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A {@code repeated} that fails leaves the page with the caller and releases the null column and references it took. */
+    public void testRepeatedThatFailsReleasesWhatItTook() {
+        BlockFactory factory = blockFactory();
+        DriverContext context = context(factory);
+        int[] slots = { 0 };
+        Page page = page(factory, 0, pack(factory, PACKED, PARENTS));
+        // A released block cannot be referenced again, so taking a reference to the ids fails after the null column is built.
+        page.getBlock(0).close();
+        try (DatasetNestedChildren source = new DatasetNestedChildren(context, COLLECTION, "items", slots, types(slots))) {
+            expectThrows(IllegalStateException.class, () -> source.repeated(page));
+            assertThat(page.getBlock(COLLECTION).isReleased(), is(false));
+        } finally {
+            page.getBlock(COLLECTION).close();
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     public void testFactoryRefusesWhatItCannotRead() {

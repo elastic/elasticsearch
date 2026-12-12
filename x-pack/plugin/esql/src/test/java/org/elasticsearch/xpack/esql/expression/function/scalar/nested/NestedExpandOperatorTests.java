@@ -59,12 +59,16 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     private NestedExpandOperator.Factory factory(int pageSize, PlannerSettings settings) {
+        return factory(pageSize, settings, List.of("price", "note"), List.of(DataType.LONG, DataType.TEXT));
+    }
+
+    private NestedExpandOperator.Factory factory(int pageSize, PlannerSettings settings, List<String> fields, List<DataType> types) {
         NestedChildren.Factory children = NestedChildren.factory(
             shards(),
             "items",
-            List.of("price", "note"),
-            List.of(DataType.LONG, DataType.TEXT),
-            Collections.nCopies(2, (UnionTypeEsField) null),
+            fields,
+            types,
+            Collections.nCopies(fields.size(), (UnionTypeEsField) null),
             settings,
             EsqlTestUtils.TEST_CFG
         );
@@ -272,22 +276,67 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
 
     /**
      * The children of the index, packed into a dataset column as a reader packs a list of objects, expand to the same rows in the
-     * same order. Page boundaries may differ, because the index reader can split a load by bytes.
+     * same order, including {@code score}, which some children lack. Page boundaries may differ, because the index reader can split
+     * a load by bytes. The dataset input is two pages, the second repeating its first parent.
      */
     public void testDatasetElementsGiveTheSameRowsAsTheIndex() {
-        int[] parents = new int[between(1, 100)];
-        for (int i = 0; i < parents.length; i++) {
-            parents[i] = between(0, PARENTS - 1);
+        int[] first = randomParents(between(1, 50));
+        // Parent 11 has three children and the middle one has no score, so a null element sits between two values.
+        first[0] = 11;
+        int[] second = randomParents(between(1, 50));
+        // The rows of the dataset's second page, filtered as a lookup or MV_EXPAND would, repeat its first parent.
+        int[] secondPositions = new int[second.length + 1];
+        for (int p = 0; p < second.length; p++) {
+            secondPositions[p + 1] = p;
         }
+        List<Integer> parents = new ArrayList<>();
+        Arrays.stream(first).forEach(parents::add);
+        Arrays.stream(secondPositions).forEach(p -> parents.add(second[p]));
+
         PlannerSettings settings = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(between(1, 400)));
         int size = between(1, 64);
         var context = driverContext();
         List<Page> fromIndex = new TestDriverRunner().builder(context)
-            .input(List.of(parentsAt(context.blockFactory(), parents)))
-            .run(factory(size, settings).get(context));
-        List<List<Object>> indexRows = rows(fromIndex);
+            .input(List.of(parentsAt(context.blockFactory(), parents.stream().mapToInt(Integer::intValue).toArray())))
+            .run(
+                factory(size, settings, List.of("score", "price", "note"), List.of(DataType.LONG, DataType.LONG, DataType.TEXT)).get(
+                    context
+                )
+            );
+        List<List<Object>> indexRows = rowsWithScores(fromIndex, 1);
         releaseAll(fromIndex);
 
+        Page secondPage = datasetPage(context.blockFactory(), second);
+        Page repeating = secondPage.filter(true, secondPositions);
+        secondPage.releaseBlocks();
+        int[] slots = { 0, 2, 1 };
+        ElementType[] types = { ElementType.LONG, ElementType.LONG, ElementType.BYTES_REF };
+        List<Page> fromDataset = new TestDriverRunner().builder(context)
+            .input(List.of(datasetPage(context.blockFactory(), first), repeating))
+            .run(new NestedExpandOperator.DatasetFactory(1, "items", slots, types, size).get(context));
+        for (Page page : fromDataset) {
+            assertThat(page.getPositionCount(), lessThanOrEqualTo(size));
+        }
+        assertThat(rowsWithScores(fromDataset, 2), equalTo(indexRows));
+        assertThat(indexRows, equalTo(expectedRowsWithScores(parents)));
+        assertThat(indexRows, hasItem(Arrays.asList(11, null, price(11, 1), "n1")));
+        releaseAll(fromDataset);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    private static int[] randomParents(int count) {
+        int[] parents = new int[count];
+        for (int i = 0; i < count; i++) {
+            parents[i] = between(0, PARENTS - 1);
+        }
+        return parents;
+    }
+
+    /**
+     * The parents at {@code parents} and their children packed as a dataset column, with fields score, note and price. The
+     * children are built from the same formulas the index fixture writes, not read out of the index.
+     */
+    private Page datasetPage(BlockFactory blockFactory, int[] parents) {
         List<List<Object[]>> elements = new ArrayList<>();
         for (int parent : parents) {
             List<Object[]> children = new ArrayList<>();
@@ -297,21 +346,36 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             elements.add(children);
         }
         ElementType[] packed = { ElementType.LONG, ElementType.BYTES_REF, ElementType.LONG };
-        Page input = parentsAt(context.blockFactory(), parents).appendBlock(
-            DatasetNestedChildrenTests.pack(context.blockFactory(), packed, elements)
-        );
-        int[] slots = { 2, 1 };
-        ElementType[] types = { ElementType.LONG, ElementType.BYTES_REF };
-        List<Page> fromDataset = new TestDriverRunner().builder(context)
-            .input(List.of(input))
-            .run(new NestedExpandOperator.DatasetFactory(1, "items", slots, types, size).get(context));
-        for (Page page : fromDataset) {
-            assertThat(page.getPositionCount(), lessThanOrEqualTo(size));
+        return parentsAt(blockFactory, parents).appendBlock(DatasetNestedChildrenTests.pack(blockFactory, packed, elements));
+    }
+
+    /** {@link #expectedRows} with each child's score, {@code null} where it has none, before its price. */
+    private List<List<Object>> expectedRowsWithScores(List<Integer> parents) {
+        List<List<Object>> expected = new ArrayList<>();
+        for (int parent : parents) {
+            if (parent % 4 == 0) {
+                expected.add(Arrays.asList(parent, null, null, null));
+            }
+            for (int j = 0; j < parent % 4; j++) {
+                expected.add(Arrays.asList(parent, score(parent, j), price(parent, j), "n" + j));
+            }
         }
-        assertThat(rows(fromDataset, 2), equalTo(indexRows));
-        assertThat(indexRows, equalTo(expectedRows(Arrays.stream(parents).boxed().toList())));
-        releaseAll(fromDataset);
-        assertThat(context.breaker().getUsed(), equalTo(0L));
+        return expected;
+    }
+
+    /** The rows of {@code results}, whose scores are in channel {@code scoresChannel}, then prices, then notes. */
+    private List<List<Object>> rowsWithScores(List<Page> results, int scoresChannel) {
+        List<List<Object>> actual = new ArrayList<>();
+        for (Page page : results) {
+            LongBlock scores = page.getBlock(scoresChannel);
+            List<List<Object>> rest = rows(List.of(page), scoresChannel + 1);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                List<Object> row = new ArrayList<>(rest.get(p));
+                row.add(1, scores.isNull(p) ? null : scores.getLong(scores.getFirstValueIndex(p)));
+                actual.add(row);
+            }
+        }
+        return actual;
     }
 
     public void testBuffersAreReservedOncePerOperatorAndCapAtPageSize() {

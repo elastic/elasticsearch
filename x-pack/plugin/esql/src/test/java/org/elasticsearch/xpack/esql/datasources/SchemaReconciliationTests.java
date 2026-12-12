@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -1771,5 +1772,74 @@ public class SchemaReconciliationTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("per-file read schemas"));
+    }
+
+    /**
+     * Two files whose list-of-structs column holds different element fields read that column the same way, so they
+     * share one read contract and a file resolution did not list is pinned to it rather than refused.
+     */
+    public void testElementFieldsOfAListColumnAreNotPartOfTheReadContract() {
+        StoragePath first = StoragePath.of("s3://b/a.parquet");
+        StoragePath second = StoragePath.of("s3://b/b.parquet");
+        StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
+        ExternalSchema withA = listColumnSchema(Map.of("a", DatasetField.value("a", DataType.LONG, true)));
+        ExternalSchema withB = listColumnSchema(Map.of("b", DatasetField.value("b", DataType.KEYWORD, true)));
+        assertNotEquals("the schemas differ only in the list column's children", withA, withB);
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
+            first,
+            new SchemaReconciliation.FileSchemaInfo(withA, null, null),
+            second,
+            new SchemaReconciliation.FileSchemaInfo(withB, null, null)
+        );
+
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> pinned = SchemaReconciliation.pinnedOver(
+            known,
+            threeFiles(first, second, unlisted)
+        );
+
+        assertEquals(3, pinned.size());
+        ExternalSchema pin = pinned.get(unlisted).fileSchema();
+        assertTrue("the unlisted file reads under one of the listed files' schemas", pin == withA || pin == withB);
+    }
+
+    /** A top-level type or nullability difference does change how a column is read, so it still has no shared contract. */
+    public void testTopLevelTypeOrNullabilityStillSeparatesReadContracts() {
+        StoragePath first = StoragePath.of("s3://b/a.parquet");
+        StoragePath second = StoragePath.of("s3://b/b.parquet");
+        StoragePath unlisted = StoragePath.of("s3://b/c.parquet");
+        ExternalSchema base = new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, false)));
+        for (ExternalSchema other : List.of(
+            new ExternalSchema(List.of(DatasetField.value("v", DataType.KEYWORD, false))),
+            new ExternalSchema(List.of(DatasetField.value("v", DataType.LONG, true)))
+        )) {
+            Map<StoragePath, SchemaReconciliation.FileSchemaInfo> known = Map.of(
+                first,
+                new SchemaReconciliation.FileSchemaInfo(base, null, null),
+                second,
+                new SchemaReconciliation.FileSchemaInfo(other, null, null)
+            );
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> SchemaReconciliation.pinnedOver(known, threeFiles(first, second, unlisted))
+            );
+            assertThat(e.getMessage(), containsString("per-file read schemas"));
+        }
+    }
+
+    private static ExternalSchema listColumnSchema(Map<String, DatasetField> children) {
+        return new ExternalSchema(
+            List.of(DatasetField.value("id", DataType.LONG, false), new DatasetField("items", DataType.UNSUPPORTED, true, children))
+        );
+    }
+
+    private static FileList threeFiles(StoragePath first, StoragePath second, StoragePath third) {
+        return GlobExpander.fileListOf(
+            List.of(
+                new StorageEntry(first, 1, Instant.EPOCH),
+                new StorageEntry(second, 1, Instant.EPOCH),
+                new StorageEntry(third, 1, Instant.EPOCH)
+            ),
+            "s3://b/*.parquet"
+        );
     }
 }

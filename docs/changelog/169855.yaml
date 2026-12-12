@@ -1,0 +1,6 @@
+area: Snapshot/Restore
+issues:
+ - 168223
+pr: 169855
+summary: Reconcile already-finalized snapshots on failover without repository writes
+type: bug

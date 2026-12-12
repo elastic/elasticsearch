@@ -122,6 +122,62 @@ public class RepositoryDataTests extends ESTestCase {
         assertEquals(repositoryData.getGenId(), newRepoData.getGenId());
     }
 
+    public void testAddSnapshotDuplicateNameAndUuidHandling() {
+        final SnapshotId snap1 = new SnapshotId("snap-a", UUIDs.randomBase64UUID());
+        final RepositoryData.SnapshotDetails details = new RepositoryData.SnapshotDetails(
+            SnapshotState.SUCCESS,
+            IndexVersion.current(),
+            100L,
+            200L,
+            ""
+        );
+        final RepositoryData repoData = RepositoryData.EMPTY.addSnapshot(
+            snap1,
+            details,
+            UpdatedShardGenerations.EMPTY,
+            Collections.emptyMap(),
+            Collections.emptyMap()
+        );
+        assertEquals(snap1, repoData.getSnapshotIdByUuid(snap1.getUUID()));
+        assertEquals(snap1, repoData.findSnapshotIdByName(snap1.getName()));
+        assertNull(repoData.getSnapshotIdByUuid("missing-uuid"));
+        assertNull(repoData.findSnapshotIdByName("missing-name"));
+
+        // Adding the exact same snapshot (same UUID and same name) is idempotent
+        assertSame(
+            repoData,
+            repoData.addSnapshot(snap1, details, UpdatedShardGenerations.EMPTY, Collections.emptyMap(), Collections.emptyMap())
+        );
+
+        // Adding a snapshot with the same name and a different UUID must fail
+        final SnapshotId sameNameDiffUuid = new SnapshotId(snap1.getName(), UUIDs.randomBase64UUID());
+        final IllegalArgumentException sameNameEx = expectThrows(
+            IllegalArgumentException.class,
+            () -> repoData.addSnapshot(
+                sameNameDiffUuid,
+                details,
+                UpdatedShardGenerations.EMPTY,
+                Collections.emptyMap(),
+                Collections.emptyMap()
+            )
+        );
+        assertThat(sameNameEx.getMessage(), allOf(containsString(snap1.getName()), containsString(snap1.getUUID())));
+
+        // Adding a snapshot with the same UUID and a different name must fail
+        final SnapshotId sameUuidDiffName = new SnapshotId("snap-b", snap1.getUUID());
+        final IllegalArgumentException sameUuidEx = expectThrows(
+            IllegalArgumentException.class,
+            () -> repoData.addSnapshot(
+                sameUuidDiffName,
+                details,
+                UpdatedShardGenerations.EMPTY,
+                Collections.emptyMap(),
+                Collections.emptyMap()
+            )
+        );
+        assertThat(sameUuidEx.getMessage(), allOf(containsString(snap1.getUUID()), containsString(snap1.getName())));
+    }
+
     public void testInitIndices() {
         final int numSnapshots = randomIntBetween(1, 30);
         final Map<String, SnapshotId> snapshotIds = Maps.newMapWithExpectedSize(numSnapshots);

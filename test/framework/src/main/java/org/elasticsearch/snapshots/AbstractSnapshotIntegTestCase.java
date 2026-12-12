@@ -36,6 +36,7 @@ import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedBiConsumer;
+import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -90,8 +91,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -238,6 +242,60 @@ public abstract class AbstractSnapshotIntegTestCase extends ESIntegTestCase {
 
     public static void blockMasterOnWriteIndexFile(final String repositoryName) {
         AbstractSnapshotIntegTestCase.<MockRepository>getRepositoryOnMaster(repositoryName).setBlockOnWriteIndexFile();
+    }
+
+    /**
+     * A park on the master service thread of one node, see {@link #blockMasterServiceOnPendingGenerationAdvance}.
+     */
+    public static final class MasterServiceBlock {
+        private final CountDownLatch blocked = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        /** Waits until the master service thread is parked. */
+        public void awaitBlocked() {
+            safeAwait(blocked);
+        }
+
+        /** Lets the master service thread continue. */
+        public void release() {
+            released.countDown();
+        }
+    }
+
+    /**
+     * Parks the master service thread of {@code masterNode} as soon as it publishes a cluster state in which the pending generation of the
+     * repository is ahead of its safe generation, i.e. when a root blob ({@code index-N}) write has been authorised. The write itself runs
+     * on a snapshot thread and so proceeds, but the cluster state update that would publish the new safe generation (and anything else
+     * that the operation submits afterwards) queues up behind the parked thread. If the condition already holds when this is called then
+     * the thread is parked straight away. This lets a test lose the master after the root blob has
+     * landed but before the cluster state knows about it. Fires once.
+     */
+    public static MasterServiceBlock blockMasterServiceOnPendingGenerationAdvance(String masterNode, String repositoryName) {
+        final ClusterService clusterService = internalCluster().clusterService(masterNode);
+        final MasterServiceBlock block = new MasterServiceBlock();
+        final AtomicBoolean fired = new AtomicBoolean();
+        final Consumer<ClusterState> check = state -> {
+            final RepositoryMetadata metadata = RepositoriesMetadata.get(state).repository(repositoryName);
+            if (metadata != null && metadata.pendingGeneration() > metadata.generation() && fired.compareAndSet(false, true)) {
+                clusterService.submitUnbatchedStateUpdateTask("park master service thread", new ClusterStateUpdateTask(Priority.IMMEDIATE) {
+                    @Override
+                    public ClusterState execute(ClusterState currentState) {
+                        block.blocked.countDown();
+                        safeAwait(block.released);
+                        return currentState;
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        block.blocked.countDown();
+                        throw new AssertionError("unexpected failure", e);
+                    }
+                });
+            }
+        };
+        clusterService.addListener(event -> check.accept(event.state()));
+        check.accept(clusterService.state());
+        return block;
     }
 
     public static void blockMasterFromDeletingIndexNFile(String repositoryName) {

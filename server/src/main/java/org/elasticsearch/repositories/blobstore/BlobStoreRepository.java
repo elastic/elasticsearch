@@ -1962,8 +1962,9 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
         record MetadataWriteResult(
             RepositoryData existingRepositoryData,
-            Map<IndexId, String> indexMetas,
-            Map<String, String> indexMetaIdentifiers
+            @Nullable Map<IndexId, String> indexMetas,
+            @Nullable Map<String, String> indexMetaIdentifiers,
+            boolean alreadyFinalized
         ) {}
 
         record RootBlobUpdateResult(RepositoryData oldRepositoryData, RepositoryData newRepositoryData) {}
@@ -1975,6 +1976,62 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
             // Identify and write the missing metadata
             .<MetadataWriteResult>andThen((l, existingRepositoryData) -> {
+                final SnapshotId existingByUuid = existingRepositoryData.getSnapshotIdByUuid(snapshotId.getUUID());
+                if (existingByUuid != null) {
+                    if (existingByUuid.getName().equals(snapshotId.getName()) == false) {
+                        throw new RepositoryException(
+                            metadata.name(),
+                            "snapshot UUID ["
+                                + snapshotId.getUUID()
+                                + "] already exists in repository with name ["
+                                + existingByUuid.getName()
+                                + "] instead of ["
+                                + snapshotId.getName()
+                                + "]"
+                        );
+                    }
+                    final long currentGen = existingRepositoryData.getGenId();
+                    if (currentGen != repositoryStateId) {
+                        throw new RepositoryException(
+                            metadata.name(),
+                            "concurrent modification of the index-N file, expected current generation ["
+                                + repositoryStateId
+                                + "], actual current generation ["
+                                + currentGen
+                                + "]"
+                        );
+                    }
+                    if (writeShardGens) {
+                        verifyShardGenerationsMatch(
+                            existingRepositoryData.shardGenerations(),
+                            finalizeSnapshotContext.updatedShardGenerations(),
+                            snapshotId
+                        );
+                    }
+                    logger.debug(
+                        "[{}] snapshot [{}] is already finalized in repository data generation [{}], skipping repository writes",
+                        metadata.name(),
+                        snapshotId,
+                        currentGen
+                    );
+                    l.onResponse(new MetadataWriteResult(existingRepositoryData, null, null, true));
+                    return;
+                }
+
+                final SnapshotId existingByName = existingRepositoryData.findSnapshotIdByName(snapshotId.getName());
+                if (existingByName != null) {
+                    throw new RepositoryException(
+                        metadata.name(),
+                        "snapshot with name ["
+                            + snapshotId.getName()
+                            + "] already exists in repository with different UUID ["
+                            + existingByName.getUUID()
+                            + "] (cannot finalize ["
+                            + snapshotId
+                            + "])"
+                    );
+                }
+
                 final int existingSnapshotCount = existingRepositoryData.getSnapshotIds().size();
                 if (existingSnapshotCount >= maxSnapshotCount) {
                     throw new RepositoryException(
@@ -1992,10 +2049,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     metadataWriteResult = new MetadataWriteResult(
                         existingRepositoryData,
                         ConcurrentCollections.newConcurrentMap(),
-                        ConcurrentCollections.newConcurrentMap()
+                        ConcurrentCollections.newConcurrentMap(),
+                        false
                     );
                 } else {
-                    metadataWriteResult = new MetadataWriteResult(existingRepositoryData, null, null);
+                    metadataWriteResult = new MetadataWriteResult(existingRepositoryData, null, null, false);
                 }
 
                 try (var allMetaListeners = new RefCountingListener(l.map(ignored -> metadataWriteResult))) {
@@ -2092,35 +2150,45 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 }
             })
 
-            // Update the root blob
+            // Update the root blob (or finish cluster-state updates only if already finalized in the repository)
             .<RootBlobUpdateResult>andThen((l, metadataWriteResult) -> {
                 assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SNAPSHOT);
-                final var snapshotDetails = SnapshotDetails.fromSnapshotInfo(snapshotInfo);
                 final var existingRepositoryData = metadataWriteResult.existingRepositoryData();
-                writeIndexGen(
-                    existingRepositoryData.addSnapshot(
-                        snapshotId,
-                        snapshotDetails,
-                        finalizeSnapshotContext.updatedShardGenerations(),
-                        metadataWriteResult.indexMetas(),
-                        metadataWriteResult.indexMetaIdentifiers()
-                    ),
-                    repositoryStateId,
-                    repositoryMetaVersion,
-                    new Function<>() {
-                        @Override
-                        public ClusterState apply(ClusterState state) {
-                            return finalizeSnapshotContext.updatedClusterState(state);
-                        }
+                final Function<ClusterState, ClusterState> stateFilter = new Function<>() {
+                    @Override
+                    public ClusterState apply(ClusterState state) {
+                        return finalizeSnapshotContext.updatedClusterState(state);
+                    }
 
-                        @Override
-                        public String toString() {
-                            return "finalizing snapshot [" + metadata.name() + "][" + snapshotId + "]";
-                        }
-                    },
-                    l.map(newRepositoryData -> new RootBlobUpdateResult(existingRepositoryData, newRepositoryData))
-                );
-                // NB failure of writeIndexGen doesn't guarantee the update failed, so we cannot safely clean anything up on failure
+                    @Override
+                    public String toString() {
+                        return "finalizing snapshot [" + metadata.name() + "][" + snapshotId + "]";
+                    }
+                };
+                if (metadataWriteResult.alreadyFinalized()) {
+                    completeAlreadyFinalizedSnapshot(
+                        existingRepositoryData,
+                        repositoryMetaVersion,
+                        stateFilter,
+                        l.map(newRepositoryData -> new RootBlobUpdateResult(existingRepositoryData, newRepositoryData))
+                    );
+                } else {
+                    final var snapshotDetails = SnapshotDetails.fromSnapshotInfo(snapshotInfo);
+                    writeIndexGen(
+                        existingRepositoryData.addSnapshot(
+                            snapshotId,
+                            snapshotDetails,
+                            finalizeSnapshotContext.updatedShardGenerations(),
+                            metadataWriteResult.indexMetas(),
+                            metadataWriteResult.indexMetaIdentifiers()
+                        ),
+                        repositoryStateId,
+                        repositoryMetaVersion,
+                        stateFilter,
+                        l.map(newRepositoryData -> new RootBlobUpdateResult(existingRepositoryData, newRepositoryData))
+                    );
+                    // NB failure of writeIndexGen doesn't guarantee the update failed, so we cannot safely clean anything up on failure
+                }
             })
 
             // Report success, then clean up.
@@ -2140,6 +2208,121 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     (l, e) -> l.onFailure(new SnapshotException(metadata.name(), snapshotId, "failed to update snapshot in repository", e))
                 )
             );
+    }
+
+    private void verifyShardGenerationsMatch(
+        ShardGenerations existingShardGenerations,
+        FinalizeSnapshotContext.UpdatedShardGenerations expectedShardGenerations,
+        SnapshotId snapshotId
+    ) {
+        for (IndexId indexId : expectedShardGenerations.liveIndices().indices()) {
+            final List<ShardGeneration> expectedGens = expectedShardGenerations.liveIndices().getGens(indexId);
+            for (int shardId = 0; shardId < expectedGens.size(); shardId++) {
+                final ShardGeneration expectedGen = expectedGens.get(shardId);
+                if (expectedGen != null) {
+                    final ShardGeneration actualGen = existingShardGenerations.getShardGen(indexId, shardId);
+                    if (expectedGen.equals(actualGen) == false) {
+                        throw new RepositoryException(
+                            metadata.name(),
+                            "snapshot ["
+                                + snapshotId
+                                + "] is already finalized in repository data, but shard generation for index ["
+                                + indexId
+                                + "] shard ["
+                                + shardId
+                                + "] does not match: expected ["
+                                + expectedGen
+                                + "], actual ["
+                                + actualGen
+                                + "]"
+                        );
+                    }
+                }
+            }
+        }
+        for (IndexId indexId : expectedShardGenerations.deletedIndices().indices()) {
+            if (existingShardGenerations.getGens(indexId).isEmpty() == false) {
+                final List<ShardGeneration> expectedGens = expectedShardGenerations.deletedIndices().getGens(indexId);
+                for (int shardId = 0; shardId < expectedGens.size(); shardId++) {
+                    final ShardGeneration expectedGen = expectedGens.get(shardId);
+                    if (expectedGen != null) {
+                        final ShardGeneration actualGen = existingShardGenerations.getShardGen(indexId, shardId);
+                        if (expectedGen.equals(actualGen) == false) {
+                            throw new RepositoryException(
+                                metadata.name(),
+                                "snapshot ["
+                                    + snapshotId
+                                    + "] is already finalized in repository data, but shard generation for deleted index ["
+                                    + indexId
+                                    + "] shard ["
+                                    + shardId
+                                    + "] does not match: expected ["
+                                    + expectedGen
+                                    + "], actual ["
+                                    + actualGen
+                                    + "]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void completeAlreadyFinalizedSnapshot(
+        RepositoryData existingRepositoryData,
+        IndexVersion version,
+        Function<ClusterState, ClusterState> stateFilter,
+        ActionListener<RepositoryData> listener
+    ) {
+        final long gen = existingRepositoryData.getGenId();
+        final String source = "complete already finalized snapshot [" + metadata.name() + "][" + gen + "]";
+        submitUnbatchedTask(source, new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                final var project = currentState.metadata().getProject(projectId);
+                final RepositoryMetadata meta = getRepoMetadata(project);
+                final long oldGen = meta.generation();
+                if (oldGen > gen) {
+                    throw new IllegalStateException(
+                        "Tried to complete already finalized snapshot at generation ["
+                            + gen
+                            + "] but saw newer generation in state ["
+                            + meta
+                            + "]"
+                    );
+                }
+                final long newPendingGen = Math.max(meta.pendingGeneration(), gen);
+                final RepositoriesMetadata withGenerations = RepositoriesMetadata.get(project)
+                    .withUpdatedGeneration(metadata.name(), gen, newPendingGen);
+                final RepositoriesMetadata withUuid = meta.uuid().equals(existingRepositoryData.getUuid())
+                    ? withGenerations
+                    : withGenerations.withUuid(metadata.name(), existingRepositoryData.getUuid());
+                final ClusterState newClusterState = stateFilter.apply(
+                    ClusterState.builder(currentState)
+                        .putProjectMetadata(ProjectMetadata.builder(project).putCustom(RepositoriesMetadata.TYPE, withUuid))
+                        .build()
+                );
+                return updateRepositoryGenerationsIfNecessary(newClusterState, oldGen, gen);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(new RepositoryException(metadata.name(), "Failed to execute cluster state update [" + source + "]", e));
+            }
+
+            @Override
+            public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
+                logger.trace("[{}] completed already finalized snapshot at generation [{}]", metadata.name(), gen);
+                cacheRepositoryData(existingRepositoryData, version);
+                listener.onResponse(existingRepositoryData);
+            }
+
+            @Override
+            public String toString() {
+                return Strings.format("complete already finalized RepositoryData at generation [%d], stateFilter=[%s]", gen, stateFilter);
+            }
+        });
     }
 
     /// Adjusts metadata that will be stored in a snapshot. Returns empty optional if no adjustment is needed.

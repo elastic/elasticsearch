@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.engine;
 import org.apache.lucene.index.DirectoryReader;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 
 import java.util.Map;
 import java.util.Set;
@@ -18,7 +19,7 @@ public class IndexEngineTestUtils {
 
     private IndexEngineTestUtils() {}
 
-    public static Map<DirectoryReader, Set<PrimaryTermAndGeneration>> getOpenReaders(IndexEngine indexEngine) {
+    public static Map<DirectoryReader, Set<Blob>> getOpenReaders(IndexEngine indexEngine) {
         return indexEngine.getOpenReaders();
     }
 

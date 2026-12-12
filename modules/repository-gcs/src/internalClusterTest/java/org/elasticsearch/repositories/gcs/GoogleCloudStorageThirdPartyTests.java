@@ -10,6 +10,7 @@
 package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.cloud.storage.BlobId;
@@ -59,7 +60,12 @@ public class GoogleCloudStorageThirdPartyTests extends AbstractThirdPartyReposit
     private static final boolean USE_FIXTURE = Booleans.parseBoolean(System.getProperty("test.google.fixture", "true"));
 
     @ClassRule
-    public static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(USE_FIXTURE, "bucket", "o/oauth2/token");
+    public static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
+        USE_FIXTURE,
+        "bucket",
+        "o/oauth2/token",
+        ListFieldsMode.REQUIRED
+    );
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
@@ -305,18 +311,20 @@ public class GoogleCloudStorageThirdPartyTests extends AbstractThirdPartyReposit
         String uploadType,
         OperationPurpose purpose
     ) throws IOException {
-        final StorageClass actualStorageClass = blobStore.client().meteredGet(purpose, BlobId.of(bucket, blobKey)).getStorageClass();
-        final String message = uploadType + " with purpose [" + purpose + "]";
-        if (expectedStorageClass != null) {
-            assertThat(message, actualStorageClass, equalTo(expectedStorageClass));
-        } else {
-            // No storage class configured for this purpose: the fixture reports no class, while a real bucket reports its default class
-            // (test buckets default to STANDARD). Either way, no colder class should have been applied to the blob.
-            assertThat(
-                message + " should not carry a colder storage class",
-                actualStorageClass,
-                anyOf(nullValue(), equalTo(StorageClass.STANDARD), equalTo(StorageClass.REGIONAL))
-            );
+        try (var clientRef = blobStore.client()) {
+            final StorageClass actualStorageClass = clientRef.storage().meteredGet(purpose, BlobId.of(bucket, blobKey)).getStorageClass();
+            final String message = uploadType + " with purpose [" + purpose + "]";
+            if (expectedStorageClass != null) {
+                assertThat(message, actualStorageClass, equalTo(expectedStorageClass));
+            } else {
+                // No storage class configured for this purpose: the fixture reports no class, while a real bucket reports its default class
+                // (test buckets default to STANDARD). Either way, no colder class should have been applied to the blob.
+                assertThat(
+                    message + " should not carry a colder storage class",
+                    actualStorageClass,
+                    anyOf(nullValue(), equalTo(StorageClass.STANDARD), equalTo(StorageClass.REGIONAL))
+                );
+            }
         }
     }
 }

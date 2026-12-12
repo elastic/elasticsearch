@@ -21,9 +21,11 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -37,6 +39,7 @@ import org.junit.Before;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsString;
@@ -45,6 +48,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class IntoAnalysisTests extends AnalyzerTestCase {
+    private static final String UNBOUNDED_SORT_PREFIX = "INTO cannot be preceded by an unbounded SORT [SORT language_name]";
+
     public IntoAnalysisTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -118,8 +123,32 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         intoOfEmployees("FROM employees, (FROM employees | SORT emp_no | LIMIT 5) | INTO dst");
     }
 
+    /** The join reads its subquery into a hash table, so a SORT there is redundant and {@code PruneRedundantOrderBy} drops it. */
+    public void testSortInAJoinSubqueryIsAnEligibleSource() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", new EsqlConfig(TEST_FUNCTION_REGISTRY).isDevVersion());
+        String join = """
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | SORT language_name) ON language_code
+            """;
+        as(analyzer().addEmployees().addLanguages().query(join + "| INTO dst"), Into.class);
+        // The SORT of the main query is not redundant.
+        analyzer().addEmployees().addLanguages().error(join + "| SORT language_name | INTO dst", containsString(UNBOUNDED_SORT_PREFIX));
+    }
+
     public void testSortThatAnAggregationMakesRedundantIsAnEligibleSource() {
         intoOfEmployees("FROM employees | SORT emp_no | STATS c = COUNT(*) BY gender | INTO dst");
+    }
+
+    public void testSortBoundedByAnInferenceCommandIsAnEligibleSource() {
+        String query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            | INTO dst
+            """;
+        as(analyzer().addIndex("books", "mapping-books.json").addAnalysisTestsInferenceResolution().query(query), Into.class);
+        assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
@@ -132,7 +161,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         Attribute year = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
         List<Attribute> output = List.of(year);
         String location = "s3://bucket/data.parquet";
-        var metadata = new SimpleSourceMetadata(output, "parquet", location, null, null, Map.of(), Map.of());
+        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "parquet", location, null, null, Map.of(), Map.of());
         var external = new ExternalRelation(Source.EMPTY, location, metadata, output, FileList.UNRESOLVED, Map.of());
         Failures failures = new Failures();
         new Into(Source.EMPTY, external, "dst", IntoOptions.DEFAULT).postAnalysisVerification(failures);

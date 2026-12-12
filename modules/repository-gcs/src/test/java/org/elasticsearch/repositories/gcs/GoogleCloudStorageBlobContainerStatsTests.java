@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.auth.oauth2.ServiceAccountCredentials;
@@ -36,6 +37,7 @@ import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -150,10 +152,11 @@ public class GoogleCloudStorageBlobContainerStatsTests extends ESTestCase {
             new GoogleCloudStorageClientsManager(
                 clusterService,
                 clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
                 TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
             )
         );
-        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET);
+        googleCloudStorageHttpHandler = new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED);
         httpServer.createContext("/", new RequestLoggingHttpHandler(googleCloudStorageHttpHandler));
         httpServer.createContext("/token", new RequestLoggingHttpHandler(new FakeOAuth2HttpHandler()));
         containerAndStore = createBlobContainer(randomIdentifier());

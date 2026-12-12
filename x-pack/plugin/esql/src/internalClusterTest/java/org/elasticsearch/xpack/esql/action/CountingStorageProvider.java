@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasource.http.local.LocalStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -85,6 +86,8 @@ public final class CountingStorageProvider implements StorageProvider {
     private static volatile CountDownLatch RESUME_ARRIVED;
     /** Counted down by the test to let the parked resume LIST continue. */
     private static volatile CountDownLatch RESUME_RELEASE;
+    /** Opt-in per-LIST planning I/O bytes reported via {@link ExternalPlanningIo#addMetadataGet(long)}; {@code -1} disables. */
+    private static final AtomicLong PLANNING_BYTES_PER_LIST = new AtomicLong(-1L);
 
     private final LocalStorageProvider delegate = new LocalStorageProvider();
 
@@ -98,6 +101,12 @@ public final class CountingStorageProvider implements StorageProvider {
         FAIL_ON_RESUME.set(false);
         RESUME_ARRIVED = null;
         RESUME_RELEASE = null;
+        PLANNING_BYTES_PER_LIST.set(-1L);
+    }
+
+    /** Records {@code bytes} and 1 planning request into {@link ExternalPlanningIo} on each LIST call. */
+    public static void recordPlanningIoPerList(long bytes) {
+        PLANNING_BYTES_PER_LIST.set(bytes);
     }
 
     public static long listingPages() {
@@ -185,6 +194,7 @@ public final class CountingStorageProvider implements StorageProvider {
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
         LIST_OBJECT_CALLS.incrementAndGet();
+        recordPlanningIoIfEnabled();
         List<StorageEntry> entries = new ArrayList<>();
         try (StorageIterator inner = delegate.listObjects(toFileScheme(prefix), namePrefix, recursive)) {
             while (inner.hasNext()) {
@@ -221,6 +231,7 @@ public final class CountingStorageProvider implements StorageProvider {
         if (FAIL_ON_RESUME.get() && token != null) {
             throw new IOException("invalid listing token");
         }
+        recordPlanningIoIfEnabled();
         CountDownLatch arrived = RESUME_ARRIVED;
         CountDownLatch release = RESUME_RELEASE;
         if (token != null && arrived != null && release != null) {
@@ -261,6 +272,13 @@ public final class CountingStorageProvider implements StorageProvider {
         }
         String next = end < entries.size() ? Integer.toString(end) : null;
         return new ListingPage(page, next);
+    }
+
+    private static void recordPlanningIoIfEnabled() {
+        long planningBytes = PLANNING_BYTES_PER_LIST.get();
+        if (planningBytes >= 0) {
+            ExternalPlanningIo.addMetadataGet(planningBytes);
+        }
     }
 
     @Override

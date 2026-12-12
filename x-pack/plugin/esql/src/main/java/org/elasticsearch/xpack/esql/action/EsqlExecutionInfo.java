@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Iterator;
@@ -654,6 +655,32 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             // cut is still visible on the response.
             markPartial();
         }
+    }
+
+    /**
+     * Atomically appends a phase's stop hooks so all of its drivers become visible together. If
+     * {@link #markAsStopped()} has already run, every hook is invoked immediately and any cut is
+     * recorded as in {@link #addStopHook(BooleanSupplier)}.
+     */
+    public void addStopHooks(Collection<BooleanSupplier> hooks) {
+        if (hooks.isEmpty()) {
+            return;
+        }
+        stopHooks.addAll(hooks);
+        if (isStopped) {
+            boolean anyCut = false;
+            for (BooleanSupplier hook : hooks) {
+                anyCut |= hook.getAsBoolean();
+            }
+            if (anyCut) {
+                stopCutLiveWork = true;
+                markPartial();
+            }
+        }
+    }
+
+    boolean hasStopHooks() {
+        return stopHooks.isEmpty() == false;
     }
 
     /**

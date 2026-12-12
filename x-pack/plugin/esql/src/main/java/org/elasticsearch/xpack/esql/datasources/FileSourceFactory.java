@@ -19,6 +19,7 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -640,7 +641,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 );
                 FormatReader format = prototype.withConfig(config)
                     .withPushedFilter(context.pushedFilter())
-                    .withSchema(context.attributes())
+                    .withSchema(ExternalSchema.fieldsOf(context.attributes()))
                     // Declared per-column date formats: the spec keys them by logical name, but the reader sees physical
                     // (file) column names, so physicalize the keys through the same `path` renames here at the last mile.
                     .withDeclaredDateFormats(physicalDateFormats(context.declaredReadSpec()))
@@ -795,25 +796,70 @@ final class FileSourceFactory implements ExternalSourceFactory {
         final Executor io = fileIo != null ? fileIo : Runnable::run;
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
-        queue.setRefill((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-            SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
-            if (provider instanceof FileSplitProvider files) {
-                FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
-                listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
-            } else {
-                listener.onResponse(provider.discoverSplits(ctx));
-            }
-        }));
-        if (provider instanceof FileSplitProvider files) {
-            queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
-                // not resident until planned); planPage checks remainder plus this page.
-                FileSplitProvider.ListedPage listed = files.listListingPage(
-                    cont.refillContext(cancelled, cont.seed().listingMemory()),
-                    prefetchCapPrior(queue)
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (cont.resume().hasFanOut() && provider instanceof FileSplitProvider files) {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                files.listListingPageAsync(
+                    ctx,
+                    discoveredCapPrior(queue),
+                    io,
+                    restorable,
+                    cont.planningIo(),
+                    ActionListener.wrap(listed -> {
+                        try {
+                            ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
+                                Releasables.close(listed.listingReservation());
+                                listener.onFailure(e);
+                            });
+                            runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
+                                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
+                                ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                            });
+                        } catch (Exception e) {
+                            Releasables.close(listed.listingReservation());
+                            listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+                        }
+                    }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
                 );
-                listener.onResponse(listed.toPrefetch(cont.resume()));
-            }));
+                return;
+            }
+            runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                if (provider instanceof FileSplitProvider files) {
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
+                    listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                } else {
+                    listener.onResponse(provider.discoverSplits(ctx));
+                }
+            });
+        });
+        if (provider instanceof FileSplitProvider files) {
+            queue.setPrefetch((cont, cancelled, listener) -> {
+                if (cont.resume().hasFanOut()) {
+                    SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                    files.listListingPageAsync(
+                        ctx,
+                        prefetchCapPrior(queue),
+                        io,
+                        restorable,
+                        cont.planningIo(),
+                        ActionListener.wrap(
+                            listed -> listener.onResponse(listed.toPrefetch(cont.resume())),
+                            e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))
+                        )
+                    );
+                    return;
+                }
+                runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                    // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                    // not resident until planned); planPage checks remainder plus this page.
+                    FileSplitProvider.ListedPage listed = files.listListingPage(
+                        cont.refillContext(cancelled, cont.seed().listingMemory()),
+                        prefetchCapPrior(queue)
+                    );
+                    listener.onResponse(listed.toPrefetch(cont.resume()));
+                });
+            });
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
                 listener.onResponse(

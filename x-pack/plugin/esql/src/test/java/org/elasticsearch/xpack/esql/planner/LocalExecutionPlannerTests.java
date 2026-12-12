@@ -35,6 +35,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -48,6 +49,7 @@ import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.ColumnLoadOperator;
 import org.elasticsearch.compute.operator.DistinctByOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -64,7 +66,9 @@ import org.elasticsearch.compute.operator.StreamingPageOperator;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.DocVectorEncoder;
+import org.elasticsearch.compute.operator.topn.NumericTopNOperator;
 import org.elasticsearch.compute.operator.topn.TopNOperator;
+import org.elasticsearch.compute.operator.topn.TopNPreFilterOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -110,10 +114,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -124,6 +130,7 @@ import org.elasticsearch.xpack.esql.datasources.SourceExtractors;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
@@ -131,14 +138,21 @@ import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -173,6 +187,8 @@ import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -180,15 +196,22 @@ import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.MMRExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
+import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNPreFilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
@@ -3360,6 +3383,600 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         EqlSourceOperator.Factory notNarrowed = planEqlSource("remote*:logs", executionInfo, crossProject);
         assertThat(notNarrowed.request().indices(), arrayContaining("remote*:logs"));
         assertThat(notNarrowed.searchedClusters(), empty());
+    }
+
+    public void testExternalTopNDisablesThresholdWhenSortColumnHasReconciliationCast() throws IOException {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        LocalExecutionPlanner testPlanner = planner(registry, true, null);
+
+        Attribute tsUnified = new FieldAttribute(
+            Source.EMPTY,
+            "ts",
+            new EsField("ts", DataType.DATE_NANOS, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute tsFileDatetime = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        Attribute tsFileDateNanos = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS);
+        Attribute id = new FieldAttribute(
+            Source.EMPTY,
+            "id",
+            new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Attribute rowPos = SyntheticColumns.newRowPositionMetadataAttribute(Source.EMPTY);
+
+        // Mixed DATETIME + DATE_NANOS splits: ts undergoes a UNION_BY_NAME cast, so neither multi-key
+        // TopNOperator nor single-key NumericTopNOperator may install a threshold side-channel.
+        List<ExternalSplit> mixedSplits = List.of(
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/a.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(List.of(tsFileDatetime, id))
+            ),
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/b.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
+            )
+        );
+
+        ExternalSourceExec mixedMultiSource = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/*.parquet",
+            "file",
+            List.of(tsUnified, id),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(mixedSplits);
+        TopNExec mixedMultiTopN = new TopNExec(
+            Source.EMPTY,
+            mixedMultiSource,
+            List.of(
+                new Order(Source.EMPTY, tsUnified, Order.OrderDirection.DESC, Order.NullsPosition.LAST),
+                new Order(Source.EMPTY, id, Order.OrderDirection.ASC, Order.NullsPosition.LAST)
+            ),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            64
+        );
+        TopNOperator.TopNOperatorFactory mixedMultiFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                mixedMultiTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(mixedMultiFactory.minCompetitive(), nullValue());
+
+        ExternalSourceExec mixedSingleSource = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/*.parquet",
+            "file",
+            List.of(tsUnified, rowPos),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(mixedSplits);
+        TopNExec mixedSingleTopN = new TopNExec(
+            Source.EMPTY,
+            mixedSingleSource,
+            List.of(new Order(Source.EMPTY, tsUnified, Order.OrderDirection.DESC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            64
+        );
+        NumericTopNOperator.NumericTopNOperatorFactory mixedSingleFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                mixedSingleTopN,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            NumericTopNOperator.NumericTopNOperatorFactory.class
+        );
+        assertThat(mixedSingleFactory.thresholdSupplier(), nullValue());
+
+        // Uniform DATE_NANOS splits: no reconciliation cast on ts, so both paths install their threshold.
+        List<ExternalSplit> uniformSplits = List.of(
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/a.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
+            ),
+            FileSplit.withReadSchema(
+                "file",
+                StoragePath.of("s3://bucket/b.parquet"),
+                0,
+                100,
+                ".parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
+            )
+        );
+        TopNOperator.TopNOperatorFactory uniformMultiFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                new TopNExec(Source.EMPTY, mixedMultiSource.withSplits(uniformSplits), mixedMultiTopN.order(), mixedMultiTopN.limit(), 64),
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            TopNOperator.TopNOperatorFactory.class
+        );
+        assertThat(uniformMultiFactory.minCompetitive(), notNullValue());
+
+        NumericTopNOperator.NumericTopNOperatorFactory uniformSingleFactory = as(
+            testPlanner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                new TopNExec(
+                    Source.EMPTY,
+                    mixedSingleSource.withSplits(uniformSplits),
+                    mixedSingleTopN.order(),
+                    mixedSingleTopN.limit(),
+                    64
+                ),
+                EmptyIndexedByShardId.instance(),
+                false
+            ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories.get(0),
+            NumericTopNOperator.NumericTopNOperatorFactory.class
+        );
+        assertThat(uniformSingleFactory.thresholdSupplier(), notNullValue());
+    }
+
+    public void testExternalTopNPreFilterInstallsMinCompetitiveAndOuterTopNDoesNotOverwrite() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // Collapsed single-split shape produced by ComputeService.collapseExternalSourceExchanges:
+        // TopN -> Agg(FINAL) -> Agg(INITIAL) -> TopNPreFilter -> Filter -> ExternalSource
+        FilterExec filter = new FilterExec(Source.EMPTY, externalSource, new IsNotNull(Source.EMPTY, grp));
+        TopNPreFilterExec preFilter = preFilter(filter, id, false);
+        var countAlias = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        List<Attribute> groupings = List.of(id, grp);
+        List<org.elasticsearch.xpack.esql.core.expression.NamedExpression> aggregates = List.of(countAlias, id, grp);
+        List<Attribute> intermediateAttrs = AbstractPhysicalOperationProviders.intermediateAttributes(aggregates, groupings);
+        AggregateExec initialAgg = new AggregateExec(
+            Source.EMPTY,
+            preFilter,
+            groupings,
+            aggregates,
+            AggregatorMode.INITIAL,
+            intermediateAttrs,
+            64
+        );
+        AggregateExec finalAgg = new AggregateExec(
+            Source.EMPTY,
+            initialAgg,
+            groupings,
+            aggregates,
+            AggregatorMode.FINAL,
+            intermediateAttrs,
+            64
+        );
+        TopNExec outerTopN = ascTopN(finalAgg, id, 10);
+
+        List<Operator.OperatorFactory> collapsedOps = planSingleDriverOperators(testPlanner, outerTopN);
+        assertThat(findOperatorFactory(collapsedOps, TopNPreFilterOperator.Factory.class).minCompetitive(), notNullValue());
+        assertThat(findOperatorFactory(collapsedOps, TopNOperator.TopNOperatorFactory.class).minCompetitive(), nullValue());
+
+        // Pass-through source column across EvalExec still installs SharedMinCompetitive.
+        Alias extraEval = new Alias(
+            Source.EMPTY,
+            "next_id",
+            new Add(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+        );
+        EvalExec eval = new EvalExec(Source.EMPTY, externalSource, List.of(extraEval));
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(eval, id, false), TopNPreFilterOperator.Factory.class).minCompetitive(),
+            notNullValue()
+        );
+
+        // Generic TopN pruning continues to walk through streaming row-preserving operators
+        // such as MvExpandExec and compound EVAL nodes (UriPartsExec).
+        MvExpandExec mvExpand = new MvExpandExec(Source.EMPTY, externalSource, grp, keywordField("grp_expanded"));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mvExpand, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+        UriPartsExec uriParts = new UriPartsExec(Source.EMPTY, externalSource, grp, List.of("scheme"), List.of(keywordField("url_scheme")));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(uriParts, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+    }
+
+    public void testExternalTopNPreFilterSkipsUnsupportedShapes() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // 1. Computed LONG key from EvalExec (not in externalSource.output()).
+        Alias computedAlias = new Alias(
+            Source.EMPTY,
+            "computed_id",
+            new Add(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG), config())
+        );
+        EvalExec eval = new EvalExec(Source.EMPTY, externalSource, List.of(computedAlias));
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(eval, computedAlias.toAttribute(), false), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+
+        // 2. UNION_BY_NAME reconciliation cast: mixed INTEGER + LONG splits for id.
+        Attribute idInt = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        Attribute idLong = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        List<ExternalSplit> mixedSplits = List.of(
+            fileSplit("s3://bucket/a.parquet", List.of(idInt, grp)),
+            fileSplit("s3://bucket/b.parquet", List.of(idLong, grp))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                preFilter(externalSource.withSplits(mixedSplits), id, false),
+                TopNPreFilterOperator.Factory.class
+            ).minCompetitive(),
+            nullValue()
+        );
+
+        // 3. nullsFirst == true.
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(externalSource, id, true), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+
+        // 4. Disallowed intervening operator: TopNPreFilterExec -> LimitExec -> ExternalSourceExec.
+        LimitExec limit = new LimitExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(limit, id, false), TopNPreFilterOperator.Factory.class).minCompetitive(),
+            nullValue()
+        );
+
+        // 5. Reverse-order competing threshold: AggregateExec -> TopNPreFilterExec -> TopNExec -> ExternalSourceExec.
+        var countAlias = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")));
+        AggregateExec reverseAgg = new AggregateExec(
+            Source.EMPTY,
+            preFilter(ascTopN(externalSource, id, 100), id, false),
+            List.of(id, grp),
+            List.of(countAlias, id, grp),
+            AggregatorMode.SINGLE,
+            List.of(),
+            64
+        );
+        List<Operator.OperatorFactory> reverseOps = planSingleDriverOperators(testPlanner, reverseAgg);
+        assertThat(findOperatorFactory(reverseOps, TopNPreFilterOperator.Factory.class).minCompetitive(), nullValue());
+        assertThat(findOperatorFactory(reverseOps, TopNOperator.TopNOperatorFactory.class).minCompetitive(), notNullValue());
+
+        // 6. pushedTopN != null.
+        ExternalSourceExec withPushedTopN = externalSource.withPushedTopN(
+            new BlockHash.TopNDef(List.of(new BlockHash.SortKey(0, true, false)), 7)
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, preFilter(withPushedTopN, id, false), TopNPreFilterOperator.Factory.class)
+                .minCompetitive(),
+            nullValue()
+        );
+    }
+
+    public void testExternalTopNStopsAtLimitingAndStatefulUnaryNodes() throws IOException {
+        LocalExecutionPlanner testPlanner = externalTestPlanner();
+        Attribute id = longField("id");
+        Attribute grp = keywordField("grp");
+        ExternalSourceExec externalSource = externalParquetSource(
+            List.of(id, grp),
+            List.of(fileSplit("s3://bucket/a.parquet", List.of(id, grp)))
+        );
+
+        // Positive control on the same externalSource and id: pruning works through MvExpandExec.
+        MvExpandExec mvExpand = new MvExpandExec(Source.EMPTY, externalSource, grp, keywordField("grp_expanded"));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mvExpand, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            notNullValue()
+        );
+
+        LimitExec limit = new LimitExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 100, DataType.INTEGER), null);
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(limit, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        SampleExec sample = new SampleExec(Source.EMPTY, externalSource, new Literal(Source.EMPTY, 0.5d, DataType.DOUBLE));
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(sample, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        LimitByExec limitBy = new LimitByExec(
+            Source.EMPTY,
+            externalSource,
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            List.of(grp),
+            64
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(limitBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        TopNByExec topNBy = new TopNByExec(
+            Source.EMPTY,
+            externalSource,
+            List.of(new Order(Source.EMPTY, grp, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            List.of(grp),
+            64
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(topNBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        FieldAttribute distinctKey = new FieldAttribute(
+            Source.EMPTY,
+            "distinct_key",
+            new EsField("distinct_key", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec distinctSource = externalParquetSource(
+            List.of(id, grp, distinctKey),
+            List.of(fileSplit("s3://bucket/distinct.parquet", List.of(id, grp, distinctKey)))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                ascTopN(new MvExpandExec(Source.EMPTY, distinctSource, grp, keywordField("grp_expanded")), id, 10),
+                TopNOperator.TopNOperatorFactory.class
+            ).minCompetitive(),
+            notNullValue()
+        );
+        DistinctByExec distinctBy = new DistinctByExec(Source.EMPTY, distinctSource, distinctKey, false);
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(distinctBy, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        FieldAttribute vec = new FieldAttribute(
+            Source.EMPTY,
+            "vec",
+            new EsField("vec", DataType.DENSE_VECTOR, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec vecSource = externalParquetSource(
+            List.of(id, grp, vec),
+            List.of(fileSplit("s3://bucket/vec.parquet", List.of(id, grp, vec)))
+        );
+        assertThat(
+            planSingleDriverOperator(
+                testPlanner,
+                ascTopN(new MvExpandExec(Source.EMPTY, vecSource, grp, keywordField("grp_expanded")), id, 10),
+                TopNOperator.TopNOperatorFactory.class
+            ).minCompetitive(),
+            notNullValue()
+        );
+        MMRExec mmr = new MMRExec(
+            Source.EMPTY,
+            vecSource,
+            vec,
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            new Literal(Source.EMPTY, List.of(1.0f, 0.0f), DataType.DENSE_VECTOR),
+            null
+        );
+        assertThat(
+            planSingleDriverOperator(testPlanner, ascTopN(mmr, id, 10), TopNOperator.TopNOperatorFactory.class).minCompetitive(),
+            nullValue()
+        );
+
+        // Exchange boundaries cannot be planned directly via planNode, so assert findExternalSourceBelow stops at them
+        // while continuing across MvExpandExec on the same source.
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(mvExpand), sameInstance(externalSource));
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(new ExchangeExec(Source.EMPTY, externalSource)), nullValue());
+        assertThat(
+            LocalExecutionPlanner.findExternalSourceBelow(new ExchangeSinkExec(Source.EMPTY, List.of(id, grp), false, externalSource)),
+            nullValue()
+        );
+    }
+
+    private LocalExecutionPlanner externalTestPlanner() throws IOException {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        return planner(registry, true, null);
+    }
+
+    private static FieldAttribute longField(String name) {
+        return new FieldAttribute(Source.EMPTY, name, new EsField(name, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    private static FieldAttribute keywordField(String name) {
+        return new FieldAttribute(
+            Source.EMPTY,
+            name,
+            new EsField(name, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+    }
+
+    private static FileSplit fileSplit(String uri, List<Attribute> readSchema) {
+        return FileSplit.withReadSchema(
+            "file",
+            StoragePath.of(uri),
+            0,
+            100,
+            ".parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            ExternalSchema.fieldsOf(readSchema)
+        );
+    }
+
+    private static ExternalSourceExec externalParquetSource(List<Attribute> output, List<ExternalSplit> splits) {
+        return new ExternalSourceExec(Source.EMPTY, "s3://bucket/*.parquet", "file", output, Map.of(), Map.of(), null, 10).withSplits(
+            splits
+        );
+    }
+
+    private static TopNPreFilterExec preFilter(PhysicalPlan child, Attribute key, boolean nullsFirst) {
+        return new TopNPreFilterExec(Source.EMPTY, child, key, new Literal(Source.EMPTY, 10, DataType.INTEGER), true, nullsFirst);
+    }
+
+    private static TopNExec ascTopN(PhysicalPlan child, Attribute sortKey, int limit) {
+        return new TopNExec(
+            Source.EMPTY,
+            child,
+            List.of(new Order(Source.EMPTY, sortKey, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, limit, DataType.INTEGER),
+            64
+        );
+    }
+
+    private static List<Operator.OperatorFactory> planSingleDriverOperators(LocalExecutionPlanner testPlanner, PhysicalPlan plan) {
+        return testPlanner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            plan,
+            EmptyIndexedByShardId.instance(),
+            false
+        ).driverFactories.get(0).driverSupplier().physicalOperation().intermediateOperatorFactories;
+    }
+
+    private static <T extends Operator.OperatorFactory> T planSingleDriverOperator(
+        LocalExecutionPlanner testPlanner,
+        PhysicalPlan plan,
+        Class<T> type
+    ) {
+        return findOperatorFactory(planSingleDriverOperators(testPlanner, plan), type);
+    }
+
+    private static <T extends Operator.OperatorFactory> T findOperatorFactory(List<Operator.OperatorFactory> factories, Class<T> type) {
+        for (Operator.OperatorFactory factory : factories) {
+            if (type.isInstance(factory)) {
+                return type.cast(factory);
+            }
+        }
+        throw new AssertionError("Expected operator factory of type [" + type.getSimpleName() + "] in " + factories);
+    }
+
+    private static final class NoopStorageProvider implements StorageProvider {
+        @Override
+        public StorageChildren listChildren(StoragePath prefix, int limit) {
+            return null;
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean exists(StoragePath path) {
+            return true;
+        }
+
+        @Override
+        public List<String> supportedSchemes() {
+            return List.of("s3");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private static final class NoopFormatReader implements NoConfigFormatReader {
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String formatName() {
+            return "parquet";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public void close() {}
     }
 
     private EqlSourceOperator.Factory planEqlSource(String indices, EsqlExecutionInfo executionInfo, Settings nodeSettings)

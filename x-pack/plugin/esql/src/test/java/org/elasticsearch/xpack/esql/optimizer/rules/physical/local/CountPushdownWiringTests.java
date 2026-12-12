@@ -21,11 +21,13 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
@@ -457,10 +459,11 @@ public class CountPushdownWiringTests extends ESTestCase {
     // ---- helpers ----
 
     private static SourceMetadata stubMetadata(List<Attribute> attrs, Map<String, Object> sourceMetadata) {
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attrs);
         return new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attrs;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override
@@ -521,10 +524,11 @@ public class CountPushdownWiringTests extends ESTestCase {
         Map<String, Object> sourceMetadata = new HashMap<>();
         sourceMetadata.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 99_000L);
 
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attrs);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attrs;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override

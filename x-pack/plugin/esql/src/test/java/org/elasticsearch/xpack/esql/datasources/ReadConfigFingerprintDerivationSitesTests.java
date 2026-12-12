@@ -9,12 +9,10 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
@@ -30,6 +28,7 @@ import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -224,7 +223,7 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
      * separately by {@code ReadConfigSymmetryTests}; this is the seam that test derived away.
      */
     public void testInferredEntryStampRoundTripsToTheHarvestFingerprint() {
-        List<Attribute> minted = List.of(
+        List<DatasetField> minted = List.of(
             attr("user", DataType.KEYWORD),
             attr("count", DataType.LONG),
             attr("ts", DataType.DATETIME),
@@ -262,9 +261,9 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
      * which goes cold the moment the lookup and the harvest disagree.
      */
     public void testFirstFileWinsStatisticsLookupAgreesWithTheHarvestOverThePin() {
-        List<Attribute> anchorSchema = List.of(attr("a", DataType.LONG), attr("b", DataType.LONG));
+        List<DatasetField> anchorSchema = List.of(attr("a", DataType.LONG), attr("b", DataType.LONG));
         // A sibling file carrying a third column: same rail, read at the anchor's schema regardless.
-        List<Attribute> thisFilesOwnSchema = List.of(attr("a", DataType.LONG), attr("b", DataType.LONG), attr("c", DataType.LONG));
+        List<DatasetField> thisFilesOwnSchema = List.of(attr("a", DataType.LONG), attr("b", DataType.LONG), attr("c", DataType.LONG));
 
         String lookupSide = ReadConfigFingerprint.of(anchorSchema, DeclaredReadSpec.NONE);
         String ownSchemaSide = ReadConfigFingerprint.of(thisFilesOwnSchema, DeclaredReadSpec.NONE);
@@ -278,8 +277,8 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
         );
     }
 
-    private static ReferenceAttribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     private record Census(Map<String, Integer> found, List<String> staticImports) {}

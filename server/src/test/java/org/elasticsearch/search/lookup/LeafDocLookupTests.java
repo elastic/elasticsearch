@@ -443,10 +443,10 @@ public class LeafDocLookupTests extends ESTestCase {
     }
 
     /**
-     * A reader that reports a positive {@link DocValuesScriptFieldFactory#maxDecodeBytes()} is accounted once when it
+     * A reader that reports a positive {@link DocValuesScriptFieldFactory#bytesToCharge()} is accounted once when it
      * is opened: cached access and the script-access path that shares the doc-access reader must not account again.
      * Factories are mocked, consistent with the rest of this test, because a real factory backed by binary doc values
-     * requires a full index fixture just to produce a fixed {@code maxDecodeBytes()} value.
+     * requires a full index fixture just to produce a fixed {@code bytesToCharge()} value.
      */
     public void testAccountsDecodeMemoryOncePerNewReader() {
         long decodeBytes = 512L * 1024L;
@@ -455,7 +455,7 @@ public class LeafDocLookupTests extends ESTestCase {
         when(fieldType.name()).thenReturn("field");
 
         DocValuesScriptFieldFactory factory = mock(DocValuesScriptFieldFactory.class);
-        when(factory.maxDecodeBytes()).thenReturn(decodeBytes);
+        when(factory.bytesToCharge()).thenReturn(decodeBytes);
         LeafFieldData leafFieldData = mock(LeafFieldData.class);
         doReturn(factory).when(leafFieldData).getScriptFieldFactory("field");
         IndexFieldData<?> fieldData = mock(IndexFieldData.class);
@@ -475,13 +475,13 @@ public class LeafDocLookupTests extends ESTestCase {
         assertEquals(List.of("field:" + decodeBytes), accounted);
     }
 
-    /** Readers that report no decode-buffer estimate ({@code maxDecodeBytes() <= 0}) are not accounted. */
+    /** Readers that report no decode-buffer estimate ({@code bytesToCharge() <= 0}) are not accounted. */
     public void testDoesNotAccountReadersWithoutDecodeEstimate() {
         MappedFieldType fieldType = mock(MappedFieldType.class);
         when(fieldType.name()).thenReturn("field");
 
         DocValuesScriptFieldFactory factory = mock(DocValuesScriptFieldFactory.class);
-        when(factory.maxDecodeBytes()).thenReturn(randomBoolean() ? 0L : -1L);
+        when(factory.bytesToCharge()).thenReturn(randomBoolean() ? 0L : -1L);
         LeafFieldData leafFieldData = mock(LeafFieldData.class);
         doReturn(factory).when(leafFieldData).getScriptFieldFactory("field");
         IndexFieldData<?> fieldData = mock(IndexFieldData.class);

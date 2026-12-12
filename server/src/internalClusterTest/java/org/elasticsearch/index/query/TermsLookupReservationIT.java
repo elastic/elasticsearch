@@ -1,0 +1,678 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.index.query;
+
+import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryAction;
+import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryResponse;
+import org.elasticsearch.action.explain.ExplainResponse;
+import org.elasticsearch.action.explain.TransportExplainAction;
+import org.elasticsearch.action.get.TransportGetAction;
+import org.elasticsearch.action.search.MultiSearchResponse;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.SearchQueryThenFetchAsyncAction;
+import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.SearchShardsRequest;
+import org.elasticsearch.action.search.SearchTransportService;
+import org.elasticsearch.action.search.TransportSearchAction;
+import org.elasticsearch.action.search.TransportSearchShardsAction;
+import org.elasticsearch.action.support.ActionFilter;
+import org.elasticsearch.action.support.ActionFilterChain;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.indices.TermsLookup;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.plugins.ActionPlugin;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.tasks.TaskInfo;
+import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.TransportService;
+import org.junit.Before;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.notNullValue;
+
+/**
+ * The documents that the terms lookups of a search name are fetched one at a time, and the values read from them are charged to the
+ * request breaker of the coordinating node until the search responds.
+ */
+@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
+public class TermsLookupReservationIT extends ESIntegTestCase {
+
+    private static final String INDEX = "test";
+    private static final String LOOKUP_INDEX = "lookups";
+    private static final int LOOKUP_DOCS = 8;
+    // enough values for a few lookups to go over a request breaker limit of 1mb
+    private static final int VALUES_PER_LOOKUP_DOC = 4000;
+    private static final String ORIGIN_HEADER = "test-origin";
+
+    private static final AtomicInteger fetchesRunning = new AtomicInteger();
+    private static final AtomicInteger mostFetchesRunning = new AtomicInteger();
+    private static final List<String> fetchOrigins = new ArrayList<>();
+    private static volatile CountDownLatch fetchStarted;
+    private static volatile CountDownLatch completeFetches;
+
+    private String dataNode;
+    private String coordinatingNode;
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return List.of(FetchTrackingPlugin.class, MockTransportService.TestPlugin.class);
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            // The test cluster gives some nodes a noop request breaker, which charges nothing.
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(), "memory")
+            // One search thread, so that blocking it keeps a search from running its query.
+            .put("thread_pool.search.size", 1)
+            .build();
+    }
+
+    @Before
+    public void resetFetchTracking() {
+        fetchesRunning.set(0);
+        mostFetchesRunning.set(0);
+        synchronized (fetchOrigins) {
+            fetchOrigins.clear();
+        }
+        fetchStarted = new CountDownLatch(1);
+        completeFetches = new CountDownLatch(0);
+    }
+
+    /**
+     * The values of the lookups are in the rewritten request for as long as the search runs, so each lookup adds its values to the
+     * charge, which is kept while the query waits to run and released once the search responds. Clauses that look up the same document
+     * keep its values once, but each writes its own copy of them into the request for the shard, so each adds that copy to the charge.
+     */
+    public void testLookupValuesStayChargedUntilTheSearchResponds() throws Exception {
+        startCluster();
+        long chargedWithoutLookups = chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
+        long chargedPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWithoutLookups;
+        assertThat(chargedPerLookup, greaterThan(0L));
+
+        int lookups = between(2, LOOKUP_DOCS);
+        assertThat(chargedWhileTheQueryWaits(lookups(lookups)) - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
+
+        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedWithoutLookups - chargedPerLookup;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        assertThat("the values are kept once, so a copy charges less than a lookup", chargedPerCopy, lessThan(chargedPerLookup));
+        int clauses = between(3, 2 * LOOKUP_DOCS);
+        assertThat(
+            chargedWhileTheQueryWaits(sameLookup(clauses)) - chargedWithoutLookups,
+            equalTo(chargedPerLookup + (clauses - 1) * chargedPerCopy)
+        );
+    }
+
+    /**
+     * The coordinating node sends the data node one request however many shards of the index it holds, so a lookup is charged for one
+     * copy of its values for that request, whatever the number of shards.
+     */
+    public void testLookupValuesAreChargedOneCopyPerRequestSent() throws Exception {
+        startCluster();
+        long oneShard = chargedForOneLookupOn(1);
+        assertThat(oneShard, greaterThan(0L));
+        assertThat(chargedForOneLookupOn(between(2, 4)), equalTo(oneShard));
+    }
+
+    /**
+     * The _explain endpoint sends the query to the single shard that holds the document, so a lookup in an explain is charged for one copy
+     * of its values however many shards the index has.
+     */
+    public void testExplainChargesForOneShardRegardlessOfIndexShardCount() throws Exception {
+        startCluster();
+        long twoShards = explainChargedForOneLookupOn(2);
+        assertThat(twoShards, greaterThan(0L));
+        assertThat(explainChargedForOneLookupOn(3), equalTo(twoShards));
+    }
+
+    /**
+     * Explain, validate query and search shards also send the rewritten query on to the shards, so they keep the values of its lookups
+     * charged in the same way, until they respond.
+     */
+    public void testLookupValuesStayChargedUntilOtherApisRespond() throws Exception {
+        startCluster();
+        long chargedPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
+        assertThat(chargedPerLookup, greaterThan(0L));
+        int lookups = between(1, LOOKUP_DOCS);
+
+        assertLookupsChargedWhileTheShardRequestWaits(
+            TransportExplainAction.TYPE.name() + "[s]",
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).prepareExplain(INDEX, "1").setQuery(query).execute()
+        );
+        assertLookupsChargedWhileTheShardRequestWaits(
+            ValidateQueryAction.NAME + "[s]",
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).admin().indices().prepareValidateQuery(INDEX).setQuery(query).execute()
+        );
+        assertLookupsChargedWhileTheShardRequestWaits(
+            SearchTransportService.QUERY_CAN_MATCH_NODE_NAME,
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).execute(
+                TransportSearchShardsAction.TYPE,
+                new SearchShardsRequest(new String[] { INDEX }, SearchRequest.DEFAULT_INDICES_OPTIONS, query, null, null, true, null)
+            )
+        );
+    }
+
+    /**
+     * A search whose lookups resolve more values than the request breaker has room for fails with a 429 while it is rewritten, and
+     * leaves nothing charged.
+     */
+    public void testLookupValuesOverTheRequestBreakerLimitFailTheSearch() throws Exception {
+        startCluster();
+        updateClusterSettings(Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "1mb"));
+        try {
+            CircuitBreaker breaker = requestBreaker(coordinatingNode);
+            long before = breaker.getUsed();
+            long tripsBefore = breaker.getTrippedCount();
+            // A search with fewer lookups passes the same limit, so the trip below is not one that every search would hit
+            assertHitCount(client(coordinatingNode).prepareSearch(INDEX).setQuery(lookups(2)), 1L);
+
+            resetFetchTracking();
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).prepareSearch(INDEX).setQuery(lookups(LOOKUP_DOCS)).execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            assertThat(breaker.getTrippedCount(), greaterThan(tripsBefore));
+            assertThat("the lookups after the one that tripped are not fetched", totalFetches(), lessThan(LOOKUP_DOCS));
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
+     * Clauses that look up the same document each write a copy of its values into the request for the shard. A search whose values fit
+     * while it is rewritten, but whose copies do not fit once the request is written, fails as a whole with a 429 rather than as failed
+     * shards, and leaves nothing charged.
+     */
+    public void testCopiesOverTheRequestBreakerLimitFailTheSearch() throws Exception {
+        startCluster();
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long atRest = breaker.getUsed();
+        long chargedForOneClause = chargedWhileTheQueryWaits(sameLookup(1));
+        long chargedPerCopy = chargedWhileTheQueryWaits(sameLookup(2)) - chargedForOneClause;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        // room for the values and the copy one clause writes, so a search with more clauses trips while its request is written
+        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        updateClusterSettings(
+            Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
+        );
+        try {
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).prepareSearch(INDEX).setQuery(sameLookup(between(6, 12))).execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            SearchPhaseExecutionException phaseFailure = (SearchPhaseExecutionException) ExceptionsHelper.unwrap(
+                e,
+                SearchPhaseExecutionException.class
+            );
+            assertThat("the copies tripped once the request was written, after the rewrite", phaseFailure, notNullValue());
+            assertThat("the search fails as a whole rather than as failed shards", phaseFailure.shardFailures(), empty());
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
+     * The fetch round sends the query to the shard again, so it writes another copy of the lookup values. A search whose copy fits when
+     * its query is sent, but not once its fetch request is written too, fails as a whole with a 429 rather than as a failed shard, and
+     * leaves nothing charged.
+     */
+    public void testCopiesOverTheRequestBreakerLimitWhileFetchingFailTheSearch() throws Exception {
+        startCluster();
+        // a search of a single shard fetches in the same round as it queries, so it takes two shards to fetch in a round of its own
+        String index = "fetch_target";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long atRest = breaker.getUsed();
+        long chargedForOneClause = chargedWhileTheQueryWaits(index, sameLookup(1));
+        long chargedPerCopy = chargedWhileTheQueryWaits(index, sameLookup(2)) - chargedForOneClause;
+        assertThat(chargedPerCopy, greaterThan(0L));
+        // room for the values and the copy the query round writes, but not for the copy the fetch round writes after it
+        long limit = atRest + chargedForOneClause + chargedPerCopy / 2;
+        updateClusterSettings(
+            Settings.builder().put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), limit + "b")
+        );
+        try {
+            Exception e = expectThrows(
+                Exception.class,
+                client(coordinatingNode).prepareSearch(index).setQuery(sameLookup(1)).execute()::actionGet
+            );
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            SearchPhaseExecutionException phaseFailure = (SearchPhaseExecutionException) ExceptionsHelper.unwrap(
+                e,
+                SearchPhaseExecutionException.class
+            );
+            assertThat(phaseFailure, notNullValue());
+            assertThat("the copy tripped once the fetch request was written", phaseFailure.getPhaseName(), equalTo("fetch"));
+            assertThat("the search fails as a whole rather than as a failed shard", phaseFailure.shardFailures(), empty());
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(atRest)));
+        } finally {
+            updateClusterSettings(
+                Settings.builder().putNull(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey())
+            );
+        }
+    }
+
+    /**
+     * However many lookups a search holds, a single document is being fetched at any time, in the thread context of the search.
+     */
+    public void testLookupDocumentsAreFetchedOneAtATime() throws Exception {
+        startCluster();
+        assertHitCount(
+            client(coordinatingNode).filterWithHeader(Map.of(ORIGIN_HEADER, "search")).prepareSearch(INDEX).setQuery(lookups(LOOKUP_DOCS)),
+            1L
+        );
+        assertThat(mostFetchesRunning.get(), equalTo(1));
+        synchronized (fetchOrigins) {
+            assertThat(fetchOrigins, hasSize(LOOKUP_DOCS));
+            assertThat(fetchOrigins, everyItem(equalTo("search")));
+        }
+    }
+
+    /**
+     * A cancelled search fails without waiting for its lookups, and the documents of the lookups that have not run are not fetched.
+     */
+    public void testCancelledSearchStopsFetchingLookupDocuments() throws Exception {
+        startCluster();
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        completeFetches = new CountDownLatch(1);
+        try {
+            ActionFuture<SearchResponse> search = client(coordinatingNode).prepareSearch(INDEX).setQuery(lookups(LOOKUP_DOCS)).execute();
+            safeAwait(fetchStarted);
+            List<TaskInfo> searchTasks = clusterAdmin().prepareListTasks().setActions(TransportSearchAction.TYPE.name()).get().getTasks();
+            assertThat(searchTasks, hasSize(1));
+            clusterAdmin().prepareCancelTasks().setTargetTaskId(searchTasks.get(0).taskId()).get();
+
+            Exception e = expectThrows(Exception.class, () -> search.actionGet(SAFE_AWAIT_TIMEOUT));
+            assertThat(ExceptionsHelper.unwrap(e, TaskCancelledException.class), notNullValue());
+        } finally {
+            completeFetches.countDown();
+        }
+        // the fetch that was running completes, and nothing starts the ones after it
+        assertBusy(() -> {
+            assertThat(fetchesRunning.get(), equalTo(0));
+            assertThat(clusterAdmin().prepareListTasks().setActions(TransportGetAction.TYPE.name() + "*").get().getTasks(), empty());
+        });
+        assertThat(totalFetches(), equalTo(1));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+    }
+
+    /**
+     * Every API that rewrites a query on the coordinating node resolves its lookups, and leaves nothing charged once it has responded.
+     */
+    public void testApisThatRewriteQueriesResolveLookups() throws Exception {
+        startCluster();
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        QueryBuilder query = lookups(between(1, LOOKUP_DOCS));
+
+        assertHitCount(client(coordinatingNode).prepareSearch(INDEX).setQuery(query), 1L);
+        assertHitCount(client(coordinatingNode).prepareSearch(INDEX).setSize(0).setQuery(query), 1L);
+
+        MultiSearchResponse multiSearchResponse = client(coordinatingNode).prepareMultiSearch()
+            .add(client(coordinatingNode).prepareSearch(INDEX).setQuery(query))
+            .add(client(coordinatingNode).prepareSearch(INDEX).setQuery(lookups(1)))
+            .get();
+        try {
+            for (MultiSearchResponse.Item item : multiSearchResponse) {
+                assertFalse(item.isFailure());
+                assertHitCount(item.getResponse(), 1L);
+            }
+        } finally {
+            multiSearchResponse.decRef();
+        }
+
+        ExplainResponse explainResponse = client(coordinatingNode).prepareExplain(INDEX, "1").setQuery(query).get();
+        assertTrue(explainResponse.isMatch());
+
+        ValidateQueryResponse validateQueryResponse = client(coordinatingNode).admin()
+            .indices()
+            .prepareValidateQuery(INDEX)
+            .setQuery(query)
+            .setRewrite(true)
+            .get();
+        assertTrue(validateQueryResponse.isValid());
+
+        assertResponse(
+            client(coordinatingNode).prepareSearch(INDEX).setQuery(query).setScroll(TimeValue.timeValueMinutes(1)),
+            scrollResponse -> {
+                assertHitCount(scrollResponse, 1L);
+                client(coordinatingNode).prepareClearScroll().addScrollId(scrollResponse.getScrollId()).get();
+            }
+        );
+
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+    }
+
+    /**
+     * A lookup that fails the rewrite leaves nothing charged, and neither does one that finds nothing.
+     */
+    public void testLookupsThatResolveNothing() throws Exception {
+        startCluster();
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+
+        BoolQueryBuilder missingIndex = lookups(between(1, LOOKUP_DOCS)).should(
+            new TermsQueryBuilder("id", new TermsLookup("missing", "0", "ids"))
+        );
+        Exception e = expectThrows(
+            Exception.class,
+            client(coordinatingNode).prepareSearch(INDEX).setQuery(missingIndex).execute()::actionGet
+        );
+        assertThat(ExceptionsHelper.unwrap(e, IndexNotFoundException.class), notNullValue());
+
+        assertHitCount(
+            client(coordinatingNode).prepareSearch(INDEX)
+                .setQuery(new TermsQueryBuilder("id", new TermsLookup(LOOKUP_INDEX, "missing", "ids"))),
+            0L
+        );
+        assertHitCount(
+            client(coordinatingNode).prepareSearch(INDEX)
+                .setQuery(new TermsQueryBuilder("id", new TermsLookup(LOOKUP_INDEX, "0", "missing"))),
+            0L
+        );
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+    }
+
+    /**
+     * Starts a data node with every shard and a coordinating node that holds none, so that the coordinating node fetches the lookup
+     * documents and sends the shard requests over the transport layer.
+     */
+    private void startCluster() {
+        internalCluster().startMasterOnlyNode();
+        dataNode = internalCluster().startDataOnlyNode();
+        coordinatingNode = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        Settings oneShard = Settings.builder()
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .build();
+        assertAcked(prepareCreate(INDEX).setSettings(oneShard).setMapping("id", "type=keyword"));
+        assertAcked(prepareCreate(LOOKUP_INDEX).setSettings(oneShard).setMapping("ids", "type=keyword"));
+        prepareIndex(INDEX).setId("1").setSource("id", "id-0").get();
+        List<String> ids = IntStream.range(0, VALUES_PER_LOOKUP_DOC).mapToObj(i -> "id-" + i).toList();
+        for (int i = 0; i < LOOKUP_DOCS; i++) {
+            prepareIndex(LOOKUP_INDEX).setId(Integer.toString(i)).setSource("ids", ids).get();
+        }
+        refresh(INDEX, LOOKUP_INDEX);
+        resetFetchTracking();
+    }
+
+    /**
+     * A query of {@code lookups} clauses that each look up a document of their own, which all hold the same values.
+     */
+    private static BoolQueryBuilder lookups(int lookups) {
+        BoolQueryBuilder query = new BoolQueryBuilder();
+        for (int i = 0; i < lookups; i++) {
+            query.should(new TermsQueryBuilder("id", new TermsLookup(LOOKUP_INDEX, Integer.toString(i), "ids")));
+        }
+        return query;
+    }
+
+    /**
+     * A query of {@code clauses} clauses that all look up the same document.
+     */
+    private static BoolQueryBuilder sameLookup(int clauses) {
+        BoolQueryBuilder query = new BoolQueryBuilder();
+        TermsLookup lookup = new TermsLookup(LOOKUP_INDEX, "0", "ids");
+        for (int i = 0; i < clauses; i++) {
+            query.should(new TermsQueryBuilder("id", lookup));
+        }
+        return query;
+    }
+
+    private long chargedWhileTheQueryWaits(QueryBuilder query) throws Exception {
+        return chargedWhileTheQueryWaits(INDEX, query);
+    }
+
+    /**
+     * Runs a search of {@code query} against {@code index} and returns what the request breaker of the coordinating node holds for it once
+     * the search is rewritten and its query waits to run on the data node.
+     */
+    private long chargedWhileTheQueryWaits(String index, QueryBuilder query) throws Exception {
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        long shardRequestsBefore = shardRequestsReceived();
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        internalCluster().getInstance(ThreadPool.class, dataNode).executor(ThreadPool.Names.SEARCH).execute(() -> {
+            blocked.countDown();
+            // Longer than the assertBusy below, so that a search that does not wait fails there
+            safeAwait(release, TimeValue.timeValueSeconds(30));
+        });
+        ActionFuture<SearchResponse> search;
+        long charged;
+        try {
+            safeAwait(blocked);
+            search = client(coordinatingNode).prepareSearch(index)
+                // the randomizing client can lower pre_filter_shard_size, which adds a can_match round that writes another copy
+                .setPreFilterShardSize(Integer.MAX_VALUE)
+                .setQuery(query)
+                .execute();
+            assertBusy(() -> assertThat(shardRequestsReceived(), greaterThan(shardRequestsBefore)));
+            charged = breaker.getUsed() - before;
+        } finally {
+            release.countDown();
+        }
+        assertHitCount(search, 1L);
+        assertBusy(() -> assertThat("released once the search responds", breaker.getUsed(), equalTo(before)));
+        return charged;
+    }
+
+    /**
+     * Creates a target index of {@code shards} shards and returns what one lookup against it charges the coordinating node, beyond what
+     * the same search without a lookup charges.
+     */
+    private long chargedForOneLookupOn(int shards) throws Exception {
+        String index = "target_" + shards + "_shards";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        return chargedWhileTheQueryWaits(index, lookups(1)) - chargedWhileTheQueryWaits(index, QueryBuilders.termQuery("id", "id-0"));
+    }
+
+    /**
+     * Creates a target index of {@code shards} shards and returns what one lookup in an {@code _explain} against it charges the
+     * coordinating node, beyond what the same explain without a lookup charges.
+     */
+    private long explainChargedForOneLookupOn(int shards) throws Exception {
+        String index = "explain_target_" + shards + "_shards";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        String shardAction = TransportExplainAction.TYPE.name() + "[s]";
+        long withoutLookup = chargedWhileTheShardRequestWaits(
+            shardAction,
+            () -> client(coordinatingNode).prepareExplain(index, "1").setQuery(QueryBuilders.termQuery("id", "id-0")).execute()
+        );
+        long withLookup = chargedWhileTheShardRequestWaits(
+            shardAction,
+            () -> client(coordinatingNode).prepareExplain(index, "1").setQuery(lookups(1)).execute()
+        );
+        return withLookup - withoutLookup;
+    }
+
+    /**
+     * Checks that a request that {@code send} sends for a query of {@code lookups} lookups keeps their values charged on the coordinating
+     * node while the data node holds back its shard request {@code shardAction}.
+     */
+    private void assertLookupsChargedWhileTheShardRequestWaits(
+        String shardAction,
+        int lookups,
+        long chargedPerLookup,
+        Function<QueryBuilder, ActionFuture<?>> send
+    ) throws Exception {
+        long chargedWithoutLookups = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(QueryBuilders.termQuery("id", "id-0")));
+        long charged = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(lookups(lookups)));
+        assertThat(shardAction, charged - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
+    }
+
+    /**
+     * Sends a request with {@code send} and returns what the request breaker of the coordinating node holds for it while the data node
+     * holds back its shard request {@code shardAction}. The charge is released once the request responds.
+     */
+    private long chargedWhileTheShardRequestWaits(String shardAction, Supplier<ActionFuture<?>> send) throws Exception {
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        MockTransportService dataNodeTransport = MockTransportService.getInstance(dataNode);
+        dataNodeTransport.addRequestHandlingBehavior(shardAction, (handler, request, channel, task) -> {
+            received.countDown();
+            safeAwait(release);
+            handler.messageReceived(request, channel, task);
+        });
+        ActionFuture<?> response;
+        long charged;
+        try {
+            response = send.get();
+            safeAwait(received);
+            charged = breaker.getUsed() - before;
+        } finally {
+            release.countDown();
+            dataNodeTransport.clearAllRules();
+        }
+        safeGet(response);
+        assertBusy(() -> assertThat("released once the request responds", breaker.getUsed(), equalTo(before)));
+        return charged;
+    }
+
+    private long shardRequestsReceived() {
+        TransportService transportService = internalCluster().getInstance(TransportService.class, dataNode);
+        return transportService.getRequestHandler(SearchQueryThenFetchAsyncAction.NODE_SEARCH_ACTION_NAME).getStats().requestCount()
+            + transportService.getRequestHandler(SearchTransportService.QUERY_ACTION_NAME).getStats().requestCount();
+    }
+
+    private static int totalFetches() {
+        synchronized (fetchOrigins) {
+            return fetchOrigins.size();
+        }
+    }
+
+    private static CircuitBreaker requestBreaker(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST);
+    }
+
+    public static class FetchTrackingPlugin extends Plugin implements ActionPlugin {
+        private final SetOnce<ThreadPool> threadPool = new SetOnce<>();
+
+        @Override
+        public Collection<?> createComponents(PluginServices services) {
+            threadPool.set(services.threadPool());
+            return List.of();
+        }
+
+        @Override
+        public List<ActionFilter> getActionFilters() {
+            return List.of(new FetchTrackingFilter(threadPool));
+        }
+    }
+
+    /**
+     * Tracks the gets of the lookup index that run at the same time, and the {@link #ORIGIN_HEADER} of the thread context that each of
+     * them runs in. A get completes once {@link #completeFetches} lets it.
+     */
+    private record FetchTrackingFilter(SetOnce<ThreadPool> threadPool) implements ActionFilter {
+        @Override
+        public int order() {
+            return 0;
+        }
+
+        @Override
+        public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+            Task task,
+            String action,
+            Request request,
+            ActionListener<Response> listener,
+            ActionFilterChain<Request, Response> chain
+        ) {
+            if (action.equals(TransportGetAction.TYPE.name()) == false) {
+                chain.proceed(task, action, request, listener);
+                return;
+            }
+            synchronized (fetchOrigins) {
+                fetchOrigins.add(threadPool.get().getThreadContext().getHeader(ORIGIN_HEADER));
+            }
+            mostFetchesRunning.accumulateAndGet(fetchesRunning.incrementAndGet(), Math::max);
+            fetchStarted.countDown();
+            chain.proceed(task, action, request, ActionListener.runBefore(listener, () -> {
+                safeAwait(completeFetches);
+                fetchesRunning.decrementAndGet();
+            }));
+        }
+    }
+}

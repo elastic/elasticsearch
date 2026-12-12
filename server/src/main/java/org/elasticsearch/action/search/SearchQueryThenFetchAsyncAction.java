@@ -684,7 +684,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleException(TransportException e) {
-                        if (reservation != null && reservation.reportTrip()) {
+                        if (reservation != null && reservation.reportTrip(e)) {
                             // The search has failed. On an older node, bwcHandleException would fail it a second time.
                             return;
                         }

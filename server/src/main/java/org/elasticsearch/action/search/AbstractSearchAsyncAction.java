@@ -24,6 +24,7 @@ import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.util.BigArrays;
@@ -49,6 +50,7 @@ import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.snapshots.ShardRestoringException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.Transport;
 
 import java.util.ArrayList;
@@ -486,6 +488,15 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
 
     protected final void onShardFailure(final int shardIndex, SearchShardTarget shard, final SearchShardIterator shardIt, Exception e) {
         if (failedOnCoordinatorTrip()) {
+            return;
+        }
+        if (e instanceof SendRequestTransportException
+            && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException breakerTrip) {
+            // This node had no room for a request it was sending, such as for the copies of lookup values it writes, and the requests for
+            // the other shards would trip the same way. Like a response this node cannot hold, that fails the whole search. The handler
+            // of a request with a reservation reports such a trip first, see ShardResponseReservation#reportTrip, but a request through a
+            // gateway node has none, see SearchTransportService#unlessProxied.
+            failOnCoordinatorTrip(getName(), breakerTrip);
             return;
         }
         // we always add the shard failure for a specific shard instance

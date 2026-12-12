@@ -9,11 +9,14 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.transport.SendRequestTransportException;
+import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportResponseHandler;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -22,8 +25,9 @@ import java.util.function.Consumer;
 /**
  * Charges a response from another node to this node's request breaker from when it starts arriving until it is read, see
  * {@link TransportResponseHandler#reserveResponseBytes}. For a shard response, a trip means this node has no room for the response, not
- * that the shard failed, so it is reported to the search, which fails as a whole instead of retrying the shard on another copy. A remote
- * cluster's response in a CCS search and a relayed get async search response work the same way.
+ * that the shard failed, so it is reported to the search, which fails as a whole instead of retrying the shard on another copy. A trip on
+ * this node while the request is written is reported the same way, see {@link #reportTrip}. A remote cluster's response in a CCS search
+ * and a relayed get async search response work the same way.
  * <p>
  * Holds the state of one response, so each request needs its own.
  */
@@ -72,17 +76,24 @@ public final class ShardResponseReservation {
     }
 
     /**
-     * Reports a trip in {@link #reserve} to the search. To be called first thing in
-     * {@link TransportResponseHandler#handleException}, which gets the trip wrapped in a {@code RemoteTransportException}.
+     * Reports a trip on this node to the search: one in {@link #reserve}, which {@code e} carries wrapped in a
+     * {@code RemoteTransportException}, or one while the request was written, such as for the copies of lookup values it carries, which
+     * {@code e} carries as a {@link SendRequestTransportException}. To be called first thing in
+     * {@link TransportResponseHandler#handleException}.
      *
-     * @return whether the response was rejected here, in which case the caller must not count it as a shard failure
+     * @return whether the request or its response was rejected here, in which case the caller must not count it as a shard failure
      */
-    public boolean reportTrip() {
-        CircuitBreakingException e = trip;
-        if (e == null) {
+    public boolean reportTrip(TransportException e) {
+        CircuitBreakingException tripped = trip;
+        if (tripped == null
+            && e instanceof SendRequestTransportException
+            && ExceptionsHelper.unwrap(e, CircuitBreakingException.class) instanceof CircuitBreakingException sendTrip) {
+            tripped = sendTrip;
+        }
+        if (tripped == null) {
             return false;
         }
-        onTrip.accept(e);
+        onTrip.accept(tripped);
         return true;
     }
 }

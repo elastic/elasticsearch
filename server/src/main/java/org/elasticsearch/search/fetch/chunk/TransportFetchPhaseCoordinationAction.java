@@ -291,7 +291,7 @@ public class TransportFetchPhaseCoordinationAction extends HandledTransportActio
 
                     @Override
                     public void handleException(TransportException e) {
-                        reservation.reportTrip();
+                        reservation.reportTrip(e);
                         super.handleException(e);
                     }
                 }

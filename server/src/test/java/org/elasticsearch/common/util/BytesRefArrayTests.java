@@ -27,14 +27,18 @@ import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class BytesRefArrayTests extends ESTestCase {
 
@@ -419,6 +423,57 @@ public class BytesRefArrayTests extends ESTestCase {
         }
     }
 
+    public void testDeepCopy() {
+        final int pageSize = PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+        final boolean fewValues = randomBoolean();
+        final int count = fewValues ? randomIntBetween(0, 20) : randomIntBetween(0, 6000);
+        final boolean fixedLength = randomBoolean();
+        final int fixed = randomIntBetween(0, 40);
+        final List<BytesRef> values = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            final int length;
+            if (fixedLength) {
+                length = fixed;
+            } else if (fewValues && randomInt(4) == 0) {
+                length = randomBoolean() ? randomIntBetween(pageSize - 2, pageSize + 2) : randomIntBetween(0, pageSize * 2);
+            } else {
+                length = randomIntBetween(0, 40);
+            }
+            values.add(new BytesRef(randomByteArrayOfLength(length)));
+        }
+        final long byteHint = randomBoolean() ? 0 : randomIntBetween(1, 1000);
+        try (BytesRefArray array = new BytesRefArray(randomIntBetween(0, count + 1), mockBigArrays(), byteHint)) {
+            values.forEach(array::append);
+            try (BytesRefArray copy = array.deepCopy()) {
+                assertThat(copy.size(), equalTo((long) values.size()));
+                assertThat(copy.totalBytes(), equalTo(array.totalBytes()));
+                BytesRef scratch = new BytesRef();
+                for (int i = 0; i < values.size(); i++) {
+                    assertThat(copy.get(i, scratch), equalTo(values.get(i)));
+                }
+
+                // The copy must not share storage with the original.
+                array.truncateTo(0);
+                array.append(new BytesRef("changed"));
+                for (int i = 0; i < values.size(); i++) {
+                    assertThat(copy.get(i, scratch), equalTo(values.get(i)));
+                }
+
+                // The copy must stay appendable.
+                final List<BytesRef> extra = new ArrayList<>();
+                final int extraCount = randomIntBetween(1, 50);
+                for (int i = 0; i < extraCount; i++) {
+                    BytesRef v = new BytesRef(randomByteArrayOfLength(randomIntBetween(0, 40)));
+                    extra.add(v);
+                    copy.append(v);
+                }
+                for (int i = 0; i < extra.size(); i++) {
+                    assertThat(copy.get(values.size() + i, scratch), equalTo(extra.get(i)));
+                }
+            }
+        }
+    }
+
     public void testTruncateThenAppend() {
         int total = randomIntBetween(2, 50);
         int kept = randomIntBetween(0, total - 1);
@@ -491,7 +546,7 @@ public class BytesRefArrayTests extends ESTestCase {
             List<BytesRef> values = new ArrayList<>();
             for (int i = 0; i < total; i++) {
                 byte[] data = new byte[entrySize];
-                java.util.Arrays.fill(data, (byte) i);
+                Arrays.fill(data, (byte) i);
                 BytesRef v = new BytesRef(data);
                 array.append(v);
                 values.add(BytesRef.deepCopyOf(v));
@@ -502,6 +557,80 @@ public class BytesRefArrayTests extends ESTestCase {
             for (int i = 0; i < kept; i++) {
                 assertThat(array.get(i, scratch), equalTo(values.get(i)));
             }
+        }
+    }
+
+    public void testAnyBackingRunCoversExactlyTheValueBytes() {
+        List<BytesRef> values = new ArrayList<>();
+        int target = between(1, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
+        int used = 0;
+        while (used < target) {
+            BytesRef v = new BytesRef(randomAlphaOfLengthBetween(0, 300));
+            used += v.length;
+            values.add(v);
+        }
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            ByteArrayOutputStream expected = new ByteArrayOutputStream();
+            for (BytesRef v : values) {
+                array.append(v);
+                expected.write(v.bytes, v.offset, v.length);
+            }
+            ByteArrayOutputStream seen = new ByteArrayOutputStream();
+            // anyBackingRun must see every byte values exactly once (and nothing else)
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> {
+                seen.write(bytes, offset, length);
+                return false;
+            }));
+            assertArrayEquals(expected.toByteArray(), seen.toByteArray());
+
+            int[] calls = new int[1];
+            // values are laid out across the storage pages, and must stop at the first accepting run
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
+                calls[0]++;
+                return true;
+            }));
+            assertThat(calls[0], equalTo(1));
+        }
+    }
+
+    public void testAnyBackingRunWithNoBytesNeverCallsThePredicate() {
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            // With no bytes to look at there are no runs, so the predicate is never called and the answer is false
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
+            int emptyValues = between(1, 20);
+            for (int i = 0; i < emptyValues; i++) {
+                // empty values should not contribute to any runs
+                array.append(new BytesRef());
+            }
+            assertThat(array.size(), equalTo((long) emptyValues));
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
+        }
+    }
+
+    public void testAnyBackingRunFindsASingleMarkerByteAnywhere() {
+        int total = PageCacheRecycler.PAGE_SIZE_IN_BYTES * between(1, 4) + between(0, 1000);
+        byte marker = (byte) 0xE2;
+        int markerAt = between(0, total - 1);
+        try (BytesRefArray array = new BytesRefArray(10, mockBigArrays())) {
+            int written = 0;
+            while (written < total) {
+                int len = Math.min(between(1, 200), total - written);
+                byte[] b = new byte[len];
+                Arrays.fill(b, (byte) 'a');
+                if (markerAt >= written && markerAt < written + len) {
+                    b[markerAt - written] = marker;
+                }
+                array.append(new BytesRef(b));
+                written += len;
+            }
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
+                for (int i = offset; i < offset + length; i++) {
+                    if (bytes[i] == marker) {
+                        return true;
+                    }
+                }
+                return false;
+            }));
         }
     }
 
@@ -718,6 +847,72 @@ public class BytesRefArrayTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> array.get(id, scratch));
         BytesRef newValue = new BytesRef(randomByteArrayOfLength(fixedLength ? 10 : between(1, 20)));
         expectThrows(NullPointerException.class, () -> array.append(newValue));
+    }
+
+    /**
+     * The first byte page grows as a small array and switches to a full recycled page only once the grown size reaches
+     * half a page, so a column with a small payload is not accounted as a full page.
+     */
+    public void testBytesFirstPagePromotionBoundary() {
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), 0)) {
+            int len = between(HALF_PAGE_SIZE * 3 / 4, SMALL_FIRST_PAGE_MAX_PAYLOAD);
+            bytes.append(randomByteArrayOfLength(len), 0, len);
+            assertThat(bytes.pages[0].length, greaterThanOrEqualTo(len));
+            assertThat(bytes.pages[0].length, lessThan(HALF_PAGE_SIZE));
+        }
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), 0)) {
+            int len = between(HALF_PAGE_SIZE, PageCacheRecycler.PAGE_SIZE_IN_BYTES);
+            bytes.append(randomByteArrayOfLength(len), 0, len);
+            assertThat(bytes.pages[0].length, equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+        }
+        // Short values appended one at a time, as when reading a text column, cross the boundary through many small grows.
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), between(0, 64))) {
+            BytesRefBuilder expected = new BytesRefBuilder();
+            while (bytes.size() <= PageCacheRecycler.PAGE_SIZE_IN_BYTES + 1024) {
+                byte[] value = randomByteArrayOfLength(between(1, 30));
+                bytes.append(value, 0, value.length);
+                expected.append(value, 0, value.length);
+                assertFirstPageSize(bytes.size(), bytes.pages[0].length);
+            }
+            assertThat(bytes.get(0, expected.length(), new BytesRef()), equalTo(expected.get()));
+        }
+    }
+
+    /**
+     * Same as {@link #testBytesFirstPagePromotionBoundary} for the first page of int offsets.
+     */
+    public void testIntOffsetsFirstPagePromotionBoundary() {
+        try (BytesRefArray.IntOffsets offsets = new BytesRefArray.IntOffsets(mockBigArrays(), between(1, 16))) {
+            int count = PageCacheRecycler.INT_PAGE_SIZE + between(1, 1024);
+            for (int i = 0; i < count; i++) {
+                offsets.append(i);
+                assertFirstPageSize(offsets.size() * Integer.BYTES, offsets.pages[0].length);
+            }
+            for (int i = 0; i < count; i++) {
+                assertThat(offsets.get(i), equalTo(i));
+            }
+        }
+    }
+
+    private static final int HALF_PAGE_SIZE = PageCacheRecycler.PAGE_SIZE_IN_BYTES / 2;
+    /**
+     * Growing the first page adds up to an eighth of headroom, so a payload up to 7/8 of a half page must still fit in a
+     * small array. Between this and {@link #HALF_PAGE_SIZE} the headroom alone may reach half a page and promote.
+     */
+    private static final int SMALL_FIRST_PAGE_MAX_PAYLOAD = HALF_PAGE_SIZE * 7 / 8;
+
+    private static void assertFirstPageSize(long payloadBytes, int firstPageLength) {
+        if (payloadBytes <= SMALL_FIRST_PAGE_MAX_PAYLOAD) {
+            assertThat("payload " + payloadBytes, firstPageLength, lessThan(HALF_PAGE_SIZE));
+        } else if (payloadBytes >= HALF_PAGE_SIZE) {
+            assertThat("payload " + payloadBytes, firstPageLength, equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+        } else {
+            assertThat(
+                "payload " + payloadBytes,
+                firstPageLength,
+                either(lessThan(HALF_PAGE_SIZE)).or(equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES))
+            );
+        }
     }
 
     private static BigArrays mockBigArrays() {

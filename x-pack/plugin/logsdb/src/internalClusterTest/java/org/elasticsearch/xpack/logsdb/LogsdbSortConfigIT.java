@@ -30,6 +30,7 @@ import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
@@ -58,7 +59,6 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
 import org.elasticsearch.xcontent.XContentType;
-import org.elasticsearch.xpack.core.XPackPlugin;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -97,7 +97,7 @@ public class LogsdbSortConfigIT extends ESSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
-        return List.of(InternalSettingsPlugin.class, XPackPlugin.class, LogsDBPlugin.class, DataStreamsPlugin.class);
+        return List.of(InternalSettingsPlugin.class, LogsDBLocalStateXPackPlugin.class, DataStreamsPlugin.class);
     }
 
     @Override
@@ -495,7 +495,7 @@ public class LogsdbSortConfigIT extends ESSingleNodeTestCase {
 
     private int segmentCount(Index backingIndex) {
         final IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(backingIndex);
-        try (Engine.Searcher searcher = indexService.getShard(0).acquireSearcher("test")) {
+        try (Engine.Searcher searcher = indexService.getShard(0).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             return searcher.getLeafContexts().size();
         }
     }
@@ -829,7 +829,7 @@ public class LogsdbSortConfigIT extends ESSingleNodeTestCase {
         IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(backingIndex);
         assertThat(indexService.numberOfShards(), equalTo(1));
         IndexShard shard = indexService.getShard(0);
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             DirectoryReader directoryReader = searcher.getDirectoryReader();
 
             assertThat(directoryReader.numDocs(), equalTo(orderedDocs.length));
@@ -865,7 +865,7 @@ public class LogsdbSortConfigIT extends ESSingleNodeTestCase {
         IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(backingIndex);
         assertThat(indexService.numberOfShards(), equalTo(1));
         IndexShard shard = indexService.getShard(0);
-        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+        try (Engine.Searcher searcher = shard.acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
 
             MappedFieldType timestampField = shard.mapperService().fieldType("@timestamp");
             SortField sf = timestampField.fielddataBuilder(FieldDataContext.noRuntimeFields("test", "test"))

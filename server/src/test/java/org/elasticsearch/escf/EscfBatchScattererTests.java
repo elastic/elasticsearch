@@ -9,6 +9,7 @@
 
 package org.elasticsearch.escf;
 
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -27,6 +28,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class EscfBatchScattererTests extends ESTestCase {
 
@@ -189,6 +191,66 @@ public class EscfBatchScattererTests extends ESTestCase {
             int[] selectors = { 0, 1, 0 };
             assertRoundTrip(source, selectors, 2);
         }
+    }
+
+    /**
+     * Float vector arrays kept in a 4-byte FLOAT child scatter into partitions that keep that child, with the same values,
+     * including a partition that only gets absent and empty rows.
+     */
+    public void testFloatArrays() throws IOException {
+        List<BytesReference> docs = List.of(
+            json("{\"vec\":[0.1,-2.5]}"),
+            json("{\"vec\":[3.25,0]}"),
+            json("{\"i\":1}"),
+            json("{\"vec\":[]}"),
+            json("{\"vec\":[1e-3,7]}")
+        );
+        try (EscfBatch source = encode(docs, Set.of("vec"))) {
+            int[] selectors = { 0, 1, 2, 2, 0 };
+            EscfBatch[] parts = scatter(source, selectors, 3);
+            try {
+                assertRoundTripRows(source, selectors, parts);
+                for (EscfBatch part : parts) {
+                    assertEquals(EscfColumnKind.FLOAT, column(part, "vec").leafValueKind());
+                }
+                assertArrayEquals(new float[] { 0.1f, -2.5f }, column(parts[0], "vec").numericArrayAsFloats(0, 2), 0f);
+                assertArrayEquals(new float[] { 1e-3f, 7f }, column(parts[0], "vec").numericArrayAsFloats(1, 2), 0f);
+                assertArrayEquals(new float[] { 3.25f, 0f }, column(parts[1], "vec").numericArrayAsFloats(0, 2), 0f);
+            } finally {
+                closeAll(parts);
+            }
+        }
+    }
+
+    public void testLexicalForms() throws IOException {
+        List<BytesReference> docs = List.of(json("{\"d\":-1.90}"), json("{\"d\":3.14}"), json("{\"d\":7.50}"), json("{\"u\":null}"));
+        try (EscfBatch source = encode(docs)) {
+            assertEquals(EscfColumnKind.DOUBLE, columnKind(source, "d"));
+            int[] selectors = { 0, 1, 0, 1 };
+            EscfBatch[] parts = scatter(source, selectors, 2);
+            try {
+                assertRoundTripRows(source, selectors, parts);
+                assertEquals(List.of("-1.90", "7.50"), spellings(parts[0], "d"));
+                assertEquals(List.of("3.14"), spellings(parts[1], "d"));
+            } finally {
+                closeAll(parts);
+            }
+        }
+    }
+
+    /** The utf8 renderings of every value of the column at {@code path}, in cursor order. */
+    private static List<String> spellings(EscfBatch batch, String path) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < batch.schema().leafCount(); i++) {
+            if (path.equals(batch.schema().getFullPath(i))) {
+                var cursor = EscfColumnTransforms.utf8Cursor(batch.column(i), true);
+                while (cursor.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                    out.add(cursor.value() == null ? null : cursor.value().utf8ToString());
+                }
+                return out;
+            }
+        }
+        throw new AssertionError("Column '" + path + "' not found in batch schema");
     }
 
     /**
@@ -618,8 +680,13 @@ public class EscfBatchScattererTests extends ESTestCase {
      * Encode {@code sources} via a MockPageCacheRecycler-backed encoder so pages are leak-tracked.
      */
     private static EscfBatch encode(List<BytesReference> sources) throws IOException {
+        return encode(sources, Set.of());
+    }
+
+    /** As {@link #encode(List)}, keeping the elements of the arrays at {@code floatElementPaths} in 4-byte FLOAT children. */
+    private static EscfBatch encode(List<BytesReference> sources, Set<String> floatElementPaths) throws IOException {
         Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
-        try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+        try (EscfEncoder encoder = new EscfEncoder(recycler, true, floatElementPaths, true)) {
             for (BytesReference source : sources) {
                 encoder.addDocument(source, XContentType.JSON, 0);
             }
@@ -643,9 +710,13 @@ public class EscfBatchScattererTests extends ESTestCase {
      * Paths use dot notation matching the schema's full path representation.
      */
     private static byte columnKind(EscfBatch batch, String path) {
+        return column(batch, path).kind();
+    }
+
+    private static EscfColumn column(EscfBatch batch, String path) {
         for (int c = 0; c < batch.columnCount(); c++) {
             if (path.equals(batch.schema().getFullPath(c))) {
-                return batch.column(c).kind();
+                return batch.column(c);
             }
         }
         throw new AssertionError("Column '" + path + "' not found in batch with " + batch.columnCount() + " columns");

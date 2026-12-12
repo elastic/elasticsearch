@@ -13,11 +13,13 @@ import org.elasticsearch.action.support.replication.ClusterStateCreationUtils;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 
@@ -128,6 +130,30 @@ public class RoutingAllocationTests extends ESTestCase {
         assertThat(result.label(), equalTo(label));
         assertThat(result.getExplanation(), equalTo("reason [param]"));
         assertNotSame(result, routingAllocation.decision(Decision.NO, label, "reason [%s]", "param"));
+    }
+
+    public void testInlineShardStarterCanBeSetWhenSimulating() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).build().mutableCloneForSimulation();
+        final UnaryOperator<ShardRouting> starter = UnaryOperator.identity();
+        routingAllocation.setInlineShardStarter(starter);
+        assertSame(starter, routingAllocation.inlineShardStarter());
+    }
+
+    public void testInlineShardStarterCannotBeSetWhenNotSimulating() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).build();
+        assertFalse(routingAllocation.isSimulating());
+        expectThrows(AssertionError.class, () -> routingAllocation.setInlineShardStarter(UnaryOperator.identity()));
+    }
+
+    public void testInlineShardStarterCannotBeSetOnImmutableAllocation() {
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(
+            ClusterStateCreationUtils.state(randomIdentifier(), 1, 1)
+        ).immutable();
+        expectThrows(AssertionError.class, () -> routingAllocation.setInlineShardStarter(UnaryOperator.identity()));
     }
 
     private void expectMaxShardWriteLoadProportion(ClusterState clusterState, Map<ShardId, Double> clusterInfoWriteLoads, double expected) {

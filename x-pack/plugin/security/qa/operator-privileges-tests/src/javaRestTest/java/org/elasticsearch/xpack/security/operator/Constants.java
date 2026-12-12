@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.security.operator;
 
+import org.elasticsearch.common.util.FeatureFlag;
+
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -24,6 +26,8 @@ public class Constants {
         "cluster:admin/component_template/put",
         "cluster:admin/deprecation/cache/reset",
         "cluster:admin/esql/data_source/delete",
+        "cluster:admin/esql/data_source/close",
+        "cluster:admin/esql/data_source/open",
         "cluster:admin/esql/data_source/get",
         "cluster:admin/esql/data_source/put",
         "cluster:admin/esql/data_source/test_connection",
@@ -174,6 +178,7 @@ public class Constants {
         "cluster:admin/xpack/connector/sync_job/update_stats",
         "cluster:admin/xpack/deprecation/info",
         "cluster:admin/xpack/deprecation/nodes/info",
+        "cluster:admin/xpack/downsample/shard_completed",
         "cluster:admin/xpack/enrich/delete",
         "cluster:admin/xpack/enrich/execute",
         "cluster:admin/xpack/enrich/internal_execute",
@@ -567,11 +572,14 @@ public class Constants {
         "indices:admin/data_stream/options/put",
         "indices:admin/delete",
         "indices:admin/esql/dataset/delete",
+        "indices:admin/esql/dataset/close",
+        "indices:admin/esql/dataset/open",
         "indices:admin/esql/dataset/get",
         "indices:admin/esql/dataset/put",
         "indices:admin/esql/view/delete",
         "indices:admin/esql/view/get",
         "indices:admin/esql/view/put",
+        "indices:admin/esql/view/validate",
         "indices:admin/flush",
         "indices:admin/flush[s]",
         "indices:admin/forcemerge",
@@ -629,6 +637,10 @@ public class Constants {
         "indices:data/read/esql/resolve_views",
         "indices:data/read/esql/search_shards",
         "indices:data/read/esql/stream",
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/delete" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/get" : null,
+        new FeatureFlag("esql_stream_results_stored").isEnabled() ? "indices:data/read/esql/stream/pages" : null,
+        "indices:data/read/esql/tsid_prefix_histograms",
         "indices:data/read/explain",
         "indices:data/read/field_caps",
         "indices:data/read/get",
@@ -644,6 +656,7 @@ public class Constants {
         "indices:data/read/profiling/flamegraph",
         "indices:data/read/profiling/topn/functions",
         "indices:data/read/rank_eval",
+        "indices:data/read/renew_point_in_time",
         "indices:data/read/scroll",
         "indices:data/read/scroll/clear",
         "indices:data/read/search",
@@ -668,6 +681,8 @@ public class Constants {
         "indices:data/write/delete",
         "indices:data/write/delete/byquery",
         "indices:data/write/index",
+        "indices:data/write/index:op_type/create",
+        "indices:data/write/index:op_type/index",
         "indices:data/write/otlp/metrics",
         "indices:data/write/otlp/traces",
         "indices:data/write/otlp/logs",

@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.esql.expression.function.fulltext;
 
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator.ShardConfig;
 import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.lucene.query.LuceneQueryScoreEvaluator;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -42,6 +46,8 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -49,6 +55,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Esq
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -56,21 +63,28 @@ import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import org.elasticsearch.xpack.esql.querydsl.query.TranslationAwareExpressionQuery;
@@ -91,6 +105,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.DEFAULT;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isNotNull;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isString;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.expression.Foldables.TypeResolutionValidator.forPostOptimizationValidation;
@@ -309,6 +324,7 @@ public abstract class FullTextFunction extends Function
                     // Check for limitations of QSTR and KQL function.
                     checkCommandsBeforeExpression(
                         plan,
+                        plan,
                         condition,
                         functionClass,
                         lp -> (lp instanceof Filter
@@ -322,34 +338,15 @@ public abstract class FullTextFunction extends Function
                 });
             }
 
-            // Collect the Aggregate nodes that belong to an INLINE STATS. Unlike a plain STATS, INLINE STATS keeps every input
-            // row (it is the sub-query side of a left join), so it does not block pushing the full-text function down to Lucene.
-            //
-            // The two walks below cover the two shapes INLINE STATS takes: this verifier runs once on the
-            // analyzed plan, which always contains InlineStats, and again on the optimized plan, where SubstituteSurrogatePlans
-            // has replaced every InlineStats with an InlineJoin.
-            //
-            // On the InlineJoin side, look anywhere in the right-hand subtree rather than just at its root: an aggregate
-            // expression (e.g. MAX(id) + 1) leaves the Aggregate wrapped in a Project/Eval once ReplaceAggregateAggExpressionWithEval
-            // has run. Restricting the walk to right() keeps unrelated aggregates on the left branch (a preceding STATS) failing,
-            // and nothing else can appear there because stubSource() cuts the aggregate's input down to a StubRelation.
-            Set<Aggregate> inlineStatsAggregates = Collections.newSetFromMap(new IdentityHashMap<>());
-            plan.forEachDown(InlineStats.class, is -> inlineStatsAggregates.add(is.aggregate()));
-            plan.forEachDown(InlineJoin.class, ij -> ij.right().forEachDown(Aggregate.class, inlineStatsAggregates::add));
-
+            Set<Aggregate> inlineStatsAggregates = inlineStatsAggregates(plan);
             checkCommandsBeforeExpression(
+                plan,
                 plan,
                 condition,
                 FullTextFunction.class,
-                lp -> (lp instanceof Limit == false)
-                    && (lp instanceof Aggregate == false || inlineStatsAggregates.contains(lp))
+                lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
-                    && (lp instanceof MergePlan == false)
-                    && (lp instanceof LimitBy == false)
-                    && (lp instanceof TopNBy == false)
-                    && (lp instanceof Dedup == false)
-                    && (lp instanceof Highlight == false)
-                    && (lp instanceof TopN == false),
+                    && (lp instanceof Highlight == false),
                 m -> "[" + m.functionName() + "] " + m.functionType(),
                 failures
             );
@@ -357,8 +354,59 @@ public abstract class FullTextFunction extends Function
         checkFullTextFunctionsParents(condition, failures);
     }
 
+    /**
+     * Collect the Aggregate nodes that belong to an INLINE STATS. Unlike a plain STATS, INLINE STATS keeps every input
+     * row (it is the sub-query side of a left join), so it does not block pushing the full-text function down to Lucene.
+     * <p>
+     * The two walks below cover the two shapes INLINE STATS takes: this verifier runs once on the
+     * analyzed plan, which always contains InlineStats, and again on the optimized plan, where SubstituteSurrogatePlans
+     * has replaced every InlineStats with an InlineJoin.
+     * <p>
+     * On the InlineJoin side, look anywhere in the right-hand subtree rather than just at its root: an aggregate
+     * expression (e.g. MAX(id) + 1) leaves the Aggregate wrapped in a Project/Eval once ReplaceAggregateAggExpressionWithEval
+     * has run. Restricting the walk to right() keeps unrelated aggregates on the left branch (a preceding STATS) failing,
+     * and nothing else can appear there because stubSource() cuts the aggregate's input down to a StubRelation.
+     */
+    private static Set<Aggregate> inlineStatsAggregates(LogicalPlan plan) {
+        Set<Aggregate> inlineStatsAggregates = Collections.newSetFromMap(new IdentityHashMap<>());
+        plan.forEachDown(InlineStats.class, is -> inlineStatsAggregates.add(is.aggregate()));
+        plan.forEachDown(InlineJoin.class, ij -> ij.right().forEachDown(Aggregate.class, inlineStatsAggregates::add));
+        return inlineStatsAggregates;
+    }
+
+    /**
+     * Whether the rows a command emits are still the Lucene documents they were read from, on the node that holds them.
+     * The commands rejected here cut the plan off from the shards: what follows them runs on the coordinator, on rows that
+     * no longer carry a document reference, so a Lucene query cannot be evaluated against them.
+     */
+    private static boolean readsLuceneDocuments(LogicalPlan lp, Set<Aggregate> inlineStatsAggregates) {
+        return (lp instanceof Limit == false)
+            && (lp instanceof Aggregate == false || inlineStatsAggregates.contains(lp))
+            && (lp instanceof MergePlan == false)
+            && (lp instanceof LimitBy == false)
+            && (lp instanceof TopNBy == false)
+            && (lp instanceof Dedup == false)
+            && (lp instanceof TopN == false)
+            // these return a row per metric or time series, built from the documents
+            && (lp instanceof MetricsInfo == false)
+            && (lp instanceof TsInfo == false);
+    }
+
+    /**
+     * Whether a command only runs on the coordinator, like {@code CHANGE_POINT} or an {@code ENRICH} in coordinator mode, taking
+     * what follows it there too. {@code INLINE STATS} is not such a command, the rows it adds its results to stay on the shards.
+     * Its aggregation is left to {@link #readsLuceneDocuments}, that tells it from the one of a {@code STATS}.
+     */
+    private static boolean executesOnCoordinator(LogicalPlan lp) {
+        if (lp instanceof Aggregate || lp instanceof InlineStats || lp instanceof InlineJoin) {
+            return false;
+        }
+        return lp instanceof ExecutesOn executesOn && executesOn.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR;
+    }
+
     private static void checkScoreFunction(LogicalPlan plan, Failures failures, Score scoreFunction) {
         checkCommandsBeforeExpression(
+            plan,
             plan,
             scoreFunction.canonical(),
             Score.class,
@@ -378,12 +426,81 @@ public abstract class FullTextFunction extends Function
                 }
             });
         });
+        checkFullTextFunctionsInAggFilters(agg, failures, true);
+    }
+
+    /**
+     * Checks that the full-text functions in the {@code WHERE} filters of the aggregate functions of a {@code STATS} can be
+     * evaluated. Such a filter is evaluated by the aggregation itself, against the Lucene document of each row, so it requires
+     * the aggregation to run where the documents are. This is not the case after a command like {@code LIMIT} or another
+     * {@code STATS}, where the aggregation runs on the coordinator and the query fails instead of returning results.
+     * <p>
+     * The commands that only stop a {@code WHERE} from being pushed to Lucene, like {@code MV_EXPAND} or {@code EVAL} before
+     * {@code QSTR}, are not rejected here because the filter of an aggregate function doesn't need to be pushed down.
+     * <p>
+     * This runs on the analyzed plan, to fail early, and again on the optimized plan, which has the final say: the optimizer
+     * turns a filter shared by every aggregate function into a {@code WHERE} that it can push into the branches of a
+     * {@code FORK} or into subqueries, it replaces a column with the indexed field it is an alias of, making the search of a
+     * column one of the index, and it expands commands like {@code CHANGE_POINT} to the ones that implement them.
+     *
+     * @param analyzed whether this is the analyzed plan. Only there, {@code QSTR} and {@code KQL} are rejected over a source
+     *                 that is not an index, as the optimizer may replace an index with local data. The commands below a
+     *                 {@code FORK} or subqueries are left for the optimized plan.
+     */
+    private static void checkFullTextFunctionsInAggFilters(Aggregate agg, Failures failures, boolean analyzed) {
+        List<Expression> filters = new ArrayList<>();
+        for (NamedExpression aggregate : agg.aggregates()) {
+            // the analyzed plan wraps a filtered aggregate function, the optimized one stores the filter in the function
+            aggregate.forEachDown(FilteredExpression.class, fe -> filters.add(fe.filter()));
+            aggregate.forEachDown(AggregateFunction.class, af -> {
+                if (af.hasFilter()) {
+                    filters.add(af.filter());
+                }
+            });
+        }
+        if (filters.isEmpty()) {
+            return;
+        }
+        LogicalPlan input = agg.child();
+        Set<Aggregate> inlineStatsAggregates = inlineStatsAggregates(input);
+        boolean checkCommands = analyzed == false || input.anyMatch(p -> p instanceof MergePlan) == false;
+        for (Expression filter : filters) {
+            if (checkCommands) {
+                checkCommandsBeforeExpression(
+                    agg,
+                    input,
+                    filter,
+                    FullTextFunction.class,
+                    // A filter shared by all the aggregate functions becomes a WHERE that the optimizer can push below a command
+                    // that runs on the coordinator, like a LOOKUP JOIN or an ENRICH in that mode: the optimized plan tells.
+                    lp -> readsLuceneDocuments(lp, inlineStatsAggregates) && (analyzed || executesOnCoordinator(lp) == false),
+                    m -> "[" + m.functionName() + "] " + m.functionType(),
+                    failures
+                );
+            }
+            if (analyzed) {
+                for (Class<? extends FullTextFunction> functionClass : List.of(QueryString.class, Kql.class)) {
+                    // These search the whole index instead of a field, so there is no field to tell them it is missing.
+                    checkCommandsBeforeExpression(
+                        agg,
+                        input,
+                        filter,
+                        functionClass,
+                        lp -> lp instanceof LeafPlan == false || lp instanceof EsRelation,
+                        m -> "[" + m.functionName() + "] " + m.functionType(),
+                        failures
+                    );
+                }
+            }
+        }
     }
 
     /**
      * Checks all commands that exist before a specific type satisfy conditions.
      *
      * @param plan plan that contains the condition
+     * @param commands plan holding the commands to check: {@code plan} itself, or its input when {@code plan} is not
+     *                 to be checked against {@code commandCheck}
      * @param condition condition to check
      * @param typeToken type to check for. When a type is found in the condition, all plans before the root plan are checked
      * @param commandCheck check to perform on each command that precedes the plan that contains the typeToken
@@ -393,6 +510,7 @@ public abstract class FullTextFunction extends Function
      */
     private static <E extends Expression> void checkCommandsBeforeExpression(
         LogicalPlan plan,
+        LogicalPlan commands,
         Expression condition,
         Class<E> typeToken,
         Predicate<LogicalPlan> commandCheck,
@@ -410,7 +528,7 @@ public abstract class FullTextFunction extends Function
             if (exp instanceof FullTextFunction ftf && ftf.isRuntimeSearch()) {
                 return;
             }
-            plan.forEachDown(LogicalPlan.class, lp -> {
+            IndependentSubqueryJoin.forEachDownInMainScope(commands, LogicalPlan.class, lp -> {
                 if (commandCheck.test(lp) == false) {
                     if (lp instanceof ExternalRelation externalRelation) {
                         // Federated sources are never Lucene-backed, so functions gated to Lucene-only relations (e.g. KQL/QSTR)
@@ -433,6 +551,9 @@ public abstract class FullTextFunction extends Function
                         // TopN is the optimized SORT + LIMIT. Its source is the SORT command, so the first
                         // token would be "SORT", which is misleading: SORT alone is allowed before full-text.
                         errorMessage = "SORT and LIMIT";
+                    } else if (lp instanceof SubqueryJoin subqueryJoin) {
+                        // The first token, LEFT or INNER, doesn't name the command.
+                        errorMessage = subqueryJoin.config().type().joinName() + " JOIN";
                     } else if (inheritedSourceTexts.contains(sourceText)) {
                         // UnionAll and analyzer-generated nodes around it can inherit the complete multi-source FROM clause. Report that
                         // clause instead of its misleading first token.
@@ -440,7 +561,7 @@ public abstract class FullTextFunction extends Function
                             ? sourceText.substring(0, Node.TO_STRING_MAX_WIDTH) + "..."
                             : sourceText;
                     } else {
-                        errorMessage = sourceText.split(" ")[0].toUpperCase(Locale.ROOT);
+                        errorMessage = sourceText.strip().split("\\s+")[0].toUpperCase(Locale.ROOT);
                     }
                     // Name the reason for functions that could have searched an expression instead, since for them the
                     // restriction is not about the command at all. For the rest there is no alternative to point at.
@@ -518,7 +639,24 @@ public abstract class FullTextFunction extends Function
         if (Expressions.isGuaranteedNull(field)) {
             return;
         }
-        var fieldAttribute = resolveToFieldAttribute(plan, field);
+        var searched = resolveSearchedColumn(plan, field);
+        if (searched.subqueryJoin() != null) {
+            // As for a LOOKUP JOIN field below, HIGHLIGHT analyzes the values of each row and doesn't search an index.
+            if (plan instanceof Highlight == false) {
+                failures.add(
+                    fail(
+                        field,
+                        "[{}] {} cannot operate on [{}], supplied by a JOIN on a subquery [{}]",
+                        function.functionName(),
+                        function.functionType(),
+                        field.sourceText(),
+                        searched.subqueryJoin().sourceText()
+                    )
+                );
+            }
+            return;
+        }
+        var fieldAttribute = searched.field();
         if (fieldAttribute == null) {
             if (function.isRuntimeSearch()) {
                 return;
@@ -555,6 +693,20 @@ public abstract class FullTextFunction extends Function
             if (plan instanceof Highlight) {
                 return;
             }
+            // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
+            // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
+            if (isExpandedNestedChild(plan, fieldAttribute)) {
+                failures.add(
+                    fail(
+                        field,
+                        "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
+                        function.functionName(),
+                        function.functionType(),
+                        field.sourceText()
+                    )
+                );
+                return;
+            }
             // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
             // runs against the main index shards and silently matches nothing.
             // Traverse the plan to find the EsRelation outputting the field
@@ -580,13 +732,53 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Resolves the given field expression to a {@link FieldAttribute} by following rename alias chains
-     * through {@link Project} nodes in the plan.
+     * Returns {@code plan} as a {@link Join} when it adds {@code column} from a query of its own: a {@code JOIN} on a subquery,
+     * or the {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a
+     * {@link HashJoin} too, but its build side is an operand of the same expression, so the labels it adds are searched as the
+     * operand outputs them. Returns {@code null} otherwise.
      */
-    private FieldAttribute resolveToFieldAttribute(LogicalPlan plan, Expression field) {
+    @Nullable
+    private static Join subqueryJoinSupplying(LogicalPlan plan, Attribute column) {
+        Join join;
+        List<Attribute> subqueryColumns;
+        if (plan instanceof SubqueryJoin subqueryJoin) {
+            join = subqueryJoin;
+            subqueryColumns = subqueryJoin.rightOutputFields();
+        } else if (plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            join = hashJoin;
+            subqueryColumns = hashJoin.addedFields();
+        } else {
+            return null;
+        }
+        return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
+    private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {
+        Holder<Boolean> expanded = new Holder<>(false);
+        plan.forEachDown(NestedExpand.class, expand -> {
+            if (expand.expanded().stream().anyMatch(child -> child.id().equals(field.id()))) {
+                expanded.set(true);
+            }
+        });
+        return expanded.get();
+    }
+
+    /**
+     * Where the column that a full-text function searches comes from: a {@code field} of an index the query reads, or the
+     * {@code subqueryJoin} whose subquery supplies it. Neither is set when the column is computed.
+     */
+    private record SearchedColumn(@Nullable FieldAttribute field, @Nullable Join subqueryJoin) {}
+
+    /**
+     * Resolves the given field expression to a {@link SearchedColumn} (either a {@link FieldAttribute} or the supplying subquery
+     * {@link Join}) by following rename alias chains through {@link Project} nodes in the plan. A column that a {@code JOIN} on a
+     * subquery outputs from its subquery holds the subquery's result, not a field of the indices the main query reads, so the chain
+     * ends at that join.
+     */
+    private SearchedColumn resolveSearchedColumn(LogicalPlan plan, Expression field) {
         FieldAttribute fa = fieldAsFieldAttribute(field);
         if (fa != null) {
-            return fa;
+            return new SearchedColumn(fa, null);
         }
 
         Expression fieldExpression = field;
@@ -594,12 +786,24 @@ public abstract class FullTextFunction extends Function
             fieldExpression = convertFunction.field();
         }
         if (fieldExpression instanceof Attribute == false) {
-            return null;
+            return new SearchedColumn(null, null);
         }
+        // A conversion that changes how the values match, like TO_TEXT of a keyword, searches the converted values of each row.
+        boolean searchesConvertedValues = field instanceof AbstractConvertFunction convert
+            && isUnsafeAnalysisConversion(convert.dataType(), convert.field());
 
         Holder<Attribute> current = new Holder<>((Attribute) fieldExpression);
         Holder<FieldAttribute> resolved = new Holder<>();
+        Holder<Join> subqueryJoin = new Holder<>();
         plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            Join suppliedBy = subqueryJoinSupplying(p, current.get());
+            if (suppliedBy != null) {
+                if (searchesConvertedValues == false) {
+                    subqueryJoin.set(suppliedBy);
+                }
+                breakEarly.set(true);
+                return;
+            }
             // FILLNULL keeps the id of a column it fills until the optimizer expands it, but the column is no longer the field below.
             if (p instanceof FillNull fillNull && fillNull.fills(current.get())) {
                 breakEarly.set(true);
@@ -633,23 +837,22 @@ public abstract class FullTextFunction extends Function
                     return;
                 }
 
-                // Every branch must contain this field, not just one
+                // Every branch must contain this field, or a column that a JOIN on a subquery adds, not just one. The column of the
+                // last branch decides.
                 FieldAttribute candidate = null;
+                Join candidateJoin = null;
                 for (LogicalPlan branch : mergePlan.children()) {
-                    FieldAttribute match = branch.output()
-                        .stream()
-                        .filter(a -> a.name().equals(currentName) && a instanceof FieldAttribute)
-                        .map(a -> (FieldAttribute) a)
-                        .findFirst()
-                        .orElse(null);
-                    if (match == null) {
-                        candidate = null;
+                    Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
+                    candidate = match instanceof FieldAttribute fieldAttribute ? fieldAttribute : null;
+                    candidateJoin = match == null || candidate != null ? null : joinSupplying(branch, match);
+                    if (candidate == null && candidateJoin == null) {
                         break;
                     }
-                    candidate = match;
                 }
                 if (candidate != null) {
                     resolved.set(candidate);
+                } else if (candidateJoin != null && searchesConvertedValues == false) {
+                    subqueryJoin.set(candidateJoin);
                 }
                 breakEarly.set(true);
                 return;
@@ -671,12 +874,84 @@ public abstract class FullTextFunction extends Function
             }
 
         });
-        return resolved.get();
+        return new SearchedColumn(resolved.get(), subqueryJoin.get());
+    }
+
+    /**
+     * The join in {@code plan} that adds {@code column} from a query of its own, or {@code null} if none does or a {@code FILLNULL}
+     * fills the column after the join.
+     */
+    @Nullable
+    private static Join joinSupplying(LogicalPlan plan, Attribute column) {
+        Holder<Join> join = new Holder<>();
+        plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            if (p instanceof FillNull fillNull && fillNull.fills(column)) {
+                breakEarly.set(true);
+            } else {
+                Join suppliedBy = subqueryJoinSupplying(p, column);
+                if (suppliedBy != null) {
+                    join.set(suppliedBy);
+                    breakEarly.set(true);
+                }
+            }
+        });
+        return join.get();
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
-        return new LuceneQueryExpressionEvaluator.Factory(toShardConfigs(toEvaluator.shardContexts()));
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts = toEvaluator.shardContexts();
+        if (shardContexts.isEmpty()) {
+            return new NoDocumentsEvaluator.Factory(functionName(), false);
+        }
+        return new LuceneQueryExpressionEvaluator.Factory(toShardConfigs(shardContexts));
+    }
+
+    /**
+     * Stands for the Lucene query of a full-text function on a node that has no shards to run it against. The verifier
+     * rejects the queries that take rows away from their documents before such a function, so this only gets to run when
+     * there are no rows either: the source of the query turned out to be empty while planning, e.g. for
+     * {@code WHERE x IN (FROM ...)} when the subquery returns nothing. It fails on any row it is given.
+     *
+     * @param scores whether it stands for the scores of the query, or for whether the rows match it
+     */
+    private record NoDocumentsEvaluator(String functionName, boolean scores, DriverContext context) implements ExpressionEvaluator {
+        private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(NoDocumentsEvaluator.class);
+
+        @Override
+        public Block eval(Page page) {
+            if (page.getPositionCount() > 0) {
+                throw new IllegalStateException("[" + functionName + "] requires the documents of an index, but this node has no shards");
+            }
+            return scores
+                ? context.blockFactory().newConstantDoubleBlockWith(0.0, 0)
+                : context.blockFactory().newConstantBooleanBlockWith(false, 0);
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public long baseRamBytesUsed() {
+            return BASE_RAM_BYTES_USED;
+        }
+
+        @Override
+        public String toString() {
+            return "NoDocuments[" + functionName + "]";
+        }
+
+        record Factory(String functionName, boolean scores) implements ExpressionEvaluator.Factory {
+            @Override
+            public ExpressionEvaluator get(DriverContext context) {
+                return new NoDocumentsEvaluator(functionName, scores, context);
+            }
+
+            @Override
+            public String toString() {
+                return "NoDocuments[" + functionName + "]";
+            }
+        }
     }
 
     /**
@@ -691,15 +966,19 @@ public abstract class FullTextFunction extends Function
             return builder;
         }
         // Coordinator-side query-builder rewrite is skipped for runtime search (see requiresQueryBuilderRewrite).
-        // ReplacePotentiallyUnmappedFieldWithMappedField can later make the field pushable on a data node without
-        // attaching a rewritten QueryBuilder to the expression, so build it here when needed.
+        // A data node can find the field pushable once its shards resolve it, without a rewritten QueryBuilder attached to the
+        // expression, so build it here when needed.
         assert isRuntimeSearch() == false : "runtime search must not use LuceneQueryEvaluator";
         return asQuery(LucenePushdownPredicates.DEFAULT, TranslatorHandler.TRANSLATOR_HANDLER).toQueryBuilder();
     }
 
     @Override
     public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
-        return new LuceneQueryScoreEvaluator.Factory(toShardConfigs(toScorer.shardContexts()));
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts = toScorer.shardContexts();
+        if (shardContexts.isEmpty()) {
+            return new NoDocumentsEvaluator.Factory(functionName(), true);
+        }
+        return new LuceneQueryScoreEvaluator.Factory(toShardConfigs(shardContexts));
     }
 
     @Override
@@ -753,24 +1032,27 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Whether wrapping {@code fieldAttribute} in a conversion to {@code targetType} (TEXT via {@code TO_TEXT}, or
-     * KEYWORD via {@code TO_STRING}) changes its matching semantics from what a Lucene pushdown on the raw field
-     * would do. Only TEXT and KEYWORD targets can differ this way (analyzed vs. exact matching), so any other
-     * target is treated as safe without further checks. For a TEXT/KEYWORD target, safe (a no-op) only when the
+     * Whether wrapping {@code converted} in a conversion to {@code targetType} (TEXT via {@code TO_TEXT},
+     * KEYWORD via {@code TO_STRING}, or DENSE_VECTOR via {@code TO_DENSE_VECTOR}) changes its matching semantics from what a Lucene
+     * pushdown on the raw field would do. Only TEXT, KEYWORD and DENSE_VECTOR targets can differ this way
+     * (analyzed vs. exact matching for TEXT/KEYWORD, DENSE_VECTOR supports very different kinds of operations), so any other
+     * target is treated as safe without further checks. For these targets, safe (a no-op) only when the
      * field is already {@code targetType} everywhere it's mapped; unsafe for an ordinary field of a different type,
-     * or a union-typed field whose per-branch conversions aren't uniformly a {@code targetType} no-op - covering both
+     * or a union-typed field whose per-branch conversions aren't uniformly a {@code targetType} - covering both
      * {@link UnionTypeEsField} representations (the modern {@code CompactMultiTypeEsField} and the legacy
      * {@code MultiTypeEsField}, the  latter still produced by cross-cluster searches against a remote cluster whose
-     * minimum transport version predates {@code compact_multi_type_es_field}).
+     * minimum transport version predates {@code compact_multi_type_es_field}). Only a field can be union-typed, so any other
+     * expression is safe when it already is {@code targetType}.
      */
-    private static boolean isUnsafeAnalysisConversion(DataType targetType, FieldAttribute fieldAttribute) {
-        if (targetType != TEXT && targetType != KEYWORD) {
+    private static boolean isUnsafeAnalysisConversion(DataType targetType, Expression converted) {
+        if (targetType != TEXT && targetType != KEYWORD && targetType != DENSE_VECTOR) {
             return false;
         }
-        if (fieldAttribute.dataType() != targetType) {
+        if (converted.dataType() != targetType) {
             return true;
         }
-        return fieldAttribute.field() instanceof UnionTypeEsField unionTypeEsField
+        return converted instanceof FieldAttribute fieldAttribute
+            && fieldAttribute.field() instanceof UnionTypeEsField unionTypeEsField
             && unionTypeEsField.getConversionExpressions()
                 .stream()
                 .anyMatch(e -> e instanceof AbstractConvertFunction convertFunction && convertFunction.field().dataType() != targetType);
@@ -790,20 +1072,46 @@ public abstract class FullTextFunction extends Function
         // does not apply after logical planner. Also limit is pushed down further(below Join) by PushDownAndCombineLimits,
         // the check for LookupJoin or the score function may fail at LogicalVerifier.
         return (logicalPlan, failures) -> {
+            if (logicalPlan instanceof Aggregate agg) {
+                // the filters left in the aggregate functions are the ones the aggregation evaluates
+                checkFullTextFunctionsInAggFilters(agg, failures, false);
+            }
             if (logicalPlan instanceof Filter f) {
                 checkFullTextFunctionsInFilter(f, failures, true);
                 // After optimization, if a coordinator-executed join still sits anywhere beneath this filter
                 // (not just as a direct child), the push-down optimizer could not move the filter to the data
                 // nodes. An index-backed search requires a Lucene shard context that the coordinator does not have;
                 // a runtime search scans the values already in the page, so it runs there just as well. This check
-                // sees the final answer from isRuntimeSearch(), running after push-down has settled it.
+                // sees the final answer from isRuntimeSearch(), running after push-down has settled it. A join in an IN
+                // subquery doesn't count, that runs on its own.
                 if (isRuntimeSearch() == false
-                    && f.anyMatch(p -> p instanceof Join join && join.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR)) {
+                    && IndependentSubqueryJoin.anyMatchInMainScope(
+                        f,
+                        p -> p instanceof Join join && join.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
+                    )) {
                     failures.add(
                         fail(
                             this,
                             "[{}] {} cannot be used in a WHERE clause that references both data-side and lookup-side "
                                 + "fields after LOOKUP JOIN _coordinator:",
+                            functionName(),
+                            functionType()
+                        )
+                    );
+                }
+                // The same goes for an ENRICH that runs on the coordinator, e.g. when the filter also needs the fields it adds.
+                // This is also where the filter shared by all the aggregate functions of a STATS ends up. An ENRICH in an IN
+                // subquery doesn't count, that runs on its own.
+                if (isRuntimeSearch() == false
+                    && IndependentSubqueryJoin.anyMatchInMainScope(
+                        f,
+                        p -> p instanceof Enrich enrich && enrich.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
+                    )) {
+                    failures.add(
+                        fail(
+                            this,
+                            "[{}] {} cannot be used in a filter that stays after ENRICH _coordinator:, it would search the index on "
+                                + "the coordinator",
                             functionName(),
                             functionType()
                         )

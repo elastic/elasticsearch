@@ -10,11 +10,16 @@ package org.elasticsearch.xpack.ml.inference.nlp.tokenizers;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
 import org.apache.lucene.tests.analysis.BaseTokenStreamTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 
+@LuceneTestCase.SuppressReproduceLine
+@RunWith(ESRandomizedRunner.class)
 public class WordPieceTokenFilterTests extends BaseTokenStreamTestCase {
 
     public static final String UNKNOWN_TOKEN = "[UNK]";

@@ -18,10 +18,11 @@ import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibration;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
-import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.es94.ES940DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.es97.ES970DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
@@ -84,24 +85,57 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                     boolean onDiskMerge = diskbbq.isOnDiskMerge();
                     boolean doPrecondition = diskbbq.doPrecondition();
                     int flatIndexThreshold = diskbbq.getFlatIndexThreshold();
-                    final String sliceField = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && indexSettings.isSliceEnabled()
-                        ? SliceIndexing.SLICE_KEY_FIELD_NAME
-                        : null;
                     IndexVersion indexVersionCreated = indexSettings.getIndexVersionCreated();
+                    // Lay vectors out per slice only on indices whose kNN queries search per slice; older slice indices
+                    // restrict to a slice with a filter (see DenseVectorFieldType#createKnnQuery), even in ESNext segments.
+                    final String sliceField = indexSettings.isSliceEnabled()
+                        && indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT) ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
                     boolean experimentalFeaturesEnabled = IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.get(
                         indexSettings.getSettings()
                     );
                     if (Build.current().isSnapshot() && experimentalFeaturesEnabled) {
-                        if (diskbbq.getQuantizationType() == DenseVectorFieldMapper.BBQIVFIndexOptions.QuantizationType.ASH) {
-                            var ashConfig = IvfSegmentConfig.AshConfig.of(
-                                diskbbq.getBits(),
-                                IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
-                                IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION
-                            );
+                        if (diskbbq.usesAshFormat()) {
                             return new ESNextDiskASHVectorsFormat(
-                                ashConfig,
+                                diskbbq.ashConfigResolver(),
                                 clusterSize,
                                 ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                                elementType,
+                                onDiskRescore,
+                                mergingExecutorService,
+                                maxMergingWorkers,
+                                quantizerExecutorService,
+                                flatIndexThreshold,
+                                sliceField,
+                                IvfFlushConfigSource.empty(),
+                                IvfMergeConfigResolver.useCodecDefault(),
+                                onDiskMerge
+                            );
+                        }
+                        IvfMergeConfigResolver nextMergeConfigResolver = diskbbq.autoCalibrate()
+                            ? IvfAutoCalibration.mergeConfigResolver(clusterSize, diskbbq.autoCalibrationProfile())
+                            : IvfMergeConfigResolver.useCodecDefault();
+                        return new ESNextDiskBBQVectorsFormat(
+                            QuantEncoding.fromBits((byte) diskbbq.resolve(null).bits()),
+                            clusterSize,
+                            ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                            elementType,
+                            onDiskRescore,
+                            mergingExecutorService,
+                            maxMergingWorkers,
+                            doPrecondition,
+                            ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                            flatIndexThreshold,
+                            sliceField,
+                            IvfFlushConfigSource.empty(),
+                            nextMergeConfigResolver,
+                            onDiskMerge
+                        );
+                    } else if (indexVersionCreated.onOrAfter(IndexVersions.DISK_BBQ_ES970_FORMAT)) {
+                        if (diskbbq.usesAshFormat()) {
+                            return new ES970DiskASHVectorsFormat(
+                                diskbbq.ashConfigResolver(),
+                                clusterSize,
+                                ES970DiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                                 elementType,
                                 onDiskRescore,
                                 mergingExecutorService,
@@ -117,16 +151,16 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                         IvfMergeConfigResolver mergeConfigResolver = diskbbq.autoCalibrate()
                             ? IvfAutoCalibration.mergeConfigResolver(clusterSize, diskbbq.autoCalibrationProfile())
                             : IvfMergeConfigResolver.useCodecDefault();
-                        return new ESNextDiskBBQVectorsFormat(
-                            QuantEncoding.fromBits((byte) diskbbq.getBits()),
+                        return new ES970DiskBBQVectorsFormat(
+                            QuantEncoding.fromBits((byte) diskbbq.resolve(null).bits()),
                             clusterSize,
-                            ESNextDiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+                            ES970DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                             elementType,
                             onDiskRescore,
                             mergingExecutorService,
                             maxMergingWorkers,
                             doPrecondition,
-                            ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                            ES970DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
                             flatIndexThreshold,
                             sliceField,
                             IvfFlushConfigSource.empty(),
@@ -138,7 +172,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                             ? IvfAutoCalibration.mergeConfigResolver(clusterSize, diskbbq.autoCalibrationProfile())
                             : IvfMergeConfigResolver.useCodecDefault();
                         return new ES950DiskBBQVectorsFormat(
-                            QuantEncoding.fromBits((byte) diskbbq.getBits()),
+                            QuantEncoding.fromBits((byte) diskbbq.resolve(null).bits()),
                             clusterSize,
                             ES950DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                             elementType,
@@ -154,7 +188,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                         );
                     }
                     return new ES940DiskBBQVectorsFormat(
-                        ES940DiskBBQVectorsFormat.QuantEncoding.fromBits((byte) diskbbq.getBits()),
+                        ES940DiskBBQVectorsFormat.QuantEncoding.fromBits((byte) diskbbq.resolve(null).bits()),
                         clusterSize,
                         ES940DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
                         elementType,
@@ -162,7 +196,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
                         mergingExecutorService,
                         maxMergingWorkers,
                         doPrecondition,
-                        ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                        ES940DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
                         flatIndexThreshold,
                         ES940DiskBBQVectorsFormat.VERSION_CURRENT,
                         onDiskMerge

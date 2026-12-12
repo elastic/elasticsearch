@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.eql.action;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.admin.cluster.settings.ClusterUpdateSettingsAction;
 import org.elasticsearch.action.admin.cluster.settings.ClusterUpdateSettingsRequest;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.SearchTransportService;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
@@ -17,6 +20,7 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.eql.plugin.EqlPlugin;
@@ -27,9 +31,11 @@ import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 0)
 public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
@@ -119,7 +125,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 for (int i = 0; i < 10; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + i));
                 }
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -137,7 +143,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 2"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -155,7 +161,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -173,7 +179,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 0"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 2"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -188,7 +194,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -206,7 +212,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 2"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -224,7 +230,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -242,7 +248,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 2"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 0"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -333,7 +339,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 for (int i = 0; i < 5; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + (i * 2 + 1)));
                 }
-                assertThat(response.shardFailures().length, is(1));
+                assertThat(response.shardFailures().size(), is(1));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -361,9 +367,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -383,9 +389,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 var sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -402,9 +408,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -424,9 +430,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 var sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(2).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -453,9 +459,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -475,9 +481,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 var sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -494,9 +500,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -529,7 +535,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 for (int i = 0; i < 5; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + (i * 2 + 1)));
                 }
-                assertThat(response.shardFailures().length, is(1));
+                assertThat(response.shardFailures().size(), is(1));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -554,9 +560,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -571,9 +577,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -588,9 +594,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -606,9 +612,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -633,9 +639,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -653,9 +659,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
                 var sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -670,14 +676,51 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
         }
 
+    }
+
+    public void testSampleShardLostAfterKeysWereFound() throws Exception {
+        final String assignedNodeForIndex1 = createSchema();
+        String query = "sample by key [process where value == 2] [process where value == 1]";
+        updateClusterSettings(Settings.builder().put(SearchService.BATCHED_QUERY_PHASE.getKey(), false));
+        MockTransportService transport = MockTransportService.getInstance(assignedNodeForIndex1);
+        try {
+            transport.addRequestHandlingBehavior(SearchTransportService.QUERY_ACTION_NAME, (handler, request, channel, task) -> {
+                if (request instanceof ShardSearchRequest shardRequest
+                    && shardRequest.source() != null
+                    && shardRequest.source().aggregations() == null
+                    && shardRequest.source().terminateAfter() > 0) {
+                    channel.sendResponse(new ElasticsearchException("sample shard lost"));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+            EqlSearchResponse response = client().execute(
+                EqlSearchAction.INSTANCE,
+                new EqlSearchRequest().indices("test-*").query(query).allowPartialSearchResults(true)
+            ).get();
+            try {
+                assertThat(response.hits().sequences().size(), equalTo(0));
+                assertThat(response.shardFailures(), not(empty()));
+                for (ShardSearchFailure failure : response.shardFailures()) {
+                    assertThat(failure.index(), is("test-1"));
+                    assertThat(failure.reason(), containsString("sample shard lost"));
+                }
+            } finally {
+                EqlSearchResponseIntegTestHelpers.decRef(response);
+            }
+            shouldFail(query);
+        } finally {
+            transport.clearAllRules();
+            updateClusterSettings(Settings.builder().putNull(SearchService.BATCHED_QUERY_PHASE.getKey()));
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -700,7 +743,7 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             for (int i = 0; i < 5; i++) {
                 assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + (i * 2 + 1)));
             }
-            assertThat(response.shardFailures().length, is(1));
+            assertThat(response.shardFailures().size(), is(1));
         });
 
     }
@@ -717,27 +760,27 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
         EqlSearchRequest request = buildAsyncPartialSearchRequest("sequence [process where value == 1] [process where value == 2]", true);
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
         // sequence query on the available shard only
         request = buildAsyncPartialSearchRequest("sequence [process where value == 1] [process where value == 3]", true);
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
         // sequence query on the unavailable shard only
         request = buildAsyncPartialSearchRequest("sequence [process where value == 0] [process where value == 2]", true);
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
         // sequence query with missing event on unavailable shard. THIS IS A FALSE POSITIVE
@@ -747,9 +790,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
         );
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
     }
@@ -768,9 +811,9 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
         );
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
         // sample query on the available shard only
@@ -780,18 +823,18 @@ public class PartialSearchResultsIT extends AbstractEqlIntegTestCase {
             var sample = response.hits().sequences().get(0);
             assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
             assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
         // sample query on the unavailable shard only
         request = buildAsyncPartialSearchRequest("sample by key [process where value == 2] [process where value == 0]", true);
         EqlSearchResponseIntegTestHelpers.pollAsyncEqlToCompletion(client(), request, response -> {
             assertThat(response.hits().sequences().size(), equalTo(0));
-            assertThat(response.shardFailures().length, is(1));
-            assertThat(response.shardFailures()[0].index(), is("test-1"));
-            assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+            assertThat(response.shardFailures().size(), is(1));
+            assertThat(response.shardFailures().getFirst().index(), is("test-1"));
+            assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
         });
 
     }

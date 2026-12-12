@@ -31,8 +31,11 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -45,10 +48,12 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Reproduces the production failure seen when a node reads Parquet under circuit-breaker
@@ -184,6 +189,15 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
     }
 
     /**
+     * A declared-type column (string declared {@code long}) is decoded at the file type, filtered, and only
+     * then cast, so the survivor block and the intermediate filtered block both hold reservations. A refused
+     * charge at any point of that sequence must release every one of them.
+     */
+    public void testBreakerTripDuringCastOfSurvivorsLeavesNoOutstandingReservation() throws IOException {
+        assertNoBreakerLeaks(urlFileWithNumericStringColumn(), this::readCastingToExhaustion);
+    }
+
+    /**
      * Whatever the outcome, a finished read must leave the breaker at zero. A block that escapes
      * the cleanup path takes its reservation with it, which is silent in logs.
      */
@@ -224,8 +238,12 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
      * @return the total number of breaker charges a clean read makes
      */
     private int assertNoBreakerLeaks(byte[] parquetData) throws IOException {
+        return assertNoBreakerLeaks(parquetData, this::readToExhaustion);
+    }
+
+    private int assertNoBreakerLeaks(byte[] parquetData, BreakerRead read) throws IOException {
         FailAtChargeBreaker counting = new FailAtChargeBreaker(-1);
-        readToExhaustion(parquetData, counting);
+        read.run(parquetData, counting);
         int totalCharges = counting.charges();
         assertTrue("expected the read to charge the breaker at least once", totalCharges > 0);
 
@@ -233,7 +251,7 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
         for (int failAt = 1; failAt <= totalCharges; failAt++) {
             FailAtChargeBreaker breaker = new FailAtChargeBreaker(failAt);
             try {
-                readToExhaustion(parquetData, breaker);
+                read.run(parquetData, breaker);
             } catch (Exception | AssertionError ignored) {
                 // Accounting is asserted below regardless of how the read ended.
             }
@@ -299,6 +317,55 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
                 pages.next().releaseBlocks();
             }
         }
+    }
+
+    /** Like {@link #readToExhaustion} but also projects {@code num}, a string column declared {@code long}. */
+    private void readCastingToExhaustion(byte[] parquetData, CircuitBreaker breaker) throws IOException {
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+
+        ReferenceAttribute url = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        Expression like = new WildcardLike(Source.EMPTY, url, new WildcardPattern("*google*"));
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("num")
+        ).withPushedFilter(new ParquetPushedExpressions(List.of(like)));
+        List<DatasetField> plannerTypes = List.of(
+            datasetColumn("url", DataType.KEYWORD, false),
+            datasetColumn("num", DataType.LONG, false)
+        );
+        try (
+            CloseableIterator<Page> pages = reader.readRange(
+                storageObject(parquetData),
+                new RangeReadContext(List.of("url", "num"), BATCH_SIZE, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+            )
+        ) {
+            while (pages.hasNext()) {
+                pages.next().releaseBlocks();
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface BreakerRead {
+        void run(byte[] parquetData, CircuitBreaker breaker) throws IOException;
+    }
+
+    /** {@code url} (the predicate) plus {@code num}, a string column holding integers, for the cast-after-filter walk. */
+    private byte[] urlFileWithNumericStringColumn() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("num")
+            .named("late_mat_cast_breaker_test");
+        return writeParquet(schema, factory -> {
+            List<Group> groups = new ArrayList<>(ROWS);
+            for (int i = 0; i < ROWS; i++) {
+                groups.add(factory.newGroup().append("url", urlForRow(i)).append("num", Integer.toString(i)));
+            }
+            return groups;
+        });
     }
 
     /**

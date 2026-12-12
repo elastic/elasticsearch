@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -38,8 +39,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
+import org.elasticsearch.compute.operator.CapturingExternalSourceStatus;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.DriverSleeps;
+import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -59,6 +63,7 @@ import org.elasticsearch.h3.H3;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.rest.action.RestActions;
 import org.elasticsearch.search.aggregations.bucket.geogrid.GeoTileUtils;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.AbstractChunkedSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -138,7 +143,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
 
     @Override
     protected NamedWriteableRegistry getNamedWriteableRegistry() {
-        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY));
+        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY, ExternalStatus.ENTRY));
     }
 
     @Override
@@ -196,7 +201,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 "",
                 "",
                 "logs-1",
-                false,
                 EsqlExecutionInfo.Cluster.Status.SUCCESSFUL,
                 10,
                 10,
@@ -212,7 +216,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 "remote1",
                 "remote1",
                 "remote1:logs-1",
-                true,
                 EsqlExecutionInfo.Cluster.Status.SUCCESSFUL,
                 12,
                 12,
@@ -232,6 +235,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 || t == DataType.TIME_DURATION
                 || t == DataType.AGGREGATE_METRIC_DOUBLE
                 || t == DataType.TSID_DATA_TYPE
+                || t == DataType.TIME_SERIES_METADATA_DATA_TYPE
                 || t == DataType.DATE_RANGE
                 || t == DataType.PARTIAL_AGG,
             () -> randomFrom(DataType.types())
@@ -640,7 +644,6 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 clusterAlias,
                 clusterAlias,
                 indexExpression,
-                true,
                 EsqlExecutionInfo.Cluster.Status.valueOf(status.toUpperCase(Locale.ROOT)),
                 totalShardsFinal,
                 successfulShardsFinal,
@@ -782,7 +785,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
     }
 
     /**
-     * {@code driver_nanos} round-trips on current nodes. Nodes that predate it read 0, while {@code cpu_nanos} still round-trips.
+     * {@code driver_nanos}, the search load and the peak memory round-trip on current nodes. Nodes that predate them read 0,
+     * while {@code cpu_nanos} still round-trips.
      */
     public void testDriverNanosSerialization() throws IOException {
         try (
@@ -797,6 +801,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 7777,
                 8888,
                 9999,
+                new SearchLoadMetrics(11, 12, 13),
+                1414,
                 null,
                 true,
                 null,
@@ -812,6 +818,18 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
             try (EsqlQueryResponse copy = copyInstance(response, TransportVersion.current())) {
                 assertThat(copy.cpuNanos(), equalTo(8888L));
                 assertThat(copy.driverNanos(), equalTo(9999L));
+                assertThat(copy.searchLoad(), equalTo(new SearchLoadMetrics(11, 12, 13)));
+                assertThat(copy.peakMemoryBytes(), equalTo(1414L));
+            }
+            TransportVersion beforePeakMemory = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_peak_memory"));
+            try (EsqlQueryResponse copy = copyInstance(response, beforePeakMemory)) {
+                assertThat(copy.searchLoad(), equalTo(new SearchLoadMetrics(11, 12, 13)));
+                assertThat(copy.peakMemoryBytes(), equalTo(0L));
+            }
+            TransportVersion beforeSearchLoad = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("search_load_report"));
+            try (EsqlQueryResponse copy = copyInstance(response, beforeSearchLoad)) {
+                assertThat(copy.driverNanos(), equalTo(9999L));
+                assertThat(copy.searchLoad(), equalTo(SearchLoadMetrics.EMPTY));
             }
             TransportVersion beforeDriverNanos = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_driver_nanos"));
             try (EsqlQueryResponse copy = copyInstance(response, beforeDriverNanos)) {
@@ -821,8 +839,57 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
         }
     }
 
+    public void testBytesScannedRecoveredWhenAsyncResponseUsesOldVersion() throws IOException {
+        DriverProfile driver = new DriverProfile(
+            "test",
+            "cluster",
+            "node",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            List.of(new OperatorStatus("external", new ExternalStatus(30))),
+            DriverSleeps.empty()
+        );
+        EsqlExecutionInfo executionInfo = createExecutionInfo();
+        executionInfo.queryProfile().bytesScanned(60);
+        try (
+            EsqlQueryResponse response = new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("foo", "integer", null)),
+                List.of(new Page(blockFactory.newIntArrayVector(new int[] { 40 }, 1).asBlock())),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                0,
+                new EsqlQueryResponse.Profile(List.of(driver, driver), List.of(), null),
+                false,
+                "async-id",
+                false,
+                true,
+                ZoneOffset.UTC,
+                0,
+                0,
+                executionInfo,
+                null
+            )
+        ) {
+            TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+            try (EsqlQueryResponse copy = copyInstance(response, before)) {
+                assertThat(copy.getExecutionInfo().queryProfile().bytesScanned(), equalTo(60L));
+            }
+        }
+    }
+
     /**
-     * Positive coverage of the four query-wide rollup fields at the response root. The existing
+     * Positive coverage of the query-wide rollup fields at the response root. The existing
      * XContent tests all assert zero — this one asserts the values appear in the JSON exactly
      * as supplied to the constructor, guarding against a regression that silently zeros them out.
      */
@@ -839,6 +906,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 7777, // read_cpu_nanos
                 8888, // cpu_nanos
                 9999, // driver_nanos
+                new SearchLoadMetrics(1212, 1313, 1414), // search_load
+                1515, // search_peak_memory_bytes
                 null,
                 true,
                 null,
@@ -861,6 +930,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 7777,
                   "cpu_nanos" : 8888,
                   "driver_nanos" : 9999,
+                  "search_load_nanos" : 1212,
+                  "search_cpu_nanos" : 1313,
+                  "search_waiting_nanos" : 1414,
+                  "search_peak_memory_bytes" : 1515,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -889,6 +962,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -924,6 +1001,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "read_cpu_nanos" : 0,
                       "cpu_nanos" : 0,
                       "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
                       "all_columns" : [
                         {
                           "name" : "foo",
@@ -960,6 +1041,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -995,6 +1080,8 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                 0,
                 0,
                 0,
+                SearchLoadMetrics.EMPTY,
+                0L,
                 null,
                 true,
                 null,
@@ -1046,6 +1133,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1082,6 +1173,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1113,6 +1208,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1166,6 +1265,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1220,6 +1323,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1266,6 +1373,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1333,6 +1444,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                     equalTo(
                         "{\"documents_found\":0,\"values_loaded\":0,\"rows_emitted\":0,\"bytes_read\":0,\"read_nanos\":0,"
                             + "\"read_cpu_nanos\":0,\"cpu_nanos\":0,\"driver_nanos\":0,"
+                            + "\"search_load_nanos\":0,\"search_cpu_nanos\":0,\"search_waiting_nanos\":0,\"search_peak_memory_bytes\":0,"
                             + "\"columns\":[{\"name\":\"id\",\"type\":\"integer\"},{\"name\":\"_source\",\"type\":\"_source\"}],"
                             + "\"values\":[[1,"
                             + firstSource
@@ -1352,6 +1464,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "read_cpu_nanos" : 0,
                       "cpu_nanos" : 0,
                       "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
                       "columns" : [
                         {
                           "name" : "id",
@@ -1431,6 +1547,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                       "read_cpu_nanos" : 0,
                       "cpu_nanos" : 0,
                       "driver_nanos" : 0,
+                      "search_load_nanos" : 0,
+                      "search_cpu_nanos" : 0,
+                      "search_waiting_nanos" : 0,
+                      "search_peak_memory_bytes" : 0,
                       "all_columns" : [
                         {
                           "name" : "foo",
@@ -1502,6 +1622,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                           "read_cpu_nanos" : 0,
                           "cpu_nanos" : 0,
                           "driver_nanos" : 0,
+                          "search_load_nanos" : 0,
+                          "search_cpu_nanos" : 0,
+                          "search_waiting_nanos" : 0,
+                          "search_peak_memory_bytes" : 0,
                           "all_columns" : [
                             {
                               "name" : "foo",
@@ -1598,6 +1722,10 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                   "read_cpu_nanos" : 0,
                   "cpu_nanos" : 0,
                   "driver_nanos" : 0,
+                  "search_load_nanos" : 0,
+                  "search_cpu_nanos" : 0,
+                  "search_waiting_nanos" : 0,
+                  "search_peak_memory_bytes" : 0,
                   "columns" : [
                     {
                       "name" : "foo",
@@ -1618,6 +1746,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         "description" : "test",
                         "cluster_name" : "elasticsearch",
                         "node_name" : "node-1",
+                        "kind" : "test",
                         "start_millis" : 1723489812649,
                         "stop_millis" : 1723489819929,
                         "took_nanos" : 20021,
@@ -1653,12 +1782,46 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                         "description" : "test",
                         "cluster_name" : "elasticsearch",
                         "node_name" : "node-1",
+                        "kind" : "test",
                         "plan" : "plan tree"
                       }
                     ],
                     "minimumTransportVersion" : {}
                   }
                 }""", minimumVersion == null ? "null" : minimumVersion.id())));
+        }
+    }
+
+    private record ExternalStatus(long bytesRead) implements Operator.Status, CapturingExternalSourceStatus {
+        private static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+            Operator.Status.class,
+            "test_external",
+            in -> new ExternalStatus(in.readVLong())
+        );
+
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
+        @Override
+        public String getWriteableName() {
+            return ENTRY.name;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.minimumCompatible();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVLong(bytesRead);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
         }
     }
 

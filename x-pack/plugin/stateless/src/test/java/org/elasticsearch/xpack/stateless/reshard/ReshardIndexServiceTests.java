@@ -9,10 +9,10 @@ package org.elasticsearch.xpack.stateless.reshard;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
+import org.elasticsearch.cluster.RestoreInProgress;
 import org.elasticsearch.cluster.SimpleBatchedExecutor;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
@@ -39,10 +39,13 @@ import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.snapshots.Snapshot;
+import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.test.ESTestCase;
 import org.mockito.ArgumentCaptor;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -160,14 +163,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     public void testMaybeAwaitSplitDoesNotThrow() {
         final var indicesService = mock(IndicesService.class);
 
-        final var svc = new ReshardIndexService(
-            indicesService,
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(indicesService, ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
 
         final var badIndex = new Index("badindex", INDEX_UUID_NA_VALUE);
         final var badIndexShard = new ShardId(badIndex, 0);
@@ -188,14 +184,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     }
 
     public void testMaybeAwaitSplit() throws InterruptedException {
-        final var svc = new ReshardIndexService(
-            mock(IndicesService.class),
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(mock(IndicesService.class), ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
         final var index = new Index("index", INDEX_UUID_NA_VALUE);
         final var sourceShard = new ShardId(index, 0);
         final var targetShard = new ShardId(index, 1);
@@ -269,14 +258,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
             .reshardingMetadata(reshardingMetadata)
             .build();
         final var shardIndexSettings = new IndexSettings(indexMetadata, Settings.EMPTY);
-        final var svc = new ReshardIndexService(
-            indicesService,
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(indicesService, ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
 
         when(indicesService.indexServiceSafe(index)).thenReturn(indexService);
         when(indexService.getShard(targetShard.id())).thenReturn(indexShard);
@@ -308,14 +290,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     }
 
     public void testMaybeAwaitSplitTracksShardInstancesIndependently() {
-        final var svc = new ReshardIndexService(
-            mock(IndicesService.class),
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(mock(IndicesService.class), ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
         final var index = new Index("index", INDEX_UUID_NA_VALUE);
         final var targetShard = new ShardId(index, 1);
         final var reshardingMetadata = splitWithTargetAwaitingSplit(targetShard);
@@ -381,6 +356,41 @@ public class ReshardIndexServiceTests extends ESTestCase {
         );
     }
 
+    public void testValidateIndexRejectsIndexBeingRestored() {
+        var projectId = randomProjectIdOrDefault();
+        var index = new Index("restored-index", INDEX_UUID_NA_VALUE);
+        var indexMetadata = indexMetadataWithMode(projectId, index, IndexMode.STANDARD);
+        IndexAbstraction indexAbstraction = projectMetadataWithIndex(projectId, indexMetadata).getIndicesLookup().get(index.getName());
+        var snapshot = new Snapshot(projectId, "repo", new SnapshotId("snap", "snap-uuid"));
+        var restore = new RestoreInProgress.Builder().add(
+            new RestoreInProgress.Entry(
+                "restore-uuid",
+                snapshot,
+                RestoreInProgress.State.STARTED,
+                false,
+                List.of(index.getName()),
+                Map.of()
+            )
+        ).build();
+        var clusterState = ClusterState.builder(ClusterName.DEFAULT).putCustom(RestoreInProgress.TYPE, restore).build();
+
+        assertThat(
+            ReshardIndexService.validateIndex(projectId, clusterState, indexAbstraction, indexMetadata),
+            equalTo(ReshardIndexService.ValidationError.RESTORE_IN_PROGRESS)
+        );
+        // A restore of another index, or in another project, does not matter
+        assertThat(
+            ReshardIndexService.validateIndex(
+                randomValueOtherThan(projectId, ESTestCase::randomProjectIdOrDefault),
+                clusterState,
+                indexAbstraction,
+                indexMetadata
+            ),
+            nullValue()
+        );
+        assertThat(ReshardIndexService.validateIndex(projectId, ClusterState.EMPTY_STATE, indexAbstraction, indexMetadata), nullValue());
+    }
+
     private static IndexMetadata indexMetadataWithMode(ProjectId projectId, Index index, IndexMode indexMode) {
         Settings.Builder settings = indexSettings(IndexVersion.current(), 1, 0);
         if (indexMode != IndexMode.STANDARD) {
@@ -420,7 +430,6 @@ public class ReshardIndexServiceTests extends ESTestCase {
 
         var svc = new ReshardIndexService(
             mock(IndicesService.class),
-            mock(NodeClient.class),
             ReshardMetrics.NOOP,
             clusterService,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY,

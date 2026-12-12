@@ -5,7 +5,9 @@ import { StringDecoder } from "string_decoder";
 import { join } from "path";
 import sax from "sax";
 
-export type FailureKind = "assertion" | "suite-timeout" | "error" | "other";
+import { findNonBlockingTest, NON_BLOCKING_TESTS, type NonBlockingTest } from "../domain.ts";
+
+export type FailureKind = "assertion" | "suite-timeout" | "temp-dir-exhausted" | "error" | "other";
 
 export interface FailureEntry {
   type: string;
@@ -27,6 +29,8 @@ export interface TestSummary {
   failures: number;
   failureKinds: FailureKind[];
   exampleFailures: ExampleFailure[];
+  // Set when the test is on the non-blocking list: its failures count as exempted, not real.
+  exemptReason?: string;
 }
 
 export interface BatchSummary {
@@ -34,15 +38,23 @@ export interface BatchSummary {
   totalCases: number;
   failed: number;
   suiteTimeoutMarkers: number;
+  tempDirExhaustedMarkers: number;
 }
 
 export interface FlakinessReport {
   batches: BatchSummary[];
   perTest: TestSummary[];
+  // Classes with at least one temp-dir-exhausted marker, in first-seen order.
+  // Those markers are not real failures, so they never reach `perTest`; this
+  // names the classes that need fewer temp dirs per iteration.
+  tempDirExhaustedClasses: string[];
   totals: {
     iterations: number;
     realFailures: number;
+    // Failures of tests on the non-blocking list, which would otherwise be real failures.
+    exemptedFailures: number;
     suiteTimeoutMarkers: number;
+    tempDirExhaustedMarkers: number;
     successfulCases: number;
   };
 }
@@ -51,6 +63,13 @@ const SUITE_TIMEOUT_PATTERNS = [
   "Test abandoned because suite timeout was reached.",
   "Suite timeout exceeded (>= ",
 ];
+
+// Lucene's TestRuleTemporaryFilesCleanup gives up once 9999 temp dirs with the
+// same prefix exist in a suite's temp directory, which is only emptied when the
+// suite ends. Every remaining iteration of the suite then fails with this
+// message: a test-harness limit, not flakiness. CommandBuilder caps iterations
+// per Gradle run to avoid it; this catches classes that hit it regardless.
+const TEMP_DIR_EXHAUSTED_PATTERN = "Failed to get a temporary name too many times";
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", ".gradle", "dist", "out",
@@ -75,11 +94,32 @@ export function stripSeedSuffix(name: string): string {
   return name.replace(/ \{seed=\[[0-9A-Fa-f:]+\]\}$/, "");
 }
 
+// The randomized runner puts the seed of an iteration in the first frame of the
+// stack trace of its failures (`at
+// __randomizedtesting.SeedInfo.seed([<classSeed>:<methodSeed>]:0)`). The
+// testcase name of a test run on the JUnit Platform does not carry the seed (so
+// that Gradle's `--tests Class.method` matches every iteration), so this is
+// where a failure's seed is read from to rebuild the full RandomizedRunner
+// name.
+const FAILURE_SEED_PATTERN = /SeedInfo\.seed\(\[([0-9A-Fa-f]+:[0-9A-Fa-f]+)\]/;
+
+export function nameWithFailureSeed(name: string, failureText: string): string {
+  if (name.includes("seed=[")) {
+    return name;
+  }
+  const seed = FAILURE_SEED_PATTERN.exec(failureText)?.[1];
+  if (!seed) {
+    return name;
+  }
+  return name.endsWith("}") ? `${name.slice(0, -1)} seed=[${seed}]}` : `${name} {seed=[${seed}]}`;
+}
+
 export function classifyFailure(f: FailureEntry): FailureKind {
   const msg = f.message ?? "";
   for (const pat of SUITE_TIMEOUT_PATTERNS) {
     if (msg.includes(pat)) return "suite-timeout";
   }
+  if (msg.includes(TEMP_DIR_EXHAUSTED_PATTERN)) return "temp-dir-exhausted";
   const type = f.type ?? "";
   if (type.endsWith("AssertionError") || type.includes(".AssertionError")) {
     return "assertion";
@@ -114,9 +154,13 @@ async function findXmlReports(root: string): Promise<string[]> {
 }
 
 interface AggregateState {
+  nonBlockingTests: readonly NonBlockingTest[];
   perTestMap: Map<string, TestSummary>;
   realFailures: number;
+  exemptedFailures: number;
   suiteTimeoutMarkers: number;
+  tempDirExhaustedMarkers: number;
+  tempDirExhaustedClasses: Set<string>;
   successfulCases: number;
 }
 
@@ -151,6 +195,10 @@ function ensureEntry(state: AggregateState, className: string, method: string): 
       failureKinds: [],
       exampleFailures: [],
     };
+    const nonBlocking = findNonBlockingTest(className, method, state.nonBlockingTests);
+    if (nonBlocking) {
+      entry.exemptReason = nonBlocking.reason;
+    }
     state.perTestMap.set(key, entry);
   }
   return entry;
@@ -285,6 +333,7 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
 
     let batchFailed = 0;
     let batchTimeout = 0;
+    let batchTempDirExhausted = 0;
     let batchTotalCases = 0;
     let curCase: CurrentCase | null = null;
 
@@ -362,17 +411,26 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
           if (kind === "suite-timeout") {
             state.suiteTimeoutMarkers += 1;
             batchTimeout += 1;
+          } else if (kind === "temp-dir-exhausted") {
+            state.tempDirExhaustedMarkers += 1;
+            state.tempDirExhaustedClasses.add(curCase.entry.className);
+            batchTempDirExhausted += 1;
           } else {
-            state.realFailures += 1;
+            if (curCase.entry.exemptReason === undefined) {
+              state.realFailures += 1;
+              batchFailed += 1;
+            } else {
+              state.exemptedFailures += 1;
+            }
             curCase.entry.failures += 1;
             curCase.entry.failureKinds.push(kind);
+            const failureName = nameWithFailureSeed(curCase.rawName, pending.text);
             if (
               curCase.entry.exampleFailures.length < 3 &&
-              !curCase.entry.exampleFailures.some((e) => e.name === curCase!.rawName && e.message === message)
+              !curCase.entry.exampleFailures.some((e) => e.name === failureName && e.message === message)
             ) {
-              curCase.entry.exampleFailures.push({ name: curCase.rawName, message });
+              curCase.entry.exampleFailures.push({ name: failureName, message });
             }
-            batchFailed += 1;
           }
         } else if (!curCase.skipped) {
           curCase.entry.passes += 1;
@@ -389,6 +447,7 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
         totalCases: batchTotalCases,
         failed: batchFailed,
         suiteTimeoutMarkers: batchTimeout,
+        tempDirExhaustedMarkers: batchTempDirExhausted,
       });
     });
 
@@ -400,12 +459,17 @@ function streamParseReport(file: string, state: AggregateState): Promise<BatchSu
 
 export async function analyzeReports(
   roots: string[],
-  minMtimeMs?: number
+  minMtimeMs?: number,
+  nonBlockingTests: readonly NonBlockingTest[] = NON_BLOCKING_TESTS
 ): Promise<FlakinessReport> {
   const state: AggregateState = {
+    nonBlockingTests,
     perTestMap: new Map(),
     realFailures: 0,
+    exemptedFailures: 0,
     suiteTimeoutMarkers: 0,
+    tempDirExhaustedMarkers: 0,
+    tempDirExhaustedClasses: new Set(),
     successfulCases: 0,
   };
   const batches: BatchSummary[] = [];
@@ -424,10 +488,13 @@ export async function analyzeReports(
   return {
     batches,
     perTest: [...state.perTestMap.values()],
+    tempDirExhaustedClasses: [...state.tempDirExhaustedClasses],
     totals: {
-      iterations: state.successfulCases + state.realFailures + state.suiteTimeoutMarkers,
+      iterations: state.successfulCases + state.realFailures + state.exemptedFailures + state.suiteTimeoutMarkers + state.tempDirExhaustedMarkers,
       realFailures: state.realFailures,
+      exemptedFailures: state.exemptedFailures,
       suiteTimeoutMarkers: state.suiteTimeoutMarkers,
+      tempDirExhaustedMarkers: state.tempDirExhaustedMarkers,
       successfulCases: state.successfulCases,
     },
   };

@@ -10,10 +10,12 @@
 package org.elasticsearch.action.fieldcaps;
 
 import org.apache.lucene.index.FieldInfos;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -303,6 +305,67 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertNull(response.get("_index"));
     }
 
+    public void testFieldTypeFilteringWithParents() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : {
+                "parent" : {
+                  "properties" : {
+                    "field1" : { "type" : "keyword" },
+                    "field2" : { "type" : "long" },
+                    "inner" : {
+                      "type" : "nested",
+                      "properties" : { "leaf" : { "type" : "keyword" } }
+                    }
+                  }
+                }
+              }
+            } }
+            """);
+        SearchExecutionContext sec = createSearchExecutionContext(mapperService);
+
+        Map<String, IndexFieldCapabilities> response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.field1"));
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNull(response.get("parent.inner"));
+        assertNull(response.get("parent.field2"));
+        assertNull("Parent object should be excluded when not explicitly requested in types", response.get("parent"));
+
+        response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword", "object" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.field1"));
+        assertNotNull("Parent object should be included when object is requested in types", response.get("parent"));
+        assertNull(response.get("parent.inner"));
+
+        response = FieldCapabilitiesFetcher.retrieveFieldCaps(
+            sec,
+            s -> true,
+            Strings.EMPTY_ARRAY,
+            new String[] { "keyword", "nested" },
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+        assertNotNull(response.get("parent.inner.leaf"));
+        assertNotNull(response.get("parent.inner"));
+        assertNull(response.get("parent"));
+    }
+
     public void testPassthroughFieldDoesNotAddIntermediateParentAsObject() throws IOException {
         // Reproduce the scenario from https://github.com/elastic/elasticsearch/issues/144179:
         // A passthrough field (subobjects: false) with a sub-field whose name contains a dot,
@@ -550,6 +613,30 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
             getMockIndexShard(),
             true
         ).get("body");
+    }
+
+    /**
+     * Two columnar indices can have the same mapping and still differ in whether a field is single-valued, when only the
+     * {@code index.mapping.doc_values.multi_value} default differs.
+     */
+    public void testMultiValueDefaultIsPartOfMappingDedupHash() throws IOException {
+        String mapping = """
+            { "_doc" : { "properties" : { "field" : { "type" : "keyword" } } } }
+            """;
+        Settings.Builder columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName());
+        MapperService singleValued = createMapperService(
+            Settings.builder().put(columnar.build()).put(FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.getKey(), false).build(),
+            mapping
+        );
+        MapperService multiValued = createMapperService(columnar.build(), mapping);
+        MappingMetadata singleValuedMapping = new MappingMetadata(singleValued.documentMapper());
+        MappingMetadata multiValuedMapping = new MappingMetadata(multiValued.documentMapper());
+        assertEquals(singleValuedMapping.getSha256(), multiValuedMapping.getSha256());
+
+        assertNotEquals(
+            FieldCapabilitiesFetcher.mappingDedupHash(singleValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(singleValued)),
+            FieldCapabilitiesFetcher.mappingDedupHash(multiValuedMapping, IndexMode.COLUMNAR, createSearchExecutionContext(multiValued))
+        );
     }
 
     public void testAnalyzerNamesDigest() {

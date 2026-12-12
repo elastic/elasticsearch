@@ -11,6 +11,7 @@ package org.elasticsearch.snapshots;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.RequestValidators;
 import org.elasticsearch.action.admin.cluster.health.TransportClusterHealthAction;
@@ -30,6 +31,7 @@ import org.elasticsearch.action.admin.indices.mapping.put.TransportAutoPutMappin
 import org.elasticsearch.action.admin.indices.mapping.put.TransportPutMappingAction;
 import org.elasticsearch.action.admin.indices.shards.TransportIndicesShardStoresAction;
 import org.elasticsearch.action.bulk.FailureStoreMetrics;
+import org.elasticsearch.action.bulk.TimeSeriesRoutingMetrics;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.resync.TransportResyncReplicationAction;
@@ -55,9 +57,11 @@ import org.elasticsearch.cluster.coordination.CoordinationState;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
 import org.elasticsearch.cluster.coordination.InMemoryPersistedState;
+import org.elasticsearch.cluster.coordination.JoinHelper;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.Reconfigurator;
+import org.elasticsearch.cluster.coordination.StartJoinRequest;
 import org.elasticsearch.cluster.coordination.StatefulPreVoteCollector;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamFailureStoreSettings;
@@ -76,6 +80,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.BatchedRerouteService;
 import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.routing.allocation.AllocationService;
+import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.FakeThreadPoolMasterService;
@@ -85,6 +90,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.common.logging.activity.ActivityLogWriterProvider;
+import org.elasticsearch.common.logging.activity.QuerySinkRegistry;
 import org.elasticsearch.common.network.NetworkModule;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
@@ -96,6 +102,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.PrioritizedEsThreadPoolExecutor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.dlm.TimeSeriesEligibleWriteWindowLocator;
@@ -111,6 +118,7 @@ import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.index.IndexSettingProviders;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperRegistry;
@@ -146,7 +154,7 @@ import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
-import org.elasticsearch.plugins.internal.RestoreLifecycleListener;
+import org.elasticsearch.plugins.internal.RestoreProjectCustomUpdater;
 import org.elasticsearch.plugins.scanners.StablePluginsRegistry;
 import org.elasticsearch.repositories.LocalPrimarySnapshotShardContextFactory;
 import org.elasticsearch.repositories.RepositoriesService;
@@ -165,13 +173,15 @@ import org.elasticsearch.search.fetch.FetchPhase;
 import org.elasticsearch.search.fetch.chunk.ActiveFetchPhaseTasks;
 import org.elasticsearch.search.fetch.chunk.TransportFetchPhaseCoordinationAction;
 import org.elasticsearch.search.fetch.chunk.TransportFetchPhaseResponseChunkAction;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.telemetry.TelemetryProvider;
-import org.elasticsearch.telemetry.tracing.Tracer;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.DisruptableMockTransport;
 import org.elasticsearch.transport.TransportInterceptor;
+import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
@@ -221,6 +231,9 @@ public class SnapshotResiliencyTestHelper {
                     ClusterBootstrapService.INITIAL_MASTER_NODES_SETTING.get(Settings.EMPTY)
                 )
                 .put(MappingUpdatedAction.INDICES_MAX_IN_FLIGHT_UPDATES_SETTING.getKey(), 1000) // o.w. some tests might block
+                .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_LOW_DISK_WATERMARK_SETTING.getKey(), "1b")
+                .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_HIGH_DISK_WATERMARK_SETTING.getKey(), "1b")
+                .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_FLOOD_STAGE_WATERMARK_SETTING.getKey(), "1b")
                 .put(extraSettings)
                 .build()
         );
@@ -455,6 +468,42 @@ public class SnapshotResiliencyTestHelper {
             return task.toString().contains("processPendingDeletes[");
         }
 
+        /// Whether [#usurpCurrentMaster] may safely broadcast a `StartJoinRequest`. Stateless masters may not: they must exclusively
+        /// acquire the term before sending one.
+        public boolean canUsurpCurrentMaster() {
+            return true;
+        }
+
+        /// Trigger an election of `newMaster` immediately by broadcasting a new `StartJoinRequest` to all nodes, bypassing pre-voting and
+        /// election-scheduling and so on. The resulting election will complete without needing to advance time. This does not guarantee
+        /// that `newMaster` will win the election: if it has stale state then it may not get enough votes, and the old master may also
+        /// trigger a competing election if it hears of the new term before receiving the `StartJoinRequest` broadcast.
+        ///
+        /// It definitely causes some kind of disturbance to the old master, exercising master-failover paths which restarting or
+        /// disconnecting the master miss.
+        public void usurpCurrentMaster(TestClusterNode newMaster) {
+            ESTestCase.assertTrue(canUsurpCurrentMaster());
+            final var masterNodes = nodes.values().stream().filter(n -> n.node().isMasterNode()).toList();
+            final var startJoinRequest = new StartJoinRequest(
+                newMaster.node(),
+                1 + masterNodes.stream()
+                    .mapToLong(n -> n.coordinator().getClusterFormationState().clusterFormationClusterStateView().currentTerm())
+                    .max()
+                    .orElseThrow()
+            );
+
+            logger.info("--> usurping current master with [{}]", startJoinRequest);
+            for (final var masterNode : masterNodes) {
+                newMaster.transportService()
+                    .sendRequest(
+                        masterNode.node(),
+                        JoinHelper.START_JOIN_ACTION_NAME,
+                        startJoinRequest,
+                        TransportResponseHandler.empty(EsExecutors.DIRECT_EXECUTOR_SERVICE, ActionListener.noop())
+                    );
+            }
+        }
+
         public class TestClusterNode {
             private static final FeatureSpecification SUPPORTED_FEATURES = new FeatureSpecification() {
                 @Override
@@ -542,18 +591,50 @@ public class SnapshotResiliencyTestHelper {
 
             private Coordinator coordinator;
 
+            @SuppressWarnings("this-escape")
             public TestClusterNode(DiscoveryNode node, TransportInterceptorFactory transportInterceptorFactory) {
                 this.node = node;
                 this.transportInterceptorFactory = transportInterceptorFactory;
                 this.environment = createEnvironment(node.getName(), tempDir, nodeSettings(node));
                 this.settings = environment.settings();
                 this.pluginsService = createPluginsService(settings, environment);
-                this.threadPool = deterministicTaskQueue.getThreadPool(
-                    deferProcessPendingDeletes(runnable -> DeterministicTaskQueue.onNodeLog(this.node, runnable))
+                this.threadPool = deterministicTaskQueue.getThreadPool(deferProcessPendingDeletes(this::onNode));
+                this.masterService = new FakeThreadPoolMasterService(
+                    node.getName(),
+                    threadPool,
+                    r -> deterministicTaskQueue.scheduleNow(onNode(r))
                 );
-                this.masterService = new FakeThreadPoolMasterService(node.getName(), threadPool, deterministicTaskQueue::scheduleNow);
                 this.client = new NodeClient(settings, threadPool, projectResolver);
                 this.usageService = new UsageService();
+            }
+
+            /**
+             * Wraps {@code runnable} so it only runs while this node instance is still in the test cluster.
+             * After {@link #stop()} / {@link TestClusterNodes#stopNode}, already-scheduled work becomes a no-op.
+             * {@link DisruptableMockTransport.RebootSensitiveRunnable} is the exception: transport still needs
+             * {@code ifRebooted()} to clean up in-flight handlers when the node is gone (same as
+             * {@code AbstractCoordinatorTestCase.ClusterNode#onNode}).
+             */
+            Runnable onNode(Runnable runnable) {
+                final Runnable wrapped = DeterministicTaskQueue.onNodeLog(node, runnable);
+                return new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nodes.get(node.getName()) == TestClusterNode.this) {
+                            wrapped.run();
+                        } else if (runnable instanceof DisruptableMockTransport.RebootSensitiveRunnable rebootSensitiveRunnable) {
+                            logger.trace("running transport ifRebooted() for {} from removed node {}", runnable, node);
+                            rebootSensitiveRunnable.ifRebooted();
+                        } else {
+                            logger.trace("ignoring runnable {} from node {} as node has been removed from cluster", runnable, node);
+                        }
+                    }
+
+                    @Override
+                    public String toString() {
+                        return wrapped.toString();
+                    }
+                };
             }
 
             public final void init() throws IOException {
@@ -565,21 +646,17 @@ public class SnapshotResiliencyTestHelper {
                     new ClusterApplierService(node.getName(), settings, clusterSettings, threadPool) {
                         @Override
                         protected PrioritizedEsThreadPoolExecutor createThreadPoolExecutor() {
-                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(command -> new Runnable() {
+                            return deterministicTaskQueue.getPrioritizedEsThreadPoolExecutor(command -> onNode(new Runnable() {
                                 @Override
                                 public void run() {
-                                    try (
-                                        var ignored = DeterministicTaskQueue.getLogContext('{' + node.getName() + "}{" + node.getId() + '}')
-                                    ) {
-                                        command.run();
-                                    }
+                                    command.run();
                                 }
 
                                 @Override
                                 public String toString() {
                                     return "TestClusterNode.ClusterApplierService[" + command + "]";
                                 }
-                            });
+                            }));
                         }
 
                         @Override
@@ -619,9 +696,10 @@ public class SnapshotResiliencyTestHelper {
 
                     @Override
                     protected void execute(Runnable runnable) {
-                        final Runnable wrappedRunnable = DeterministicTaskQueue.onNodeLog(getLocalNode(), runnable);
-                        if (maybeExecuteTransportRunnable(wrappedRunnable) == false) {
-                            scheduleNow(wrappedRunnable);
+                        if (shouldExecuteTransportRunnableInline(runnable)) {
+                            onNode(runnable).run();
+                        } else {
+                            deterministicTaskQueue.scheduleNow(onNode(runnable));
                         }
                     }
 
@@ -645,6 +723,7 @@ public class SnapshotResiliencyTestHelper {
                     null,
                     emptySet()
                 );
+                transportService.getTaskManager().setTaskCancellationService(new TaskCancellationService(transportService));
                 indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance(threadPool.getThreadContext(), projectResolver);
                 bigArrays = new BigArrays(new PageCacheRecycler(settings), null, "test");
                 repositoriesService = new RepositoriesService(
@@ -746,6 +825,7 @@ public class SnapshotResiliencyTestHelper {
                     .metaStateService(new MetaStateService(nodeEnv, namedXContentRegistry))
                     .mapperMetrics(MapperMetrics.NOOP)
                     .mergeMetrics(MergeMetrics.NOOP)
+                    .flushMetrics(FlushMetrics.NOOP)
                     .throttlingRecoveryService(throttlingRecoveryService)
                     .build();
 
@@ -758,8 +838,8 @@ public class SnapshotResiliencyTestHelper {
                     new FetchPhase(Collections.emptyList()),
                     new NoneCircuitBreakerService(),
                     EmptySystemIndices.INSTANCE.getExecutorSelector(),
-                    Tracer.NOOP,
-                    OnlinePrewarmingService.NOOP
+                    OnlinePrewarmingService.NOOP,
+                    transportService.getTaskManager()
                 );
 
                 final SnapshotFilesProvider snapshotFilesProvider = new SnapshotFilesProvider(repositoriesService);
@@ -932,6 +1012,7 @@ public class SnapshotResiliencyTestHelper {
                         EmptySystemIndices.INSTANCE,
                         projectResolver,
                         FailureStoreMetrics.NOOP,
+                        TimeSeriesRoutingMetrics.NOOP,
                         DataStreamFailureStoreSettings.create(ClusterSettings.createBuiltInClusterSettings()),
                         featureService,
                         new TimeSeriesEligibleWriteWindowLocator(),
@@ -979,7 +1060,8 @@ public class SnapshotResiliencyTestHelper {
                     false,
                     IndexMetadataRestoreTransformer.NoOpRestoreTransformer.getInstance(),
                     featureService,
-                    RestoreLifecycleListener.NOOP
+                    RestoreProjectCustomUpdater.NOOP,
+                    RestoreMetrics.NOOP
                 );
                 actions.put(
                     TransportPutMappingAction.TYPE,
@@ -1028,6 +1110,7 @@ public class SnapshotResiliencyTestHelper {
                         new SearchResponseMetrics(TelemetryProvider.NOOP.getMeterRegistry()),
                         client,
                         usageService,
+                        new QuerySinkRegistry(List.of()),
                         new IndicesServiceTests.TestActionActionLoggingFieldsProvider(),
                         ActivityLogWriterProvider.NOOP,
                         CrossProjectModeDecider.NOOP
@@ -1097,7 +1180,8 @@ public class SnapshotResiliencyTestHelper {
                         threadPool,
                         snapshotsService,
                         actionFilters,
-                        projectResolver
+                        projectResolver,
+                        featureService
                     )
                 );
                 actions.put(
@@ -1217,12 +1301,16 @@ public class SnapshotResiliencyTestHelper {
             }
 
             /**
-             * Maybe execute the given transport runnable inline. If executed, return true, else return false to schedule it.
-             * @param runnable The transport layer runnable, i.e. request and response.
-             * @return true if executed, false to schedule it.
+             * Whether the given transport runnable (request/response delivery) should run inline instead of being
+             * scheduled on the deterministic task queue. Used when deferred delivery would deadlock a blocking wait
+             * under the single-threaded DTQ model.
              */
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
                 return false;
+            }
+
+            private void scheduleSoon(Runnable runnable) {
+                deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
             }
 
             public void restart() {
@@ -1239,12 +1327,13 @@ public class SnapshotResiliencyTestHelper {
                 final ClusterState oldState = this.clusterService.state();
                 stop();
                 nodes.remove(node.getName());
-
-                final Runnable startRunnable = new Runnable() {
+                // Schedule on the DTQ ungated: this instance is already removed from nodes,
+                // so anything gated on onNode would drop the task.
+                scheduleSoon(new Runnable() {
                     @Override
                     public void run() {
                         if (scheduleCondition.getAsBoolean() == false) {
-                            TestClusterNode.this.scheduleSoon(this);
+                            scheduleSoon(this);
                             return;
                         }
                         try {
@@ -1254,13 +1343,12 @@ public class SnapshotResiliencyTestHelper {
                             );
                             restartedNode.init();
                             nodes.put(node.getName(), restartedNode);
-                            restartedNode.start(oldState);
+                            restartedNode.onNode(() -> restartedNode.start(oldState)).run();
                         } catch (IOException e) {
                             throw new AssertionError(e);
                         }
                     }
-                };
-                scheduleSoon(startRunnable);
+                });
             }
 
             public DiscoveryNode node() {
@@ -1273,6 +1361,10 @@ public class SnapshotResiliencyTestHelper {
 
             public RepositoriesService repositoriesService() {
                 return repositoriesService;
+            }
+
+            public SnapshotsService snapshotsService() {
+                return snapshotsService;
             }
 
             public ClusterService clusterService() {
@@ -1376,13 +1468,6 @@ public class SnapshotResiliencyTestHelper {
                 peerRecoverySourceService.start();
             }
 
-            private void scheduleNow(Runnable runnable) {
-                deterministicTaskQueue.scheduleNow(runnable);
-            }
-
-            protected void scheduleSoon(Runnable runnable) {
-                deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
-            }
         }
     }
 }

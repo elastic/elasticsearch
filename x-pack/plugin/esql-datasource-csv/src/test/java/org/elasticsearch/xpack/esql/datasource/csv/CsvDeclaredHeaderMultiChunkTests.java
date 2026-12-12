@@ -19,17 +19,16 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -48,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -93,10 +93,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
             csv.append('\n');
             rows++;
         }
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "c1100", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "c5", DataType.LONG)
-        );
+        List<DatasetField> declared = List.of(datasetColumn("c1100", DataType.LONG, false), datasetColumn("c5", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
             .withSchema(declared);
@@ -120,6 +117,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -179,7 +177,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
             }
         };
         BlockFactory charged = new BlockFactory(breaker, BigArrays.NON_RECYCLING_INSTANCE);
-        List<Attribute> declared = List.of(new ReferenceAttribute(Source.EMPTY, null, "c4000", DataType.LONG));
+        List<DatasetField> declared = List.of(datasetColumn("c4000", DataType.LONG, false));
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(charged).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
             .withSchema(declared);
@@ -202,6 +200,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -235,9 +234,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         assertTrue("fixture must span more than one chunk to exercise the defect", csv.length() > chunkSize);
 
         // Declared narrower than the file and in a different order, so a positional bind would be visibly wrong.
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
+        List<DatasetField> declared = List.of(
+            datasetColumn("salary", DataType.LONG, false),
+            datasetColumn("first_name", DataType.KEYWORD, false)
         );
 
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
@@ -264,6 +263,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 StreamingParallelParsingCoordinator.WarningSinks.NONE
             )
         ) {
@@ -315,9 +315,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         }
         assertTrue("the ragged row must land past the first chunk", raggedRowIndex > 0);
 
-        List<Attribute> declared = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
+        List<DatasetField> declared = List.of(
+            datasetColumn("salary", DataType.LONG, false),
+            datasetColumn("first_name", DataType.KEYWORD, false)
         );
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true))
             .withDeclaredProvenanceBinding(true)
@@ -343,6 +343,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 null,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 new StreamingParallelParsingCoordinator.WarningSinks(null, warnings::add)
             )
         ) {
@@ -374,7 +375,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         long minSegment = new CsvFormatReader(blockFactory).minimumSegmentSize();
         StringBuilder csv = new StringBuilder("emp_no,first_name,salary\n");
         int rows = appendRows(csv, 0, 3 * minSegment);
-        List<Attribute> pinned = salaryThenName();
+        List<DatasetField> pinned = salaryThenName();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         StorageObject object = new BytesObject(csv.toString().getBytes(StandardCharsets.UTF_8));
 
@@ -416,7 +417,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         long minSegment = new CsvFormatReader(blockFactory).minimumSegmentSize();
         StringBuilder csv = new StringBuilder();
         int rows = appendRows(csv, 0, 3 * minSegment);
-        List<Attribute> pinned = salaryThenName();
+        List<DatasetField> pinned = salaryThenName();
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("header_row", true));
         StorageObject object = new BytesObject(csv.toString().getBytes(StandardCharsets.UTF_8));
 
@@ -441,11 +442,8 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         return row - from;
     }
 
-    private static List<Attribute> salaryThenName() {
-        return List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "salary", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "first_name", DataType.KEYWORD)
-        );
+    private static List<DatasetField> salaryThenName() {
+        return List.of(datasetColumn("salary", DataType.LONG, false), datasetColumn("first_name", DataType.KEYWORD, false));
     }
 
     /** Returns {rows read, sum of salary}. */
@@ -453,7 +451,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
         CsvFormatReader reader,
         StorageObject object,
         boolean splitIncludesFileLeader,
-        List<Attribute> pinned,
+        List<DatasetField> pinned,
         List<String> fileHeaderColumns
     ) throws Exception {
         ExecutorService executor = Executors.newFixedThreadPool(4);
@@ -477,6 +475,7 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
                 SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
                 -1L,
                 StripeColumnScope.PROJECTED,
+                FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
                 true,
                 ExternalSourceMetrics.NOOP,
                 null,

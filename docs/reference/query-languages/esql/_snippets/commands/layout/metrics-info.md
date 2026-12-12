@@ -14,6 +14,13 @@ capabilities API. Any [`WHERE`](/reference/query-languages/esql/commands/where.m
 `METRICS_INFO` narrow the set of time series considered, so only metrics with matching data are
 returned.
 
+:::{note}
+Prefer `METRICS_INFO` over [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) when you
+only need metric-level metadata. It avoids producing a row for every metric and time series combination,
+which reduces memory use and processing cost. Use `TS_INFO` when you need metadata for individual series,
+including their dimension values, or aggregates that depend on the number of series, such as counting series per metric.
+:::
+
 ## Syntax
 
 ```esql
@@ -59,6 +66,11 @@ The output contains the following columns, all of type `keyword`:
 :   The dimension field names associated with this metric (multi-valued). The union of dimension
     keys across all time series for that metric.
 
+### Time range [esql-metrics-info-time-range]
+
+:::{include} ../../common/info-commands-time-range.md
+:::
+
 ### Restrictions
 
 - `METRICS_INFO` can only be used after a [`TS`](/reference/query-languages/esql/commands/ts.md) source command.
@@ -72,10 +84,12 @@ The output contains the following columns, all of type `keyword`:
 
 ## Examples
 
-### List all metrics
+### List all metrics in the selected time range
 
-Return every metric available in the targeted time series data stream, sorted alphabetically by
-name:
+Return every metric that has data in the selected time range of the targeted time series data stream,
+sorted alphabetically by name. The time picker in {{kib}} can supply the time range. With no time range
+selected, the command looks back one day by default, refer to
+[Time range](/reference/query-languages/esql/commands/metrics-info.md#esql-metrics-info-time-range):
 
 :::{include} ../examples/metrics-info.csv-spec/metricsInfoBasic.md
 :::

@@ -10,8 +10,12 @@ package org.elasticsearch.xpack.oteldata.otlp.datapoint;
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
 import io.opentelemetry.proto.metrics.v1.ExponentialHistogramDataPoint;
 import io.opentelemetry.proto.metrics.v1.HistogramDataPoint;
+import io.opentelemetry.proto.metrics.v1.Metric;
 import io.opentelemetry.proto.metrics.v1.ResourceMetrics;
 
+import org.elasticsearch.cluster.routing.TsidLayout;
+import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.oteldata.otlp.docbuilder.MappingHints;
 import org.elasticsearch.xpack.oteldata.otlp.proto.BufferedByteStringAccessor;
@@ -46,6 +50,36 @@ public class DataPointGroupingContextTests extends ESTestCase {
     );
     private final long nowUnixNanos = System.currentTimeMillis() * 1_000_000L;
 
+    /** Metric order can change between scrapes without changing the identity of the time series. */
+    public void testMetricNamesHashIgnoresMetricOrder() throws Exception {
+        Metric a = createGaugeMetric("a", "", List.of(createDoubleDataPoint(nowUnixNanos)));
+        Metric b = createGaugeMetric("b", "", List.of(createDoubleDataPoint(nowUnixNanos)));
+        Metric c = createGaugeMetric("c", "", List.of(createDoubleDataPoint(nowUnixNanos)));
+        List<List<Metric>> permutations = List.of(
+            List.of(a, b, c),
+            List.of(c, b, a),
+            List.of(a, c, b),
+            List.of(b, a, c),
+            List.of(b, c, a),
+            List.of(c, a, b)
+        );
+        var groups = new ArrayList<DataPointGroupingContext.DataPointGroup>();
+        for (List<Metric> metrics : permutations) {
+            context.groupDataPoints(createMetricsRequest(metrics));
+            context.forEachGroup(groups::add);
+        }
+        assertEquals(permutations.size(), groups.size());
+        var hasher = new BufferedMurmur3Hasher(0);
+        String expectedHash = groups.getFirst().getMetricNamesHash(hasher);
+        var layout = TsidLayout.forVersion(IndexVersion.current());
+        var expectedTsid = groups.getFirst().buildMetricTsid(expectedHash, layout);
+        for (var group : groups) {
+            String hash = group.getMetricNamesHash(hasher);
+            assertEquals(expectedTsid, group.buildMetricTsid(hash, layout));
+            assertEquals(expectedHash, hash);
+        }
+    }
+
     public void testGroupingSameGroup() throws Exception {
         ExportMetricsServiceRequest metricsRequest = createMetricsRequest(
             List.of(
@@ -60,7 +94,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(1, groupCount.get());
     }
 
@@ -97,7 +131,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         // gauge (null temporality), cumulative counter, and delta histograms are in separate groups
         assertEquals(3, groupCount.get());
     }
@@ -121,7 +155,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
 
         AtomicInteger groupCount = new AtomicInteger(0);
         List<String> targetIndexes = new ArrayList<>();
-        context.consume(dataPointGroup -> {
+        context.forEachGroup(dataPointGroup -> {
             groupCount.incrementAndGet();
             targetIndexes.add(dataPointGroup.targetIndex().index());
         });
@@ -143,7 +177,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
     }
 
@@ -160,7 +194,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertThat(context.getIgnoredItemsMessage(10), containsString("Duplicate metric name 'system.cpu.usage' for timestamp"));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(1, groupCount.get());
     }
 
@@ -179,7 +213,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertThat(context.getIgnoredItemsMessage(10), containsString("number data point without a value, ignoring system.memory.usage"));
 
         List<String> metricNames = new ArrayList<>();
-        context.consume(dataPointGroup -> dataPointGroup.dataPoints().forEach(dp -> metricNames.add(dp.getMetricName())));
+        context.forEachGroup(dataPointGroup -> dataPointGroup.dataPoints().forEach(dp -> metricNames.add(dp.getMetricName())));
         assertThat(metricNames, containsInAnyOrder("system.cpu.usage"));
     }
 
@@ -195,7 +229,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals(0, context.getIgnoredItems());
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
     }
 
@@ -227,8 +261,42 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
+    }
+
+    public void testGroupingSameResourceAndScopeWithReorderedAttributes() throws Exception {
+        ResourceMetrics resource1 = createResourceMetrics(
+            List.of(keyValue("service.name", "test-service"), keyValue("host.name", "host")),
+            List.of(
+                createScopeMetrics(
+                    "test",
+                    "1.0.0",
+                    List.of(createGaugeMetric("system.cpu.usage", "", List.of(createDoubleDataPoint(nowUnixNanos))))
+                )
+            )
+        );
+        ResourceMetrics resource2 = createResourceMetrics(
+            List.of(keyValue("host.name", "host"), keyValue("service.name", "test-service")),
+            List.of(
+                createScopeMetrics(
+                    "test",
+                    "2.0.0",
+                    List.of(createGaugeMetric("system.memory.usage", "", List.of(createLongDataPoint(nowUnixNanos))))
+                )
+            )
+        );
+
+        context.groupDataPoints(ExportMetricsServiceRequest.newBuilder().addAllResourceMetrics(List.of(resource1, resource2)).build());
+        assertEquals(2, context.totalItems());
+        assertEquals(0, context.getIgnoredItems());
+        assertEquals(1, context.resourceGroups().size());
+        assertEquals(1, context.resourceGroups().iterator().next().scopes().size());
+
+        List<DataPointGroupingContext.DataPointGroup> groups = new ArrayList<>();
+        context.forEachGroup(groups::add);
+        assertEquals(1, groups.size());
+        assertEquals(2, groups.getFirst().dataPoints().size());
     }
 
     public void testGroupingDifferentScope() throws Exception {
@@ -259,7 +327,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
     }
 
@@ -277,7 +345,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
     }
 
@@ -299,7 +367,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         AtomicInteger groupCount = new AtomicInteger(0);
-        context.consume(dataPointGroup -> groupCount.incrementAndGet());
+        context.forEachGroup(dataPointGroup -> groupCount.incrementAndGet());
         assertEquals(2, groupCount.get());
     }
 
@@ -323,7 +391,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         List<String> targetIndexes = new ArrayList<>();
-        context.consume(dataPointGroup -> targetIndexes.add(dataPointGroup.targetIndex().index()));
+        context.forEachGroup(dataPointGroup -> targetIndexes.add(dataPointGroup.targetIndex().index()));
         assertThat(targetIndexes, containsInAnyOrder("metrics-hostmetricsreceiver.otel-default"));
     }
 
@@ -346,7 +414,7 @@ public class DataPointGroupingContextTests extends ESTestCase {
         assertEquals("", context.getIgnoredItemsMessage(10));
 
         List<String> targetIndexes = new ArrayList<>();
-        context.consume(dataPointGroup -> targetIndexes.add(dataPointGroup.targetIndex().index()));
+        context.forEachGroup(dataPointGroup -> targetIndexes.add(dataPointGroup.targetIndex().index()));
         assertThat(targetIndexes, containsInAnyOrder("metrics-generic.otel-default"));
     }
 

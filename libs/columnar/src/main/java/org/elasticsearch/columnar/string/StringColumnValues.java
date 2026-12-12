@@ -30,8 +30,12 @@ import java.io.IOException;
  */
 public abstract class StringColumnValues extends DocIdSetIterator {
 
-    /** The number of slots the current document holds, null slots included. */
-    public abstract int valueCount();
+    /**
+     * The number of slots the current document holds, null slots included. May read: a cursor over foreign
+     * payloads splits the document's payload no earlier than this, so a pass that only moves through the
+     * documents never asks for their bytes.
+     */
+    public abstract int valueCount() throws IOException;
 
     /**
      * How many of the current document's slots are null. Separate from the cursor so the column writer's
@@ -104,15 +108,18 @@ public abstract class StringColumnValues extends DocIdSetIterator {
 
     /**
      * Whether a plain column can be written from this cursor without holding a value, through {@link #transferValue} and
-     * {@link #repeatsPrevious}.
+     * {@link #repeatsPrevious}. A column that captures bounds reads only the values {@link #repeatsPrevious} does not
+     * report.
      */
     public boolean streamsValues() {
         return false;
     }
 
     /**
-     * Whether the value the cursor is on is known to equal the value it was on before. False when unknown, which stores
-     * the repeat again.
+     * Whether the value the cursor is on is known to equal the value it was on before, which may belong to an earlier
+     * document or chunk. False when unknown, which stores the repeat again. A writer that captures bounds does not call
+     * {@link #value} for a slot reported as a repeat when {@link #streamsValues} is true, so a report that is wrong
+     * writes a wrong value, and a cursor never reports a repeat for a null slot.
      */
     public boolean repeatsPrevious() throws IOException {
         return false;

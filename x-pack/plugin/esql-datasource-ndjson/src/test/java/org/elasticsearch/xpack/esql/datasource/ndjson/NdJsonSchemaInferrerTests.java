@@ -13,34 +13,34 @@ import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class NdJsonSchemaInferrerTests extends ESTestCase {
 
-    private Attribute field(String name, DataType type, boolean nullable) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullable ? Nullability.TRUE : Nullability.FALSE, null, false);
+    private DatasetField field(String name, DataType type, boolean nullable) {
+        return datasetColumn(name, type, nullable);
     }
 
-    private Attribute field(String name, DataType type) {
+    private DatasetField field(String name, DataType type) {
         return field(name, type, false);
     }
 
@@ -244,11 +244,9 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             + "1".repeat(1200)
             + ", \"only_on_bad_line\": true}\n"
             + "{\"name\": \"Jane\", \"age\": 25}\n";
-        // `age` comes back nullable because the abandoned line had already contributed `name` before the
-        // scanner threw, so `age` counts as unseen for that round. That is the pre-existing consequence of a
-        // partially-consumed line and is identical for an ordinary malformed line — the point here is that
+        // The abandoned line is not a row of the read, so it makes no column nullable. The point here is that
         // inference completes at all, and that `only_on_bad_line` never enters the schema.
-        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER, true));
+        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER));
     }
 
     /**
@@ -264,6 +262,162 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     }
 
     /**
+     * Two objects on one line are one mis-framed line, which the slice read drops whole. The sample must not keep the
+     * columns of either, and the record on the next line still shapes the schema.
+     */
+    public void testTwoObjectsOnOneLineContributeNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"only_first\":1}{\"only_second\":2}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /** A rejected line is not a row of the read, so the columns it lacks stay non-nullable. */
+    public void testRejectedLineDoesNotMakeColumnsNullable() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"b\":2} {\"c\":3}\n{\"a\":4}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /** A record followed by anything else on its line is dropped whole, as it is by the slice read. */
+    public void testTrailingContentContributesNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"only_on_bad_line\":1} x\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /** A pretty-printed object is not one record per line, so it adds no columns; the record after it does. */
+    public void testPrettyPrintedObjectContributesNoColumns() throws IOException {
+        String ndjson = "{\"a\":1}\n{\n  \"only_pretty\": 1\n}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /** A wide record that is also mis-framed is dropped like any other, not refused as too wide. */
+    public void testWideRecordWithTrailingContentIsDroppedNotRefused() throws IOException {
+        int maxFields = between(1, 20);
+        String ndjson = "{\"a\":1}\n" + wideFlatRecord(maxFields + 1).stripTrailing() + " x\n{\"a\":3}\n";
+        List<DatasetField> schema = infer(ndjson, maxFields, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.size(), equalTo(1));
+        assertThat(schema.get(0).name(), equalTo("a"));
+    }
+
+    /**
+     * A malformed token with no location of its own (an over-long number) on the line after a good record belongs to
+     * that next line, so the record before it keeps its columns.
+     */
+    public void testConstraintViolationOnNextLineKeepsPrecedingRecord() throws IOException {
+        String ndjson = "{\"only_first\":1}\n" + "1".repeat(1200) + "\n{\"a\":3}\n";
+        check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
+    }
+
+    /**
+     * Jackson rejects a stray character while skipping whitespace, before it records where the next token starts. That
+     * line belongs to the next record, so the good record before it keeps its columns.
+     */
+    public void testStrayCharacterOnNextLineKeepsPrecedingRecord() throws IOException {
+        for (String stray : List.of("/ bad", "\u0001 bad")) {
+            String ndjson = "{\"only_first\":1}\n" + stray + "\n{\"a\":3}\n";
+            check(ndjson, field("only_first", DataType.INTEGER, true), field("a", DataType.INTEGER, true));
+        }
+    }
+
+    /**
+     * A line over the record limit is skipped, as the read skips or refuses it, and the lines after it are still
+     * sampled: a column that only appears after it must reach the schema.
+     */
+    public void testLineOverTheRecordLimitIsSkippedAndSamplingContinues() throws IOException {
+        int limit = between(64, 256);
+        String tooLong = "{\"a\":\"" + "x".repeat(limit) + "\"}";
+        String ndjson = "{\"a\":1}\n" + tooLong + "\n{\"a\":3,\"only_after\":1}\n";
+        try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
+            NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
+                in,
+                100,
+                ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
+                null,
+                NoopCircuitBreaker.INSTANCE,
+                new ArrayList<>(),
+                limit
+            );
+            assertThat(sampled.schema().stream().map(DatasetField::name).toList(), equalTo(List.of("a", "only_after")));
+            assertThat("the over-limit line is not a sampled record", sampled.sampleRows(), equalTo(2));
+            assertThat(
+                "a is an integer: the over-limit line's keyword did not widen it",
+                sampled.schema().get(0).dataType(),
+                equalTo(DataType.INTEGER)
+            );
+        }
+    }
+
+    /**
+     * The decoder measures a record from just after its opening brace to its closing one, so whitespace around the
+     * record does not count. The sampler must exclude the same lines it does: {@code {"a":1}} is 6 bytes by that
+     * measure, so it is read at a limit of 6 and skipped at 5, with or without padding around it.
+     */
+    public void testRecordLimitIsMeasuredLikeTheDecoderDoes() throws IOException {
+        String record = "{\"a\":1}";
+        for (String padding : List.of("", "   ", "\t \t")) {
+            String line = padding + record + padding + "\n";
+            assertThat("at the limit: " + line, sampleRowsWithLimit(line, record.length() - 1), equalTo(1));
+            assertThat("one byte over: " + line, sampleRowsWithLimit(line, record.length() - 2), equalTo(0));
+        }
+    }
+
+    /**
+     * Blanks inside a record are kept as they are. A raw tab in a string is not valid JSON, so the line is malformed and
+     * adds no columns, exactly as it is for the decoder.
+     */
+    public void testRawTabInsideAStringStillMakesTheLineMalformed() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"a\":\"x\ty\",\"only_here\":1}\n{\"a\":3}\n";
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
+        assertThat(schema.get(0).dataType(), equalTo(DataType.INTEGER));
+    }
+
+    /** However long the blanks around a record are, they are not part of it, so they never make it oversized. */
+    public void testLongBlankRunsAroundARecordDoNotMakeItOversized() throws IOException {
+        String record = "{\"a\":1}";
+        String blanks = " ".repeat(100_000);
+        assertThat(sampleRowsWithLimit(record + blanks + "\n", record.length() - 1), equalTo(1));
+        assertThat(sampleRowsWithLimit(blanks + record + "\n", record.length() - 1), equalTo(1));
+        assertThat("a run inside the record does count", sampleRowsWithLimit("{\"a\":" + blanks + "1}\n", record.length() - 1), equalTo(0));
+    }
+
+    private static int sampleRowsWithLimit(String ndjson, int maxRecordBytes) throws IOException {
+        try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
+            return NdJsonSchemaInferrer.inferSampledSchema(
+                in,
+                100,
+                ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
+                null,
+                NoopCircuitBreaker.INSTANCE,
+                new ArrayList<>(),
+                maxRecordBytes
+            ).sampleRows();
+        }
+    }
+
+    /** A rejected record adds nothing to the types of the columns it shares with the good records. */
+    public void testMisFramedLineDoesNotWidenExistingColumn() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"a\":\"x\"}{\"b\":2}\n{\"a\":3}\n";
+        check(ndjson, field("a", DataType.INTEGER));
+    }
+
+    /**
+     * A record left open runs into the line below it. The decoder drops the open record, goes back to its first line
+     * and reads the line below as a record of its own, so the sample must include that line's columns too.
+     */
+    public void testRecordSwallowedByAnOpenRecordStillShapesTheSample() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":3,\"only_swallowed\":1}\n";
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a", "only_swallowed")));
+    }
+
+    /** The swallowed line also contributes its types: here it is the only record that makes {@code a} a keyword. */
+    public void testWideningOnlyInASwallowedRecordStillReachesTheSample() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":\"text\"}\n";
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
+        assertThat(schema.get(0).dataType(), equalTo(DataType.KEYWORD));
+    }
+
+    /**
      * A bare JSON number on its own line must not cause the following record to be dropped from the
      * inference sample. The record after the bare number is the only
      * one that carries {@code email}, so if it is silently skipped the inferred schema omits it.
@@ -271,8 +425,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
      * The bug: {@code nextToken()} succeeds (returning {@code VALUE_NUMBER_INT}), then
      * {@code inferObjectSchema} throws because the token is not {@code START_OBJECT}. By that point
      * Jackson has consumed the line terminator as a lookahead byte, leaving the parser positioned at
-     * the start of the following record. The old {@code moveToNextLine} call then scanned forward and
-     * consumed the following record through its own terminator, silently dropping it.
+     * the start of the following record. The sampler used to scan forward from there and consume the following
+     * record through its own terminator, silently dropping it. It now parses each line on its own.
      */
     public void testBareNumberDropsSelfDuringInference() throws IOException {
         String ndjson = "{\"name\":\"John\"}\n42\n{\"email\":\"jane@x.com\"}\n";
@@ -286,9 +440,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             + "n".repeat(60_000)
             + "\": 1}\n"
             + "{\"name\": \"Jane\", \"age\": 25}\n";
-        // The bad line contributes no field at all before throwing, so both columns are unseen for that round
-        // and come back nullable — again the pre-existing partially-consumed-line behavior, not a new effect.
-        check(ndjson, field("name", DataType.KEYWORD, true), field("age", DataType.INTEGER, true));
+        // The bad line is not a row of the read, so it makes no column nullable.
+        check(ndjson, field("name", DataType.KEYWORD), field("age", DataType.INTEGER));
     }
 
     public void testNanosecondTimestampInfersDateNanos() throws IOException {
@@ -347,7 +500,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             {"ts": "2023-10-23 12:15:03.360103847"}
             """;
         try (ByteArrayInputStream inputStream = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
-            List<Attribute> result = NdJsonSchemaInferrer.inferSchema(
+            List<DatasetField> result = NdJsonSchemaInferrer.inferSchema(
                 inputStream,
                 100,
                 ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
@@ -396,7 +549,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             {"v": 1}
             [1, 2]
             {"v": 2}
-            """, field("v", DataType.INTEGER, true));
+            """, field("v", DataType.INTEGER));
     }
 
     /**
@@ -520,9 +673,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     /**
      * An invalid bare token (e.g. {@code not_json}) immediately followed by a valid record — with no blank
      * cushion line between them — must not cause the following record's columns to be lost from the inferred
-    * schema. Exercises the streaming-path guard added for : without the fix,
-     * {@link NdJsonUtils#moveToNextLine} consumes the following record as the remainder of the bad line, so
-     * its columns never reach the schema sampler.
+    * schema. A sampler that resumed after the failing token would consume the
+     * following record as the remainder of the bad line, so its columns would never reach the schema.
      * <p>
      * The existing {@link #testIgnoreEmptyAndInvalidLines} and {@link #testLineEndingVariations} tests do not
      * catch this because their bad-line fixtures are followed by a blank line (the cushion), which is what
@@ -561,11 +713,11 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     }
 
     /** No field cap, so only the breaker can refuse: these records are deliberately far wider than the default cap. */
-    private static List<Attribute> infer(String ndjson, LimitedBreaker breaker) throws IOException {
+    private static List<DatasetField> infer(String ndjson, LimitedBreaker breaker) throws IOException {
         return infer(ndjson, Integer.MAX_VALUE, breaker);
     }
 
-    private static List<Attribute> infer(String ndjson, int maxFields, LimitedBreaker breaker) throws IOException {
+    private static List<DatasetField> infer(String ndjson, int maxFields, LimitedBreaker breaker) throws IOException {
         try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
             return NdJsonSchemaInferrer.inferSchema(in, 100, maxFields, null, breaker);
         }
@@ -698,7 +850,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     public void testVeryDeepDottedKeyDoesNotOverflowTheStack() throws IOException {
         String key = "a.".repeat(24_999) + "b";
         LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
-        List<Attribute> schema = infer("{\"" + key + "\":1}\n", breaker);
+        List<DatasetField> schema = infer("{\"" + key + "\":1}\n", breaker);
         assertThat(schema.size(), equalTo(1));
         assertThat(schema.get(0).name(), equalTo(key));
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -707,7 +859,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     /**
      * The shared path buffer is charged by the longest path it spells, on top of the field tree and the column, so a
      * deep chain of objects with one leaf is held against the breaker twice for its path: once as the buffer and once
-     * as the column name built from it.
+     * as the column name built from it. The line being parsed is held and charged as well.
      */
     public void testObjectPathIsChargedWhileSpelled() throws IOException {
         String key = "a.".repeat(2_000) + "b";
@@ -716,7 +868,11 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         long nodes = 2_001L + 1; // one per segment, plus the root
         long treeAndColumn = nodes * NdJsonSchemaInferrer.FIELD_INFO_BYTES + 2_000 * HeapEstimates.stringBytes("a") + HeapEstimates
             .stringBytes("b") + HeapEstimates.stringBytes((String) null) + HeapEstimates.columnBytes(key.length());
-        assertThat(breaker.peak - treeAndColumn, equalTo((long) key.length() * Character.BYTES));
+        long line = "{\"".length() + key.length() + "\":1}".length();
+        long extra = breaker.peak - treeAndColumn - (long) key.length() * Character.BYTES;
+        // The line buffer grows geometrically, so it is charged at its capacity: the line itself, up to twice that.
+        assertThat(extra, greaterThanOrEqualTo(line));
+        assertThat(extra, lessThanOrEqualTo(2 * line));
     }
 
     /** The cap admits exactly {@code maxFields} fields and refuses the next one as a client error, releasing everything. */
@@ -771,18 +927,20 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         String duplicateKey = "{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1,\"k0\":2}\n";
         String ndjson = "{\"a\":1}\n" + duplicateKey + "{\"a\":2}\n";
         for (int maxFields : List.of(Integer.MAX_VALUE, 5)) {
-            List<Attribute> schema = infer(ndjson, maxFields, breaker);
-            assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+            List<DatasetField> schema = infer(ndjson, maxFields, breaker);
+            assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
             assertThat(breaker.getUsed(), equalTo(0L));
         }
         // A nested object created by the malformed line goes too, leaving its pre-existing parent a leaf.
         assertThat(
-            infer("{\"a\":1}\n{\"a\":{\"b\":1,\"b\":2}}\n", 5, breaker).stream().map(Attribute::name).toList(),
+            infer("{\"a\":1}\n{\"a\":{\"b\":1,\"b\":2}}\n", 5, breaker).stream().map(DatasetField::name).toList(),
             equalTo(List.of("a"))
         );
         // A record cut short by the end of the stream is malformed too.
         assertThat(
-            infer("{\"a\":1}\n{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1", 5, breaker).stream().map(Attribute::name).toList(),
+            infer("{\"a\":1}\n{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1", 5, breaker).stream()
+                .map(DatasetField::name)
+                .toList(),
             equalTo(List.of("a"))
         );
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -797,9 +955,9 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    private void check(String ndjson, Attribute... expected) throws IOException {
+    private void check(String ndjson, DatasetField... expected) throws IOException {
         try (ByteArrayInputStream inputStream = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
-            List<Attribute> result = NdJsonSchemaInferrer.inferSchema(
+            List<DatasetField> result = NdJsonSchemaInferrer.inferSchema(
                 inputStream,
                 100,
                 ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,

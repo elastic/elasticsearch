@@ -13,30 +13,49 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.indices.SystemIndices;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.crossproject.NoMatchingProjectException;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.ml.action.PreviewDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.ChunkingConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchIntervalTests;
+import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialsExtension;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
 import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.MachineLearningExtensionHolder;
+import org.elasticsearch.xpack.ml.datafeed.DatafeedRunnerTests;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
+import org.elasticsearch.xpack.ml.datafeed.persistence.DatafeedConfigProvider;
+import org.elasticsearch.xpack.ml.job.persistence.JobConfigProvider;
 import org.junit.After;
 import org.junit.Before;
 import org.mockito.stubbing.Answer;
@@ -45,26 +64,35 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.core.security.cloud.CloudCredentialTestUtils.randomCloudCredentialEncryptedData;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class TransportPreviewDatafeedActionTests extends ESTestCase {
+
+    /** The interval DESCRIBE reports for the BUCKET(@timestamp, 1 hour) time column of {@link #esqlDatafeedBuilder}. */
+    private static final long ONE_HOUR_BUCKET_MS = Duration.ofHours(1).toMillis();
 
     public void testEsqlDatafeedWhenFlagOnShouldAllowPreview() {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
@@ -90,15 +118,181 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(exception.getMessage(), containsString("esql-datafeed"));
     }
 
+    /** Runs the real action, so it fails if the preview callback chain stops wording a missing-project failure. */
+    public void testPreviewWhenSourceProjectIsMissingShouldFailWithThePreviewAction() {
+        Client client = mock(Client.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<FieldCapabilitiesResponse>>getArgument(2).onFailure(new NoMatchingProjectException("remote1", null));
+            return null;
+        }).when(client).execute(same(TransportFieldCapabilitiesAction.TYPE), any(FieldCapabilitiesRequest.class), any());
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.localNode()).thenReturn(DiscoveryNodeUtils.create("node"));
+        when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
+        TransportPreviewDatafeedAction action = new TransportPreviewDatafeedAction(
+            Settings.builder().put(XPackSettings.SECURITY_ENABLED.getKey(), false).build(),
+            threadPool,
+            mock(TransportService.class),
+            ActionFilters.EMPTY,
+            client,
+            clusterService,
+            mock(JobConfigProvider.class),
+            mock(DatafeedConfigProvider.class),
+            new NamedXContentRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedXContents()),
+            new MachineLearningExtensionHolder()
+        );
+        Job.Builder job = DatafeedRunnerTests.createDatafeedJob();
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("df", job.getId()).setIndices(List.of("remote1:logs")).build();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        action.execute(
+            new Task(1, "transport", PreviewDatafeedAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            new PreviewDatafeedAction.Request(datafeed, job, 0L, 1000L),
+            ActionListener.wrap(r -> fail("expected failure"), failure::set)
+        );
+
+        assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
+        assertThat(((NoMatchingProjectException) failure.get()).status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(failure.get().getMessage(), containsString("Cannot preview datafeed [df]."));
+        assertThat(failure.get().getCause(), instanceOf(NoMatchingProjectException.class));
+        assertThat(failure.get().getCause().getMessage(), equalTo("No such project: [remote1]"));
+        assertThat(failure.get().getMessage(), containsString("(No such project: [remote1])"));
+    }
+
+    public void testPreviewWhenOtherFailureShouldPassItThroughUnchanged() {
+        DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
+        builder.setEsqlQuery("FROM logs | KEEP @timestamp");
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<PreviewDatafeedAction.Response> listener = ActionListener.wrap(r -> fail("expected failure"), failure::set);
+        IllegalStateException other = new IllegalStateException("boom");
+
+        TransportPreviewDatafeedAction.enrichProjectRoutingFailure(listener, builder.build()).onFailure(other);
+
+        assertThat(failure.get(), org.hamcrest.Matchers.sameInstance(other));
+    }
+
     public void testClassicDatafeedAlwaysAllowedToPreview() {
         DatafeedConfig datafeed = new DatafeedConfig.Builder("classic-datafeed", "job").setIndices(List.of("logs")).build();
         TransportPreviewDatafeedAction.validateEsqlDatafeedEnabled(datafeed, ClusterState.builder(new ClusterName("test")).build());
     }
 
+    public void testPreviewShouldUseRequestWindowNotPersistedCheckpoint() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 1_000L, 7_200_000L);
+        assertThat(request.getStartTime(), equalTo(OptionalLong.of(1_000L)));
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, ONE_HOUR_BUCKET_MS), equalTo(7_200_000L));
+    }
+
+    public void testResolvePreviewEndTimeEsqlDatafeedWithUnalignedEndShouldCoverBucketContainingEnd() {
+        long nineHours = Duration.ofHours(9).toMillis();
+        long tenHours = Duration.ofHours(10).toMillis();
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        // 09:29:53: the bucket [09:00, 10:00) overlaps the requested range and must be part of the preview
+        long unalignedEnd = Duration.ofHours(9).plusMinutes(29).plusSeconds(53).toMillis();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, nineHours, unalignedEnd);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, ONE_HOUR_BUCKET_MS), equalTo(tenHours));
+    }
+
+    public void testResolvePreviewEndTimeEsqlDatafeedWithAlignedEndShouldKeepEnd() {
+        long nineHours = Duration.ofHours(9).toMillis();
+        long tenHours = Duration.ofHours(10).toMillis();
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, nineHours, tenHours);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, ONE_HOUR_BUCKET_MS), equalTo(tenHours));
+    }
+
+    public void testResolvePreviewEndTimeEsqlDatafeedWithNoEndShouldStayUnbounded() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, null, null);
+
+        assertThat(
+            TransportPreviewDatafeedAction.resolvePreviewEndTime(request, false, datafeed, ONE_HOUR_BUCKET_MS),
+            equalTo(Long.MAX_VALUE)
+        );
+    }
+
+    public void testResolvePreviewEndTimeRawEsqlDatafeedShouldNotAlignEnd() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
+        long unalignedEnd = Duration.ofHours(9).plusMinutes(29).plusSeconds(53).toMillis();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 1_000L, unalignedEnd);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, 0L), equalTo(unalignedEnd));
+    }
+
+    public void testResolvePreviewEndTimeRawEsqlDatafeedBeyondDateNanosMaxShouldCapAtNanosMax() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
+        long nanosMax = DateUtils.MAX_NANOSECOND_INSTANT.toEpochMilli();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 0L, nanosMax + 1_000L);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, 0L), equalTo(nanosMax));
+    }
+
+    public void testRawEsqlPreviewWithBothBoundsAboveDateNanosMaxShouldBeEmptyWindow() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
+        long nanosMax = DateUtils.MAX_NANOSECOND_INSTANT.toEpochMilli();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, nanosMax + 2_000L, nanosMax + 5_000L);
+
+        long end = TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, 0L);
+
+        assertThat(end, equalTo(nanosMax));
+        assertTrue(TransportPreviewDatafeedAction.isEmptyEsqlPreviewWindow(datafeed, nanosMax + 2_000L, end));
+    }
+
+    public void testAggregatingEsqlPreviewWithBothBoundsAboveDateNanosMaxShouldBeEmptyWindow() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        long nanosMax = DateUtils.MAX_NANOSECOND_INSTANT.toEpochMilli();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, nanosMax + 2_000L, nanosMax + 5_000L);
+
+        long end = TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, ONE_HOUR_BUCKET_MS);
+
+        assertTrue(TransportPreviewDatafeedAction.isEmptyEsqlPreviewWindow(datafeed, nanosMax + 2_000L, end));
+    }
+
+    public void testEsqlPreviewWithStartBelowEndShouldNotBeEmptyWindow() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
+
+        assertFalse(TransportPreviewDatafeedAction.isEmptyEsqlPreviewWindow(datafeed, 1_000L, 1_000L));
+        assertFalse(TransportPreviewDatafeedAction.isEmptyEsqlPreviewWindow(datafeed, 0L, 5_000L));
+    }
+
+    public void testClassicPreviewWithStartAboveEndShouldNotBeEmptyWindow() {
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("classic", "job").setIndices(List.of("logs-*")).build();
+
+        assertFalse(TransportPreviewDatafeedAction.isEmptyEsqlPreviewWindow(datafeed, 9_000L, 5_000L));
+    }
+
+    public void testResolvePreviewEndTimeClassicDatafeedShouldNotAlignEnd() {
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("classic", "job").setIndices(List.of("logs-*")).build();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 1_000L, 5_123L);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, 0L), equalTo(5_123L));
+    }
+
+    public void testResolvePreviewEndTimeEsqlDatafeedNearLongMaxShouldCapAtLongMaxValue() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        long endNearMax = Long.MAX_VALUE - 1_000L;
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 0L, endNearMax);
+
+        assertThat(
+            TransportPreviewDatafeedAction.resolvePreviewEndTime(request, false, datafeed, ONE_HOUR_BUCKET_MS),
+            equalTo(Long.MAX_VALUE)
+        );
+    }
+
+    public void testResolvePreviewEndTimeEsqlDatafeedNearDateNanosMaxShouldCapAtNanosMax() {
+        DatafeedConfig datafeed = esqlDatafeedBuilder("esql-datafeed", "job").build();
+        long nanosMax = DateUtils.MAX_NANOSECOND_INSTANT.toEpochMilli();
+        PreviewDatafeedAction.Request request = new PreviewDatafeedAction.Request(datafeed, null, 0L, nanosMax - 1L);
+
+        assertThat(TransportPreviewDatafeedAction.resolvePreviewEndTime(request, true, datafeed, ONE_HOUR_BUCKET_MS), equalTo(nanosMax));
+    }
+
     private static DatafeedConfig.Builder esqlDatafeedBuilder(String datafeedId, String jobId) {
-        return new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery("FROM logs")
-            .setSourceTimeField("@timestamp")
-            .setGroupingInterval(TimeValue.timeValueHours(1));
+        return new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery(
+            "FROM logs | STATS c = COUNT(*) BY bucket = BUCKET(@timestamp, 1 hour)"
+        );
     }
 
     private static ClusterState currentCompatibleClusterState() {
@@ -292,8 +486,22 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(previewDatafeed.getChunkingConfig(), equalTo(datafeed.build().getChunkingConfig()));
     }
 
+    public void testPreviewDatafeedExtractorWithNothingToExtractShouldReturnEmptyArray() throws IOException {
+        when(dataExtractor.hasNext()).thenReturn(false);
+
+        TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
+
+        assertThat(capturedResponse, equalTo("[]"));
+        assertThat(capturedFailure, is(nullValue()));
+        verify(dataExtractor, never()).next();
+        verify(dataExtractor).destroy();
+    }
+
     public void testPreviewDatafeed_GivenEmptyStream() throws IOException {
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.empty(), List.of()));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.empty(), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
 
@@ -305,16 +513,68 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
     public void testPreviewDatafeed_GivenNonEmptyStream() throws IOException {
         String streamAsString = "{\"a\":1, \"b\":2} {\"c\":3, \"d\":4}\n{\"e\":5, \"f\":6}";
         InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
-        when(dataExtractor.next()).thenReturn(new DataExtractor.Result(SearchIntervalTests.createRandom(), Optional.of(stream), List.of()));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
 
-        assertThat(capturedResponse, equalTo("[{\"a\":1, \"b\":2},{\"c\":3, \"d\":4},{\"e\":5, \"f\":6}]"));
+        assertThat(capturedResponse, equalTo("[{\"a\":1,\"b\":2},{\"c\":3,\"d\":4},{\"e\":5,\"f\":6}]"));
         assertThat(capturedFailure, is(nullValue()));
         verify(dataExtractor).destroy();
     }
 
+    public void testEsqlRowsOnSeparateLinesWithLeadingSpaceShouldReturnJsonArray() throws IOException {
+        // The ES|QL extractor writes one row per line and the JSON generator prefixes each row after the first with a space.
+        String streamAsString = "{\"a\":1}\n {\"b\":2}\n {\"c\":3}\n";
+        InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
+
+        TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
+
+        assertThat(capturedResponse, equalTo("[{\"a\":1},{\"b\":2},{\"c\":3}]"));
+        assertThat(capturedFailure, is(nullValue()));
+        verify(dataExtractor).destroy();
+    }
+
+    public void testObjectsWithBraceSpaceInsideStringShouldBeReturnedUnchanged() throws IOException {
+        previewStream("{\"m\":\"a} {b\"}\n {\"m\":\"say \\\"} {\\\" twice\"}\n");
+
+        assertThat(capturedResponse, equalTo("[{\"m\":\"a} {b\"},{\"m\":\"say \\\"} {\\\" twice\"}]"));
+        assertThat(capturedFailure, is(nullValue()));
+    }
+
+    public void testBlankLinesBetweenRowsShouldBeIgnored() throws IOException {
+        previewStream("{\"a\":1}\n\n   \n {\"b\":2}\n\n");
+
+        assertThat(capturedResponse, equalTo("[{\"a\":1},{\"b\":2}]"));
+        assertThat(capturedFailure, is(nullValue()));
+    }
+
+    public void testNonObjectRootValueShouldFailPreview() throws IOException {
+        previewStream("{\"a\":1}\n 2\n");
+
+        assertThat(capturedResponse, is(nullValue()));
+        assertThat(capturedFailure, is(instanceOf(IllegalStateException.class)));
+        verify(dataExtractor).destroy();
+    }
+
+    private void previewStream(String streamAsString) throws IOException {
+        InputStream stream = new ByteArrayInputStream(streamAsString.getBytes(StandardCharsets.UTF_8));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(
+            new DataExtractor.DataResult(SearchIntervalTests.createRandom(), Optional.of(stream), List.of())
+        );
+
+        TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);
+    }
+
     public void testPreviewDatafeed_GivenFailure() throws IOException {
+        when(dataExtractor.hasNext()).thenReturn(true);
         doThrow(new RuntimeException("failed")).when(dataExtractor).next();
 
         TransportPreviewDatafeedAction.previewDatafeed(dataExtractor, actionListener);

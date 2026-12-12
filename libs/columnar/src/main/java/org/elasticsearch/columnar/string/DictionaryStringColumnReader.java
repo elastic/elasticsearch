@@ -13,6 +13,7 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.LongValues;
@@ -103,6 +104,55 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             this.escapeCount = 0;
             this.escapeRankBlockSize = 0;
             this.escapeRanks = null;
+        }
+    }
+
+    /** The batch's value addresses that escaped the dictionary. */
+    private long[] escapedAddresses = new long[0];
+    private int escapedCount;
+    private long[] termOrdinals = new long[0];
+
+    /**
+     * Prefetches the ordinals, then the dictionary blocks of their terms and, for escaped values, the ordinals
+     * {@link #escapeRankOf} counts, then the escaped bytes.
+     */
+    @Override
+    public boolean prefetchValues(int stage, long[] firsts, long[] counts, int count) throws IOException {
+        if (stage == 0) {
+            ordinals.prefetchValues(0, firsts, counts, count);
+            return true;
+        }
+        if (stage == 1) {
+            escapedCount = 0;
+            int terms = 0;
+            for (int i = 0; i < count; i++) {
+                for (long address = firsts[i]; address < firsts[i] + counts[i]; address++) {
+                    final long ordinal = ordinals.valueAt(address);
+                    if (ordinal == escapeOrdinal) {
+                        escapedAddresses = ArrayUtil.grow(escapedAddresses, escapedCount + 1);
+                        escapedAddresses[escapedCount++] = address;
+                        prefetchOrdinals(address / escapeRankBlockSize * escapeRankBlockSize, address);
+                    } else if (ordinal != StringColumnMetadata.Dictionary.NULL_ORDINAL) {
+                        termOrdinals = ArrayUtil.grow(termOrdinals, terms + 1);
+                        termOrdinals[terms++] = ordinal - StringColumnMetadata.Dictionary.FIRST_TERM_ORDINAL;
+                    }
+                }
+            }
+            dictionary.prefetch(termOrdinals, terms);
+            return escapedCount > 0;
+        }
+        final long[] ranks = new long[escapedCount];
+        for (int i = 0; i < escapedCount; i++) {
+            ranks[i] = escapeRankOf(escapedAddresses[i]);
+        }
+        escapes.prefetch(ranks, escapedCount);
+        return false;
+    }
+
+    /** Prefetches the ordinals at {@code [from, to)}. */
+    private void prefetchOrdinals(long from, long to) throws IOException {
+        if (from < to) {
+            ordinals.prefetchValues(0, new long[] { from }, new long[] { to - from }, 1);
         }
     }
 
@@ -825,10 +875,17 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             appendToPage(slot, scratch);
         }
         startPageSlots(escapedInPage);
+        // If an ordinal is the same as the last one, its slot is the same, so the lookup can be skipped.
+        int previousOrdinal = -1;
+        int curSlot = -1;
         for (int i = 0; i < values; i++) {
             final int ordinal = pageOrdinals[i];
             if (ordinal < escapeOrdinal) {
-                pageOrdinals[i] = pageTerms.slotOf(ordinal);
+                if (ordinal != previousOrdinal) {
+                    previousOrdinal = ordinal;
+                    curSlot = pageTerms.slotOf(ordinal);
+                }
+                pageOrdinals[i] = curSlot;
             } else {
                 // Nothing names an escaped value but its bytes, so two documents holding the same ones are
                 // found to share a slot by those bytes. They cannot be found among the terms: a value
@@ -895,10 +952,14 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
                 generation = 1;
             }
             int distinct = 0;
+            int previousOrdinal = -1;
             for (int i = 0; i < count; i++) {
                 final int ordinal = pageOrdinals[i];
-                if (ordinal < escapeOrdinal && mark(ordinal)) {
-                    ordinals[distinct++] = ordinal;
+                if (ordinal != previousOrdinal && ordinal < escapeOrdinal) {
+                    previousOrdinal = ordinal;
+                    if (mark(ordinal)) {
+                        ordinals[distinct++] = ordinal;
+                    }
                 }
             }
             Arrays.sort(ordinals, 0, distinct);

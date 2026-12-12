@@ -63,8 +63,17 @@ public class GcsStorageProviderTests extends ESTestCase {
             }
         });
         GcsConfiguration config = federatedConfiguration();
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> new GcsStorageProvider(config));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new GcsStorageProvider(config));
         assertThat(e.getMessage(), containsString("workload-identity"));
+    }
+
+    public void testNullConfigurationNamesTheMissingAuthSettingsOnFirstUse() {
+        GcsStorageProvider provider = new GcsStorageProvider((GcsConfiguration) null);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> provider.newObject(StoragePath.of("gs://my-bucket/data/file.parquet"))
+        );
+        assertEquals(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
     }
 
     public void testFederatedAuthBuildsWhenWorkloadIdentityEnabled() {

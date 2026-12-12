@@ -24,9 +24,6 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.brotli.BrotliDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DecompressionCodec;
@@ -37,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -67,6 +65,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -134,10 +133,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.ndjson.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(
             new NdJsonFormatReader(Settings.EMPTY, blockFactory, schema),
             new GzipDecompressionCodec()
@@ -179,10 +175,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             new DrainSimulatingStorageObject.Tracking(),
             StoragePath.of("s3://bucket/data.csv.gz")
         );
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec())
             .withHeaderBindingByProvenance(true);
         assertThat(reader, Matchers.instanceOf(CompressionDelegatingFormatReader.class));
@@ -213,10 +206,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.csv.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id", "name"))
@@ -306,11 +296,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         );
     }
 
-    private static List<Attribute> idNameSchema() {
-        return List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+    private static List<DatasetField> idNameSchema() {
+        return List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
     }
 
     private static byte[] largeCsvOrTsv(char delimiter) {
@@ -461,6 +448,15 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         expectThrows(QlIllegalArgumentException.class, () -> new CompressionDelegatingFormatReader(inner, null));
     }
 
+    public void testCloseDoesNotCloseInnerReader() throws Exception {
+        CountingCloseReader inner = new CountingCloseReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, mockCodec());
+        delegating.close();
+        assertEquals(0, inner.closes);
+        delegating.close();
+        assertEquals(0, inner.closes);
+    }
+
     public void testUnwrapReturnsInnerReader() {
         FormatReader inner = new CapturingFormatReader();
         DecompressionCodec codec = mockCodec();
@@ -601,6 +597,15 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         public void close() {}
     }
 
+    private static final class CountingCloseReader extends CapturingFormatReader {
+        int closes;
+
+        @Override
+        public void close() {
+            closes++;
+        }
+    }
+
     private static class BytesStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
         private final StoragePath path;
@@ -662,11 +667,107 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertNotSame("a configured reader is a new instance, not the original wrapper", delegating, configured);
     }
 
+    public void testWithBlockFactoryReachesTheInnerReader() {
+        BlockFactoryRecordingFormatReader inner = new BlockFactoryRecordingFormatReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
+        BlockFactory other = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
+
+        FormatReader configured = delegating.withBlockFactory(other);
+
+        assertNull("the original inner is not mutated; the copy carries the factory", inner.lastFactory);
+        assertThat(
+            "and the result must stay wrapped, or the decompression is lost",
+            configured,
+            instanceOf(CompressionDelegatingFormatReader.class)
+        );
+        assertNotSame("a bound reader is a new instance, not the original wrapper", delegating, configured);
+        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
+        assertThat(unwrapped, instanceOf(BlockFactoryRecordingFormatReader.class));
+        assertSame(
+            "the wrapper must keep the inner copy, not re-wrap the original node reader",
+            other,
+            ((BlockFactoryRecordingFormatReader) unwrapped).lastFactory
+        );
+    }
+
+    public void testWithBlockFactoryIdentityReturnsTheSameWrapper() {
+        CsvFormatReader inner = new CsvFormatReader(blockFactory);
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
+        assertSame(delegating, delegating.withBlockFactory(null));
+        assertSame(delegating, delegating.withBlockFactory(blockFactory));
+    }
+
     public void testSchemaSampleSizeIsForwardedByTheWrapper() {
         FormatReader configured = new CsvFormatReader(blockFactory).withConfig(Map.of("schema_sample_size", 800));
         FormatReader compressed = new CompressionDelegatingFormatReader(configured, new GzipDecompressionCodec());
 
         assertEquals(200, compressed.withSchemaSampleShare(4).schemaSampleSize());
+        assertEquals(
+            ExternalSourceSettings.DEFAULT_SCHEMA_SAMPLE_BYTES.getBytes() / 4,
+            compressed.withSchemaSampleShare(4).schemaSampleBytes()
+        );
+    }
+
+    /**
+     * Schema inference counts decoded bytes. A small decoded cap on a large .csv.gz ranges the
+     * compressed GET and drains that prefix. It does not inflate the rest of the object.
+     */
+    public void testGzipCsvMetadataStopsAtDecodedByteCap() throws IOException {
+        StringBuilder csv = new StringBuilder("id,name,value\n");
+        for (int i = 0; i < 200_000; i++) {
+            csv.append(i).append(",n_").append(i).append(',').append(i * 1.5).append('\n');
+        }
+        byte[] plain = csv.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] compressed = gzip(plain);
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.csv.gz"));
+        FormatReader reader = new CompressionDelegatingFormatReader(
+            new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024),
+            new GzipDecompressionCodec()
+        );
+
+        List<DatasetField> compressedSchema = reader.metadata(object).schema();
+        List<DatasetField> plainSchema = new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024)
+            .metadata(new ByteArrayStorageObject(StoragePath.of("memory://data.csv"), plain, 0, plain.length))
+            .schema();
+        assertEquals(plainSchema.size(), compressedSchema.size());
+        for (int i = 0; i < plainSchema.size(); i++) {
+            assertEquals(plainSchema.get(i).name(), compressedSchema.get(i).name());
+            assertEquals(plainSchema.get(i).dataType(), compressedSchema.get(i).dataType());
+        }
+        assertEquals("a finished gzip sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue(tracking.endOfBodyRead.get());
+        assertThat(
+            "decoded-byte cap must not read the rest of the gzip; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
+            tracking.bytesConsumed.get(),
+            Matchers.lessThan((long) compressed.length / 2)
+        );
+    }
+
+    /**
+     * Same decoded-byte bound through gzip NDJSON: the compressed GET is a prefix, drained on close.
+     */
+    public void testGzipNdjsonMetadataStopsAtDecodedByteCap() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        for (int i = 0; i < 200_000; i++) {
+            ndjson.append("{\"id\":").append(i).append("}\n");
+        }
+        byte[] compressed = gzip(ndjson.toString().getBytes(StandardCharsets.UTF_8));
+        DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
+        StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.ndjson.gz"));
+        FormatReader reader = new CompressionDelegatingFormatReader(
+            new NdJsonFormatReader(null, blockFactory, null).withSchemaSampleBytes(96 * 1024),
+            new GzipDecompressionCodec()
+        );
+
+        reader.metadata(object);
+        assertEquals("a finished gzip sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue(tracking.endOfBodyRead.get());
+        assertThat(
+            "decoded-byte cap must not read the rest of the gzip; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
+            tracking.bytesConsumed.get(),
+            Matchers.lessThan((long) compressed.length / 2)
+        );
     }
 
     /** Records what the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
@@ -683,6 +784,46 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             ReadConfigRecordingFormatReader configured = new ReadConfigRecordingFormatReader();
             configured.lastReadConfig = readConfig;
             this.lastReadConfig = readConfig;
+            return configured;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return new SimpleSourceMetadata(List.of(), "csv", object.path().toString());
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException("not used by this test");
+        }
+
+        @Override
+        public String formatName() {
+            return "csv";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".csv");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** Records the factory the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
+    private static class BlockFactoryRecordingFormatReader implements NoConfigFormatReader {
+        BlockFactory lastFactory;
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public FormatReader withBlockFactory(BlockFactory blockFactory) {
+            BlockFactoryRecordingFormatReader configured = new BlockFactoryRecordingFormatReader();
+            configured.lastFactory = blockFactory;
             return configured;
         }
 

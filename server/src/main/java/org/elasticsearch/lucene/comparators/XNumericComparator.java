@@ -25,6 +25,7 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.SkipBlockRangeIterator;
 import org.apache.lucene.util.DocIdSetBuilder;
 import org.apache.lucene.util.IntsRef;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 
 import java.io.IOException;
 
@@ -107,7 +108,7 @@ public abstract class XNumericComparator<T extends Number> extends FieldComparat
             if (pointValues != null) {
                 return new PointsCompetitiveDISIBuilder(pointValues, this);
             } else {
-                DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
+                DocValuesSkipper skipper = DocValuesSkippers.get(reader, field);
                 if (skipper != null) {
                     return new DVSkipperCompetitiveDISIBuilder(skipper, this);
                 }
@@ -195,7 +196,7 @@ public abstract class XNumericComparator<T extends Number> extends FieldComparat
             }
         }
 
-        void setScorer(Scorable scorer) throws IOException {}
+        protected void setScorer(Scorable scorer) throws IOException {}
 
         protected abstract int docCount();
 
@@ -332,7 +333,7 @@ public abstract class XNumericComparator<T extends Number> extends FieldComparat
         }
 
         @Override
-        void setScorer(Scorable scorer) throws IOException {
+        protected void setScorer(Scorable scorer) throws IOException {
             if (iteratorCost == -1) {
                 if (scorer instanceof Scorer) {
                     iteratorCost = ((Scorer) scorer).iterator().cost(); // starting iterator cost is the scorer's cost
@@ -464,7 +465,7 @@ public abstract class XNumericComparator<T extends Number> extends FieldComparat
         }
 
         @Override
-        void setScorer(Scorable scorer) throws IOException {
+        protected void setScorer(Scorable scorer) throws IOException {
             updateCompetitiveIterator();
         }
 

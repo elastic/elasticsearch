@@ -19,6 +19,9 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.routing.MoveReason;
+import org.elasticsearch.cluster.routing.MoveType;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -84,28 +87,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     private static final Logger logger = LogManager.getLogger(BalancedShardsAllocator.class);
     private static final Logger notPreferredLogger = LogManager.getLogger(BalancedShardsAllocator.class.getName() + ".not_preferred");
-
-    public enum MoveType {
-        CANNOT_REMAIN("move(cannot-remain)", ShardRouting.RecoveryPriority.RELOCATION_CAN_REMAIN_NO),
-        NOT_PREFERRED("move(not-preferred)", ShardRouting.RecoveryPriority.RELOCATION_CAN_REMAIN_NOT_PREFERRED),
-        REBALANCE("move(rebalance)", ShardRouting.RecoveryPriority.RELOCATE_REBALANCING);
-
-        private final String reason;
-        private final ShardRouting.RecoveryPriority recoveryPriority;
-
-        MoveType(String reason, ShardRouting.RecoveryPriority recoveryPriority) {
-            this.reason = reason;
-            this.recoveryPriority = recoveryPriority;
-        }
-
-        public String reason() {
-            return reason;
-        }
-
-        public ShardRouting.RecoveryPriority recoveryPriority() {
-            return recoveryPriority;
-        }
-    }
 
     public static final Setting<Float> SHARD_BALANCE_FACTOR_SETTING = Setting.floatSetting(
         "cluster.routing.allocation.balance.shard",
@@ -264,8 +245,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         assert shardAssigned == false || allocation.routingNodes().hasInactiveShards()
             : "expect initializing shard, but got " + allocation.routingNodes();
 
-        assert (shardMoved == false && shardBalanced == false) || allocation.routingNodes().getRelocatingShardCount() > 0
-            : "expect relocating shard, but got " + allocation.routingNodes();
+        assert (shardMoved == false && shardBalanced == false)
+            || allocation.routingNodes().getRelocatingShardCount() > 0
+            || allocation.inlineShardStarter() != null : "expect relocating shard, but got " + allocation.routingNodes();
         return true;
     }
 
@@ -1052,7 +1034,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     logger.trace("[{}][{}] can't move: [{}]", shardRouting.index(), shardRouting.id(), moveDecision);
                 }
 
-                if (shardMoved.get() && completeEarlyOnShardAssignmentChange) {
+                // when the simulation starts the moves as they are made they are applied, so the rest of the batch can be decided too
+                if (shardMoved.get() && completeEarlyOnShardAssignmentChange && allocation.inlineShardStarter() == null) {
                     break;
                 }
             }
@@ -1152,11 +1135,17 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 shardRouting,
                 targetNode.getNodeId(),
                 allocation.clusterInfo().getShardSize(shardRouting, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE),
-                type.reason(),
+                MoveReason.of(type, moveDecision.getCanRemainDecision().label()),
                 allocation.changes(),
                 type.recoveryPriority()
             );
-            final ShardRouting shard = relocatingShards.v2();
+            final var inlineShardStarter = allocation.inlineShardStarter();
+            assert inlineShardStarter == null || allocation.isSimulating() : "In-line shard starter should only be active when simulating";
+            // A cannot-remain move is started in-line when simulating, so the model and the next decision in this call see it applied.
+            // Not-preferred and rebalancing moves end the call after one move, so they are left in flight for the caller to start.
+            final ShardRouting shard = inlineShardStarter == null || type != MoveType.CANNOT_REMAIN
+                ? relocatingShards.v2()
+                : inlineShardStarter.apply(relocatingShards.v2());
             targetNode.addShard(projectIndex(shard), shard);
             if (logger.isTraceEnabled()) {
                 logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());
@@ -1733,11 +1722,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                                 shard,
                                 minNode.getNodeId(),
                                 shardSize,
-                                MoveType.REBALANCE.reason(),
+                                MoveReason.REBALANCE,
                                 allocation.changes(),
-                                ShardRouting.RecoveryPriority.RELOCATE_REBALANCING
+                                RecoveryPriority.RELOCATE_REBALANCING
                             ).v1()
-                            : shard.relocate(minNode.getNodeId(), shardSize, ShardRouting.RecoveryPriority.RELOCATE_REBALANCING)
+                            : shard.relocate(minNode.getNodeId(), shardSize, RecoveryPriority.RELOCATE_REBALANCING)
                     );
                     return true;
                 }

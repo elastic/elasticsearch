@@ -35,13 +35,18 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -155,7 +160,7 @@ public class ColumnMappingTests extends ESTestCase {
     public void testAlignToQuerySubsetOfFile() {
         // Query keeps {name, city}; the reader emits that projection (not the file-natural page).
         ExternalSchema query = schema("name", "city");
-        List<Attribute> fileAttrs = schema("name", "age", "city").attributes();
+        List<DatasetField> fileAttrs = schema("name", "age", "city").attributes();
         List<String> perFileCols = List.of("name", "city");
 
         ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
@@ -171,7 +176,7 @@ public class ColumnMappingTests extends ESTestCase {
     public void testAlignToQueryMissingColumnNullFills() {
         // Query wants {name, country}; this file has no country, so the reader emits only name.
         ExternalSchema query = schema("name", "country");
-        List<Attribute> fileAttrs = schema("name", "age").attributes();
+        List<DatasetField> fileAttrs = schema("name", "age").attributes();
         List<String> perFileCols = List.of("name");
 
         ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
@@ -198,8 +203,8 @@ public class ColumnMappingTests extends ESTestCase {
     }
 
     public void testAlignToQueryWideningCastIntToLong() {
-        ExternalSchema query = new ExternalSchema(List.of(longAttr("id"), intAttr("value")));
-        List<Attribute> fileAttrs = List.of(intAttr("id"), intAttr("value"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(List.of(longAttr("id"), intAttr("value"))));
+        List<DatasetField> fileAttrs = ExternalSchema.fieldsOf(List.of(intAttr("id"), intAttr("value")));
         List<String> perFileCols = List.of("id", "value");
 
         ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
@@ -232,7 +237,7 @@ public class ColumnMappingTests extends ESTestCase {
         // FFW Hive: physical [a, city, b] with city partitioned. computeMapping([a, b], physical)
         // is [0, 2], but the reader emits the projected page [a, b], so indices must be [0, 1].
         ExternalSchema query = schema("a", "b");
-        List<Attribute> fileAttrs = schema("a", "city", "b").attributes();
+        List<DatasetField> fileAttrs = schema("a", "city", "b").attributes();
         List<String> perFileCols = List.of("a", "b");
 
         ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
@@ -245,7 +250,7 @@ public class ColumnMappingTests extends ESTestCase {
 
     public void testAlignToQueryFollowsQuerySchemaOrder() {
         ExternalSchema query = schema("b", "a");
-        List<Attribute> fileAttrs = schema("a", "city", "b").attributes();
+        List<DatasetField> fileAttrs = schema("a", "city", "b").attributes();
         // perFileQueryProjection walks the file schema, so the reader's page is [a, b].
         List<String> perFileCols = List.of("a", "b");
 
@@ -258,8 +263,8 @@ public class ColumnMappingTests extends ESTestCase {
 
     public void testAlignToQueryRejectsUnsupportedCastTarget() {
         // LONG→INTEGER is a DeclaredTypeCoercions pair, but INTEGER is not a CastType target.
-        ExternalSchema query = new ExternalSchema(List.of(intAttr("id")));
-        List<Attribute> fileAttrs = List.of(longAttr("id"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(List.of(intAttr("id"))));
+        List<DatasetField> fileAttrs = ExternalSchema.fieldsOf(List.of(longAttr("id")));
         List<String> perFileCols = List.of("id");
 
         IllegalArgumentException e = expectThrows(
@@ -277,8 +282,9 @@ public class ColumnMappingTests extends ESTestCase {
     public void testMapFiltersNoMissingNoCasts() {
         // Identity mapping, no casts: filter list returns unchanged.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, null);
-        ExternalSchema query = schema("name", "age");
-        Expression filter = greaterThan(query.get(1), 18);
+        List<Attribute> queryAttrs = List.of(attr("name"), attr("age"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression filter = greaterThan(queryAttrs.get(1), 18);
 
         List<Expression> adapted = mapping.mapFilters(List.of(filter), query);
 
@@ -291,10 +297,11 @@ public class ColumnMappingTests extends ESTestCase {
         // column resolves to UNKNOWN → FALSE in WHERE context, making the entire AND
         // unsatisfiable. Result: empty list (no pushdown; RECHECK still runs the original filter).
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, 1 }, null);
-        ExternalSchema query = new ExternalSchema(List.of(intAttr("id"), intAttr("age"), intAttr("score")));
-        Expression idFilter = greaterThan(query.get(0), 10);
-        Expression ageFilter = greaterThan(query.get(1), 18);
-        Expression scoreFilter = greaterThan(query.get(2), 100);
+        List<Attribute> queryAttrs = List.of(intAttr("id"), intAttr("age"), intAttr("score"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression idFilter = greaterThan(queryAttrs.get(0), 10);
+        Expression ageFilter = greaterThan(queryAttrs.get(1), 18);
+        Expression scoreFilter = greaterThan(queryAttrs.get(2), 100);
 
         List<Expression> adapted = mapping.mapFilters(List.of(idFilter, ageFilter, scoreFilter), query);
 
@@ -305,8 +312,9 @@ public class ColumnMappingTests extends ESTestCase {
         // `age` was widened INT → LONG at the coordinator. The file reads it as INT, so the
         // literal in `age > 18L` needs to invert through the cast to compare INT-to-INT.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { null, DataType.LONG });
-        ExternalSchema query = new ExternalSchema(List.of(intAttr("id"), longAttr("age")));
-        Expression ageFilter = greaterThan(query.get(1), 18L);
+        List<Attribute> queryAttrs = List.of(intAttr("id"), longAttr("age"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression ageFilter = greaterThan(queryAttrs.get(1), 18L);
 
         List<Expression> adapted = mapping.mapFilters(List.of(ageFilter), query);
 
@@ -315,24 +323,47 @@ public class ColumnMappingTests extends ESTestCase {
         assertEquals(1, adapted.size());
     }
 
-    public void testMapFiltersDropsConjunctOnKeywordCast() {
+    public void testMapFiltersSkipsConjunctOnKeywordCast() {
         // The UBN KEYWORD fallback installs a stringify cast that has no safe inverse — "1" < "10"
         // is lexicographic, not numeric, so a pushed literal would produce wrong row-group skips.
-        // `mapFilters` must withhold the column name from the per-file allowlist so
-        // {@link FilterAdaptation} drops the conjunct entirely; RECHECK reruns the original
-        // predicate against the unified-shape page. The downstream AND-collapse semantics in
-        // FilterAdaptation treat a value comparison on a withheld column as unsatisfiable, so
-        // the whole pushdown empties for this file — equivalent to the missing-column case in
-        // {@link #testMapFiltersDropsAllWhenValueComparisonOnMissingColumn}. The empty pushdown
-        // is correct: RECHECK still runs the predicate post-stringification.
+        // The conjunct on that present-but-unadaptable column is left unpushed, while an
+        // independent conjunct remains available for file-level skipping.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { null, DataType.KEYWORD });
-        ExternalSchema query = new ExternalSchema(List.of(intAttr("id"), intAttr("col")));
-        Expression idFilter = greaterThan(query.get(0), 10);
-        Expression colFilter = greaterThan(query.get(1), 5);
+        List<Attribute> queryAttrs = List.of(intAttr("id"), intAttr("col"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression idFilter = greaterThan(queryAttrs.get(0), 10);
+        Expression colFilter = greaterThan(queryAttrs.get(1), 5);
 
         List<Expression> adapted = mapping.mapFilters(List.of(idFilter, colFilter), query);
 
-        assertTrue("filter on KEYWORD-cast column collapses pushdown; RECHECK is the backstop", adapted.isEmpty());
+        assertEquals(List.of(idFilter), adapted);
+    }
+
+    public void testMapFiltersDoesNotPushOrWithUnadaptableDoubleCast() {
+        ColumnMapping widenedMapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { DataType.DOUBLE, null });
+        List<Attribute> queryAttrs = List.of(doubleAttr("x"), longAttr("y"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression yEqualsTwo = new Equals(Source.EMPTY, queryAttrs.get(1), new Literal(Source.EMPTY, 2L, DataType.LONG));
+        Expression filter = new Or(Source.EMPTY, new IsNotNull(Source.EMPTY, queryAttrs.get(0)), yEqualsTwo);
+
+        assertEquals(List.of(), widenedMapping.mapFilters(List.of(filter), query));
+
+        ColumnMapping missingMapping = new ColumnMapping(new int[] { -1, 0 }, null);
+        assertEquals(
+            "an actually absent x still simplifies the OR",
+            List.of(yEqualsTwo),
+            missingMapping.mapFilters(List.of(filter), query)
+        );
+    }
+
+    public void testMapFiltersSkipsConjunctOnDateNanosCast() {
+        ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { DataType.DATE_NANOS, null });
+        List<Attribute> queryAttrs = List.of(typedAttr("timestamp", DataType.DATE_NANOS), longAttr("id"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression timestampFilter = new IsNotNull(Source.EMPTY, queryAttrs.get(0));
+        Expression idFilter = greaterThan(queryAttrs.get(1), 10L);
+
+        assertEquals(List.of(idFilter), mapping.mapFilters(List.of(timestampFilter, idFilter), query));
     }
 
     public void testMapFiltersKeywordCastWithoutReferencingFilterLeavesPushdownUnchanged() {
@@ -340,8 +371,9 @@ public class ColumnMappingTests extends ESTestCase {
         // Withholding the column from the allowlist only matters when a filter mentions it; an
         // id-only filter still pushes through.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { null, DataType.KEYWORD });
-        ExternalSchema query = new ExternalSchema(List.of(intAttr("id"), intAttr("col")));
-        Expression idFilter = greaterThan(query.get(0), 10);
+        List<Attribute> queryAttrs = List.of(intAttr("id"), intAttr("col"));
+        ExternalSchema query = new ExternalSchema(ExternalSchema.fieldsOf(queryAttrs));
+        Expression idFilter = greaterThan(queryAttrs.get(0), 10);
 
         List<Expression> adapted = mapping.mapFilters(List.of(idFilter), query);
 
@@ -1072,8 +1104,16 @@ public class ColumnMappingTests extends ESTestCase {
         return new ReferenceAttribute(Source.EMPTY, null, name, DataType.LONG, Nullability.TRUE, null, false);
     }
 
+    private static Attribute doubleAttr(String name) {
+        return typedAttr(name, DataType.DOUBLE);
+    }
+
+    private static Attribute typedAttr(String name, DataType type) {
+        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
+    }
+
     private static ExternalSchema schema(String... names) {
-        return new ExternalSchema(java.util.Arrays.stream(names).<Attribute>map(ColumnMappingTests::attr).toList());
+        return new ExternalSchema(ExternalSchema.fieldsOf(Arrays.stream(names).<Attribute>map(ColumnMappingTests::attr).toList()));
     }
 
     private static Attribute attr(String name) {

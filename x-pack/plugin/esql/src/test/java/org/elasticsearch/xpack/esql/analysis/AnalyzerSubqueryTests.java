@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -62,6 +63,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1862,6 +1864,35 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
                     "Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]"
                 )
             );
+    }
+
+    /**
+     * A known outer {@code METADATA} name that reaches the analyzer unresolved is typed on the wrapper, so the wrapper's message lists
+     * only the unknown name next to it and the known name adds no line of its own.
+     */
+    public void testUnresolvedKnownOuterMetadataNameIsTypedOnSubquery() {
+        LogicalPlan parsed = TEST_PARSER.parseQuery("FROM (FROM test) METADATA _index, _bogus");
+        LogicalPlan plan = parsed.transformUp(
+            UnresolvedMetadata.class,
+            um -> new UnresolvedMetadata(
+                um.source(),
+                um.child(),
+                um.metadataFields()
+                    .stream()
+                    .map(
+                        f -> f instanceof MetadataAttribute known
+                            ? new UnresolvedMetadataAttributeExpression(known.source(), known.name())
+                            : f
+                    )
+                    .toList()
+            )
+        );
+        var analyzer = analyzer().addDefaultIndex().buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(plan));
+        assertThat(
+            e.getMessage(),
+            equalTo("Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]")
+        );
     }
 
     /**

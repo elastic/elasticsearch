@@ -9,11 +9,14 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
@@ -22,9 +25,11 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -334,6 +339,29 @@ public class AnalyzerEqlTests extends ESTestCase {
                 "EQL missing_index \"process where true\" METADATA _score",
                 equalTo("Found 1 problem\nline 1:1: Unknown index [missing_index]")
             );
+    }
+
+    /**
+     * A relation that already carries the index's message still has its known {@code METADATA} names typed, so the missing index is
+     * reported alone.
+     */
+    public void testUnknownIndexAlreadyReportedTypesKnownMetadata() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+
+        String message = "Unknown index [missing_index]";
+        UnresolvedEqlRelation relation = new UnresolvedEqlRelation(
+            Source.EMPTY,
+            new IndexPattern(Source.EMPTY, "missing_index"),
+            "process where true",
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            false,
+            List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.SCORE)),
+            message
+        );
+        var analyzer = analyzer().addIndex("missing_index", IndexResolution.invalid(message)).buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(relation));
+        assertThat(e.getMessage(), equalTo("Found 1 problem\nline -1:-1: " + message));
     }
 
     public void testEmptyMappingWithMetadataYieldsMetadataOnlySchema() {

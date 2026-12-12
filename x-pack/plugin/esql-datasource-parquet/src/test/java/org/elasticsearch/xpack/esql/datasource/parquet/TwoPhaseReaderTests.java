@@ -33,6 +33,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.AbstractBlockRefCounted;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -85,6 +87,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -2689,6 +2692,243 @@ public class TwoPhaseReaderTests extends ESTestCase {
             }
             throw t;
         }
+    }
+
+    /**
+     * An {@link AssertionError} thrown during warning emission (after RG 0 rejected and RG 1
+     * Batch 0 entered {@code predicateBatches}) must release all owned blocks and leave
+     * {@code breaker.getUsed() == 0} on both single-phase and two-phase reads.
+     */
+    public void testAssertionErrorDuringLateMatWarningReleasesBlocksAndBreaker() throws Exception {
+        byte[] data = buildWarningErrorThreeRgFixture();
+        for (boolean nativeAsync : List.of(false, true)) {
+            LimitedBreaker trackingBreaker = new LimitedBreaker("error-cleanup-test", ByteSizeValue.ofMb(64));
+            AssertionError err = runWarningErrorRead(data, trackingBreaker, nativeAsync);
+            assertEquals("injected warning error", err.getMessage());
+            assertEquals("breaker leak on AssertionError (async=" + nativeAsync + ")", 0L, trackingBreaker.getUsed());
+        }
+    }
+
+    /**
+     * A release-time {@link Error} on the first owned block must not leave sibling blocks open
+     * or replace the primary {@link Error}.
+     */
+    public void testCleanupErrorReleasesSiblingBlocksAndPreservesPrimary() throws Exception {
+        for (Throwable cleanupErr : List.of(new AssertionError("cleanup assertion"), new Error("cleanup error"))) {
+            LimitedBreaker breaker = new LimitedBreaker("cleanup-sibling-test", ByteSizeValue.ofMb(1));
+            BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+            Block first = factory.newLongArrayVector(new long[] { 1L, 2L }, 2).asBlock();
+            Block second = factory.newLongArrayVector(new long[] { 3L, 4L }, 2).asBlock();
+            ((AbstractBlockRefCounted) first).attachReleasable(() -> {
+                if (cleanupErr instanceof Error err) {
+                    throw err;
+                }
+            });
+            AssertionError primary = new AssertionError("primary failure");
+            ParquetReadFailures.closePreservingCause(primary, first, second);
+            assertTrue("first block must be released", ((AbstractBlockRefCounted) first).isReleased());
+            assertTrue(
+                "second sibling block must be released even when first close throws Error",
+                ((AbstractBlockRefCounted) second).isReleased()
+            );
+            assertEquals("no breaker bytes may remain live", 0L, breaker.getUsed());
+            assertThat(Arrays.asList(primary.getSuppressed()), org.hamcrest.Matchers.hasItem(cleanupErr));
+        }
+    }
+
+    private byte[] buildWarningErrorThreeRgFixture() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("error_cleanup_schema");
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(buildOutputFile(baos))
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withRowGroupRowCountLimit(3_000)
+                .withPageRowCountLimit(500)
+                .withDictionaryEncoding(false)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < 9_000; i++) {
+                Group g = new SimpleGroupFactory(schema).newGroup();
+                long keep = (i == 3_010 || i == 3_500 || i == 3_502) ? 1L : (i >= 3_000 && i < 6_000 ? 0L : (i % 2 == 0 ? 0L : 2L));
+                String x = i == 3_502 ? "bad" : (i >= 3_000 && i < 6_000 ? "41" : "10");
+                g.add("keep", keep);
+                g.add("x", x);
+                g.add("label", "e".repeat(512) + "_" + i);
+                writer.write(g);
+            }
+        }
+        byte[] data = baos.toByteArray();
+        assertThat(data.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        return data;
+    }
+
+    public void testZeroSurvivorBatchCloseErrorDoesNotDoubleClosePredicateBlock() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep1")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep2")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("zero_survivor_close_error_schema");
+        byte[] data = buildThreeRgStagedFixture(schema, 9_000, 3_000, 500, null, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            // Batch 0 of RG 0 (rows 0..499): min/max stats include 1 for both columns, yet no row
+            // satisfies keep1 == 1 && keep2 == 1 (survivorCount == 0). Row 500 matches so RG 0 is kept.
+            long k1 = (i == 0 || i == 500 || i >= 3_000) ? 1L : 0L;
+            long k2 = (i == 1 || i == 500 || i >= 3_000) ? 1L : 0L;
+            g.add("keep1", k1);
+            g.add("keep2", k2);
+            g.add("label", "z".repeat(512) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute keep1Attr = new ReferenceAttribute(Source.EMPTY, "keep1", DataType.LONG);
+        ReferenceAttribute keep2Attr = new ReferenceAttribute(Source.EMPTY, "keep2", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keep1Attr, keep2Attr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Equals(Source.EMPTY, keep1Attr, new Literal(Source.EMPTY, 1L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keep2Attr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+
+        AtomicBoolean threwCloseError = new AtomicBoolean();
+        LimitedBreaker zeroSurvivorCloseErrorBreaker = new LimitedBreaker("zero-survivor-close-error", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                super.addWithoutBreaking(bytes);
+                if (bytes < 0 && threwCloseError.get() == false) {
+                    boolean inDecodePredicateBatch = StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("OptimizedParquetColumnIterator")
+                                    && f.getMethodName().equals("decodePredicateBatch")
+                            )
+                        );
+                    if (inDecodePredicateBatch && threwCloseError.compareAndSet(false, true)) {
+                        throw new AssertionError("zero-survivor close boom");
+                    }
+                }
+            }
+        };
+
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(zeroSurvivorCloseErrorBreaker)
+            .build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed);
+        CountingStorageObject obj = new CountingStorageObject(data, true);
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> readAllPagesWithContext(reader, obj, stagedContext(schemaAttrs, 500, ErrorPolicy.STRICT, null), null).forEach(
+                Page::releaseBlocks
+            )
+        );
+        assertEquals("zero-survivor close boom", err.getMessage());
+        assertTrue("expected zero-survivor close Error in decodePredicateBatch", threwCloseError.get());
+        assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+        assertEquals("sibling predicate blocks must still close", 0L, zeroSurvivorCloseErrorBreaker.getUsed());
+    }
+
+    public void testTwoPhaseProjectionEmissionErrorReleasesDetachedBlocks() throws Exception {
+        byte[] data = buildWarningErrorThreeRgFixture();
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD), xAttr);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        AtomicBoolean threwInEmission = new AtomicBoolean();
+        LimitedBreaker breaker = new LimitedBreaker("emission-error", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 0
+                    && threwInEmission.get() == false
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("OptimizedParquetColumnIterator")
+                                    && f.getMethodName().equals("nextTwoPhaseBatch")
+                            )
+                        )
+                    && threwInEmission.compareAndSet(false, true)) {
+                    throw new AssertionError("projection emission error");
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of("x"));
+        CountingStorageObject obj = new CountingStorageObject(data, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> readAllPagesWithContext(
+                reader,
+                obj,
+                stagedContext(schemaAttrs, 500, ErrorPolicy.PERMISSIVE, msg -> {}),
+                it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            ).forEach(Page::releaseBlocks)
+        );
+        assertEquals("projection emission error", err.getMessage());
+        assertTrue("expected Error during nextTwoPhaseBatch projection read", threwInEmission.get());
+        assertThat(iterRef.get().twoPhaseRowGroupsAllFiltered(), greaterThan(0L));
+        assertEquals("detached emission and predicate blocks must be released on Error", 0L, breaker.getUsed());
+    }
+
+    private AssertionError runWarningErrorRead(byte[] data, CircuitBreaker breaker, boolean nativeAsync) {
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        List<Attribute> schemaAttrs = List.of(keepAttr, xAttr, new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null),
+                new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null)
+            )
+        );
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed)
+            .withDeclaredTypeColumns(Set.of("x"));
+        CountingStorageObject obj = new CountingStorageObject(data, nativeAsync);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        AtomicBoolean sawAllFilteredBeforeThrow = new AtomicBoolean();
+        FormatReadContext context = stagedContext(schemaAttrs, 500, ErrorPolicy.PERMISSIVE, msg -> {
+            OptimizedParquetColumnIterator it = iterRef.get();
+            sawAllFilteredBeforeThrow.set(it != null && it.twoPhaseRowGroupsAllFiltered() > 0L);
+            throw new AssertionError("injected warning error");
+        });
+        AssertionError err = expectThrows(
+            AssertionError.class,
+            () -> readAllPagesWithContext(reader, obj, context, it -> iterRef.set((OptimizedParquetColumnIterator) it)).forEach(
+                Page::releaseBlocks
+            )
+        );
+        if (nativeAsync) {
+            assertTrue(
+                "nativeAsync fixture must enter two-phase Phase-1 "
+                    + "(expected positive twoPhaseRowGroupsAllFiltered before second-group failure)",
+                sawAllFilteredBeforeThrow.get()
+            );
+            assertThat(iterRef.get().twoPhaseRowGroupsAllFiltered(), greaterThan(0L));
+        }
+        return err;
     }
 
     private byte[] buildParquetWithPageSize(MessageType schema, int rowCount, int pageSize, IntFunction<Group> rowFactory)

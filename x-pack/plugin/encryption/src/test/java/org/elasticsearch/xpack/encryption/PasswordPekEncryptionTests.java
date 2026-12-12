@@ -6,15 +6,18 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.PekEncryption.WrappedKey;
 
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class PasswordPekEncryptionTests extends ESTestCase {
@@ -113,5 +116,73 @@ public class PasswordPekEncryptionTests extends ESTestCase {
         assertThrows(Exception.class, () -> enc.unwrap(wrappedOld.wrapped(), wrappedOld.passwordId()));
         // New wrapped bytes unwrap correctly.
         assertThat(enc.unwrap(wrappedNew.wrapped(), wrappedNew.passwordId()), equalTo(plaintext));
+    }
+
+    public void testKeyPersistFailureOnlyAfterAFailedPersistAndUntilTheSettingsChange() {
+        AtomicReference<Settings> settingsRef = new AtomicReference<>(Settings.EMPTY);
+        PasswordPekEncryption enc = new PasswordPekEncryption(settingsRef::get);
+        assertNull(enc.keyPersistFailure());
+
+        enc.onWrapForGatewayFailed(new ElasticsearchException("test"));
+        assertThat(enc.keyPersistFailure(), containsString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY));
+
+        settingsRef.set(activePasswordIdOnly("v1"));
+        assertNull(enc.keyPersistFailure());
+
+        enc.onWrapForGatewayFailed(new ElasticsearchException("test"));
+        assertThat(enc.keyPersistFailure(), containsString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v1"));
+
+        settingsRef.set(settingsWithPassword("v1", "password-fips-ok-v1"));
+        assertNull(enc.keyPersistFailure());
+    }
+
+    public void testIgnoresFailureIfSettingsWereFixedSince() {
+        PasswordPekEncryption enc = new PasswordPekEncryption(() -> settingsWithPassword("v1", "password-fips-ok-v1"));
+        MockLog.assertThatLogger(
+            () -> enc.onWrapForGatewayFailed(new ElasticsearchException("failed before a reload")),
+            PasswordPekEncryption.class,
+            new MockLog.UnseenEventExpectation("no warn", PasswordPekEncryption.class.getCanonicalName(), Level.WARN, "*")
+        );
+        assertNull(enc.keyPersistFailure());
+    }
+
+    public void testWarnsOncePerSettings() {
+        AtomicReference<Settings> settingsRef = new AtomicReference<>(Settings.EMPTY);
+        PasswordPekEncryption enc = new PasswordPekEncryption(settingsRef::get);
+        String logger = PasswordPekEncryption.class.getCanonicalName();
+
+        MockLog.assertThatLogger(
+            () -> enc.onWrapForGatewayFailed(new ElasticsearchException("test")),
+            PasswordPekEncryption.class,
+            new MockLog.SeenEventExpectation(
+                "warn",
+                logger,
+                Level.WARN,
+                "*[" + ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY + "] is not configured*"
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> enc.onWrapForGatewayFailed(new ElasticsearchException("test")),
+            PasswordPekEncryption.class,
+            new MockLog.UnseenEventExpectation("no warn with the same settings", logger, Level.WARN, "*")
+        );
+
+        settingsRef.set(activePasswordIdOnly("v1"));
+        MockLog.assertThatLogger(
+            () -> enc.onWrapForGatewayFailed(new ElasticsearchException("test")),
+            PasswordPekEncryption.class,
+            new MockLog.SeenEventExpectation(
+                "warn after the settings change",
+                logger,
+                Level.WARN,
+                "*[" + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + "v1] is not configured*"
+            )
+        );
+    }
+
+    private static Settings activePasswordIdOnly(String passwordId) {
+        MockSecureSettings secure = new MockSecureSettings();
+        secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, passwordId);
+        return Settings.builder().setSecureSettings(secure).build();
     }
 }

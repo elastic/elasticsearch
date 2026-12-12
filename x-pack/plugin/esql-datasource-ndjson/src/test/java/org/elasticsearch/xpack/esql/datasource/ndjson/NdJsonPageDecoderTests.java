@@ -1267,6 +1267,51 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
+     * The decoder, not Jackson, polices repeats, so a repeat inside a subtree the projection skips undecoded (a nested
+     * object, an object inside an array, deeper still) must still drop the line, while the same name in sibling
+     * objects, array elements or different nesting levels must not.
+     */
+    public void testRepeatedKeyInsideSkippedSubtreeIsRejected() throws IOException {
+        for (String bad : List.of(
+            "{\"v\":2,\"x\":{\"a\":1,\"a\":2}}",
+            "{\"v\":2,\"x\":[1,{\"a\":1,\"b\":2,\"c\":3,\"a\":4}]}",
+            "{\"v\":2,\"x\":{\"y\":[{\"z\":{\"q\":1,\"q\":2}}]}}",
+            "{\"x\":{\"a\":1},\"v\":2,\"x\":3}"
+        )) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":5}\n";
+            try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(bad, 2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+            }
+            drainWarnings();
+        }
+        String good = "{\"v\":1,\"x\":{\"v\":1,\"a\":{\"a\":1}},\"y\":[{\"a\":1},{\"a\":2}]}\n{\"v\":2,\"x\":{\"v\":1}}\n";
+        try (Page page = decodeOneColumn(good, DataType.LONG, ErrorPolicy.STRICT)) {
+            assertEquals(2, page.getPositionCount());
+        }
+    }
+
+    /**
+     * Names past the per-node slot cap are checked through a fallback set, so a repeat among them is still caught, and
+     * it is scoped to one object: the same overflow names on the next record are fine.
+     */
+    public void testRepeatedKeyPastSlotCapIsRejected() throws IOException {
+        StringBuilder wide = new StringBuilder("{\"v\":1");
+        for (int i = 0; i < NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 2; i++) {
+            wide.append(",\"k").append(i).append("\":").append(i);
+        }
+        String clean = wide + "}";
+        String repeat = wide + ",\"k" + (NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 7) + "\":0}";
+        String ndjson = clean + "\n" + repeat + "\n" + clean + "\n";
+        try (Page page = decodeOneColumn(ndjson, DataType.LONG, ErrorPolicy.PERMISSIVE)) {
+            assertEquals("only the record repeating an overflow name drops", 2, page.getPositionCount());
+        }
+        drainWarnings();
+    }
+
+    /**
      * A scalar where the schema only knows dotted leaf columns for this field (e.g. {@code address.city}/
      * {@code address.zip}) is not a conflict: the schema knows no column named {@code address}, so the scalar names
      * nothing projected and null-fills the row's dotted columns exactly as an unknown field does. Not even STRICT fails.

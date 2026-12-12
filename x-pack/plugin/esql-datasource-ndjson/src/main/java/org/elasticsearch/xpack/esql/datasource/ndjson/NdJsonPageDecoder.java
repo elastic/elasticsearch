@@ -66,6 +66,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -495,7 +496,7 @@ public class NdJsonPageDecoder implements Closeable {
             sourceLocation,
             datetimeFormatter,
             counters,
-            NdJsonUtils.JSON_FACTORY,
+            NdJsonUtils.DECODE_JSON_FACTORY,
             declaredDateFormats,
             warningSink
         );
@@ -630,7 +631,7 @@ public class NdJsonPageDecoder implements Closeable {
             sourceLocation,
             datetimeFormatter,
             counters,
-            NdJsonUtils.JSON_FACTORY,
+            NdJsonUtils.DECODE_JSON_FACTORY,
             declaredDateFormats,
             warningSink
         );
@@ -1704,7 +1705,7 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * Sentinel returned by {@link BlockDecoder#lookupChild} for canonicalised field-name
+     * Sentinel returned by {@link BlockDecoder#resolveChild} for canonicalised field-name
      * {@code String} instances that have been resolved to "no matching projection". One per
      * decoder; only identity comparisons are performed against it (never any method calls), so
      * its inner-class outer-{@code this} binding is irrelevant.
@@ -1760,7 +1761,22 @@ public class NdJsonPageDecoder implements Closeable {
          * code is therefore safe even when an instance does turn over (e.g. canonicaliser rehash).
          */
         @Nullable
-        IdentityHashMap<String, BlockDecoder> identityCache;
+        IdentityHashMap<String, FieldNameSlot> identityCache;
+        /**
+         * Equality-keyed twin of {@link #identityCache}: the slot of every literal name this node has seen, so two
+         * distinct {@code String} instances of one name always share a slot, which the duplicate check depends on.
+         * Bounded by the same cap; a name past it has no slot and is checked through {@link #overflowSeen}.
+         */
+        @Nullable
+        HashMap<String, FieldNameSlot> slotsByName;
+        /** Per slot, the {@link #objectStamp} of the object that last named it; equal to the current stamp = repeat. */
+        int[] seenInObject = new int[0];
+        /** Incremented for every object this node decodes, so {@link #seenInObject} needs no clearing. */
+        int objectStamp;
+        /** Names without a slot (past the cap) seen in the object stamped {@link #overflowStamp}. */
+        @Nullable
+        HashSet<String> overflowSeen;
+        int overflowStamp;
         /**
          * A value of the JSON array filling this column's open entry failed under {@code null_field} and was dropped
          * from it (see {@link #coercionFailure}). Lets {@link #endPositionEntry} tell an entry that every value
@@ -1850,21 +1866,24 @@ public class NdJsonPageDecoder implements Closeable {
             ArrayEntry childEntry = entry == ArrayEntry.NONE ? ArrayEntry.NONE : ArrayEntry.BOTH;
             String fieldName;
             boolean poisoned = false;
+            int stamp = beginObjectScope();
             while ((fieldName = parser.nextFieldName()) != null) {
-                var childDecoder = lookupChild(fieldName);
+                FieldNameSlot slot = lookupSlot(fieldName);
+                rejectRepeat(parser, slot, fieldName, stamp);
+                var childDecoder = slot == null ? resolveChild(fieldName) : slot.target;
                 parser.nextToken();
                 if (childDecoder == unprojected || poisoned) {
                     // Unknown/unprojected field: advance to its value then skip (no decode).
                     // For string values nextFieldName() uses _skipString() internally on the next
                     // call, so we avoid _finishString2 for non-projected string fields.
                     // Also used to drain remaining fields after a child poisoned this position.
-                    parser.skipChildren();
+                    skipValue(parser);
                 } else {
                     try {
                         childDecoder.decodeValue(parser, childEntry);
                     } catch (PoisonedPositionException e) {
                         poisoned = true;
-                        parser.skipChildren(); // drain current field's value, then loop drains the rest
+                        skipValue(parser); // drain current field's value, then loop drains the rest
                     }
                 }
             }
@@ -1875,45 +1894,48 @@ public class NdJsonPageDecoder implements Closeable {
         }
 
         /**
-         * Resolve {@code fieldName} to either a projected child {@link BlockDecoder} or the
-         * {@link #unprojected} sentinel, using an identity-keyed cache to avoid the
-         * {@link String#hashCode}/{@link HashMap#get} pair on repeat occurrences of the same
-         * canonicalised {@code String} instance.
-         * <p>
-         * On cache miss (first time this object's decoder sees this identity) the call falls
-         * back to {@code children.get(fieldName)}, then, for a dotted name, to
-         * {@link #resolveDottedPath}, and primes the cache with either the resolved decoder or
-         * {@link #unprojected}. So the flat spelling of a dotted column costs one walk of its
-         * segments the first time this decoder sees that name instance, and an identity compare
-         * afterwards. The fallback count is exposed via {@link #hashMapFallbacks()}
-         * so tests can pin that the cache is doing its job.
-         * <p>
-         * When {@code children} is {@code null} the decoder cannot match any projection, so the
-         * loop short-circuits to {@link #unprojected} without allocating an identity cache or
-         * incrementing the fallback counter — there is no HashMap probe to avoid in that case.
-         * <p>
-         * The cache is bounded at {@link #identityCacheMaxEntries()} entries to keep
-         * dynamic-key NDJSON inputs (per-tenant column names, event ids embedded as JSON keys,
-         * sparse extensions) from growing the cache without bound. Once full it stops accepting
-         * new entries — existing entries keep serving identity hits and the rest pay the
-         * {@code HashMap} probe — so correctness degrades to "no cache" for the tail, not to a
-         * memory leak.
+         * The slot for {@code fieldName} on this node, created on first sight, or {@code null} once the node holds
+         * {@link #identityCacheMaxEntries()} slots and this name is not among them.
          */
-        private BlockDecoder lookupChild(String fieldName) {
-            if (children == null) {
-                return unprojected;
-            }
-            int maxEntries = identityCacheMaxEntries();
+        @Nullable
+        private FieldNameSlot lookupSlot(String fieldName) {
             if (identityCache == null) {
                 // Seed to the floor-sized working set so narrow projections over wide objects avoid rehashing
                 // during warm-up as unprojected names fill it.
                 identityCache = new IdentityHashMap<>(identityCacheInitialSize());
+                slotsByName = new HashMap<>();
             }
-            BlockDecoder cached = identityCache.get(fieldName);
+            FieldNameSlot cached = identityCache.get(fieldName);
             if (cached != null) {
                 return cached;
             }
             hashMapFallbacks++;
+            int maxEntries = identityCacheMaxEntries();
+            FieldNameSlot slot = slotsByName.get(fieldName);
+            if (slot == null) {
+                if (slotsByName.size() >= maxEntries) {
+                    return null;
+                }
+                slot = new FieldNameSlot(fieldName, slotsByName.size(), resolveChild(fieldName));
+                slotsByName.put(fieldName, slot);
+                if (seenInObject.length <= slot.id) {
+                    seenInObject = Arrays.copyOf(seenInObject, Math.max(16, seenInObject.length * 2));
+                }
+            }
+            if (identityCache.size() < maxEntries) {
+                identityCache.put(fieldName, slot);
+            }
+            return slot;
+        }
+
+        /**
+         * Resolve {@code fieldName} to a projected child {@link BlockDecoder} or the {@link #unprojected} sentinel: a
+         * direct child, else, for a dotted name, the node its path lands on.
+         */
+        private BlockDecoder resolveChild(String fieldName) {
+            if (children == null) {
+                return unprojected;
+            }
             BlockDecoder resolved = children.get(fieldName);
             if (resolved == null && NdJsonUtils.isFieldPath(fieldName)) {
                 // A dot in a key is not part of a literal name here, so the key addresses a path.
@@ -1921,11 +1943,43 @@ public class NdJsonPageDecoder implements Closeable {
                 // as an unknown field is.
                 resolved = resolveDottedPath(fieldName);
             }
-            BlockDecoder toCache = resolved == null ? unprojected : resolved;
-            if (identityCache.size() < maxEntries) {
-                identityCache.put(fieldName, toCache);
+            return resolved == null ? unprojected : resolved;
+        }
+
+        /** Opens the duplicate-name scope of one object decoded at this node and returns its stamp. */
+        private int beginObjectScope() {
+            int stamp = ++objectStamp;
+            if (stamp == 0) {
+                Arrays.fill(seenInObject, 0);
+                stamp = objectStamp = 1;
             }
-            return toCache;
+            return stamp;
+        }
+
+        /**
+         * Rejects a name already read in the current object, as Jackson's {@code STRICT_DUPLICATE_DETECTION} does: same
+         * exception type and message, so {@link #onNdjsonLineParseError} classifies and handles it unchanged. A node is
+         * never decoded inside itself, so one stamp per node is enough.
+         */
+        private void rejectRepeat(JsonParser parser, @Nullable FieldNameSlot slot, String fieldName, int stamp)
+            throws JsonParseException {
+            if (slot != null) {
+                if (seenInObject[slot.id] == stamp) {
+                    throw duplicateField(parser, fieldName);
+                }
+                seenInObject[slot.id] = stamp;
+                return;
+            }
+            if (overflowSeen == null) {
+                overflowSeen = new HashSet<>();
+            }
+            if (overflowStamp != stamp) {
+                overflowSeen.clear();
+                overflowStamp = stamp;
+            }
+            if (overflowSeen.add(fieldName) == false) {
+                throw duplicateField(parser, fieldName);
+            }
         }
 
         /**
@@ -1980,7 +2034,7 @@ public class NdJsonPageDecoder implements Closeable {
          * schema that a given file may address at one level only.
          */
         private int identityCacheInitialSize() {
-            return Math.max(IDENTITY_CACHE_MIN_CAP, children.size() * IDENTITY_CACHE_FANOUT_MULT);
+            return Math.max(IDENTITY_CACHE_MIN_CAP, (children == null ? 0 : children.size()) * IDENTITY_CACHE_FANOUT_MULT);
         }
 
         /**
@@ -2182,7 +2236,7 @@ public class NdJsonPageDecoder implements Closeable {
             if (dataType == DataType.NULL) {
                 // Don't do anything. We must do a single appendNull() on null blocks, this will be done
                 // at the end of decodePage() when we check that all blocks have moved forward.
-                parser.skipChildren();
+                skipValue(parser);
                 return;
             }
 
@@ -2255,7 +2309,7 @@ public class NdJsonPageDecoder implements Closeable {
                                 );
                             }
                         }
-                        parser.skipChildren(); // no-op for scalar/null tokens; safe to call here
+                        skipValue(parser); // no-op for scalar/null tokens; safe to call here
                         first = parser.nextToken();
                     }
                     if (first == JsonToken.END_ARRAY) {
@@ -2285,7 +2339,7 @@ public class NdJsonPageDecoder implements Closeable {
                         endPositionEntry(includeChildren);
                     } catch (PoisonedPositionException e) {
                         while (parser.nextToken() != JsonToken.END_ARRAY) {
-                            parser.skipChildren();
+                            skipValue(parser);
                         }
                         cancelAndNullPositionEntry(includeChildren);
                     }
@@ -2300,7 +2354,7 @@ public class NdJsonPageDecoder implements Closeable {
                         // enclosing array handler can drain its own remaining elements
                         // and cancel the position entry correctly.
                         while (parser.nextToken() != JsonToken.END_ARRAY) {
-                            parser.skipChildren();
+                            skipValue(parser);
                         }
                         throw e;
                     }
@@ -2333,14 +2387,14 @@ public class NdJsonPageDecoder implements Closeable {
                                 parser.getTokenLocation()
                             );
                         }
-                        parser.skipChildren();
+                        skipValue(parser);
                         return;
                     }
                     // The object's members address flattened names under this one (a.b, a.b.c), none of which is a
                     // column here. This node has no children. They are unreachable exactly as an unprojected
                     // field is, so they are skipped silently and this node's cell is left for the end-of-record
                     // fill. The scalar this column resolved to is not contradicted by an object at the same name.
-                    parser.skipChildren();
+                    skipValue(parser);
                     return;
                 }
                 decodeObject(parser, entry);
@@ -2373,7 +2427,7 @@ public class NdJsonPageDecoder implements Closeable {
                         );
                     }
                 }
-                parser.skipChildren();
+                skipValue(parser);
                 return;
             }
 
@@ -2712,7 +2766,7 @@ public class NdJsonPageDecoder implements Closeable {
                 // not double-count it: CsvFormatReader charges the error budget once per dropped row (it stops at the
                 // first bad field), not once per bad field. Further coercion failures on the same doomed record must
                 // not consume the budget again.
-                parser.skipChildren();
+                skipValue(parser);
                 nullPolicyDecidedCell(builder, inArray);
                 if (inArray) {
                     // Inside an array, a normal return would let the array loop call endPositionEntry with no
@@ -2735,7 +2789,7 @@ public class NdJsonPageDecoder implements Closeable {
                 + "] as ["
                 + target.typeName()
                 + "]";
-            parser.skipChildren();
+            skipValue(parser);
             if (errorPolicy.isStrict()) {
                 // Mirror CsvFormatReader.onRowErrorImpl's field-error hint so the fail-fast message is actionable,
                 // and its client-class exception so an unrepresentable value is a 400 rather than a 500.
@@ -2816,6 +2870,61 @@ public class NdJsonPageDecoder implements Closeable {
      * on the failure path, since no stack context is needed — the error details are recorded by
      * {@link BlockDecoder#coercionFailure} before throwing.
      */
+    /** One literal field name read directly inside objects decoded by one {@link BlockDecoder}. */
+    private static final class FieldNameSlot {
+        final String name;
+        final int id;
+        /** The projected child the name resolves to, or {@link #unprojected}. */
+        final BlockDecoder target;
+
+        FieldNameSlot(String name, int id, BlockDecoder target) {
+            this.name = name;
+            this.id = id;
+            this.target = target;
+        }
+    }
+
+    /** The exception, and message, Jackson's {@code STRICT_DUPLICATE_DETECTION} raises for a repeated name. */
+    private static JsonParseException duplicateField(JsonParser parser, String fieldName) {
+        return new JsonParseException(parser, "Duplicate field '" + fieldName + "'");
+    }
+
+    /**
+     * {@link JsonParser#skipChildren()} that also rejects a name repeated within any object of the skipped subtree.
+     * {@link NdJsonUtils#DECODE_JSON_FACTORY} leaves duplicate detection to the decoder, so a subtree the projection
+     * does not decode must still be checked, or whether a record drops would depend on what the query projects.
+     * Allocates only when the value is an object or array.
+     */
+    private static void skipValue(JsonParser parser) throws IOException {
+        JsonToken token = parser.currentToken();
+        if (token != JsonToken.START_OBJECT && token != JsonToken.START_ARRAY) {
+            return;
+        }
+        // One entry per open container: the names read so far for an object, null for an array.
+        ArrayList<HashSet<String>> scopes = new ArrayList<>();
+        scopes.add(token == JsonToken.START_OBJECT ? new HashSet<>() : null);
+        while (scopes.isEmpty() == false) {
+            token = parser.nextToken();
+            if (token == null) {
+                return;
+            }
+            switch (token) {
+                case FIELD_NAME -> {
+                    String name = parser.currentName();
+                    if (scopes.getLast().add(name) == false) {
+                        throw duplicateField(parser, name);
+                    }
+                }
+                case START_OBJECT -> scopes.add(new HashSet<>());
+                case START_ARRAY -> scopes.add(null);
+                case END_OBJECT, END_ARRAY -> scopes.removeLast();
+                case VALUE_EMBEDDED_OBJECT, VALUE_STRING, VALUE_NUMBER_INT, VALUE_NUMBER_FLOAT, VALUE_TRUE, VALUE_FALSE, VALUE_NULL,
+                    NOT_AVAILABLE -> {
+                }
+            }
+        }
+    }
+
     private static final class PoisonedPositionException extends RuntimeException {
         static final PoisonedPositionException INSTANCE = new PoisonedPositionException();
 

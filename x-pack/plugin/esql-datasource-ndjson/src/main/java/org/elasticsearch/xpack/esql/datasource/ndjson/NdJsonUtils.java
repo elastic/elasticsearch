@@ -80,6 +80,21 @@ class NdJsonUtils {
         .build();
 
     /**
+     * The factory {@link NdJsonPageDecoder} reads records with: {@link #JSON_FACTORY} without Jackson's
+     * {@link StreamReadFeature#STRICT_DUPLICATE_DETECTION}. The decoder enforces the same rule itself, on every name it
+     * reads, including the names inside subtrees it skips undecoded, and raises the same {@code JsonParseException}
+     * with the same message, so a record is rejected exactly when {@link #JSON_FACTORY} would reject it. Jackson's
+     * detector allocates and fills a fresh {@code HashSet} for every object holding more than two names; the decoder
+     * already resolves each name to a per-node slot, so it can check repeats with one array read per name.
+     */
+    static final JsonFactory DECODE_JSON_FACTORY = new JsonFactoryBuilder().disable(StreamReadFeature.AUTO_CLOSE_SOURCE)
+        .enable(StreamReadFeature.USE_FAST_DOUBLE_PARSER)
+        .disable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+        .disable(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
+        .disable(JsonFactory.Feature.INTERN_FIELD_NAMES)
+        .build();
+
+    /**
      * Whether {@code name} addresses a path of nested field names rather than one literal name, which is to say
      * whether it holds a dot at all. {@link NdJsonSchemaInferrer} and {@link NdJsonPageDecoder} must agree on this: a
      * name the inferrer records as one literal column has to be the same name the decoder resolves as one literal

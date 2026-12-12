@@ -750,6 +750,32 @@ public class FieldSortBuilderTests extends AbstractSortTestCase<FieldSortBuilder
         }
     }
 
+    public void testIsBottomSortShardDisjointWithMultiValuedSumSort() throws Exception {
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir, new KeywordAnalyzer())) {
+            Document doc = new Document();
+            for (long value : new long[] { 600, 700 }) {
+                doc.add(new LongPoint("custom-date", value));
+                doc.add(new SortedNumericDocValuesField("custom-date", value));
+            }
+            writer.addDocument(doc);
+            try (DirectoryReader reader = writer.getReader()) {
+                SearchExecutionContext context = createMockSearchExecutionContext(newSearcher(reader));
+                DocValueFormat[] dateValueFormat = new DocValueFormat[] { context.getFieldType("custom-date").docValueFormat(null, null) };
+                SearchSortValuesAndFormats bottom = new SearchSortValuesAndFormats(new Object[] { 1000L }, dateValueFormat);
+
+                FieldSortBuilder maxSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC);
+                assertTrue(maxSort.isBottomSortShardDisjoint(context, bottom));
+
+                FieldSortBuilder sumSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC).sortMode(SortMode.SUM);
+                assertFalse(sumSort.canRewriteToMatchNone());
+                assertFalse(sumSort.isBottomSortShardDisjoint(context, bottom));
+
+                FieldSortBuilder avgSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC).sortMode(SortMode.AVG);
+                assertTrue(avgSort.isBottomSortShardDisjoint(context, bottom));
+            }
+        }
+    }
+
     public void testIsBottomSortShardDisjoint() throws Exception {
         try (Directory dir = newDirectory()) {
             int numDocs = randomIntBetween(5, 10);

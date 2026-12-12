@@ -299,12 +299,14 @@ final class PageColumnReader implements Releasable {
 
     /**
      * Filters a block to retain only the positions specified by {@code positions}.
-     * On success the source block is closed and the caller owns the returned block. On failure
-     * ownership stays with the caller — {@code readBatchFiltered} and the late-materialization
-     * call sites rely on this to release the source themselves.
+     * On success the source block is closed and the caller owns the returned block. If allocation
+     * of the replacement fails, ownership of {@code source} stays with the caller; if closing
+     * {@code source} fails after allocation, the replacement is closed and the close failure is
+     * rethrown with {@code source} already released. Callers that hold {@code source} in an owned
+     * array should use {@link #filterBlockKeepSource} and replace the slot before closing
+     * {@code source}.
      *
-     * @param source        the block to filter; ownership transfers on success only — if this method
-     *                       throws, the caller still owns {@code source} and must release it
+     * @param source        the block to filter
      * @param positions     the positions to retain (ascending, no duplicates)
      * @param survivorCount the number of valid entries in {@code positions}
      * @param blockFactory  the factory used to create replacement blocks
@@ -347,7 +349,7 @@ final class PageColumnReader implements Releasable {
         Block filtered;
         try {
             filtered = filterBlockKeepSource(source, positions, survivorCount, blockFactory);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, source);
             throw e;
         }
@@ -645,7 +647,7 @@ final class PageColumnReader implements Releasable {
                 assert sumPositions(chunks) == survivorCount : "chunk total " + sumPositions(chunks) + " != expected " + survivorCount;
                 joined = concatAndRelease(chunks, blockFactory);
             }
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             for (Block chunk : chunks) {
                 ParquetReadFailures.closePreservingCause(e, chunk);
             }
@@ -672,13 +674,11 @@ final class PageColumnReader implements Releasable {
     }
 
     static Block concatAndRelease(List<Block> chunks, BlockFactory blockFactory) {
+        Releasable[] consumed = chunks.size() > 1 ? chunks.toArray(Releasable[]::new) : null;
         Block joined = BlockChunks.concatKeepInputs(chunks, blockFactory);
-        if (chunks.size() > 1) {
-            Block[] consumed = chunks.toArray(Block[]::new);
-            chunks.clear();
+        chunks.clear();
+        if (consumed != null) {
             ParquetReadFailures.closeConsumedOrReleaseReplacement(joined, consumed);
-        } else {
-            chunks.clear();
         }
         return joined;
     }

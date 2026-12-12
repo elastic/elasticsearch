@@ -18,7 +18,6 @@ import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
@@ -878,18 +877,24 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                     throw new IllegalStateException("missing decoded block for bucket [" + buckets.get(b).rowGroupIndex + "]");
                 }
             }
-            // The shared helper resolves the element type from the first non-NULL bucket block, so
-            // an all-null leading bucket cannot poison a ConstantNullBlock builder. It closes the
-            // per-bucket blocks on success; null the slots so the catch below and the caller's
-            // defensive cleanup do not double-close. On a throw it leaves them for the catch.
-            concatenated = BlockChunks.concat(Arrays.asList(perBucketBlocks), blockFactory);
+            // Snapshot inputs before building the replacement so an allocation failure leaves
+            // perBucketBlocks intact for the catch below; clear perBucketBlocks before releasing
+            // inputs so a close failure never double-closes already-released buckets or joined.
+            List<Block> bucketList = Arrays.asList(perBucketBlocks);
+            Block[] consumed = perBucketBlocks.length > 1 ? perBucketBlocks.clone() : null;
+            Block joined = BlockChunks.concatKeepInputs(bucketList, blockFactory);
             Arrays.fill(perBucketBlocks, null);
+            if (consumed != null) {
+                ParquetReadFailures.closeConsumedOrReleaseReplacement(joined, consumed);
+            }
+            concatenated = joined;
             int[] gather = buildGatherPermutation(buckets, totalCount);
             // mayContainDuplicates is true: the same bucket position may serve multiple caller
             // slots when localPositions repeats a row.
             Block filtered = concatenated.filter(true, gather);
-            Releasables.closeExpectNoException(concatenated);
+            Block toClose = concatenated;
             concatenated = null;
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(filtered, toClose);
             return filtered;
         } catch (Throwable e) {
             ParquetReadFailures.closePreservingCause(e, concatenated);
@@ -1265,12 +1270,8 @@ final class ParquetColumnExtractor implements ColumnExtractor {
                 chunks.clear();
                 return only;
             }
-            // BlockChunks.concat closes the run chunks on success; clear the list so the catch
-            // below does not double-close. On a throw it leaves them for the catch to release.
-            Block joined = BlockChunks.concat(chunks, blockFactory);
-            chunks.clear();
-            return joined;
-        } catch (RuntimeException e) {
+            return PageColumnReader.concatAndRelease(chunks, blockFactory);
+        } catch (RuntimeException | Error e) {
             for (Block c : chunks) {
                 ParquetReadFailures.closePreservingCause(e, c);
             }

@@ -2830,9 +2830,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             } else if (survivorCount == 0) {
                 // Nothing survives: drop the predicate blocks; the batch contributes 0 rows.
                 for (int col = 0; col < columnInfos.length; col++) {
-                    if (predicateBlocks[col] != null) {
-                        predicateBlocks[col].close();
+                    Block block = predicateBlocks[col];
+                    if (block != null) {
                         predicateBlocks[col] = null;
+                        block.close();
                     }
                 }
             }
@@ -2881,8 +2882,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 Block b = blocks[col];
                 if (b.getPositionCount() > survivorCount) {
                     int[] localPos = localPositions(blockSourcePositions[col], positions, survivorCount);
-                    b = PageColumnReader.filterBlock(b, localPos, survivorCount, blockFactory);
-                    blocks[col] = b;
+                    Block filtered = PageColumnReader.filterBlockKeepSource(b, localPos, survivorCount, blockFactory);
+                    if (filtered != b) {
+                        blocks[col] = filtered;
+                        b.close();
+                        b = filtered;
+                    }
                     blockSourcePositions[col] = positions;
                 }
                 stageBlockMap.put(attributes.get(col).name(), b);
@@ -2929,7 +2934,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 Block b = blocks[col];
                 if (b != null && b.getPositionCount() > survivorCount) {
                     int[] localPos = localPositions(blockSourcePositions[col], positions, survivorCount);
-                    blocks[col] = PageColumnReader.filterBlock(b, localPos, survivorCount, blockFactory);
+                    Block filtered = PageColumnReader.filterBlockKeepSource(b, localPos, survivorCount, blockFactory);
+                    if (filtered != b) {
+                        blocks[col] = filtered;
+                        b.close();
+                    }
                 }
             }
         }

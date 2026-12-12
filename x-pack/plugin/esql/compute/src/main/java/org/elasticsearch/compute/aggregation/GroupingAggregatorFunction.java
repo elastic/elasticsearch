@@ -127,6 +127,17 @@ public interface GroupingAggregatorFunction extends Releasable {
                 add(positionOffset, groupIds);
             }
         }
+
+        /**
+         * Send a batch in which every position starts a new group, so the ids count up by one from the first: the
+         * position {@code positionOffset + i} is the only one collected into the group {@code groupIds.getInt(0) + i}.
+         * A hash calls this instead of {@link #add(int, IntVector)} when every key of the batch was new. The default is
+         * that method, and an implementation can instead write the state of the new groups in one pass, like it does
+         * when it combines a partition whose keys were all appended.
+         */
+        default void appendRange(int positionOffset, IntVector groupIds) {
+            add(positionOffset, groupIds);
+        }
     }
 
     /**

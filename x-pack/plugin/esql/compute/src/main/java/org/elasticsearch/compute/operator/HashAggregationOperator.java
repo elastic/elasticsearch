@@ -584,6 +584,15 @@ public class HashAggregationOperator implements Operator {
                     end();
                 }
 
+                @Override
+                public void appendRange(int positionOffset, IntVector groupIds) {
+                    startAggEndHash();
+                    for (GroupingAggregatorFunction.AddInput p : prepared) {
+                        p.appendRange(positionOffset, groupIds);
+                    }
+                    end();
+                }
+
                 private void startAggEndHash() {
                     aggStart = System.nanoTime();
                     hashNanos += aggStart - hashStart;

@@ -116,9 +116,9 @@ public class AggregatorProcessor implements Processor {
                 );
                 write(aggClass, "grouping aggregator", groupingAggregatorImplementer.sourceFile(), env);
             }
-            if (implementer != null || groupingAggregatorImplementer != null) {
+            if (groupingAggregatorImplementer != null) {
                 boolean hasWarnings = (implementer != null && implementer.hasWarningsObject())
-                    || (groupingAggregatorImplementer != null && groupingAggregatorImplementer.hasWarningsObject());
+                    || groupingAggregatorImplementer.hasWarningsObject();
                 write(
                     aggClass,
                     "aggregator function supplier",

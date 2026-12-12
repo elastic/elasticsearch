@@ -289,6 +289,20 @@ public class ToIntegerTests extends AbstractScalarFunctionTestCase {
 
             )
         );
+
+        // from the top 2^31 unsigned_long values, which the random cases above almost never pick
+        TestCaseSupplier.forUnaryUnsignedLong(
+            suppliers,
+            unaryEvaluatorName("UnsignedLong", "ul"),
+            DataType.INTEGER,
+            ul -> null,
+            UNSIGNED_LONG_MAX.subtract(BigInteger.valueOf(Integer.MAX_VALUE)),
+            UNSIGNED_LONG_MAX,
+            ul -> List.of(
+                "Line 1:1: evaluation of [source] failed, treating result as null. Only first 20 failures recorded.",
+                "Line 1:1: org.elasticsearch.xpack.esql.core.InvalidArgumentException: [" + ul + "] out of [integer] range"
+            )
+        );
     }
 
     /**

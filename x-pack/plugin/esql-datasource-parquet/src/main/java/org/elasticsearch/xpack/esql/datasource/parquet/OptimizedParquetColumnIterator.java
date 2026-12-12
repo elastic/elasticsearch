@@ -345,7 +345,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private ParquetColumnDecoding.ListColumnReader[][] elementFieldReaders;
     /** Per slot with an element plan, its bound count leaf, or {@code null} when the plan decodes a field. */
     private ParquetColumnDecoding.ListColumnReader[] elementCountReaders;
-    /** The row ranges the current row group's readers were bound with; {@code null} when every row is read. */
+    /**
+     * The row ranges the current row group's readers were bound with. When every row is read it is {@code null} or ranges
+     * covering every row; either way {@link #rowInGroup} maps a read row to itself.
+     */
     @Nullable
     private RowRanges currentRowRanges;
     private PageColumnReader[] pageColumnReaders;

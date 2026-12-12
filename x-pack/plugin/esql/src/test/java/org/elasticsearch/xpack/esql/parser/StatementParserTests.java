@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -1922,6 +1923,21 @@ public class StatementParserTests extends AbstractStatementParserTests {
 
     public void testMetadataFieldMultipleDeclarations() {
         expectError("from test metadata _index, _version, _index", "1:38: metadata field [_index] already declared [@1:20]");
+    }
+
+    /**
+     * An info command keeps the source's {@code METADATA} names and appends {@code _doc} to them.
+     */
+    public void testInfoCommandsKeepMetadataAndAddDoc() {
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            List<UnresolvedRelation> relations = query("TS k8s METADATA _index | " + command).collect(UnresolvedRelation.class);
+            assertThat(command, relations, hasSize(1));
+            assertThat(
+                command,
+                relations.get(0).metadataFields().stream().map(MetadataAttribute::metadataName).toList(),
+                contains("_index", "_doc")
+            );
+        }
     }
 
     public void testDissectPattern() {

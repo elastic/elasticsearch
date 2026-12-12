@@ -272,8 +272,9 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score",
-                containsString(
-                    "metadata field [_score] is not supported by the EQL command; supported metadata fields are [_id, _index, _source]"
+                equalTo(
+                    "Found 1 problem\nline 1:1: "
+                        + "metadata field [_score] is not supported by the EQL command; supported metadata fields are [_id, _index, _source]"
                 )
             );
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
@@ -300,9 +301,11 @@ public class AnalyzerEqlTests extends ESTestCase {
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .error(
                 "EQL eql_test \"process where true\" METADATA _score, _bogus",
-                allOf(
-                    containsString("metadata field [_score] is not supported by the EQL command"),
-                    containsString("unknown metadata field [_bogus]")
+                equalTo(
+                    "Found 2 problems\nline 1:1: metadata field [_score] is not supported by the EQL command; "
+                        + "supported metadata fields are [_id, _index, _source]; "
+                        + "unknown metadata field [_bogus]; supported metadata fields are [_id, _index, _source]"
+                        + "\nline 1:52: Unresolved metadata pattern [_bogus]"
                 )
             );
     }
@@ -327,7 +330,10 @@ public class AnalyzerEqlTests extends ESTestCase {
 
         // Index resolution is validated before metadata, so the "Unknown index" message takes precedence.
         analyzer().addIndex("missing_index", IndexResolution.invalid("Unknown index [missing_index]"))
-            .error("EQL missing_index \"process where true\" METADATA _score", containsString("Unknown index [missing_index]"));
+            .error(
+                "EQL missing_index \"process where true\" METADATA _score",
+                equalTo("Found 1 problem\nline 1:1: Unknown index [missing_index]")
+            );
     }
 
     public void testEmptyMappingWithMetadataYieldsMetadataOnlySchema() {

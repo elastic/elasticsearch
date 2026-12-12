@@ -188,6 +188,9 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             var primaryTerm = combinedDocValues.docPrimaryTerm(segmentDocID);
             assert primaryTerm > 0 : "nested child document must be excluded";
             boolean isDocValuesUpdate = combinedDocValues.isDocValuesUpdate(segmentDocID);
+            // The delta payload is deep-copied here for every doc in the page, before loadNextBatch applies the byte budget, so peak
+            // memory during recovery/CCR is bounded by the page size (search batch size) rather than maxMemorySizeInBytes. This is an
+            // accepted limitation: the page size is itself bounded, so the payloads retained between batches stay bounded too.
             var docValuesUpdatePayload = isDocValuesUpdate ? combinedDocValues.docValuesUpdatePayload(segmentDocID) : null;
             documentRecords[index] = new SearchRecord(
                 (FieldDoc) scoreDoc,

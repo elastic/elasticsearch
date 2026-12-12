@@ -6,8 +6,6 @@
  */
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
-import org.elasticsearch.compute.data.DocBlock;
-import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -31,7 +29,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
         @Override
         public Operator get(DriverContext context) {
-            return new NestedExpandOperator(context, this);
+            return new NestedExpandOperator(describe(), children.get(context).at(docChannel), pageSize);
         }
 
         @Override
@@ -40,18 +38,20 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
         }
     }
 
-    private final Factory factory;
-    private final NestedChildren children;
+    private final String description;
+    private final NestedChildSource source;
+    private final int pageSize;
 
-    private NestedExpandOperator(DriverContext context, Factory factory) {
-        this.factory = factory;
-        this.children = factory.children().get(context);
+    private NestedExpandOperator(String description, NestedChildSource source, int pageSize) {
+        this.description = description;
+        this.source = source;
+        this.pageSize = pageSize;
     }
 
     @Override
     protected ReleasableIterator<Page> receive(Page page) {
-        DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-        return new Expanded(page, children.expand(docs, factory.pageSize()));
+        NestedExpansion expansion = source.expand(page, pageSize);
+        return new Expanded(source.repeated(page), expansion);
     }
 
     /** Pages of the rows of {@code page} with its objects. Owns {@code page} until the last rows are given or it is closed. */
@@ -59,9 +59,9 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
         @Nullable
         private Page page;
         @Nullable
-        private NestedChildren.Expansion expansion;
+        private NestedExpansion expansion;
 
-        private Expanded(Page page, NestedChildren.Expansion expansion) {
+        private Expanded(Page page, NestedExpansion expansion) {
             this.page = page;
             this.expansion = expansion;
         }
@@ -73,7 +73,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
         @Override
         public Page next() {
-            NestedChildren.Rows rows = expansion.next();
+            NestedExpansion.Rows rows = expansion.next();
             Page parents = null;
             Page result = null;
             try {
@@ -98,7 +98,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
         public void close() {
             if (expansion != null) {
                 Page input = page;
-                NestedChildren.Expansion open = expansion;
+                NestedExpansion open = expansion;
                 page = null;
                 expansion = null;
                 Releasables.closeExpectNoException(input::releaseBlocks, open);
@@ -108,11 +108,11 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
     @Override
     public String toString() {
-        return factory.describe();
+        return description;
     }
 
     @Override
     public void close() {
-        Releasables.closeExpectNoException(children, super::close);
+        Releasables.closeExpectNoException(source, super::close);
     }
 }

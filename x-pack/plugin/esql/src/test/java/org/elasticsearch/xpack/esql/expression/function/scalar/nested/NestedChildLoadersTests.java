@@ -457,7 +457,7 @@ public class NestedChildLoadersTests extends ComputeTestCase {
     /**
      * As above, but reads with {@link NestedChildren#read} and skips the first parent's remaining children once
      * {@code firstParentIsDone} holds for the rows read. A {@code null} {@code firstParentIsDone} reads with
-     * {@link NestedChildren#expand}, which also gives a row of nulls for a parent without children, and checks that
+     * {@link NestedChildren#at}, which also gives a row of nulls for a parent without children, and checks that
      * {@link NestedChildren#read}, which NESTED_ANY uses and which takes a different reader path, gives the other rows.
      */
     private List<List<Object>> readChildren(
@@ -508,10 +508,10 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         try (
             NestedChildren children = factory.get(driverContext);
             DocBlock parents = parents(blockFactory, parentDocs);
-            NestedChildren.Expansion expansion = children.expand(parents.asVector(), between(1, 4))
+            NestedExpansion expansion = children.at(0).expand(new Page(parents), between(1, 4))
         ) {
             while (expansion.hasNext()) {
-                NestedChildren.Rows page = expansion.next();
+                NestedExpansion.Rows page = expansion.next();
                 try {
                     for (int r = 0; r < page.count(); r++) {
                         List<Object> row = new ArrayList<>();

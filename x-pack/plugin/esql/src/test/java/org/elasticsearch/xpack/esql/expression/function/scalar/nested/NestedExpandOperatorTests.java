@@ -12,8 +12,6 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.DocBlock;
-import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
@@ -300,10 +298,9 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     public void testBuffersAreNotReservedForPageSizeTheRowsDoNotUse() {
         var context = driverContext();
         Page page = parentsAt(context.blockFactory(), 0);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         try (NestedChildren children = factory(1_000_000).children().get(context)) {
             long before = context.breaker().getUsed();
-            try (NestedChildren.Expansion expansion = children.expand(docs, 1_000_000)) {
+            try (NestedExpansion expansion = children.at(0).expand(page, 1_000_000)) {
                 assertThat(context.breaker().getUsed(), equalTo(before));
                 releaseFields(expansion.next());
                 assertThat(expansion.hasNext(), is(false));
@@ -314,7 +311,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    private static void releaseFields(NestedChildren.Rows rows) {
+    private static void releaseFields(NestedExpansion.Rows rows) {
         for (Block field : rows.fields()) {
             field.close();
         }
@@ -323,22 +320,21 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     public void testExpansionsOpenOneAtATimeAndBuffersGrowForLargerPages() {
         var context = driverContext();
         Page page = parents(context.blockFactory(), 0, 4);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         try (NestedChildren children = childrenWithoutColumns().get(context)) {
             long before = context.breaker().getUsed();
-            try (NestedChildren.Expansion first = children.expand(docs, 2)) {
-                expectThrows(IllegalStateException.class, () -> children.expand(docs, 2));
+            try (NestedExpansion first = children.at(0).expand(page, 2)) {
+                expectThrows(IllegalStateException.class, () -> children.at(0).expand(page, 2));
                 assertThat(context.breaker().getUsed(), equalTo(before));
                 first.next();
                 assertThat(first.hasNext(), is(true));
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
             }
-            try (NestedChildren.Expansion second = children.expand(docs, 2)) {
+            try (NestedExpansion second = children.at(0).expand(page, 2)) {
                 second.next();
                 assertThat(second.hasNext(), is(true));
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
             }
-            try (NestedChildren.Expansion third = children.expand(docs, 8)) {
+            try (NestedExpansion third = children.at(0).expand(page, 8)) {
                 third.next();
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 8));
             }
@@ -350,11 +346,10 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     public void testFirstRowsOnlyTakeAPageOfBuffers() {
         var context = driverContext();
         Page page = parents(context.blockFactory(), 0, 200);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         try (NestedChildren children = childrenWithoutColumns().get(context)) {
             long before = context.breaker().getUsed();
-            try (NestedChildren.Expansion expansion = children.expand(docs, 2)) {
-                NestedChildren.Rows rows = expansion.next();
+            try (NestedExpansion expansion = children.at(0).expand(page, 2)) {
+                NestedExpansion.Rows rows = expansion.next();
                 assertThat(rows.count(), equalTo(2));
                 assertThat(expansion.hasNext(), is(true));
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
@@ -377,9 +372,8 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             }
         });
         Page page = parents(context.blockFactory(), 0, 700);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         try (NestedChildren children = childrenWithoutColumns().get(context)) {
-            try (NestedChildren.Expansion expansion = children.expand(docs, 100_000)) {
+            try (NestedExpansion expansion = children.at(0).expand(page, 100_000)) {
                 expectThrows(TaskCancelledException.class, expansion::next);
             }
         }
@@ -399,9 +393,8 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         var context = driverContext();
         Page page = parentsAt(context.blockFactory(), 3);
         try (NestedChildren children = factory(1).children().get(context)) {
-            DocVector docs = ((DocBlock) page.getBlock(0)).asVector();
             for (int rows : new int[] { 0, -1 }) {
-                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> children.expand(docs, rows));
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> children.at(0).expand(page, rows));
                 assertThat(e.getMessage(), equalTo("maxRows must be positive but was [" + rows + "]"));
             }
         } finally {
@@ -483,12 +476,11 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     public void testBufferGrowthTrippingTheBreakerLeavesNothingReserved() {
         var input = driverContext();
         Page page = parents(input.blockFactory(), 0, 700);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         DriverContext context = limitedContext();
         long before = context.breaker().getUsed();
         try (NestedChildren children = factory(1_024).children().get(context)) {
             expectThrows(CircuitBreakingException.class, () -> {
-                try (NestedChildren.Expansion expansion = children.expand(docs, 1_024)) {
+                try (NestedExpansion expansion = children.at(0).expand(page, 1_024)) {
                     expansion.next();
                 }
             });
@@ -500,7 +492,6 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     public void testBufferGrowthChargesTheOldAndNewArraysTogether() {
         var input = driverContext();
         Page page = parents(input.blockFactory(), 0, 13);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         DriverContext measuring = limitedContext(ByteSizeValue.ofMb(1));
         long baseline;
         try (NestedChildren children = factory(32).children().get(measuring)) {
@@ -511,7 +502,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         DriverContext context = limitedContext(ByteSizeValue.ofBytes(baseline + (grownBytes + peakBytes) / 2));
         try (NestedChildren children = factory(32).children().get(context)) {
             CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> {
-                try (NestedChildren.Expansion expansion = children.expand(docs, 32)) {
+                try (NestedExpansion expansion = children.at(0).expand(page, 32)) {
                     expansion.next();
                 }
             });
@@ -541,15 +532,14 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
         var context = driverContext();
         Page page = parents(context.blockFactory(), 0, 100);
-        DocVector docs = page.<DocBlock>getBlock(0).asVector();
         try (NestedChildren children = factory(64, oneChildPerReadPage).children().get(context)) {
-            try (NestedChildren.Expansion first = children.expand(docs, 64)) {
-                NestedChildren.Rows rows = first.next();
+            try (NestedExpansion first = children.at(0).expand(page, 64)) {
+                NestedExpansion.Rows rows = first.next();
                 assertThat(rows.count(), lessThan(64));
                 releaseFields(rows);
                 assertThat(first.hasNext(), is(true));
             }
-            IllegalStateException e = expectThrows(IllegalStateException.class, () -> children.expand(docs, 64));
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> children.at(0).expand(page, 64));
             assertThat(e.getMessage(), equalTo("the previous expansion was closed before the reader gave all its children"));
         }
         page.releaseBlocks();

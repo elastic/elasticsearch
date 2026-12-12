@@ -46,6 +46,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -197,6 +198,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 indexShard.openEngineAndSkipTranslogRecovery();
                 recoveryState.getIndex().setFileDetailsComplete();
                 recoveryState.setStage(RecoveryState.Stage.FINALIZE);
+                // Keep this after the initial cache warming, so we are more likely to hit warm data.
+                enableReshardReaderWarming(indexShard);
                 return null;
             })
                 .<RelocationHandoffResponse>andThen(l -> maybeSendStartHandoffRequest(indexShard, task, request, l))
@@ -204,6 +207,18 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 .andThenApply(unused -> Empty.INSTANCE)
                 .addListener(listener);
         }
+    }
+
+    private static void enableReshardReaderWarming(IndexShard indexShard) {
+        indexShard.withEngine(engine -> {
+            switch (engine) {
+                case SearchEngine searchEngine -> searchEngine.enableReshardReaderWarming();
+                case NoOpEngine ignored -> {
+                }
+                default -> throw new AssertionError("unexpected engine type: " + engine);
+            }
+            return null;
+        });
     }
 
     private void maybeSendStartHandoffRequest(

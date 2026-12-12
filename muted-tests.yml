@@ -672,3 +672,7 @@ tests:
   - :x-pack:plugin:ilm:javaRestTest
   method: testTsdbLeaderIndexRolloverAndSyncAfterWaitUntilEndTime {targetCluster=FOLLOWER}
   issue: https://github.com/elastic/elasticsearch/issues/169915
+- class: org.elasticsearch.xpack.sql.qa.jdbc.multi_node.MultiNodeJdbcConnectionIT
+  tasks:
+  - :x-pack:plugin:sql:qa:jdbc:v9.6.1#bwcTest
+  issue: https://github.com/elastic/elasticsearch/issues/169943

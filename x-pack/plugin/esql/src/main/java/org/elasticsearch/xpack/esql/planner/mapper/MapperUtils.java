@@ -250,7 +250,15 @@ public class MapperUtils {
         }
 
         if (p instanceof NestedExpand expand) {
-            return new NestedExpandExec(expand.source(), child, expand.path(), expand.expanded(), expand.paths(), null);
+            return new NestedExpandExec(
+                expand.source(),
+                child,
+                expand.path(),
+                expand.expanded(),
+                expand.paths(),
+                expand.collection(),
+                null
+            );
         }
 
         if (p instanceof Fetch fetch) {

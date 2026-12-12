@@ -38,6 +38,8 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
     private final List<Attribute> expanded;
     private final List<String> paths;
     @Nullable
+    private final Attribute collection;
+    @Nullable
     private final Integer estimatedRowSize;
 
     public NestedExpandExec(
@@ -46,12 +48,14 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         String path,
         List<Attribute> expanded,
         List<String> paths,
+        @Nullable Attribute collection,
         @Nullable Integer estimatedRowSize
     ) {
         super(source, child);
         this.path = path;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
+        this.collection = collection;
         this.estimatedRowSize = estimatedRowSize;
     }
 
@@ -62,6 +66,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readStringCollectionAsList(),
+            NestedExpand.readCollection(in),
             null
         );
     }
@@ -74,6 +79,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
         out.writeStringCollection(paths);
+        NestedExpand.writeCollection(out, collection);
     }
 
     @Override
@@ -93,6 +99,12 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
         return paths;
     }
 
+    /** See {@link NestedExpand#collection()}. */
+    @Nullable
+    public Attribute collection() {
+        return collection;
+    }
+
     /**
      * Estimated size of a row of the pages this emits, including the columns operators after it add, or {@code null}
      * before {@link #estimateRowSize} has run.
@@ -110,13 +122,16 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
     public PhysicalPlan estimateRowSize(State state) {
         state.add(false, output());
         int size = Math.max(state.consumeAllFields(true), 1);
-        return Objects.equals(estimatedRowSize, size) ? this : new NestedExpandExec(source(), child(), path, expanded, paths, size);
+        return Objects.equals(estimatedRowSize, size)
+            ? this
+            : new NestedExpandExec(source(), child(), path, expanded, paths, collection, size);
     }
 
     @Override
     protected AttributeSet computeReferences() {
-        // The operator reads child documents through the parent _doc, which is not one of its output columns.
-        return NestedExpand.docAttributes(child().output());
+        // The operator reads the elements from the collection column, or child documents through the parent _doc, which
+        // is not one of its output columns.
+        return NestedExpand.references(collection, child().output());
     }
 
     @Override
@@ -126,17 +141,17 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
 
     @Override
     protected NodeInfo<NestedExpandExec> info() {
-        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths, estimatedRowSize);
+        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths, collection, estimatedRowSize);
     }
 
     @Override
     public NestedExpandExec replaceChild(PhysicalPlan newChild) {
-        return new NestedExpandExec(source(), newChild, path, expanded, paths, estimatedRowSize);
+        return new NestedExpandExec(source(), newChild, path, expanded, paths, collection, estimatedRowSize);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), path, expanded, paths, estimatedRowSize);
+        return Objects.hash(child(), path, expanded, paths, collection, estimatedRowSize);
     }
 
     @Override
@@ -152,6 +167,7 @@ public final class NestedExpandExec extends UnaryExec implements EstimatesRowSiz
             && path.equals(other.path)
             && expanded.equals(other.expanded)
             && paths.equals(other.paths)
+            && Objects.equals(collection, other.collection)
             && Objects.equals(estimatedRowSize, other.estimatedRowSize);
     }
 }

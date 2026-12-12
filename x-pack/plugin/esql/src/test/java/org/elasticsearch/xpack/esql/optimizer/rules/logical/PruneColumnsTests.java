@@ -50,6 +50,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
@@ -2711,6 +2712,25 @@ public class PruneColumnsTests extends AbstractLogicalPlanOptimizerTests {
         assertThat(Expressions.names(limitBy.groupings()), contains("x"));
         var eval = as(limitBy.child(), Eval.class);
         assertThat(Expressions.names(eval.fields()), contains("x"));
+    }
+
+    /** The collection column a dataset expansion reads stays in the scan even though nothing above the expansion uses it. */
+    public void testNestedExpandKeepsItsCollectionColumn() {
+        Attribute items = extAttr("items", DataType.UNSUPPORTED);
+        Attribute other = extAttr("other", LONG);
+        Attribute sku = new ReferenceAttribute(EMPTY, "items.sku", KEYWORD);
+        Attribute qty = new ReferenceAttribute(EMPTY, "items.qty", LONG);
+        ExternalRelation ext = externalRelation(List.of(items, other));
+        NestedExpand expand = new NestedExpand(EMPTY, ext, null, "items", List.of(sku, qty), List.of("sku", "qty"), items);
+
+        LogicalPlan result = new PruneColumns().apply(new Project(EMPTY, expand, List.of(sku)));
+
+        var project = as(result, Project.class);
+        var prunedExpand = as(project.child(), NestedExpand.class);
+        assertThat(prunedExpand.expanded(), contains(sku));
+        assertThat(prunedExpand.collection(), equalTo(items));
+        var prunedExt = as(prunedExpand.child(), ExternalRelation.class);
+        assertThat(Expressions.names(prunedExt.output()), contains("items"));
     }
 
     private static Attribute extAttr(String name, DataType type) {

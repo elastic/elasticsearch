@@ -36,6 +36,7 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  */
 public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
+    private static final TransportVersion COLLECTION = TransportVersion.fromName("esql_nested_expand_collection");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
         "NestedExpand",
@@ -48,12 +49,14 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     private final String path;
     private final List<Attribute> expanded;
     private final List<String> paths;
+    @Nullable
+    private final Attribute collection;
 
     private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of());
+        this(source, child, target, null, List.of(), List.of(), null);
     }
 
     public NestedExpand(
@@ -62,13 +65,15 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         @Nullable NamedExpression target,
         @Nullable String path,
         List<Attribute> expanded,
-        List<String> paths
+        List<String> paths,
+        @Nullable Attribute collection
     ) {
         super(source, child);
         this.target = target;
         this.path = path;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
+        this.collection = collection;
     }
 
     private NestedExpand(StreamInput in) throws IOException {
@@ -78,7 +83,8 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             null,
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList()
+            in.readStringCollectionAsList(),
+            readCollection(in)
         );
     }
 
@@ -86,6 +92,26 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     public static void checkVersion(StreamOutput out) throws IOException {
         if (out.getTransportVersion().supports(VERSION) == false) {
             throw new IOException("NESTED_EXPAND requires nested expansion transport support");
+        }
+    }
+
+    /** Reads the collection column a peer with {@code esql_nested_expand_collection} wrote; older peers never set one. */
+    @Nullable
+    public static Attribute readCollection(StreamInput in) throws IOException {
+        return in.getTransportVersion().supports(COLLECTION) ? in.readOptionalNamedWriteable(Attribute.class) : null;
+    }
+
+    /**
+     * Writes the collection column. An older peer reads children through {@code _doc} only, so it would expand a dataset
+     * collection into one null row per parent; refuse instead. Without a collection an older peer gets the bytes it read before.
+     */
+    public static void writeCollection(StreamOutput out, @Nullable Attribute collection) throws IOException {
+        if (out.getTransportVersion().supports(COLLECTION)) {
+            out.writeOptionalNamedWriteable(collection);
+        } else if (collection != null) {
+            throw new IllegalArgumentException(
+                "NESTED_EXPAND over a dataset is not supported on all nodes in the cluster; retry after the upgrade"
+            );
         }
     }
 
@@ -100,6 +126,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
         out.writeStringCollection(paths);
+        writeCollection(out, collection);
     }
 
     @Override
@@ -131,6 +158,15 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return paths;
     }
 
+    /**
+     * The dataset column whose values carry the elements, or {@code null} when the children are read through the parent
+     * {@code _doc} of an index.
+     */
+    @Nullable
+    public Attribute collection() {
+        return collection;
+    }
+
     @Override
     public boolean expressionsResolved() {
         return bound();
@@ -138,7 +174,15 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     protected AttributeSet computeReferences() {
-        return docAttributes(child().output());
+        return references(collection, child().output());
+    }
+
+    /**
+     * What the expansion reads: the collection column when it has one, so pruning keeps that column below it, else the
+     * parent {@code _doc}.
+     */
+    public static AttributeSet references(@Nullable Attribute collection, List<Attribute> childOutput) {
+        return collection != null ? AttributeSet.of(collection) : docAttributes(childOutput);
     }
 
     public static AttributeSet docAttributes(List<Attribute> attributes) {
@@ -175,12 +219,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
-        return new NestedExpand(source(), newChild, target, path, expanded, paths);
+        return new NestedExpand(source(), newChild, target, path, expanded, paths, collection);
     }
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths);
+        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths, collection);
     }
 
     @Override
@@ -191,7 +235,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path, expanded, paths, collection);
     }
 
     @Override
@@ -203,6 +247,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return Objects.equals(target, other.target)
             && Objects.equals(path, other.path)
             && expanded.equals(other.expanded)
-            && paths.equals(other.paths);
+            && paths.equals(other.paths)
+            && Objects.equals(collection, other.collection);
     }
 }

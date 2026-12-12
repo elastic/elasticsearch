@@ -2133,7 +2133,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, null);
         }
 
         /**
@@ -4988,7 +4988,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return expanded.size() == expand.expanded().size()
                     ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths);
+                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths, expand.collection());
             });
         }
 

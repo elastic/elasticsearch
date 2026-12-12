@@ -69,6 +69,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "dynamicThreshold",
         "declaredDateFormats",
         "declaredTypeColumns",
+        "elementReads",
         "codecFactory",
         "heapBufferPool"
     );
@@ -101,7 +102,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withReadConfig", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withBlockFactory", WitherLifecycle.CREATES_COPY),
         Map.entry("withSchemaSampleShare", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withElementReads", WitherLifecycle.IDENTITY_NO_COPY)
+        Map.entry("withElementReads", WitherLifecycle.CREATES_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -229,15 +230,24 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
     }
 
     /**
-     * {@code withElementReads} is declared IDENTITY_NO_COPY above, and that check passes an empty request only. This
-     * pins the other half of the inherited SPI default: a non-empty request is refused, because a reader that ignored it
-     * would fill the column's channel with nulls that read as "no elements".
+     * {@code withElementReads} is declared CREATES_COPY above, and that check passes one request. This pins the rest of
+     * the override: an empty request returns the reader itself, a request is carried by the copy while the node-wide
+     * caches stay the receiver's instances, and two reads of one column are refused.
      */
-    public void testElementReadsReturnsThisWhenEmptyAndRefusesARequest() {
+    public void testElementReadsCopyCarriesTheRequest() throws Exception {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withElementReads(List.of()));
-        List<ElementRead> reads = List.of(new ElementRead("items", List.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> receiver.withElementReads(reads));
+
+        ParquetFormatReader copy = receiver.withElementReads(List.of(new ElementRead("items", List.of())));
+        assertNotSame(receiver, copy);
+        assertTrue(copy.readsElementsOf("items"));
+        assertFalse(receiver.readsElementsOf("items"));
+        for (String field : List.of("footerBytes", "parsedFooters", "splitRanges", "ioWatermark", "heapBufferPool")) {
+            assertSame("[" + field + "] stays the node instance", fieldOf(receiver, field), fieldOf(copy, field));
+        }
+
+        List<ElementRead> twice = List.of(new ElementRead("items", List.of()), new ElementRead("items", List.of()));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> receiver.withElementReads(twice));
         assertTrue(e.getMessage(), e.getMessage().contains("[items]"));
     }
 
@@ -295,7 +305,8 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
-            case "withElementReads" -> new Object[] { List.of() };
+            // An empty request takes the identity shortcut; one read forces the copy.
+            case "withElementReads" -> new Object[] { List.of(new ElementRead("items", List.of())) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

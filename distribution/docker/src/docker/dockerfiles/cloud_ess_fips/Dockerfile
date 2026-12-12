@@ -25,7 +25,7 @@
 # Extract Elasticsearch artifact
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:e024f07e86c9277112abd0bc86f688e96e4c36a6c7ddddf73deed8a850f86586 AS builder
+FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:351d19fdfd7460417fe590737c9aad2fa6b10d2db7a2e59b3e7e0f79f9b82f7a AS builder
 
 # Install required packages to extract the Elasticsearch distribution
 RUN <%= retry.loop(package_manager, "export DEBIAN_FRONTEND=noninteractive && ${package_manager} update && ${package_manager} update && ${package_manager} add --no-cache curl") %>
@@ -103,7 +103,7 @@ WORKDIR /usr/share/elasticsearch/config
 # Add entrypoint
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:e024f07e86c9277112abd0bc86f688e96e4c36a6c7ddddf73deed8a850f86586
+FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:351d19fdfd7460417fe590737c9aad2fa6b10d2db7a2e59b3e7e0f79f9b82f7a
 
 RUN <%= retry.loop(package_manager,
           "export DEBIAN_FRONTEND=noninteractive && \n" +

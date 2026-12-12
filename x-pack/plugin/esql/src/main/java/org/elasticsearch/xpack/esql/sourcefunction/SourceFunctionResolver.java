@@ -255,13 +255,11 @@ public class SourceFunctionResolver {
                 throw sharedBetweenPlaces(functions.get(i).name(), "relation");
             }
         }
-        // Distinct relations can still share blocks or ids, a fresh LocalRelation around a cached page, or a fresh
-        // page around a cached block, being the obvious ways. Checked per block because a block is what is released.
-        // peek() reads without copying, and an empty supplier mints a page per call, so two empty relations are not
-        // mistaken for one.
-        // Keyed to the place rather than the leaf, because one leaf object stands at every place a FORK reached it,
-        // and a block repeated within one place's page -- projectBlocks builds such pages -- is not shared. A vector
-        // block owns its vector and closes it, so the vector is the thing released and is checked too.
+        // Distinct relations can still share blocks or ids: a fresh LocalRelation around a cached page, or a fresh
+        // page around a cached block. What is released is a block, and for a vector block also the vector it closes,
+        // so both are checked. Keyed to the place rather than the leaf, because one leaf object stands at every place
+        // a FORK reached it, and a block repeated within one place's page -- projectBlocks builds such pages -- is
+        // not shared.
         Map<Object, Integer> released = new IdentityHashMap<>();
         Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
         for (int i = 0; i < leaves.size(); i++) {

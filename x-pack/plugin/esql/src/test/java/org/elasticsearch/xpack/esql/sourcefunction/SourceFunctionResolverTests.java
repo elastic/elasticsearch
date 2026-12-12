@@ -965,6 +965,27 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("same block"));
     }
 
+    /** Under FORK one leaf object stands at both places, so the check must tell places apart, not leaves. */
+    public void testOneLeafAtTwoPlacesAnsweredWithOneBlockIsRefused() {
+        UnresolvedSourceFunctionRelation shared = named("sharing_one_block");
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new SharingOneBlock(), forkedOver(shared)));
+        assertThat(e.getMessage(), containsString("same block"));
+    }
+
+    public void testOneLeafAtTwoPlacesAnsweredWithOneVectorIsRefused() {
+        UnresolvedSourceFunctionRelation shared = named("sharing_one_vector");
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new SharingOneVector(), forkedOver(shared)));
+        assertThat(e.getMessage(), containsString("same block"));
+    }
+
+    private static LogicalPlan forkedOver(UnresolvedSourceFunctionRelation shared) {
+        return new UnionAll(
+            Source.EMPTY,
+            List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
+            List.of()
+        );
+    }
+
     /** Below the block: a fresh block per call wrapping one held vector still shares what gets released. */
     public void testTwoPlacesAnsweredWithOneVectorInFreshBlocksIsRefused() {
         IllegalStateException e = expectThrows(

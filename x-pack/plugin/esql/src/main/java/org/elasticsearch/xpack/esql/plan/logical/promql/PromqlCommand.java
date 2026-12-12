@@ -623,32 +623,20 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                                 // https://github.com/elastic/elasticsearch/issues/157669
                                 // Operand shapes that produce them: without aggregations (#157671), label functions (#157672).
                                 failures.add(fail(lp, "vector matching requires operands with concrete label sets [{}]", lp.sourceText()));
-                            } else if (matchesOnTimeSeriesMetadata
-                                && listsMetricName(binaryOperator.match())
-                                && (hasConcreteLabels(binaryOperator.left()) == false
-                                    || hasConcreteLabels(binaryOperator.right()) == false)) {
-                                        // TODO: Compare the metric name a selector reads where the source stores none.
-                                        failures.add(
-                                            fail(
-                                                lp,
-                                                "vector matching on __name__ requires operands with concrete label sets [{}]",
-                                                lp.sourceText()
-                                            )
-                                        );
-                                    } else if (matchesOnTimeSeriesMetadata == false
-                                        && scalarOperand == false
-                                        && pairsMetricsInSeparateSeries(binaryOperator)) {
-                                            // Implicit ignoring(__name__) over opaque operands needs runtime-defined match keys, which
-                                            // only the time series metadata functions provide, so this stays unsupported on older versions.
-                                            failures.add(
-                                                fail(
-                                                    lp,
-                                                    "binary operations between different metrics require aggregating both operands by the "
-                                                        + "labels to match on, such as sum by (instance) (a) / sum by (instance) (b) [{}]",
-                                                    lp.sourceText()
-                                                )
-                                            );
-                                        }
+                            } else if (matchesOnTimeSeriesMetadata == false
+                                && scalarOperand == false
+                                && pairsMetricsInSeparateSeries(binaryOperator)) {
+                                    // Implicit ignoring(__name__) over opaque operands needs runtime-defined match keys, which only the
+                                    // time series metadata functions provide, so this stays unsupported on older versions.
+                                    failures.add(
+                                        fail(
+                                            lp,
+                                            "binary operations between different metrics require aggregating both operands by the "
+                                                + "labels to match on, such as sum by (instance) (a) / sum by (instance) (b) [{}]",
+                                            lp.sourceText()
+                                        )
+                                    );
+                                }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
                         if (comp.match() == VectorMatch.NONE && root.get() == false) {
@@ -1137,12 +1125,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      */
     private static boolean holdsConstantVector(LogicalPlan plan) {
         return plan.anyMatch(VectorConversionFunction.class::isInstance);
-    }
-
-    /** Whether {@code match} compares {@code __name__} or a group modifier copies it. */
-    private static boolean listsMetricName(VectorMatch match) {
-        return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME)
-            || match.groupingLabels().contains(LabelMatcher.NAME);
     }
 
     /**

@@ -1633,6 +1633,67 @@ result:double | cluster:keyword | pod:keyword
 562960.0      | qa              | two
 ;
 
+// Aggregates that group by other labels carry no metric name, so __name__ is absent on both sides of the match, which is
+// the one on cluster alone. The rows are Prometheus' own: every aggregate is a max, which the two values of region in prod
+// do not change.
+match_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.929545      | 2024-05-10T00:10:00.000Z | prod
+1.054054      | 2024-05-10T00:20:00.000Z | prod
+1.110024      | 2024-05-10T00:10:00.000Z | qa
+1.3542        | 2024-05-10T00:20:00.000Z | qa
+0.782753      | 2024-05-10T00:10:00.000Z | staging
+1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A filter comparison keeps the labels of its on list, and no series has a name to keep. The rows are Prometheus' own, as
+// above.
+filter_comparison_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) > on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// group_left (__name__) copies the name of the one side, which has none: the result is the one of an empty list. The rows
+// are Prometheus' own, as above.
+group_left_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) * on (cluster) group_left (__name__) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword
+179960.0      | prod            | one
+158840.0      | prod            | three
+131120.0      | prod            | two
+413908.0      | qa              | one
+409000.0      | qa              | three
+742744.0      | qa              | two
+208638.0      | staging         | one
+270144.0      | staging         | three
+284616.0      | staging         | two
+;
+
 // A one-to-one on(...) names every label of its result, so it carries no time series metadata: a without over it regroups the
 // labels that remain as columns. The rows are Prometheus' own: the sum is over the pods and keeps region, so prod, whose
 // series hold region as two values here and are two series each in Prometheus, has this value there once per region.
@@ -1795,6 +1856,81 @@ result:double | cluster:keyword | pod:keyword
 603.0         | staging         | one
 603.0         | staging         | three
 603.0         | staging         | two
+;
+
+// on (__name__) compares the metric name every series of a selector carries in Prometheus, also where the source stores
+// none and the metric is a field. One series of one metric matches itself: the result is the one of the on list without
+// the name, which the division drops.
+match_on_metric_name_of_one_metric
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa", pod="one"} / on (__name__) network.eth0.tx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+// The series of two metrics carry different names, so they do not match, although every other label is alike.
+match_on_metric_name_of_two_metrics_is_empty
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa", pod="one"} / on (__name__) network.eth0.rx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
+// An aggregate grouping by (__name__) keeps the name of its series. Builds without the time series metadata functions plan
+// this match as before them, on the grouping columns.
+match_on_metric_name_between_aggregates_by_metric_name
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__) (network.eth0.tx{cluster="qa", pod="one"}) / on (__name__) sum by (__name__) (network.eth0.tx{cluster="qa", pod="one"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+// Aggregates of two metrics grouping by (__name__) keep their names apart.
+match_on_metric_name_between_aggregates_of_two_metrics_is_empty
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__) (network.eth0.tx{cluster="qa", pod="one"}) / on (__name__) sum by (__name__) (network.eth0.rx{cluster="qa", pod="one"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
+// group_left (__name__) copies the metric name of the one side's series, also where the source stores none: a filter
+// comparison keeps the left series and writes rx's name over its own. The row is Prometheus' own.
+group_left_copies_the_metric_name_of_a_selector
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa", pod="one"} < on (cluster, pod) group_left (__name__) network.eth0.rx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, __name__;
+
+result:double | __name__:keyword
+506.0         | network.eth0.rx
 ;
 
 // _timeseries is no label: ignoring it changes nothing, and the result keeps the labels of each series. The rows are

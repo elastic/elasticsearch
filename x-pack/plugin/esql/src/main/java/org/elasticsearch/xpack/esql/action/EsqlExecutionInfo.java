@@ -31,6 +31,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Iterator;
@@ -318,7 +319,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     /**
      * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
      * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
-     * once. Only the counters are kept. Not serialized.
+     * once. Only the counters and the peak memory are kept. Not serialized.
      */
     public void addFailedWork(DriverCompletionInfo work) {
         DriverCompletionInfo counters = new DriverCompletionInfo(
@@ -332,6 +333,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             work.cpuNanos(),
             work.driverNanos(),
             work.searchLoad(),
+            work.peakMemoryBytes(),
             List.of(),
             List.of(),
             Map.of(),
@@ -654,6 +656,32 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             // cut is still visible on the response.
             markPartial();
         }
+    }
+
+    /**
+     * Atomically appends a phase's stop hooks so all of its drivers become visible together. If
+     * {@link #markAsStopped()} has already run, every hook is invoked immediately and any cut is
+     * recorded as in {@link #addStopHook(BooleanSupplier)}.
+     */
+    public void addStopHooks(Collection<BooleanSupplier> hooks) {
+        if (hooks.isEmpty()) {
+            return;
+        }
+        stopHooks.addAll(hooks);
+        if (isStopped) {
+            boolean anyCut = false;
+            for (BooleanSupplier hook : hooks) {
+                anyCut |= hook.getAsBoolean();
+            }
+            if (anyCut) {
+                stopCutLiveWork = true;
+                markPartial();
+            }
+        }
+    }
+
+    boolean hasStopHooks() {
+        return stopHooks.isEmpty() == false;
     }
 
     /**

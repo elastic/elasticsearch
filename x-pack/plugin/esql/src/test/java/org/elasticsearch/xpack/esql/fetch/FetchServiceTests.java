@@ -13,6 +13,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -26,6 +27,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
@@ -43,6 +45,7 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -61,6 +64,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 import org.elasticsearch.xpack.esql.plugin.QueryDriverExecutor;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -80,6 +84,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -302,6 +307,129 @@ public class FetchServiceTests extends FetchContextsTestCase {
         awaitTheRelease();
         assertThat("the contexts stay open", searchService().getActiveContexts(), equalTo(SHARDS));
         freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * The drivers allocate through the breaker of the query, so the request reports the peak of the query on the node.
+     */
+    public void testReportsThePeakMemoryOfTheQuery() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            assertThat(fetched.info().peakMemoryBytes(), greaterThan(0L));
+        }
+        freeAndAssertAllFreed(shards);
+        // the query is forgotten once its pages are released
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * The search contexts of a request charge the query too, until they close.
+     */
+    public void testTheSearchContextsChargeTheQuery() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        long bytes = chargeEachSearchContext();
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(fetched.info().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A request that fails sends the peak memory of the query in a response header, here what the search contexts it opened
+     * before the failure charged.
+     */
+    public void testAFailedRequestSendsThePeakMemoryOfTheQuery() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
+        FetchRequest.ShardDocs last = withMissing.removeLast();
+        ShardSearchContextId gone = new ShardSearchContextId(last.contextId().getSessionId(), Long.MAX_VALUE);
+        withMissing.add(new FetchRequest.ShardDocs(last.shardId(), gone, false, last.segments(), last.docs()));
+        long bytes = chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        // reads the header where the transport layer sends it, on the thread that fails the request
+        start(
+            withShards(request, withMissing),
+            newTask(),
+            throughTheQueryScheduler(),
+            PlannerSettings.DEFAULTS,
+            true,
+            future.delegateResponse((l, e) -> {
+                usage.set(FailedComputeUsageHeader.take(threadContext));
+                l.onFailure(e);
+            })
+        );
+        expectThrows(SearchContextMissingException.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
+        assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * (withMissing.size() - 1)));
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A response sends the peak memory of the query in a response header too, which an error goes back with when the response
+     * fails to serialize.
+     */
+    public void testAResponseSendsThePeakMemoryInAHeaderToo() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        long bytes = chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, true, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * request.shards().size()));
+            assertThat(usage.get().peakMemoryBytes(), equalTo(fetched.info().peakMemoryBytes()));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A coordinator that doesn't know the peak memory header wouldn't take it off a response that succeeded, so it doesn't get it.
+     */
+    public void testAResponseToAnOlderCoordinatorSendsNoPeakMemoryHeader() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = request(shards, allNs());
+        chargeEachSearchContext();
+
+        ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, false, future.map(fetched -> {
+            usage.set(FailedComputeUsageHeader.take(threadContext));
+            return fetched;
+        }));
+        try (Fetched fetched = future.actionGet(TimeValue.timeValueSeconds(30))) {
+            assertThat(fetched.info().peakMemoryBytes(), greaterThan(0L));
+            assertThat(usage.get(), equalTo(DriverCompletionInfo.EMPTY));
+        }
+        freeAndAssertAllFreed(shards);
+        assertBusy(() -> assertThat(searchService().queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * Charges the returned number of bytes through each search context that opens from now on.
+     */
+    private long chargeEachSearchContext() {
+        long bytes = ByteSizeValue.ofMb(1).getBytes();
+        ((MockSearchService) searchService()).setOnCreateSearchContext(
+            context -> context.getSearchExecutionContext().addCircuitBreakerMemory(bytes, "test")
+        );
+        return bytes;
     }
 
     /**
@@ -587,6 +715,25 @@ public class FetchServiceTests extends FetchContextsTestCase {
         FetchDriverExecutors driverExecutors,
         PlannerSettings plannerSettings
     ) {
+        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
+        start(request, task, driverExecutors, plannerSettings, true, future);
+        return future.actionGet(TimeValue.timeValueSeconds(30));
+    }
+
+    /**
+     * Runs the request on the search pool, where the transport layer runs fetch requests.
+     *
+     * @param driverExecutors  run the drivers of the request
+     * @param peakMemoryHeader whether the coordinator that sent the request knows the peak memory header
+     */
+    private void start(
+        FetchRequest request,
+        CancellableTask task,
+        FetchDriverExecutors driverExecutors,
+        PlannerSettings plannerSettings,
+        boolean peakMemoryHeader,
+        ActionListener<Fetched> listener
+    ) {
         ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
         FetchService service = new FetchService(
             getInstanceFromNode(TransportService.class),
@@ -599,10 +746,10 @@ public class FetchServiceTests extends FetchContextsTestCase {
             () -> plannerSettings,
             driverExecutors
         );
-        PlainActionFuture<Fetched> future = new PlainActionFuture<>();
         threadPool.executor(ThreadPool.Names.SEARCH)
-            .execute(() -> service.execute(request, task, future.map(r -> new Fetched(r.takePages(), r.completionInfo()))));
-        return future.actionGet(TimeValue.timeValueSeconds(30));
+            .execute(
+                () -> service.execute(request, task, peakMemoryHeader, listener.map(r -> new Fetched(r.takePages(), r.completionInfo())))
+            );
     }
 
     /**

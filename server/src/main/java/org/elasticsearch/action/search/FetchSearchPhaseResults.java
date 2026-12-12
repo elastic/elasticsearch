@@ -40,6 +40,17 @@ final class FetchSearchPhaseResults extends ArraySearchPhaseResults<FetchSearchR
     }
 
     /**
+     * Takes over the charge that a shard on this node made for the hits of {@code result}, so that {@link #reserve} doesn't
+     * estimate them again. Called from the response handler for a result that a later phase reserves, by which time the shard
+     * has given its charge back.
+     *
+     * @throws CircuitBreakingException if the coordinating node cannot hold these hits
+     */
+    static void takeOverLocalShardCharge(FetchSearchResult result, CircuitBreaker circuitBreaker) {
+        result.takeOverShardCharge(circuitBreaker, BREAKER_LABEL);
+    }
+
+    /**
      * Takes ownership of the charge for the hits a shard has just sent back, estimating them here unless they
      * arrived already charged. Called before the result reaches the collector, so that a trip leaves the hits
      * to the caller to release.
@@ -48,8 +59,10 @@ final class FetchSearchPhaseResults extends ArraySearchPhaseResults<FetchSearchR
      */
     void reserve(FetchSearchResult result) {
         final long bytes;
-        if (result.isChargedOnCoordinator()) {
-            // The chunked path already charged these hits, so take that charge over instead of estimating again.
+        // The chunked path or a shard on this node already charged these hits. On the multi-shard path a local shard releases its
+        // charge only after the handler that calls this returns. That relies on the fetch response handler running on the direct
+        // executor.
+        if (result.takeOverShardCharge(circuitBreaker, BREAKER_LABEL)) {
             bytes = result.transferCoordinatorCharge();
         } else {
             long estimated = 0L;

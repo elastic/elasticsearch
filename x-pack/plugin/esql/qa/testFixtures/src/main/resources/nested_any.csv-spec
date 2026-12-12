@@ -115,6 +115,43 @@ id:keyword
 1
 ;
 
+aConditionLucenePushesBesideOneItDoesNot
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "c" AND items.qty > LENGTH(items.sku))
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+aPushedConditionIsRecheckedAgainstTheOneItDoesNotPush
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NESTED_ANY(items.sku == "a" AND items.qty > LENGTH(items.sku))
+| KEEP id
+;
+
+id:keyword
+;
+
+aNegatedPartiallyPushableConditionKeepsEveryParentWithoutAMatchingChild
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NOT NESTED_ANY(items.sku IN ("a", "c") AND items.qty > LENGTH(items.sku))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+2
+;
+
 stackedFiltersEachReadTheChildren
 required_capability: fn_nested_any
 
@@ -181,4 +218,345 @@ FROM nested_orders
 
 id:keyword
 1
+;
+
+// NESTED_ANY over nested_any_nulls reduces the per-child results with three-valued OR. With qty > 2 per parent: 1 [false, true] is true,
+// 2 [false, null] is null, 3 [null, null] is null, 4 [true, null] is true, 5 [false, false] is false, 6 has an empty array, 7 has no
+// array, so both are false.
+
+nullChildrenReduceWithThreeValuedOr
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL any = NESTED_ANY(items.qty > 2)
+| KEEP id, any
+| SORT id
+;
+
+id:keyword | any:boolean
+1          | true
+2          | null
+3          | null
+4          | true
+5          | false
+6          | false
+7          | false
+;
+
+negationKeepsNullAsNull
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL none = NOT NESTED_ANY(items.qty > 2)
+| KEEP id, none
+| SORT id
+;
+
+id:keyword | none:boolean
+1          | false
+2          | null
+3          | null
+4          | false
+5          | true
+6          | true
+7          | true
+;
+
+negatedFilterDropsNullParents
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NOT NESTED_ANY(items.qty > 2)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+5
+6
+7
+;
+
+negatedFilterDropsNullParentsWhenTheChildPredicateIsNotPushed
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NOT NESTED_ANY(items.qty > LENGTH(items.sku) + 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+5
+6
+7
+;
+
+nullChildrenReduceWithThreeValuedOrWhenTheChildPredicateIsNotPushed
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL any = NESTED_ANY(items.qty > LENGTH(items.sku) + 1)
+| KEEP id, any
+| SORT id
+;
+
+id:keyword | any:boolean
+1          | true
+2          | null
+3          | null
+4          | true
+5          | false
+6          | false
+7          | false
+;
+
+isNullOnTheResult
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL unknown = NESTED_ANY(items.qty > 2) IS NULL, known = NESTED_ANY(items.qty > 2) IS NOT NULL
+| KEEP id, unknown, known
+| SORT id
+;
+
+id:keyword | unknown:boolean | known:boolean
+1          | false          | true
+2          | true           | false
+3          | true           | false
+4          | false          | true
+5          | false          | true
+6          | false          | true
+7          | false          | true
+;
+
+isNullInAFilter
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > 2) IS NULL
+| KEEP id
+| SORT id
+;
+
+id:keyword
+2
+3
+;
+
+trueOrUnknownIsTrue
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL either = NESTED_ANY(items.qty > 2) OR id == "2" OR id == "5"
+| KEEP id, either
+| SORT id
+;
+
+id:keyword | either:boolean
+1          | true
+2          | true
+3          | null
+4          | true
+5          | true
+6          | false
+7          | false
+;
+
+falseAndUnknownIsFalse
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL both = NESTED_ANY(items.qty > 2) AND id != "3" AND id != "4"
+| KEEP id, both
+| SORT id
+;
+
+id:keyword | both:boolean
+1          | true
+2          | null
+3          | false
+4          | false
+5          | false
+6          | false
+7          | false
+;
+
+negatedDisjunctionInAFilter
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NOT (NESTED_ANY(items.qty > 2) OR id == "5")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+6
+7
+;
+
+coalesceAndCaseTreatUnknownAsTheirDefault
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL coalesced = COALESCE(NESTED_ANY(items.qty > 2), false), cased = CASE(NESTED_ANY(items.qty > 2), "yes", "no")
+| KEEP id, coalesced, cased
+| SORT id
+;
+
+id:keyword | coalesced:boolean | cased:keyword
+1          | true              | yes
+2          | false             | no
+3          | false             | no
+4          | true              | yes
+5          | false             | no
+6          | false             | no
+7          | false             | no
+;
+
+groupByTheResultKeepsAGroupForUnknown
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL any = NESTED_ANY(items.qty > 2)
+| STATS parents = COUNT(*) BY any
+| SORT any
+;
+
+parents:long | any:boolean
+3            | false
+2            | true
+2            | null
+;
+
+collectionWithoutChildrenIsFalseNotNull
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE id IN ("6", "7")
+| EVAL any = NESTED_ANY(items.qty > 2), none = NOT NESTED_ANY(items.qty > 2)
+| KEEP id, any, none
+| SORT id
+;
+
+id:keyword | any:boolean | none:boolean
+6          | false      | true
+7          | false      | true
+;
+
+predicateThatIsNeverNullStaysTwoValued
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL hasNoQty = NESTED_ANY(items.qty IS NULL), none = NOT NESTED_ANY(items.qty IS NULL)
+| KEEP id, hasNoQty, none
+| SORT id
+;
+
+id:keyword | hasNoQty:boolean | none:boolean
+1          | false           | true
+2          | true            | false
+3          | true            | false
+4          | true            | false
+5          | false           | true
+6          | false           | true
+7          | false           | true
+;
+
+constantTruePredicateIsTrueOnlyForParentsWithChildren
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| EVAL any = NESTED_ANY(items, true), none = NOT NESTED_ANY(items, true)
+| KEEP id, any, none
+| SORT id
+;
+
+id:keyword | any:boolean | none:boolean
+1          | true        | false
+2          | true        | false
+3          | true        | false
+4          | true        | false
+5          | true        | false
+6          | false       | true
+7          | false       | true
+;
+
+positiveFilterKeepsOnlyTrueParents
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > 2)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+;
+
+positiveFilterKeepsOnlyTrueParentsWhenTheChildPredicateIsNotPushed
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > LENGTH(items.sku) + 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+;
+
+disjunctionInAFilterKeepsTrueParentsAndTheOtherSide
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > 2) OR id == "5"
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+5
+;
+
+negatedFilterOfAPredicateThatIsNeverNull
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NOT NESTED_ANY(items.qty IS NULL)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+5
+6
+7
 ;

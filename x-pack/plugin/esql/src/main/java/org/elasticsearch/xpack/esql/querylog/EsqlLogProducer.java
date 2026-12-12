@@ -32,7 +32,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      * The settings each resolved view's body runs with, as {@code {view: {setting: value}}}: what its definition
      * {@code SET}s, and the default for the rest.
      */
-    public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "view_settings";
+    public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.view_settings";
     public static final String DATASETS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.datasets";
     public static final String DATA_SOURCES_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.data_sources";
     public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.views";
@@ -42,8 +42,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather
      * than as a length so that the length, the age of the data, or whether the range is in the past can all be derived.
      */
-    public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.from";
-    public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.to";
+    public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.from";
+    public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.to";
 
     @Override
     public Optional<ESLogMessage> produce(
@@ -78,7 +78,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
                     msg.field(namePrefix + ".took", timeTook.nanos());
                 }
             }
-            // Written as the profile writes them: planning CPU always, each split discovery field only when it is not zero.
+            // Planning CPU always; each split discovery field only when not zero (the profile response always has both).
             msg.field(PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU, profile.planningCpuNanos());
             if (profile.splitDiscoveryNanos() > 0) {
                 msg.field(PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY, profile.splitDiscoveryNanos());
@@ -108,7 +108,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         // log carries the same I/O / row / CPU cost signal that {@code profile=true} would show
         // under the top-level {@code profile.*} keys. Field names mirror the JSON profile so log
         // and profile readers see the same vocabulary.
-        context.getRollupCounters().ifPresent(rollup -> {
+        var rollupCounters = context.getRollupCounters();
+        rollupCounters.ifPresent(rollup -> {
             msg.field(PROFILE_PREFIX + "documents_found", rollup.documentsFound());
             msg.field(PROFILE_PREFIX + "values_loaded", rollup.valuesLoaded());
             msg.field(PROFILE_PREFIX + "rows_emitted", rollup.rowsEmitted());
@@ -118,6 +119,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "cpu_nanos", rollup.cpuNanos());
             msg.field(PROFILE_PREFIX + "driver_nanos", rollup.driverNanos());
             QueryLogging.addSearchLoad(msg, rollup.searchLoad());
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, rollup.peakMemoryBytes());
         });
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);

@@ -118,6 +118,21 @@ public final class SchemaCacheEntry {
         this.estimatedBytes = computeEstimatedBytes();
     }
 
+    /** {@code source} with {@code safeMetadata} replaced; its other components are already checked immutable copies. */
+    private SchemaCacheEntry(SchemaCacheEntry source, Map<String, Object> safeMetadata) {
+        this.columnNames = source.columnNames;
+        this.columnTypes = source.columnTypes;
+        this.columnNullabilities = source.columnNullabilities;
+        this.columnChildren = source.columnChildren;
+        this.sourceType = source.sourceType;
+        this.location = source.location;
+        this.safeMetadata = safeMetadata != null ? Map.copyOf(safeMetadata) : Map.of();
+        this.connectorConfig = source.connectorConfig;
+        this.warnings = source.warnings;
+        this.widenedColumns = source.widenedColumns;
+        this.estimatedBytes = computeEstimatedBytes();
+    }
+
     public String[] columnNames() {
         return columnNames;
     }
@@ -205,18 +220,7 @@ public final class SchemaCacheEntry {
      * and swaps the whole entry.
      */
     public SchemaCacheEntry withSafeMetadata(Map<String, Object> metadata) {
-        return new SchemaCacheEntry(
-            columnNames,
-            columnTypes,
-            columnNullabilities,
-            columnChildren,
-            sourceType,
-            location,
-            metadata,
-            connectorConfig,
-            warnings,
-            widenedColumns
-        );
+        return new SchemaCacheEntry(this, metadata);
     }
 
     public static SchemaCacheEntry from(

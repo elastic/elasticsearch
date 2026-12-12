@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -226,7 +227,7 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
 
     public void testValuesWhoseBoundsWereRejectedAreCopiedWithoutBeingHeld() throws IOException {
         final BytesRef[] pool = PlainSkipTestValues.sortedPool(10);
-        final BytesRef[][] docSlots = column(Shape.DESCENDING, 2 * INTERVAL, pool);
+        final BytesRef[][] docSlots = withoutNullSlots(column(Shape.DESCENDING, 2 * INTERVAL, pool));
         final StringColumnOptions options = plain(false, sizes(128, 4096)).withAdaptivePlainSkipIndex(true);
         final Counter held = new Counter();
         withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, true), options, (metadata, reader) -> {
@@ -234,6 +235,16 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
             StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 10);
         });
         assertEquals(0, held.get());
+    }
+
+    private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
+        final BytesRef[][] withoutNulls = new BytesRef[docSlots.length][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            withoutNulls[doc] = docSlots[doc] == null
+                ? null
+                : Arrays.stream(docSlots[doc]).filter(Objects::nonNull).toArray(BytesRef[]::new);
+        }
+        return withoutNulls;
     }
 
     public void testValuesLongerThanAChunkAreCopiedWithoutBeingHeld() throws IOException {

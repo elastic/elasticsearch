@@ -31,7 +31,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
     public void testQueriesOnAClusteredColumnAgreeWithItsValues() throws IOException {
         for (int round = 0; round < 4; round++) {
             final BytesRef[] pool = pool();
-            final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean(), randomBoolean());
+            final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(randomFrom(128, 256, 512), randomFrom(1024, 4096));
             withColumn(docSlots, adaptive(sizes), (metadata, reader) -> {
                 assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
@@ -47,7 +47,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
     public void testChunksRuledOutAreNotReadFromTheDataFile() throws IOException {
         final BytesRef[] pool = pool();
-        final BytesRef[][] docSlots = clustered(pool, false, false, false);
+        final BytesRef[][] docSlots = clustered(pool, false, false);
         final BytesRef term = docSlots[between(0, docSlots.length - 1)][0];
         final NavigableSet<BytesRef> terms = new TreeSet<>(List.of(term));
         final long[] termSeeks = new long[2];
@@ -78,7 +78,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
     public void testAnAnyOfThatNoChunkCanBeRuledOutForMatchesItsValues() throws IOException {
         final BytesRef[] pool = pool();
-        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean(), randomBoolean());
+        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
         final NavigableSet<BytesRef> terms = new TreeSet<>(Arrays.asList(pool));
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
             assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
@@ -88,7 +88,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
     public void testAdvancingOverAClusteredColumnLandsOnTheNextMatch() throws IOException {
         final BytesRef[] pool = pool();
-        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean(), randomBoolean());
+        final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
             assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
             for (int round = 0; round < 10; round++) {
@@ -177,9 +177,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                 }
                 final BytesRef[] slots = new BytesRef[shape == 3 ? between(1, 4) : 1];
                 for (int slot = 0; slot < slots.length; slot++) {
-                    if (randomInt(14) == 0) {
-                        slots[slot] = null;
-                    } else if (shape == 1 && randomBoolean()) {
+                    if (shape == 1 && randomBoolean()) {
                         slots[slot] = previous;
                     } else {
                         final int length = shape == 2 ? randomFrom(0, maxLength) : between(0, maxLength);
@@ -222,7 +220,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
     }
 
     /** Documents in groups, each drawing from its own eight values of the pool, with the groups in a random order. */
-    private static BytesRef[][] clustered(BytesRef[] pool, boolean multiValued, boolean nulls, boolean sparse) {
+    private static BytesRef[][] clustered(BytesRef[] pool, boolean multiValued, boolean sparse) {
         final List<Integer> groups = new ArrayList<>();
         for (int group = 0; group < GROUPS; group++) {
             groups.add(group);
@@ -235,7 +233,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             }
             final int first = groups.get(doc / PER_GROUP) * 8;
             final BytesRef[] slots = new BytesRef[multiValued ? between(1, 3) : 1];
-            Arrays.setAll(slots, i -> nulls && randomInt(19) == 0 ? null : pool[first + between(0, 7)]);
+            Arrays.setAll(slots, i -> pool[first + between(0, 7)]);
             docSlots[doc] = slots;
         }
         return docSlots;

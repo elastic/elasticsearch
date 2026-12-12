@@ -531,6 +531,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         final List<String> docs = List.of("[null]", "[\"a\", null]", "\"\"", "[]", "[null, null]", "\"b\"");
         final Map<IndexVersion, FormatVersion> formats = Map.of(
             IndexVersion.current(),
+            FormatVersion.CURRENT,
+            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
             FormatVersion.VERSION_NO_NULL_SLOTS,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS),
             FormatVersion.VERSION_VALUES_LENGTH,

@@ -333,12 +333,16 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             final StringColumnMetadata with = plainOf(metadata).withSkipper(
                 randomFrom(new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1), StringColumnMetadata.Plain.Skipper.REJECTION)
             );
-            final FormatVersion older = randomFrom(FormatVersion.VERSION_SKIP_INDEX_PLAIN, FormatVersion.VERSION_VALUES_LENGTH);
+            final FormatVersion older = randomFrom(
+                FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+                FormatVersion.VERSION_VALUES_LENGTH,
+                FormatVersion.VERSION_NO_NULL_SLOTS
+            );
             expectThrows(IllegalStateException.class, () -> written(with, older));
             final byte[] current = written(with, FormatVersion.CURRENT);
             final CorruptIndexException e = expectThrows(
                 CorruptIndexException.class,
-                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.VERSION_VALUES_LENGTH)
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.VERSION_NO_NULL_SLOTS)
             );
             assertThat(e.getMessage(), containsString("cannot hold the plain skip kind"));
         });

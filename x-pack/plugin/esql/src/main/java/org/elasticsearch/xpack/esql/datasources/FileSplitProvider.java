@@ -4540,6 +4540,25 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
+     * The file's own type of each read column, keyed by the column's logical name: each logical name is translated to
+     * the file column it is read from ({@link PhysicalNames#translate}). A column the file does not carry is left out.
+     */
+    static Map<String, DataType> logicalFileTypes(
+        List<DatasetField> readSchema,
+        Map<String, String> renames,
+        Map<String, DataType> physicalFileTypes
+    ) {
+        Map<String, DataType> types = new HashMap<>(readSchema.size());
+        for (DatasetField field : readSchema) {
+            DataType fileType = physicalFileTypes.get(PhysicalNames.translate(field.name(), renames));
+            if (fileType != null) {
+                types.put(field.name(), fileType);
+            }
+        }
+        return types;
+    }
+
+    /**
      * File types for footer-stat normalization when no declaration overlaid the read schema. Prefers the
      * pre-pin inferred map so a text UNION_BY_NAME pin on {@code readSchema} does not make
      * {@code file == reconciled} and skip conversion; falls back to {@code readSchema} when nothing
@@ -5556,11 +5575,10 @@ public class FileSplitProvider implements SplitProvider {
                 unpoisoned = rescale.unpoisoned();
                 poison.removeAll(unpoisoned);
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
-                // Inferred file types, rekeyed to logical so they align with the rekeyed stats + reconciledTypes.
-                statsFileTypes = new HashMap<>(inferredFileTypes.size());
-                for (Map.Entry<String, DataType> e : inferredFileTypes.entrySet()) {
-                    statsFileTypes.put(physicalToLogical.getOrDefault(e.getKey(), e.getKey()), e.getValue());
-                }
+                // Inferred file types, keyed by the logical name read from each, so they align with the rekeyed stats
+                // and reconciledTypes. Translating each read column to the file column it reads, rather than inverting
+                // the renames, keeps a file column that merely carries a renamed column's logical name out.
+                statsFileTypes = logicalFileTypes(readSchema, declaredReadSpec.renames(), inferredFileTypes);
                 // Pin unpoisoned names to the declared type so DATETIME+DATE_NANOS union conversion sees
                 // DATETIME (millis→nanos ×1e6), not LONG (identity fallthrough, millis served as nanos).
                 for (String logical : unpoisoned) {

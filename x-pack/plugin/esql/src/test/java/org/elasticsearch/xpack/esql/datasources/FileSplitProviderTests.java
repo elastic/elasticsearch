@@ -7507,6 +7507,108 @@ public class FileSplitProviderTests extends ESTestCase {
         assertUnknownColumnStats(stats, "@timestamp", 2L);
     }
 
+    /**
+     * {@code ts} is read from the file column {@code start}, and this file has no {@code start} but has an unrelated
+     * column named {@code ts}. The scan reads {@code start}, finds nothing and nulls {@code ts}, so the file's own
+     * {@code ts} statistics must not be served for it: not raw, and not rescaled by an epoch format. Declared and
+     * inferred provenance alike.
+     */
+    public void testSplitStatsDoNotServeAFileColumnShadowedByARename() {
+        Map<String, Object> shadowOnly = harvestStats("ts", 7L, 9L);
+        List<String> served = new ArrayList<>();
+        for (SchemaProvenance provenance : SchemaProvenance.values()) {
+            for (Map<String, String> formats : List.of(Map.<String, String>of(), Map.of("ts", "epoch_second"))) {
+                DataType readType = formats.isEmpty() ? DataType.LONG : DataType.DATETIME;
+                Map<String, Object> stats = renamedColumnSplitStats(shadowOnly, Map.of("ts", DataType.LONG), readType, formats, provenance);
+                Object min = stats.get(SourceStatisticsSerializer.columnMinKey("ts"));
+                Object max = stats.get(SourceStatisticsSerializer.columnMaxKey("ts"));
+                Object valueCount = stats.get(SourceStatisticsSerializer.columnValueCountKey("ts"));
+                if (min != null || max != null || (valueCount != null && ((Number) valueCount).longValue() != 0L)) {
+                    served.add(provenance + " " + formats + " min=" + min + " max=" + max + " value_count=" + valueCount);
+                }
+            }
+        }
+        assertEquals(List.of(), served);
+    }
+
+    /**
+     * With both {@code start} and {@code ts} in the file, {@code ts}'s statistics are {@code start}'s, normalized with
+     * {@code start}'s type. The shadowing {@code ts} is a boolean here: had its type been taken as {@code ts}'s, the
+     * long statistics would not fit it and {@code COUNT(ts)} would be answered as 0.
+     */
+    public void testSplitStatsServeTheRenameSourceOverAShadowingColumn() {
+        Map<String, Object> both = harvestStats("start", 100L, 200L);
+        both.putAll(harvestStats("ts", 7L, 9L));
+        // Ordered so the shadowing column's type comes last: a lookup that inverts the renames lets it overwrite ts's type.
+        Map<String, DataType> fileTypes = new LinkedHashMap<>();
+        fileTypes.put("start", DataType.LONG);
+        fileTypes.put("ts", DataType.BOOLEAN);
+        for (SchemaProvenance provenance : SchemaProvenance.values()) {
+            Map<String, Object> stats = renamedColumnSplitStats(both, fileTypes, DataType.LONG, Map.of(), provenance);
+            assertEquals(provenance.toString(), 100L, stats.get(SourceStatisticsSerializer.columnMinKey("ts")));
+            assertEquals(provenance.toString(), 200L, stats.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+            assertEquals(provenance.toString(), 2L, ((Number) stats.get(SourceStatisticsSerializer.columnValueCountKey("ts"))).longValue());
+            stats = renamedColumnSplitStats(both, fileTypes, DataType.DATETIME, Map.of("ts", "epoch_second"), provenance);
+            assertEquals(provenance.toString(), 100_000L, stats.get(SourceStatisticsSerializer.columnMinKey("ts")));
+            assertEquals(provenance.toString(), 200_000L, stats.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        }
+    }
+
+    /**
+     * {@code ts} is declared {@code epoch_second} and read from {@code start}, which this file stores as a double, so
+     * {@code start} cannot be rescaled and {@code ts} stays poisoned. The file also has a long column named {@code ts}.
+     * That column must not prove {@code ts} rescalable: if it did, {@code start}'s raw seconds would be served as
+     * {@code ts}'s millisecond extrema.
+     */
+    public void testSplitStatsShadowDoesNotUnpoisonAnUnscalableRenameSource() {
+        Map<String, Object> both = harvestStats("ts", 7L, 9L);
+        both.put(SourceStatisticsSerializer.columnMinKey("start"), 100.0);
+        both.put(SourceStatisticsSerializer.columnMaxKey("start"), 200.0);
+        both.put(SourceStatisticsSerializer.columnValueCountKey("start"), 2L);
+        both.put(SourceStatisticsSerializer.columnNullCountKey("start"), 0L);
+        Map<String, DataType> fileTypes = Map.of("start", DataType.DOUBLE, "ts", DataType.LONG);
+        for (SchemaProvenance provenance : SchemaProvenance.values()) {
+            Map<String, Object> stats = renamedColumnSplitStats(
+                both,
+                fileTypes,
+                DataType.DATETIME,
+                Map.of("ts", "epoch_second"),
+                provenance
+            );
+            assertNull(provenance.toString(), stats.get(SourceStatisticsSerializer.columnMinKey("ts")));
+            assertNull(provenance.toString(), stats.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        }
+    }
+
+    /** Split statistics of one file whose read schema is {@code ts}, read from the file column {@code start}. */
+    private static Map<String, Object> renamedColumnSplitStats(
+        Map<String, Object> harvest,
+        Map<String, DataType> fileTypes,
+        DataType readType,
+        Map<String, String> formats,
+        SchemaProvenance provenance
+    ) {
+        FileSplitProvider splitter = splitterFor(createMockRangeReader(List.of(new SplitRange(100, 500, harvest))));
+        ExternalSchema schema = new ExternalSchema(List.of(datasetColumn("ts", readType, false)));
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/b.parquet"), 2000, Instant.EPOCH);
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, fileTypes)),
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            schema,
+            schema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.of(Map.of("ts", "start"), formats, Set.of("ts"), provenance)
+        );
+        List<ExternalSplit> splits = splitter.discoverSplits(ctx).splits();
+        assertEquals(1, splits.size());
+        return ((FileSplit) splits.get(0)).statistics();
+    }
+
     private static Map<String, Object> declaredEpochSiblingStats(SplitRange range) {
         return declaredEpochSiblingStats(range, null, SchemaProvenance.INFERRED);
     }

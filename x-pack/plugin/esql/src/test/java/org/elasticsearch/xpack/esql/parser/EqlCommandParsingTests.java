@@ -14,9 +14,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.eql.parser.EqlQueryIntrospection;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.ql.InvalidArgumentException;
@@ -290,10 +288,9 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
         assertThat(eql.metadataFields(), hasSize(1));
-        NamedExpression index = eql.metadataFields().get(0);
-        assertThat(index, instanceOf(MetadataAttribute.class));
-        assertThat(index.name(), equalTo("_index"));
-        assertThat(index.dataType(), equalTo(DataType.KEYWORD));
+        // The parser leaves the name unresolved; the analyzer types it.
+        UnresolvedMetadataAttributeExpression index = as(eql.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class);
+        assertThat(index.pattern(), equalTo("_index"));
     }
 
     public void testMetadataMultipleFieldsKeepDeclaredOrder() {
@@ -302,7 +299,7 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
         var plan = query("EQL logs-* \"process where true\" METADATA _source, _id, _index");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
-        assertThat(eql.metadataFields().stream().map(NamedExpression::name).toList(), contains("_source", "_id", "_index"));
+        assertThat(eql.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_source", "_id", "_index"));
     }
 
     public void testMetadataDuplicateFieldRejected() {
@@ -315,7 +312,8 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
     public void testMetadataUnknownNameParsesUnresolved() {
         assumeTrue("requires snapshot builds", Build.current().isSnapshot());
 
-        // The parser accepts any name; the analyzer decides what the EQL delegate can populate (message parity with FROM).
+        // The parser accepts any name and leaves each unresolved, a known one included (see testMetadataParsesIntoRelation); the
+        // analyzer decides what the EQL delegate can populate (message parity with FROM).
         var plan = query("EQL logs-* \"process where true\" METADATA _bogus");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
@@ -329,7 +327,7 @@ public class EqlCommandParsingTests extends AbstractStatementParserTests {
         var plan = query("EQL logs-* \"process where true\" METADATA _id WITH { \"size\": 5 }");
 
         UnresolvedEqlRelation eql = as(plan, UnresolvedEqlRelation.class);
-        assertThat(eql.metadataFields().stream().map(NamedExpression::name).toList(), contains("_id"));
+        assertThat(eql.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_id"));
         assertThat(eql.options().get("size"), equalTo(5));
     }
 

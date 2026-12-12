@@ -1226,9 +1226,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Set<String> bound = new HashSet<>();
             List<NamedExpression> metadata = new ArrayList<>(requested.size());
             for (NamedExpression item : requested) {
-                // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
-                // (whose name() throws); the parser's injected _file.* names are plain UnresolvedAttribute.
-                // Resolve the textual name from either shape without invoking the throwing accessor.
+                // FROM's parser threads every name through UnresolvedMetadataAttributeExpression (whose name()
+                // throws); the parser's injected _file.* names are plain UnresolvedAttribute, and an injected _doc
+                // is typed. Resolve the textual name from any shape without invoking the throwing accessor.
                 String name = MetadataAttribute.metadataName(item);
                 DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
                 if (type == null) {
@@ -1409,7 +1409,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             errors.add("metadata field [" + ma.name() + "] is not supported by the EQL command; " + hint);
                         }
                     }
-                    // MetadataAttribute.create returned an unresolved expression: unknown name or a wildcard (the EQL
+                    // Left unresolved because no metadata name answers it: an unknown name or a wildcard (the EQL
                     // delegate resolves no custom tags). Read pattern(), not name() — name() throws on an unresolved node.
                     case UnresolvedMetadataAttributeExpression um -> errors.add("unknown metadata field [" + um.pattern() + "]; " + hint);
                     default -> throw new IllegalStateException("Unexpected metadata type: " + metadata.getClass().getName());

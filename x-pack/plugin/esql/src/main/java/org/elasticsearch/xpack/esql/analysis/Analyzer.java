@@ -1134,7 +1134,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
             var resolvedSource = resolvedExternalSource(plan, context);
             if (resolvedSource == null) {
-                // Still unresolved - return as-is to keep the error message
+                // Still unresolved: return as-is, so the verifier reports the source and the names as written.
                 return plan;
             }
 
@@ -1153,7 +1153,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
             attributes.addAll(metadata);
 
-            ExternalRelation relation = new ExternalRelation(
+            return new ExternalRelation(
                 plan.source(),
                 extractTablePath(plan.tablePath()),
                 sourceMetadata,
@@ -1164,7 +1164,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List.copyOf(unresolvedMetadata),
                 resolvedSource.declaredReadSpec()
             );
-            return relation;
         }
 
         /**

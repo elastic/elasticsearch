@@ -89,7 +89,7 @@ public class QueryPragmasTests extends ESTestCase {
         );
         QueryPragmas pragmas = new QueryPragmas(Settings.EMPTY);
         Settings nodeSettings = Settings.builder().put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), 1).build();
-        assertThat(pragmas.parsingParallelism(nodeSettings), equalTo(1));
+        assertThat(pragmas.parsingParallelism(nodeSettings, 1), equalTo(1));
         assertThat(pragmas.taskConcurrency(nodeSettings), equalTo(ThreadPool.searchOrGetThreadPoolSize(1)));
         assertThat(pragmas.taskConcurrency(nodeSettings), equalTo(2));
         assertThat(
@@ -103,14 +103,28 @@ public class QueryPragmasTests extends ESTestCase {
         QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 5).build());
         Settings nodeSettings = Settings.builder().put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), 1).build();
         assertThat(pragmas.taskConcurrency(nodeSettings), equalTo(5));
-        assertThat(pragmas.parsingParallelism(nodeSettings), equalTo(1));
+        assertThat(pragmas.parsingParallelism(nodeSettings, 1), equalTo(1));
     }
 
     public void testParsingParallelismExplicitPragmaWinsIndependently() {
         QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 3).build());
         Settings nodeSettings = Settings.builder().put(EsExecutors.NODE_PROCESSORS_SETTING.getKey(), 1).build();
-        assertThat(pragmas.parsingParallelism(nodeSettings), equalTo(3));
+        assertThat(pragmas.parsingParallelism(nodeSettings, 1), equalTo(3));
         assertThat(pragmas.taskConcurrency(nodeSettings), equalTo(2));
+    }
+
+    public void testParsingParallelismSharesProcessorsBetweenConcurrentSplits() {
+        int processors = EsExecutors.allocatedProcessors(Settings.EMPTY);
+        assumeTrue("needs more than one processor for the division to be observable", processors > 1);
+        int concurrentSplits = randomIntBetween(2, 2 * processors);
+        assertThat(
+            new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, concurrentSplits),
+            equalTo(Math.ceilDiv(processors, concurrentSplits))
+        );
+        assertThat(new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, 1), equalTo(processors));
+        assertThat(new QueryPragmas(Settings.EMPTY).parsingParallelism(Settings.EMPTY, 2 * processors), equalTo(1));
+        QueryPragmas explicit = new QueryPragmas(Settings.builder().put(QueryPragmas.PARSING_PARALLELISM.getKey(), 3).build());
+        assertThat(explicit.parsingParallelism(Settings.EMPTY, concurrentSplits), equalTo(3));
     }
 
     public void testExplicitTaskConcurrencyOneIsNotLiftedBySearchFormula() {

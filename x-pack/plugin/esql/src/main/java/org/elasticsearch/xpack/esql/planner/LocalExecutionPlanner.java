@@ -2804,7 +2804,10 @@ public class LocalExecutionPlanner {
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)
             .sliceQueue(sliceQueue)
-            .parsingParallelism(context.queryPragmas().parsingParallelism(context.settings()))
+            .parsingParallelism(
+                context.queryPragmas()
+                    .parsingParallelism(context.settings(), concurrentExternalSplits(instanceCount, externalSource.splits()))
+            )
             .maxConcurrentOpenSegments(context.queryPragmas().maxConcurrentOpenSegments())
             .maxRecordBytes(Math.toIntExact(context.queryPragmas().maxRecordSize().getBytes()))
             .parallelism(instanceCount)
@@ -3202,6 +3205,32 @@ public class LocalExecutionPlanner {
         }
         int sharePerReader = Math.toIntExact(Math.ceilDiv((long) Math.max(1, pushedLimit), (long) Math.max(1, instanceCount)));
         return Math.min(pageSize, sharePerReader);
+    }
+
+    /**
+     * The number of {@code splits} the node's processors are shared between when sizing the parser threads of one
+     * split: the drivers ({@code instanceCount}), but no more than the scan's bytes divided by its largest split's,
+     * rounded down. Equal-sized splits give the driver count. A scan whose largest split holds more than half its
+     * bytes gives 1, because the drivers reading the small splits finish and leave that one running alone; a
+     * compressed object cannot be cut into smaller splits, so without this bound it would be parsed by one thread
+     * beside idle processors. Also 1, so that a split's parser threads are not lowered, when any split does not report
+     * a size, when no split has any bytes, and when there are no splits.
+     */
+    static int concurrentExternalSplits(int instanceCount, List<ExternalSplit> splits) {
+        long total = 0;
+        long largest = 0;
+        for (ExternalSplit split : splits) {
+            long size = split.estimatedSizeInBytes();
+            if (size < 0) {
+                return 1;
+            }
+            total = total > Long.MAX_VALUE - size ? Long.MAX_VALUE : total + size;
+            largest = Math.max(largest, size);
+        }
+        if (largest == 0) {
+            return 1;
+        }
+        return (int) Math.min(Math.max(1, instanceCount), total / largest);
     }
 
     /**

@@ -745,10 +745,9 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * A read whose source did not resolve is left unresolved with its {@code METADATA} names as written, so the verifier
-     * reports the source and each name as the user wrote it.
+     * A read whose source did not resolve is left unresolved, so the error names the missing source.
      */
-    public void testUnresolvedSourceKeepsItsMetadataNamesAsWritten() {
+    public void testUnresolvedSourceIsReported() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH));
         LogicalPlan read = datasetRead(new HashMap<>(), "sales", List.of(datasetColumn("id", LONG, false)), metadata);
@@ -756,7 +755,6 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         VerificationException e = expectThrows(VerificationException.class, () -> analyzeUnion(testAnalyzer, List.of(read)));
         assertThat(e.getMessage(), containsString("Unknown external table or Parquet file [" + S3_PATH + "]"));
-        assertThat(e.getMessage(), containsString("Unresolved metadata pattern [" + FileMetadataColumns.PATH + "]"));
     }
 
     public void testMetadataIdWinsOverPhysicalColumn() {

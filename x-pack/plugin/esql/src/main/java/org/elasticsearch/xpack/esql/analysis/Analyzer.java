@@ -93,7 +93,6 @@ import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -1126,15 +1125,25 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The relation's columns are the source's schema followed by the resolved {@code METADATA} columns, as
      * {@link ResolveTable} builds an index's. A schema column of the same name as one of those is dropped
      * and a warning is deferred; the engine-generated value is used. The names that did not resolve are
-     * carried on {@link ExternalRelation#metadataFields()} for the verifier.
+     * carried on {@link ExternalRelation#metadataFields()}, for the verifier to report, along with an injected
+     * {@code _doc}, which passes through.
      */
     private static class ResolveExternalRelations extends ParameterizedAnalyzerRule<UnresolvedExternalRelation, AnalyzerContext> {
 
         @Override
         protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
-            var resolvedSource = resolvedExternalSource(plan, context);
+            String tablePath = extractTablePath(plan.tablePath());
+            if (tablePath == null) {
+                // Path is not a simple literal (e.g., it's a parameter reference)
+                // Return the plan as-is for now
+                return plan;
+            }
+
+            // Rebuilt through ExternalSourceSpec.of, the same factory EsqlSession collected the specs with, so the
+            // session and the analyzer cannot derive a key differently for one relation.
+            var resolvedSource = context.externalSourceResolution().resolvedSource(ExternalSourceSpec.of(plan));
             if (resolvedSource == null) {
-                // Still unresolved: return as-is, so the verifier reports the source and the names as written.
+                // Still unresolved - return as-is to keep the error message
                 return plan;
             }
 
@@ -1155,7 +1164,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             return new ExternalRelation(
                 plan.source(),
-                extractTablePath(plan.tablePath()),
+                tablePath,
                 sourceMetadata,
                 attributes,
                 resolvedSource.fileList(),
@@ -1167,8 +1176,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Resolves the user's {@code METADATA ...} clause against the names a dataset answers, as
-         * {@link ResolveTable}'s {@code resolveMetadata} does for an index. Every name in
+         * Resolves the user's {@code METADATA ...} clause against the names a dataset answers, by exact name; unlike an
+         * index's, a dataset's clause expands no patterns, and the first occurrence of a name wins. Every name in
          * {@link ExternalMetadataColumns#STANDARD_NAMES} ({@code _index}, {@code _score}, {@code _ignored}, ...) and every
          * name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
          * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
@@ -1201,6 +1210,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return metadata;
         }
 
+        private static String extractTablePath(Expression tablePath) {
+            if (tablePath instanceof Literal literal && literal.value() != null) {
+                Object value = literal.value();
+                if (value instanceof BytesRef) {
+                    return BytesRefs.toString((BytesRef) value);
+                }
+                return value.toString();
+            }
+            return null;
+        }
+
         /**
          * Drops from {@code schema} every column a {@code METADATA} column shadows (every attribute of that name, so a
          * repeated header cannot leave a survivor), and defers one warning naming them through {@code context}.
@@ -1224,33 +1244,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 context.deferredHeaderWarnings().add(shadowedExternalColumnsWarning(datasetName, shadowed));
             }
         }
-    }
-
-    /**
-     * The resolved source an {@link UnresolvedExternalRelation} reads, or {@code null} while its path is not a literal
-     * (e.g. a parameter reference) or the source did not resolve.
-     */
-    private static ExternalSourceResolution.ResolvedSource resolvedExternalSource(
-        UnresolvedExternalRelation plan,
-        AnalyzerContext context
-    ) {
-        if (extractTablePath(plan.tablePath()) == null) {
-            return null;
-        }
-        // Rebuilt through ExternalSourceSpec.of, the same factory EsqlSession collected the specs with, so the
-        // session and the analyzer cannot derive a key differently for one relation.
-        return context.externalSourceResolution().resolvedSource(ExternalSourceSpec.of(plan));
-    }
-
-    private static String extractTablePath(Expression tablePath) {
-        if (tablePath instanceof Literal literal && literal.value() != null) {
-            Object value = literal.value();
-            if (value instanceof BytesRef) {
-                return BytesRefs.toString((BytesRef) value);
-            }
-            return value.toString();
-        }
-        return null;
     }
 
     /**

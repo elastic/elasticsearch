@@ -1935,6 +1935,14 @@ public class StatementParserTests extends AbstractStatementParserTests {
         assertThat(patterns, contains("_index", "_bogus", "_ind*"));
     }
 
+    /**
+     * The parsed plan prints with its {@code METADATA} names unresolved, as {@code EXPLAIN} and the anonymized failure log print it.
+     */
+    public void testParsedPlanWithMetadataPrints() {
+        String printed = query("FROM x METADATA _index, _bogus, _ind*").toString();
+        assertThat(printed, containsString("_index,_bogus,_ind*"));
+    }
+
     public void testMetadataFieldMultipleDeclarations() {
         expectError("from test metadata _index, _version, _index", "1:38: metadata field [_index] already declared [@1:20]");
     }

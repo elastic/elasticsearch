@@ -561,8 +561,9 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         LimitedBreaker breaker = new LimitedBreaker("filter-close-error", ByteSizeValue.ofMb(1));
         BlockFactory tracking = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         Block source = tracking.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
+        AtomicBoolean sourceCloseNoVarargs = new AtomicBoolean();
         ((AbstractBlockRefCounted) source).attachReleasable(() -> {
-            assertNoParquetReadFailuresVarargsOnStack();
+            sourceCloseNoVarargs.set(hasNoParquetReadFailuresVarargsOnStack());
             throw new AssertionError("source close boom");
         });
         AssertionError err = expectThrows(
@@ -570,6 +571,7 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             () -> PageColumnReader.filterAndRelease(source, new int[] { 0, 2 }, 2, tracking)
         );
         assertEquals("source close boom", err.getMessage());
+        assertTrue("source close must not allocate ParquetReadFailures varargs array", sourceCloseNoVarargs.get());
         assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
         assertTrue("source must stay released", ((AbstractBlockRefCounted) source).isReleased());
         assertEquals("filtered replacement block must be closed on source release failure", 0L, breaker.getUsed());
@@ -591,32 +593,44 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
         };
         BlockFactory oomFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(oomBreaker).build();
         Block oomSource = oomFactory.newLongArrayVector(new long[] { 10, 20, 30, 40 }, 4).asBlock();
-        ((AbstractBlockRefCounted) oomSource).attachReleasable(PageColumnReaderCorrectnessTests::assertNoParquetReadFailuresVarargsOnStack);
+        AtomicBoolean oomCloseNoVarargs = new AtomicBoolean();
+        ((AbstractBlockRefCounted) oomSource).attachReleasable(() -> oomCloseNoVarargs.set(hasNoParquetReadFailuresVarargsOnStack()));
         OutOfMemoryError oom = expectThrows(
             OutOfMemoryError.class,
             () -> PageColumnReader.filterAndRelease(oomSource, new int[] { 0, 2 }, 2, oomFactory)
         );
         assertEquals("filter OOM", oom.getMessage());
+        assertTrue("filter failure cleanup must not allocate ParquetReadFailures varargs array", oomCloseNoVarargs.get());
+        assertEquals("no callback failure may be suppressed on OOM", 0, oom.getSuppressed().length);
         assertEquals("source must be closed on Error without leaking", 0L, oomBreaker.getUsed());
 
-        Releasable replacement = PageColumnReaderCorrectnessTests::assertNoParquetReadFailuresVarargsOnStack;
+        AtomicBoolean replacementCloseViaCloseOne = new AtomicBoolean();
+        Releasable replacement = () -> replacementCloseViaCloseOne.set(isImmediateCloseOneWithoutCloseAll());
         Releasable failingInput = () -> { throw new AssertionError("input close boom"); };
         AssertionError multiErr = expectThrows(
             AssertionError.class,
             () -> ParquetReadFailures.closeConsumedOrReleaseReplacement(replacement, new Releasable[] { failingInput })
         );
         assertEquals("input close boom", multiErr.getMessage());
+        assertTrue("grouped replacement cleanup must call closeOne without closeAll", replacementCloseViaCloseOne.get());
+        assertEquals("no callback failure may be suppressed on grouped replacement cleanup", 0, multiErr.getSuppressed().length);
     }
 
-    static void assertNoParquetReadFailuresVarargsOnStack() {
-        boolean hasVarargsFrame = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+    static boolean hasNoParquetReadFailuresVarargsOnStack() {
+        return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
             .walk(
-                frames -> frames.anyMatch(
-                    f -> f.getDeclaringClass() == ParquetReadFailures.class
-                        && Arrays.stream(f.getMethodType().parameterArray()).anyMatch(Class::isArray)
-                )
+                frames -> frames.filter(f -> f.getDeclaringClass() == ParquetReadFailures.class)
+                    .noneMatch(f -> Arrays.stream(f.getMethodType().parameterArray()).anyMatch(Class::isArray))
             );
-        assertFalse("single-resource ParquetReadFailures close must not allocate varargs array", hasVarargsFrame);
+    }
+
+    private static boolean isImmediateCloseOneWithoutCloseAll() {
+        List<StackWalker.StackFrame> parquetReadFailuresFrames = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+            .walk(frames -> frames.filter(f -> f.getDeclaringClass() == ParquetReadFailures.class).toList());
+        return parquetReadFailuresFrames.isEmpty() == false
+            && parquetReadFailuresFrames.get(0).getMethodName().equals("closeOne")
+            && Arrays.stream(parquetReadFailuresFrames.get(0).getMethodType().parameterArray()).noneMatch(Class::isArray)
+            && parquetReadFailuresFrames.stream().noneMatch(f -> f.getMethodName().equals("closeAll"));
     }
 
     public void testConcatSnapshotOomDoesNotLeakReplacement() {

@@ -342,8 +342,10 @@ final class PageColumnReader implements Releasable {
     }
 
     /**
-     * Filters {@code source}, releasing {@code source} on both allocation failure and success
-     * without re-closing {@code source} or leaking the replacement if {@code source.close()} fails.
+     * Filters {@code source}, always taking ownership of {@code source}: on any
+     * {@link RuntimeException} or {@link Error} during filtering, {@code source} is closed with
+     * the failure preserved; if closing {@code source} fails after allocation, the replacement is
+     * closed and the close failure is rethrown without double-closing {@code source}.
      */
     static Block filterAndRelease(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
         Block filtered;

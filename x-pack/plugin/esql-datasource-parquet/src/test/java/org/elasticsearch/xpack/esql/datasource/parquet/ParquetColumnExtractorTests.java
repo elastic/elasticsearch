@@ -822,6 +822,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         // Verify stitchAndGather's single-source closeConsumedOrReleaseReplacement(filtered, toClose)
         // uses fixed-arity close without allocating a Releasable[] varargs array.
         AtomicBoolean checkedToClose = new AtomicBoolean();
+        AtomicBoolean toCloseNoVarargs = new AtomicBoolean();
         LimitedBreaker singleCloseCheckBreaker = new LimitedBreaker("single-close-check", ByteSizeValue.ofMb(64)) {
             final AtomicInteger closes = new AtomicInteger();
 
@@ -838,7 +839,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
                         )
                     && closes.incrementAndGet() == 4) {
                     checkedToClose.set(true);
-                    PageColumnReaderCorrectnessTests.assertNoParquetReadFailuresVarargsOnStack();
+                    toCloseNoVarargs.set(PageColumnReaderCorrectnessTests.hasNoParquetReadFailuresVarargsOnStack());
                 }
             }
         };
@@ -849,6 +850,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
                 assertEquals(3, result.getPositionCount());
             }
             assertTrue("expected closeConsumedOrReleaseReplacement(filtered, toClose) to run", checkedToClose.get());
+            assertTrue("stitchAndGather single-source close must not allocate varargs array", toCloseNoVarargs.get());
             assertEquals(0L, singleCloseCheckBreaker.getUsed());
         }
     }

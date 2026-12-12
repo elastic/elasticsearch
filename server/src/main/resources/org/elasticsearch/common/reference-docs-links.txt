@@ -54,3 +54,4 @@ ARCHIVED_SETTINGS                                               deploy-manage/up
 MACHINE_LEARNING_SETTINGS                                       reference/elasticsearch/configuration-reference/machine-learning-settings
 SEARCH_TASK_WATCHDOG                                            reference/elasticsearch/configuration-reference/search-settings#search-task-watchdog-settings
 ESQL_HISTOGRAM_FIELDS_HISTORICAL_DATA                           reference/query-languages/esql/esql-histogram-fields#query-historical-data-alongside-new-data
+CLUSTER_STATE_ENCRYPTION                                        reference/elasticsearch/cluster-state-encryption-key

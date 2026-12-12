@@ -7,11 +7,14 @@
 package org.elasticsearch.xpack.encryption;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.PekEncryption.WrappedKey;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -24,6 +27,25 @@ public class PasswordPekEncryptionTests extends ESTestCase {
         secure.setString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, passwordId);
         secure.setString(ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + passwordId, password);
         return Settings.builder().setSecureSettings(secure).build();
+    }
+
+    /** Only stateless cluster secrets that carry the active password id make every node's password the same. */
+    public void testPasswordsFromClusterSecretsOnlyOnStatelessWhenTheyHoldTheActivePasswordId() throws IOException {
+        ClusterState state = ClusterState.builder(new ClusterName("test")).build();
+        ClusterState withPassword = EncryptionIntegTestUtils.withClusterSecrets(
+            state,
+            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+            "v1"
+        );
+        assertFalse(PasswordPekEncryption.passwordsFromClusterSecrets(state, true));
+        assertFalse(
+            PasswordPekEncryption.passwordsFromClusterSecrets(
+                EncryptionIntegTestUtils.withClusterSecrets(state, "s3.client.default.secret_key", "v1"),
+                true
+            )
+        );
+        assertFalse(PasswordPekEncryption.passwordsFromClusterSecrets(withPassword, false));
+        assertTrue(PasswordPekEncryption.passwordsFromClusterSecrets(withPassword, true));
     }
 
     public void testWrapUnwrapRoundTrip() {

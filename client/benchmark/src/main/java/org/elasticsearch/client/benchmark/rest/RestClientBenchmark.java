@@ -12,10 +12,12 @@ import org.apache.http.HttpHeaders;
 import org.apache.http.HttpHost;
 import org.apache.http.HttpStatus;
 import org.apache.http.message.BasicHeader;
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
+import org.elasticsearch.client.RestClientBuilder;
 import org.elasticsearch.client.benchmark.AbstractBenchmark;
 import org.elasticsearch.client.benchmark.ops.bulk.BulkRequestExecutor;
 import org.elasticsearch.client.benchmark.ops.search.SearchRequestExecutor;
@@ -26,19 +28,31 @@ import java.util.List;
 import java.util.Locale;
 
 public final class RestClientBenchmark extends AbstractBenchmark<RestClient> {
+    private final boolean compressedResponses;
+
+    /**
+     * @param compressedResponses whether the client asks Elasticsearch for gzip responses, so that one benchmark can run with
+     *                            and without response compression against the same node
+     */
+    public RestClientBenchmark(boolean compressedResponses) {
+        this.compressedResponses = compressedResponses;
+    }
+
     public static void main(String[] args) throws Exception {
-        RestClientBenchmark b = new RestClientBenchmark();
+        RestClientBenchmark b = new RestClientBenchmark(true);
         b.run(args);
     }
 
     @Override
     protected RestClient client(String benchmarkTargetHost) {
-        return RestClient.builder(new HttpHost(benchmarkTargetHost, 9200))
-            .setHttpClientConfigCallback(
+        RestClientBuilder builder = RestClient.builder(new HttpHost(benchmarkTargetHost, 9200))
+            .setRequestConfigCallback(b -> b.setContentCompressionEnabled(compressedResponses));
+        if (compressedResponses) {
+            builder.setHttpClientConfigCallback(
                 b -> b.setDefaultHeaders(Collections.singleton(new BasicHeader(HttpHeaders.ACCEPT_ENCODING, "gzip")))
-            )
-            .setRequestConfigCallback(b -> b.setContentCompressionEnabled(true))
-            .build();
+            );
+        }
+        return builder.build();
     }
 
     @Override
@@ -47,8 +61,8 @@ public final class RestClientBenchmark extends AbstractBenchmark<RestClient> {
     }
 
     @Override
-    protected SearchRequestExecutor searchRequestExecutor(RestClient client, String indexName) {
-        return new RestSearchRequestExecutor(client, indexName);
+    protected SearchRequestExecutor searchRequestExecutor(RestClient client, String indexName, String searchEndpoint) {
+        return new RestSearchRequestExecutor(client, indexName, searchEndpoint);
     }
 
     private static final class RestBulkRequestExecutor implements BulkRequestExecutor {
@@ -83,9 +97,9 @@ public final class RestClientBenchmark extends AbstractBenchmark<RestClient> {
         private final RestClient client;
         private final String endpoint;
 
-        private RestSearchRequestExecutor(RestClient client, String indexName) {
+        private RestSearchRequestExecutor(RestClient client, String indexName, String searchEndpoint) {
             this.client = client;
-            this.endpoint = "/" + indexName + "/_noop_search";
+            this.endpoint = "/" + indexName + "/" + searchEndpoint;
         }
 
         @Override
@@ -94,6 +108,8 @@ public final class RestClientBenchmark extends AbstractBenchmark<RestClient> {
             request.setJsonEntity(source);
             try {
                 Response response = client.performRequest(request);
+                // The client decodes a gzip body only while the body is read, so the read counts for the request in both modes.
+                EntityUtils.toByteArray(response.getEntity());
                 return response.getStatusLine().getStatusCode() == HttpStatus.SC_OK;
             } catch (IOException e) {
                 throw new ElasticsearchException(e);

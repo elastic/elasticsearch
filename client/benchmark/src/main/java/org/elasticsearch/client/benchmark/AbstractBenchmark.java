@@ -22,12 +22,13 @@ import java.util.List;
 
 public abstract class AbstractBenchmark<T extends Closeable> {
     private static final int SEARCH_BENCHMARK_ITERATIONS = 10_000;
+    private static final String NOOP_SEARCH_ENDPOINT = "_noop_search";
 
     protected abstract T client(String benchmarkTargetHost) throws Exception;
 
     protected abstract BulkRequestExecutor bulkRequestExecutor(T client, String indexName, String typeName);
 
-    protected abstract SearchRequestExecutor searchRequestExecutor(T client, String indexName);
+    protected abstract SearchRequestExecutor searchRequestExecutor(T client, String indexName, String searchEndpoint);
 
     @SuppressForbidden(reason = "system out is ok for a command line tool")
     public final void run(String[] args) throws Exception {
@@ -85,14 +86,15 @@ public abstract class AbstractBenchmark<T extends Closeable> {
 
     @SuppressForbidden(reason = "system out is ok for a command line tool")
     private void runSearchBenchmark(String[] args) throws Exception {
-        if (args.length != 5) {
-            System.err.println("usage: 'search' benchmarkTargetHostIp indexName searchRequestBody throughputRates");
+        if (args.length != 5 && args.length != 6) {
+            System.err.println("usage: 'search' benchmarkTargetHostIp indexName searchRequestBody throughputRates [searchEndpoint]");
             System.exit(1);
         }
         String benchmarkTargetHost = args[1];
         String indexName = args[2];
         String searchBody = args[3];
         List<Integer> throughputRates = Arrays.stream(args[4].split(",")).map(Integer::valueOf).toList();
+        String searchEndpoint = args.length == 6 ? args[5] : NOOP_SEARCH_ENDPOINT;
 
         T client = client(benchmarkTargetHost);
 
@@ -105,7 +107,7 @@ public abstract class AbstractBenchmark<T extends Closeable> {
                         SEARCH_BENCHMARK_ITERATIONS,
                         SEARCH_BENCHMARK_ITERATIONS,
                         new SearchBenchmarkTask(
-                            searchRequestExecutor(client, indexName),
+                            searchRequestExecutor(client, indexName, searchEndpoint),
                             searchBody,
                             SEARCH_BENCHMARK_ITERATIONS,
                             SEARCH_BENCHMARK_ITERATIONS,

@@ -18,7 +18,8 @@ public class BenchmarkMain {
     public static void main(String[] args) throws Exception {
         String type = args[0];
         AbstractBenchmark<?> benchmark = switch (type) {
-            case "rest" -> new RestClientBenchmark();
+            case "rest" -> new RestClientBenchmark(true);
+            case "rest-uncompressed" -> new RestClientBenchmark(false);
             default -> {
                 System.err.println("Unknown client type [" + type + "]");
                 System.exit(1);

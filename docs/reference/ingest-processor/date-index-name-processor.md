@@ -14,6 +14,8 @@ The purpose of this processor is to point documents to the right time based inde
 
 The processor sets the `_index` metadata field with a date math index name expression based on the provided index name prefix, a date or timestamp field in the documents being processed and the provided date rounding.
 
+The `date_index_name` processor cannot create a destination data stream. To send documents to a different data stream from an ingest pipeline, use the [reroute processor](/reference/ingest-processor/reroute-processor.md).
+
 First, this processor fetches the date or timestamp from a field in the document being processed. Optionally, date formatting can be configured on how the field’s value should be parsed into a date. Then this date, the provided index name prefix and the provided date rounding get formatted into a date math index name expression. Also here optionally date formatting can be specified on how the date should be formatted into a date math index name expression.
 
 An example pipeline that points documents to a monthly index that starts with a `my-index-` prefix based on a date in the `date1` field:

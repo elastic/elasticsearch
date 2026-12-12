@@ -1,0 +1,6 @@
+area: PromQL
+issues:
+ - 168977
+pr: 168870
+summary: PromQL vector matching no longer matches series on the metric name
+type: bug

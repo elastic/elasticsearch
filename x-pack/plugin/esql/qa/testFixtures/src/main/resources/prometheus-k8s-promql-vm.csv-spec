@@ -1325,3 +1325,41 @@ PROMQL index=prometheus-k8s step=10m result=(sum by (cluster) (network.eth0.tx) 
 
 result:double | step:datetime | cluster:keyword
 ;
+
+// A Prometheus signature leaves the metric name out of default matching: aggregates of two metrics grouping by (__name__, ...)
+// match on their other labels, and the division drops the name. The rows are Prometheus' own: every aggregate is a max,
+// which the two values of region in prod do not change.
+default_match_between_aggregates_by_metric_name
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_signature_without_metric_name
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (__name__, cluster) (network.eth0.tx) / max by (__name__, cluster) (network.eth0.rx))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+0.929545      | prod
+1.110024      | qa
+0.782753      | staging
+;
+
+// ignoring (...) leaves the metric name out of the signature too. The rows are Prometheus' own, as above.
+ignoring_match_between_aggregates_by_metric_name
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_signature_without_metric_name
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (__name__, cluster) (network.eth0.tx) / ignoring (pod) group_left max by (__name__, cluster) (network.eth0.rx))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+0.929545      | prod
+1.110024      | qa
+0.782753      | staging
+;

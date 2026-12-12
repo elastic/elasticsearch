@@ -1349,10 +1349,22 @@ public class CacheTests extends ESTestCase {
     public void testGetIfCompletedSkipsInFlightLoadWithoutBlocking() throws Exception {
         Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
         var computation = new SlowComputation(cache, 1, "loaded");
+        CountDownLatch probeDone = new CountDownLatch(1);
+        AtomicReference<String> probed = new AtomicReference<>("unset");
+        Thread probe = new Thread(() -> {
+            try {
+                probed.set(cache.getIfCompleted(1));
+            } finally {
+                probeDone.countDown();
+            }
+        });
         try {
-            assertNull("in-flight compute must return null immediately", cache.getIfCompleted(1));
+            probe.start();
+            assertTrue("in-flight probe must return without waiting for loader", probeDone.await(5, TimeUnit.SECONDS));
+            assertNull("in-flight compute must return null immediately", probed.get());
         } finally {
             computation.completeAndJoin();
+            probe.join(5000);
         }
         assertEquals("loaded", cache.getIfCompleted(1));
     }

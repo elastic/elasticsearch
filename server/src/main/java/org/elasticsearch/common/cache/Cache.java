@@ -459,9 +459,10 @@ public class Cache<K, V> {
     }
 
     /**
-     * Observationally returns {@code key}'s value if completed and unexpired, or {@code null}. Acquires only segment
-     * read lock; never waits, acquires LRU lock, weighs, updates stats/LRU/access-time, or evicts. Hits never pin; do
-     * not follow with {@link #get} for non-blocking reads. {@link #put} over in-flight loads still holds write lock.
+     * Observationally returns {@code key}'s value if completed and unexpired, or {@code null}. May wait to acquire the
+     * segment read lock (including behind a same-segment {@link #put} waiting on a replaced load), but never waits on
+     * the sampled future, never acquires the LRU lock, never weighs, never updates stats/LRU/access-time, and never
+     * evicts. Hits never pin; do not follow with {@link #get} for non-blocking reads.
      */
     public V getIfCompleted(K key) {
         return getCacheSegment(key).getIfCompleted(key, now());

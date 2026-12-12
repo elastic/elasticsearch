@@ -30,8 +30,10 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedStar;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
@@ -1922,6 +1924,37 @@ public class StatementParserTests extends AbstractStatementParserTests {
 
     public void testMetadataFieldMultipleDeclarations() {
         expectError("from test metadata _index, _version, _index", "1:38: metadata field [_index] already declared [@1:20]");
+    }
+
+    /**
+     * An info command keeps the source's {@code METADATA} names and appends {@code _doc} to them.
+     */
+    public void testInfoCommandsKeepMetadataAndAddDoc() {
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            List<UnresolvedRelation> relations = query("TS k8s METADATA _index | " + command).collect(UnresolvedRelation.class);
+            assertThat(command, relations, hasSize(1));
+            assertThat(
+                command,
+                relations.get(0).metadataFields().stream().map(MetadataAttribute::metadataName).toList(),
+                contains("_index", "_doc")
+            );
+        }
+    }
+
+    /**
+     * An info command reads the source's {@code METADATA} names without resolving them: a pattern is kept and {@code _doc} appended,
+     * and a {@code _doc} the user wrote is kept as written, with nothing injected next to it.
+     */
+    public void testInfoCommandsReadUnresolvedMetadataNames() {
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            UnresolvedRelation pattern = query("TS k8s METADATA _ind* | " + command).collect(UnresolvedRelation.class).get(0);
+            assertThat(command, pattern.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_ind*", "_doc"));
+
+            UnresolvedRelation doc = query("TS k8s METADATA _doc | " + command).collect(UnresolvedRelation.class).get(0);
+            assertThat(command, doc.metadataFields(), hasSize(1));
+            UnresolvedMetadataAttributeExpression written = as(doc.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class);
+            assertThat(command, written.pattern(), equalTo("_doc"));
+        }
     }
 
     public void testDissectPattern() {

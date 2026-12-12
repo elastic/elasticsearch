@@ -15890,4 +15890,73 @@ public class ParquetFormatReaderTests extends ESTestCase {
     private static void assertRowsUnderKeepEqualsOne(boolean optimized, int rows) {
         assertEquals(optimized ? 3 : 4, rows);
     }
+
+    /**
+     * A {@code COUNT(*)} under a pushed filter on a column absent from this file's read schema (a file without it, read
+     * under {@code union_by_name}) reads no data column. Read as "every column" it decoded {@code z}, which the query
+     * never reads and which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed.
+     */
+    public void testEmptyProjectionUnderPushedFilterOnAnAbsentColumnReadsNoDataColumn() throws Exception {
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("z").named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                Group g = factory.newGroup();
+                g.add("z", (long) i);
+                groups.add(g);
+            }
+            return groups;
+        });
+        ReferenceAttribute missing = new ReferenceAttribute(Source.EMPTY, "missing", DataType.LONG);
+        Expression isNull = new IsNull(Source.EMPTY, missing);
+        Expression equalsOne = new Equals(Source.EMPTY, missing, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        for (boolean optimized : new boolean[] { true, false }) {
+            for (Expression filter : List.of(isNull, equalsOne)) {
+                ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+                ParquetFormatReader declared = ((ParquetFormatReader) new ParquetFormatReader(blockFactory, optimized)
+                    .withDeclaredTypeColumns(Set.of("z"))).withPushedFilter(pushed);
+                int rows;
+                try (
+                    CloseableIterator<Page> it = declared.readRange(
+                        createStorageObject(parquetData),
+                        new RangeReadContext(
+                            List.of(),
+                            10,
+                            0,
+                            parquetData.length,
+                            List.of(datasetColumn("z", DataType.BOOLEAN, false)),
+                            ErrorPolicy.STRICT
+                        )
+                    )
+                ) {
+                    rows = countRowsReadingAtMostOneBlock(it);
+                }
+                // The same filter over a read of z as the file stores it: the rows the filter keeps do not depend on
+                // whether z is read.
+                int rowsReadingZ = 0;
+                ParquetFormatReader plain = new ParquetFormatReader(blockFactory, optimized).withPushedFilter(pushed);
+                try (
+                    CloseableIterator<Page> it = plain.readRange(
+                        createStorageObject(parquetData),
+                        new RangeReadContext(
+                            List.of("z"),
+                            10,
+                            0,
+                            parquetData.length,
+                            List.of(datasetColumn("z", DataType.LONG, false)),
+                            ErrorPolicy.STRICT
+                        )
+                    )
+                ) {
+                    while (it.hasNext()) {
+                        Page page = it.next();
+                        rowsReadingZ += page.getPositionCount();
+                        page.releaseBlocks();
+                    }
+                }
+                assertEquals("optimized=" + optimized + " filter=" + filter.nodeString(), rowsReadingZ, rows);
+            }
+        }
+        assertThat(drainWarnings(), empty());
+    }
 }

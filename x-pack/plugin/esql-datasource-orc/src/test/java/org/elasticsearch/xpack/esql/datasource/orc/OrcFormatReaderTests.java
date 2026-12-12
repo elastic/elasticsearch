@@ -71,6 +71,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.junit.After;
@@ -3880,5 +3881,49 @@ public class OrcFormatReaderTests extends ESTestCase {
             }
         }
         return rows;
+    }
+
+    /**
+     * A {@code long} file column read as {@code boolean} reads null in every row, since nothing converts the pair. The
+     * stripe's stored null count is 0, so an {@code IS NULL} pushed to it pruned the stripe and lost every row that
+     * matches. Whether the column was declared does not change what the read returns, so it must not change the
+     * pushdown either: both cases return both rows.
+     */
+    public void testIsNullDoesNotPruneWhenTheReadNullsTheColumn() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct().addField("x", TypeDescription.createLong());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 2;
+            LongColumnVector x = (LongColumnVector) batch.cols[0];
+            x.vector[0] = 1;
+            x.vector[1] = 2;
+        });
+        ReferenceAttribute asBoolean = new ReferenceAttribute(Source.EMPTY, "x", DataType.BOOLEAN);
+        OrcPushedExpressions isNull = new OrcPushedExpressions(List.of(new IsNull(Source.EMPTY, asBoolean)));
+        List<DatasetField> plannerSchema = List.of(datasetColumn("x", DataType.BOOLEAN, true));
+        for (boolean declared : new boolean[] { true, false }) {
+            OrcFormatReader base = declared ? declaredReader("x") : new OrcFormatReader(blockFactory);
+            OrcFormatReader reader = (OrcFormatReader) base.withPushedFilter(isNull);
+            int nulls = 0;
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(orcData),
+                    new RangeReadContext(List.of("x"), 10, 0, orcData.length, plannerSchema, ErrorPolicy.PERMISSIVE)
+                )
+            ) {
+                while (it.hasNext()) {
+                    Page page = it.next();
+                    try {
+                        for (int p = 0; p < page.getPositionCount(); p++) {
+                            if (page.getBlock(0).isNull(p)) {
+                                nulls++;
+                            }
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            assertEquals("declared=" + declared, 2, nulls);
+        }
     }
 }

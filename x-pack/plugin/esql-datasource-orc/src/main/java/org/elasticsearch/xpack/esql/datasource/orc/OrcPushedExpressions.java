@@ -78,8 +78,8 @@ record OrcPushedExpressions(List<Expression> expressions) {
     }
 
     /**
-     * @param decodeCanNullColumns physical names whose declared coercion can turn a physically-present cell into
-     *                             {@code null} (a format parse failure, an out-of-range narrowing). {@code IS NULL}
+     * @param decodeCanNullColumns physical names whose read can turn a physically-present cell into {@code null} (a
+     *                             format parse failure, an out-of-range narrowing, a type pair nothing converts). {@code IS NULL}
      *                             over such a column must NOT push: ORC's SargApplier prunes a stripe whose physical
      *                             {@code nullCount == 0}, dropping the rows that decode to null — the same hole this
      *                             work closed on the parquet side. {@code IS NOT NULL} stays pushable (it only
@@ -248,8 +248,8 @@ record OrcPushedExpressions(List<Expression> expressions) {
             return leafPhysicallyCompatible(ne.dataType(), ne.name(), columnTypes);
         }
         if (expr instanceof IsNull isNull) {
-            // Decode is PARTIAL under a declared coercion: it can null a physically-present cell, and those nulls are
-            // absent from the raw nullCount ORC prunes IS NULL on. Decline for such a column; a plain read still pushes.
+            // A read that converts the file's type can null a physically-present cell, and those nulls are absent from
+            // the raw nullCount ORC prunes IS NULL on. Decline for such a column; a lossless read still pushes.
             return isNull.field() instanceof NamedExpression ne && decodeCanNullColumns.contains(ne.name()) == false;
         }
         if (expr instanceof IsNotNull) {

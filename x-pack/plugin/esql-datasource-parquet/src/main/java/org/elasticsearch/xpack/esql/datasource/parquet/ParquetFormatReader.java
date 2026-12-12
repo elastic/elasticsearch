@@ -4348,8 +4348,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
             }
         }
-        // No predicate column is in the file: read every column rather than an empty read schema.
-        return result.isEmpty() ? fileAttributes : result;
+        return result;
     }
 
     private static MessageType buildProjectedSchema(MessageType fullSchema, List<DatasetField> projectedAttributes) {
@@ -5450,7 +5449,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Emit only after the page is fully built: if any column read above threw, we
             // should not warn about absent columns — no data was produced for this batch.
             emitAbsentColumnWarningsOnce();
-            return new Page(blocks);
+            return blocks.length == 0 ? new Page(producedRows) : new Page(blocks);
         }
 
         private void validateListColumnsExhausted() {

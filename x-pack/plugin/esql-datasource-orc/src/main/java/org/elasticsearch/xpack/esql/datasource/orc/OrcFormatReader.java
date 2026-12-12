@@ -93,6 +93,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -642,7 +643,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
-        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
+        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, counters);
         long stripeCount = reader.getStripes().size();
         int totalColumns = schema.getFieldNames().size();
         if (counters != null) {
@@ -807,7 +808,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
-        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
+        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, counters);
         readOptions.range(rangeStart, rangeEnd - rangeStart);
         long stripesInRange = countStripesInRange(reader, rangeStart, rangeEnd);
         long stripesInFile = reader.getStripes().size();
@@ -1013,13 +1014,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         int batchSize,
         boolean[] include,
         TypeDescription schema,
+        List<DatasetField> attributes,
         @Nullable OrcReaderCounters counters
     ) {
         Reader.Options readOptions = reader.options().rowBatchSize(batchSize);
         if (include != null) {
             readOptions.include(include);
         }
-        SearchArgument resolvedFilter = resolveSearchArgument(schema);
+        SearchArgument resolvedFilter = resolveSearchArgument(schema, attributes);
         if (resolvedFilter != null) {
             List<PredicateLeaf> leaves = resolvedFilter.getLeaves();
             LinkedHashSet<String> nameSet = new LinkedHashSet<>(leaves.size());
@@ -1054,17 +1056,43 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * Resolves the SearchArgument to use for a given file. If deferred expressions are present,
      * builds the SearchArgument using the actual file schema for correct DATE/DECIMAL mapping.
      */
-    private SearchArgument resolveSearchArgument(TypeDescription schema) {
+    private SearchArgument resolveSearchArgument(TypeDescription schema, List<DatasetField> attributes) {
         if (pushedFilter != null) {
             return pushedFilter;
         }
         if (pushedExpressions != null) {
-            // Columns whose declared coercion can decode a present cell to null — IS NULL must not push over them.
-            Set<String> decodeCanNull = new java.util.HashSet<>(declaredDateFormats.keySet());
-            decodeCanNull.addAll(declaredTypeColumns);
-            return pushedExpressions.toSearchArgument(schema, decodeCanNull);
+            return pushedExpressions.toSearchArgument(schema, conversionCanNull(schema, attributes));
         }
         return null;
+    }
+
+    /**
+     * Columns whose read can turn a stored cell into a null for this file, which makes an {@code IS NULL} unpushable
+     * over them: the stripe statistics count the stored nulls, and the cell is not one. Two causes, both facts about
+     * this file against the types being read rather than about who supplied those types: a declared date
+     * {@code format}, which parses per value; and a type pair that does not read losslessly, where a narrowing nulls a
+     * value out of range and a pair nothing converts nulls the whole column. A column absent from the file has no
+     * stripe statistics to push against, so it is not included.
+     */
+    private Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes) {
+        Set<String> canNull = new HashSet<>(declaredDateFormats.keySet());
+        List<String> topLevelNames = schema.getFieldNames();
+        for (DatasetField attr : attributes) {
+            DataType queryType = attr.dataType();
+            if (queryType == DataType.NULL || queryType == DataType.UNSUPPORTED) {
+                continue;
+            }
+            int topLevelIdx = topLevelNames.indexOf(attr.name());
+            int[] path = topLevelIdx >= 0 ? new int[] { topLevelIdx } : OrcPageIterator.resolveDottedPath(schema, attr.name());
+            if (path == null) {
+                continue;
+            }
+            DataType fileType = convertOrcTypeToEsql(OrcPageIterator.leafTypeForPath(schema, path));
+            if (DeclaredTypeCoercions.readsLossless(fileType, queryType) == false) {
+                canNull.add(attr.name());
+            }
+        }
+        return canNull;
     }
 
     @Override

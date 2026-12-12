@@ -4446,7 +4446,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(emitCount);
         }
-        return new Page(blocks);
+        return blocks.length == 0 ? new Page(emitCount) : new Page(blocks);
     }
 
     /**
@@ -4581,7 +4581,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(producedRows);
         }
-        return new Page(blocks);
+        return blocks.length == 0 ? new Page(producedRows) : new Page(blocks);
     }
 
     private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
@@ -4687,7 +4687,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (counters != null) {
                 counters.addRowsEmitted(survivorCount);
             }
-            return new Page(blocks);
+            return blocks.length == 0 ? new Page(survivorCount) : new Page(blocks);
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

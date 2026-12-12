@@ -1082,8 +1082,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         }
         List<String> topLevelNames = schema.getFieldNames();
         for (DatasetField attr : attributes) {
-            DataType queryType = attr.dataType();
-            if (nullChecked.contains(attr.name()) == false || queryType == DataType.NULL || queryType == DataType.UNSUPPORTED) {
+            if (nullChecked.contains(attr.name()) == false) {
                 continue;
             }
             int topLevelIdx = topLevelNames.indexOf(attr.name());
@@ -1092,7 +1091,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 continue;
             }
             DataType fileType = convertOrcTypeToEsql(OrcPageIterator.leafTypeForPath(schema, path));
-            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, queryType) == false) {
+            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, attr.dataType()) == false) {
                 canNull.add(attr.name());
             }
         }

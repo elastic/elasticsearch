@@ -5449,7 +5449,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Emit only after the page is fully built: if any column read above threw, we
             // should not warn about absent columns — no data was produced for this batch.
             emitAbsentColumnWarningsOnce();
-            return blocks.length == 0 ? new Page(producedRows) : new Page(blocks);
+            return new Page(blocks);
         }
 
         private void validateListColumnsExhausted() {

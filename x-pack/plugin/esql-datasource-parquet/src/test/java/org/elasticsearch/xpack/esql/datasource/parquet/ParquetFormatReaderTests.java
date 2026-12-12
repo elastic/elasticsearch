@@ -15786,27 +15786,48 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A BINARY decimal column read as {@code keyword} without a declaration is nulled whole: the pair is not a
-     * widening, and only a declared column is converted to text. The row group's stored null count is 0, so an
-     * {@code IS NULL} pushed to it pruned the group and lost both rows, which the read returns as null.
+     * A column read without a declaration as a type that does not widen its file type is nulled whole: a BINARY decimal
+     * read as {@code keyword} (only a declared column is converted to text), and a bare INT64 read as {@code datetime}.
+     * The row group's stored null count is 0, so an {@code IS NULL} pushed to it, or {@code NOT (x IS NOT NULL)}, pruned
+     * the group and lost both rows, which the read returns as null.
      */
-    public void testIsNullDoesNotPruneWhenTheReadNullsAnUndeclaredStringColumn() throws Exception {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.decimalType(2, 10))
-            .named("x")
-            .named("test_schema");
-        byte[] parquetData = createParquetFile(schema, factory -> {
-            Group a = factory.newGroup();
-            a.add("x", Binary.fromConstantByteArray(new byte[] { 0x04, (byte) 0xD2 })); // 12.34
-            Group b = factory.newGroup();
-            b.add("x", Binary.fromConstantByteArray(new byte[] { 0x07 })); // 0.07
-            return List.of(a, b);
-        });
-        ReferenceAttribute asKeyword = new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD);
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(
-            new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, asKeyword)))
+    public void testIsNullDoesNotPruneWhenTheReadNullsAnUndeclaredColumn() throws Exception {
+        byte[] decimal = createParquetFile(
+            Types.buildMessage()
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.decimalType(2, 10))
+                .named("x")
+                .named("test_schema"),
+            factory -> {
+                Group a = factory.newGroup();
+                a.add("x", Binary.fromConstantByteArray(new byte[] { 0x04, (byte) 0xD2 })); // 12.34
+                Group b = factory.newGroup();
+                b.add("x", Binary.fromConstantByteArray(new byte[] { 0x07 })); // 0.07
+                return List.of(a, b);
+            }
         );
+        byte[] bareLong = createParquetFile(
+            Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("test_schema"),
+            factory -> {
+                Group a = factory.newGroup();
+                a.add("x", 1L);
+                Group b = factory.newGroup();
+                b.add("x", 2L);
+                return List.of(a, b);
+            }
+        );
+        Map<DataType, byte[]> files = Map.of(DataType.KEYWORD, decimal, DataType.DATETIME, bareLong);
+        for (Map.Entry<DataType, byte[]> file : files.entrySet()) {
+            ReferenceAttribute x = new ReferenceAttribute(Source.EMPTY, "x", file.getKey());
+            for (Expression filter : List.of(new IsNull(Source.EMPTY, x), new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, x)))) {
+                assertEquals(file.getKey() + " " + filter.nodeString(), 2, countUndeclaredNullCellsUnder(file.getValue(), x, filter));
+            }
+        }
+        drainWarnings();
+    }
+
+    private int countUndeclaredNullCellsUnder(byte[] parquetData, ReferenceAttribute x, Expression filter) throws IOException {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
         int nulls = 0;
         try (
             CloseableIterator<Page> it = reader.readRange(
@@ -15816,7 +15837,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                     10,
                     0,
                     parquetData.length,
-                    List.of(datasetColumn("x", DataType.KEYWORD, true)),
+                    List.of(datasetColumn("x", x.dataType(), true)),
                     ErrorPolicy.PERMISSIVE
                 )
             )
@@ -15834,8 +15855,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 }
             }
         }
-        assertEquals(2, nulls);
-        drainWarnings();
+        return nulls;
     }
 
     /** Null cells a {@code null_field} read of {@code x}, declared {@code long}, returns with {@code filter} pushed. */
@@ -15871,8 +15891,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * is a {@code COUNT(*)} under a filter the reader answers alone, such as {@code s LIKE "a*"}: no filter stays above
      * the source, so nothing above needs a column. Read as "every column" it also decoded {@code z}, which the query
      * never reads and which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed the
-     * query. Both read paths, optimized and baseline, and both entry points; {@code keep == 1} covers a filter the
-     * reader only prunes with.
+     * query. Both entry points; {@code keep == 1} covers a filter the reader evaluates on every row but also leaves to
+     * the filter above the source.
      */
     public void testEmptyProjectionUnderPushedFilterReadsOnlyThePredicateColumn() throws Exception {
         MessageType schema = Types.buildMessage()
@@ -15909,33 +15929,32 @@ public class ParquetFormatReaderTests extends ESTestCase {
             datasetColumn("s", DataType.KEYWORD, false),
             datasetColumn("z", DataType.BOOLEAN, false)
         );
-        for (boolean optimized : new boolean[] { true, false }) {
-            for (Expression filter : List.of(keepEqualsOne, sLikeA)) {
-                // The optimized reader evaluates the filter on every row; the baseline reader only prunes with it.
-                int expected = optimized == false ? 4 : filter == keepEqualsOne ? 3 : 2;
-                String label = "optimized=" + optimized + " filter=" + filter.nodeString();
-                ParquetFormatReader reader = ((ParquetFormatReader) new ParquetFormatReader(blockFactory, optimized)
-                    .withDeclaredTypeColumns(Set.of("z"))).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
-                try (
-                    CloseableIterator<Page> it = reader.readRange(
-                        createStorageObject(parquetData),
-                        new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
-                    )
-                ) {
-                    assertEquals(label, expected, countRows(it, 1));
-                }
-                FormatReadContext ctx = FormatReadContext.builder()
-                    .readSchema(plannerTypes)
-                    .projectedColumns(List.of())
-                    .batchSize(10)
-                    .errorPolicy(ErrorPolicy.STRICT)
-                    .build();
-                try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), ctx)) {
-                    assertEquals(label, expected, countRows(it, 1));
-                }
+        for (Expression filter : List.of(keepEqualsOne, sLikeA)) {
+            int expected = filter == keepEqualsOne ? 3 : 2;
+            String label = "filter=" + filter.nodeString();
+            ParquetFormatReader reader = declaredReader("z").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(parquetData),
+                    new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                assertEquals(label, expected, countRows(it, 1));
+            }
+            try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), emptyProjection(plannerTypes))) {
+                assertEquals(label, expected, countRows(it, 1));
             }
         }
         assertThat(drainWarnings(), empty());
+    }
+
+    private static FormatReadContext emptyProjection(List<DatasetField> plannerTypes) {
+        return FormatReadContext.builder()
+            .readSchema(plannerTypes)
+            .projectedColumns(List.of())
+            .batchSize(10)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
     }
 
     /** Counts the rows {@code it} returns, asserting every page carries exactly {@code blocks} blocks. */
@@ -15957,8 +15976,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * A {@code COUNT(*)} under a pushed filter on a column absent from this file's read schema (a file without it, read
      * under {@code union_by_name}) reads no data column. Read as "every column" it decoded {@code z}, which the query
      * never reads and which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed. The
-     * absent column reads null: {@code LIKE}, which the optimized reader answers alone, keeps no row there; the filters
-     * the reader only prunes with keep every row for the filter above the source to decide.
+     * absent column reads null: {@code LIKE}, which the reader answers alone, keeps no row; the filters it leaves to
+     * the filter above the source keep every row for that filter to decide. Both entry points.
      */
     public void testEmptyProjectionUnderPushedFilterOnAnAbsentColumnReadsNoDataColumn() throws Exception {
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("z").named("test_schema");
@@ -15980,19 +15999,20 @@ public class ParquetFormatReaderTests extends ESTestCase {
             new WildcardPattern("a*")
         );
         List<DatasetField> plannerTypes = List.of(datasetColumn("z", DataType.BOOLEAN, false));
-        for (boolean optimized : new boolean[] { true, false }) {
-            for (Expression filter : List.of(isNull, equalsOne, like)) {
-                int expected = filter == like && optimized ? 0 : 4;
-                ParquetFormatReader reader = ((ParquetFormatReader) new ParquetFormatReader(blockFactory, optimized)
-                    .withDeclaredTypeColumns(Set.of("z"))).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
-                try (
-                    CloseableIterator<Page> it = reader.readRange(
-                        createStorageObject(parquetData),
-                        new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
-                    )
-                ) {
-                    assertEquals("optimized=" + optimized + " filter=" + filter.nodeString(), expected, countRows(it, 0));
-                }
+        for (Expression filter : List.of(isNull, equalsOne, like)) {
+            int expected = filter == like ? 0 : 4;
+            String label = "filter=" + filter.nodeString();
+            ParquetFormatReader reader = declaredReader("z").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(parquetData),
+                    new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                assertEquals(label, expected, countRows(it, 0));
+            }
+            try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), emptyProjection(plannerTypes))) {
+                assertEquals(label, expected, countRows(it, 0));
             }
         }
         assertThat(drainWarnings(), empty());

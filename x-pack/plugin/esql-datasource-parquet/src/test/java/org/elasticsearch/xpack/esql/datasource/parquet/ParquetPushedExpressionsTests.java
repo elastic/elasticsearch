@@ -1511,12 +1511,19 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         assertNull("IS NULL over a decode-can-null datetime column must decline", fp);
     }
 
-    /** A plain inferred datetime (bare INT64, no format) never nulls at decode, so IS NULL keeps pushing. */
+    /**
+     * A datetime over a datetime column (TIMESTAMP(MILLIS), no format) never nulls at decode, so IS NULL keeps pushing.
+     * Over a bare INT64 it declines: declared, the read is total, but read without a declaration the pair is not a
+     * widening and the column is nulled whole, and the predicate cannot tell the two apart.
+     */
     public void testDatetimeIsNullStillPushesWhenDecodeCannotNull() {
-        MessageType schema = Types.buildMessage().required(INT64).named("ts").named("test");
+        MessageType schema = int64Ts(timestampType(true, LogicalTypeAnnotation.TimeUnit.MILLIS));
         Expression isNull = new IsNull(Source.EMPTY, attr("ts", DataType.DATETIME));
         FilterPredicate fp = new ParquetPushedExpressions(List.of(isNull)).toFilterPredicate(schema);
-        assertNotNull("IS NULL over a non-nulling inferred datetime must still push", fp);
+        assertNotNull("IS NULL over a non-nulling datetime must still push", fp);
+
+        MessageType bare = Types.buildMessage().required(INT64).named("ts").named("test");
+        assertNull("IS NULL over a bare INT64 read as datetime", new ParquetPushedExpressions(List.of(isNull)).toFilterPredicate(bare));
     }
 
     /**
@@ -1529,7 +1536,9 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
      * {@code TIMESTAMP(MICROS)} declines too, but conservatively rather than necessarily: its declared-{@code date}
      * decode is a fused pair now and cannot null, and the arm is keyed on the declared type rather than the file's,
      * which is what a relaxation would have to change first. Mutating {@code decodeCanNull} to
-     * {@code declaredFormat != null} reds this.
+     * {@code declaredFormat != null} reds this. Before the decode is asked, the file type has to read as the query type
+     * without nulling ({@code DeclaredTypeCoercions#readsWithoutNulling}); the cases a file type fails it on decline
+     * whatever the decode does.
      */
     public void testIsNullPushdownGateMatchesDecodeCanNullTruthTable() {
         LogicalTypeAnnotation.TimeUnit millis = LogicalTypeAnnotation.TimeUnit.MILLIS;
@@ -1537,12 +1546,13 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         LogicalTypeAnnotation.TimeUnit nanos = LogicalTypeAnnotation.TimeUnit.NANOS;
         record Case(String name, MessageType schema, DataType declared, String format, boolean pushes) {}
         List<Case> cases = List.of(
-            // DATETIME: the identity reads over bare / MILLIS push, and so does the NANOS narrowing -- floorDiv is
-            // total over the whole long domain. MICROS is the one decline, and a conservative one: see the javadoc.
-            new Case("datetime / bare INT64", int64Ts(null), DataType.DATETIME, null, true),
+            // DATETIME: the identity read over MILLIS pushes. A bare INT64 or a NANOS column is a file type that does
+            // not widen to datetime, so read without a declaration it is nulled whole and IS NULL declines whatever the
+            // decode does (readsWithoutNulling); MICROS declines on decodeCanNull too, conservatively: see the javadoc.
+            new Case("datetime / bare INT64", int64Ts(null), DataType.DATETIME, null, false),
             new Case("datetime / TIMESTAMP(MILLIS)", int64Ts(timestampType(true, millis)), DataType.DATETIME, null, true),
             new Case("datetime / TIMESTAMP(MICROS)", int64Ts(timestampType(true, micros)), DataType.DATETIME, null, false),
-            new Case("datetime / TIMESTAMP(NANOS)", int64Ts(timestampType(true, nanos)), DataType.DATETIME, null, true),
+            new Case("datetime / TIMESTAMP(NANOS)", int64Ts(timestampType(true, nanos)), DataType.DATETIME, null, false),
             new Case("datetime / bare INT64 + epoch_second", int64Ts(null), DataType.DATETIME, "epoch_second", false),
             // DATE_NANOS: NANOS is the identity and TIME is bounded by the day, so both push; the bare INT64's
             // millis->nanos widen nulls outside 1677..2262, and MICROS/MILLIS scale into the same edge.
@@ -1558,7 +1568,7 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             new Case("date_nanos / TIME(MICROS)", int64Ts(timeType(true, micros)), DataType.DATE_NANOS, null, false),
             new Case("date_nanos / TIME(NANOS)", int64Ts(timeType(true, nanos)), DataType.DATE_NANOS, null, true),
             new Case("datetime / TIME(MICROS)", int64Ts(timeType(true, micros)), DataType.DATETIME, null, false),
-            new Case("datetime / TIME(NANOS)", int64Ts(timeType(true, nanos)), DataType.DATETIME, null, true),
+            new Case("datetime / TIME(NANOS)", int64Ts(timeType(true, nanos)), DataType.DATETIME, null, false),
             // INT32 inferred DATE (days -> millis) and TIME(MILLIS) (already the millisecond of day) never null.
             new Case("date / INT32(DATE)", int32DateTs(), DataType.DATETIME, null, true),
             new Case("date / INT32(TIME(MILLIS))", int32TimeTs(), DataType.DATETIME, null, true)

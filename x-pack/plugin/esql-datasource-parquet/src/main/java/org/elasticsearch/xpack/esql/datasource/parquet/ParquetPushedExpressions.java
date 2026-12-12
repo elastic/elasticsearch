@@ -577,10 +577,11 @@ final class ParquetPushedExpressions {
             return null;
         }
         // IS NULL prunes a row group whose stored null count is 0. A read that converts the file's type to the query's
-        // and can fail on a value (unsigned_long read as long, a scaled decimal read as long) or on the whole column (a
-        // pair nothing converts) turns a stored value into a null the count never saw, so IS NULL must not push. The
-        // temporal arms decide this for their own pairs (nullPredicateOrDecline).
-        if (value == null && op == PredicateOp.EQ && dataType != DataType.DATETIME && dataType != DataType.DATE_NANOS) {
+        // can turn a stored value into a null the count never saw: a declared narrowing fails on a value (unsigned_long
+        // or a scaled decimal read as long), and an undeclared pair that is not a widening, a string or temporal target
+        // included, is nulled whole. So IS NULL pushes only where the read cannot null (readsWithoutNulling). Where it
+        // passes, the temporal arms still decline a decode that can null per value (nullPredicateOrDecline).
+        if (value == null && op == PredicateOp.EQ) {
             DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(resolveNestedPrimitive(schema, columnName));
             if (DeclaredTypeCoercions.readsWithoutNulling(fileType, dataType) == false) {
                 return null;

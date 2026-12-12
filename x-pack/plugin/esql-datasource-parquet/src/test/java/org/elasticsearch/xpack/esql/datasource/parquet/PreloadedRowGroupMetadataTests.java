@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -898,6 +899,75 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
                 assertTrue("Offset index for projected column c must be preloaded", anyOffsetIndexForC);
             }
         }
+    }
+
+    /**
+     * Row groups STATISTICS already dropped must not contribute ColumnIndex or OffsetIndex ranges,
+     * and a mask that drops every group must fetch nothing.
+     */
+    public void testDroppedRowGroupsGetNoPageIndexes() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            assertHasPageIndexReferences(reader, "a", "b", "c");
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+
+            boolean[] firstOnly = new boolean[rgCount];
+            firstOnly[0] = true;
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, firstOnly)) {
+                assertNotNull("surviving group keeps its column index", metadata.getColumnIndex(0, "a"));
+                assertNotNull("surviving group keeps its offset index", metadata.getOffsetIndex(0, "a"));
+                for (int rg = 1; rg < rgCount; rg++) {
+                    assertNull("dropped group [" + rg + "] must not fetch its column index", metadata.getColumnIndex(rg, "a"));
+                    assertNull("dropped group [" + rg + "] must not fetch its offset index", metadata.getOffsetIndex(rg, "a"));
+                }
+            }
+
+            boolean[] alternating = new boolean[rgCount];
+            for (int rg = 0; rg < rgCount; rg += 2) {
+                alternating[rg] = true;
+            }
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, alternating)) {
+                for (int rg = 0; rg < rgCount; rg++) {
+                    boolean survives = alternating[rg];
+                    assertEquals("column index of group [" + rg + "]", survives, metadata.getColumnIndex(rg, "a") != null);
+                    assertEquals("offset index of group [" + rg + "]", survives, metadata.getOffsetIndex(rg, "a") != null);
+                }
+            }
+
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, new boolean[rgCount])) {
+                assertFalse("no group survives, so no column index is fetched", metadata.hasColumnIndexes());
+                for (int rg = 0; rg < rgCount; rg++) {
+                    assertNull(metadata.getOffsetIndex(rg, "a"));
+                }
+            }
+        }
+    }
+
+    private PreloadedRowGroupMetadata preloadForSurvivors(ParquetFileReader reader, StorageObject storage, boolean[] survivors) {
+        return PreloadedRowGroupMetadata.preload(
+            reader,
+            storage,
+            Set.of("a"),
+            Set.of("a"),
+            Set.of("a"),
+            Integer.MAX_VALUE,
+            breaker,
+            null,
+            null,
+            QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
+            1,
+            null,
+            null,
+            null,
+            survivors
+        );
     }
 
     /**

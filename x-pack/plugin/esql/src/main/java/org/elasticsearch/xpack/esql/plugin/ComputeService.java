@@ -2584,7 +2584,8 @@ public class ComputeService {
             searchService.getIndicesService().getAnalysis(),
             plannerSettings,
             directoryBytesRead,
-            singleValueQueryWarnings
+            singleValueQueryWarnings,
+            context.flags()
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
         boolean readsExternal = hasExternalSource(plan);

@@ -13,8 +13,10 @@ import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -23,6 +25,7 @@ import java.util.List;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /** Only a bound {@link NestedExpand} is serialized, and it is read back without the name the user wrote. */
@@ -78,6 +81,18 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Attribute converted = expand.expanded().stream().filter(a -> a.name().contains("converted_to")).findFirst().orElseThrow();
         assertThat(((FieldAttribute) converted).field(), instanceOf(UnionTypeEsField.class));
         SerializationTestUtils.assertSerialization(expand);
+    }
+
+    public void testRoundTripsATextChildColumnWithItsAnalyzer() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan plan = nestedAnalyzer(NestedExpand.VERSION).query(
+            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP items.note | LIMIT 10"
+        );
+        Filter filter = plan.collect(Filter.class).getFirst();
+        Match match = (Match) filter.condition();
+        assertThat(match.field(), instanceOf(ReferenceAttribute.class));
+        assertThat(((ReferenceAttribute) match.field()).valuesAnalyzer(), equalTo("standard"));
+        SerializationTestUtils.assertSerialization(plan);
     }
 
     public static NestedExpand analyzedExpand(String query) {

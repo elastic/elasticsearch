@@ -1098,7 +1098,7 @@ setup:
           query: 'FROM ne_price_a, ne_price_b | NESTED_EXPAND items | WHERE items.price IS NOT NULL'
 
 ---
-"Full-text matching on an expanded child is rejected while the parent's own fields still match":
+"Full-text matching on an expanded child is a per-row search while the parent's own fields still match":
   - do:
       indices.create:
         index: ne_match
@@ -1125,25 +1125,37 @@ setup:
           - { "index": { "_index": "ne_match", "_id": "b" } }
           - { "id": "b", "title": "bye", "items": [ { "note": "hello there" }, { "note": "nothing" } ] }
   - do:
-      catch: '/Full-text matching on expanded nested fields is not supported yet/'
       esql.query:
         body:
           query: 'FROM ne_match | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note | SORT id, items.note | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello"] }
+  - match: { values.1: ["b", "hello there"] }
   - do:
-      catch: '/Full-text matching on expanded nested fields is not supported yet/'
       esql.query:
         body:
-          query: 'FROM ne_match | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, "hello") | KEEP id, items.note | LIMIT 10'
+          query: 'FROM ne_match | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, "hello there") | KEEP id, items.note | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["b", "hello there"] }
   - do:
-      catch: '/Full-text matching on expanded nested fields is not supported yet/'
       esql.query:
         body:
-          query: 'FROM ne_match | NESTED_EXPAND items | WHERE items.note : "hello" | KEEP id, items.note | LIMIT 10'
+          query: 'FROM ne_match | NESTED_EXPAND items | WHERE items.note : "hello" | KEEP id, items.note | SORT id, items.note | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello"] }
+  - match: { values.1: ["b", "hello there"] }
   - do:
-      catch: '/Full-text matching on expanded nested fields is not supported yet/'
       esql.query:
         body:
-          query: 'FROM ne_match | NESTED_EXPAND items | RENAME items.note AS n | WHERE MATCH(n, "hello") | KEEP id, n | LIMIT 10'
+          query: 'FROM ne_match | NESTED_EXPAND items | RENAME items.note AS n | WHERE MATCH(n, "hello") | KEEP id, n | SORT id, n | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello"] }
+  - match: { values.1: ["b", "hello there"] }
+  - do:
+      catch: '/\[QSTR\] function cannot be used after NESTED_EXPAND/'
+      esql.query:
+        body:
+          query: 'FROM ne_match | NESTED_EXPAND items | WHERE QSTR("items.note:hello") | KEEP id, items.note | LIMIT 10'
   - do:
       esql.query:
         body:
@@ -1158,6 +1170,357 @@ setup:
   - length: { values: 2 }
   - match: { values.0: ["a", "hello"] }
   - match: { values.1: ["a", "other"] }
+
+---
+"Full-text matching on a numeric or boolean expanded child matches like an indexed field":
+  - do:
+      indices.create:
+        index: ne_match_typed
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              rank:
+                type: integer
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: integer
+                  flag:
+                    type: boolean
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_match_typed", "_id": "a" } }
+          - { "id": "a", "rank": 1, "items": [ { "qty": 1, "flag": true }, { "qty": 2, "flag": false } ] }
+          - { "index": { "_index": "ne_match_typed", "_id": "b" } }
+          - { "id": "b", "rank": 2, "items": [ { "qty": 2, "flag": true } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | WHERE MATCH(rank, "2") | KEEP id, rank | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["b", 2] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.qty, "2") | KEEP id, items.qty | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", 2] }
+  - match: { values.1: ["b", 2] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE items.qty : 1 | KEEP id, items.qty | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", 1] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.flag, true) | KEEP id, items.flag | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", true] }
+  - match: { values.1: ["b", true] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | WHERE MATCH(rank, "abc") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.qty, "abc") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      catch: '/\[MATCH\] query value \["abc"\] does not match the type \(\[integer\]\) of non-index-mapped field \[items.qty\]/'
+      esql.query:
+        body:
+          query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.qty, "abc", {"lenient": false}) | KEEP id | LIMIT 10'
+
+---
+"Full-text matching on a text child whose analyzer is defined in the index settings is rejected":
+  - do:
+      indices.create:
+        index: ne_match_local
+        body:
+          settings:
+            number_of_shards: 1
+            analysis:
+              analyzer:
+                whole_value:
+                  type: custom
+                  tokenizer: keyword
+                  filter: [ lowercase ]
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                    analyzer: whole_value
+  - do:
+      catch: '/Full-text matching on expanded nested fields is not supported yet/'
+      esql.query:
+        body:
+          query: 'FROM ne_match_local | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note | LIMIT 10'
+
+---
+"Full-text matching on an expanded child searches each of its values and compares a normalized keyword exactly":
+  - do:
+      indices.create:
+        index: ne_match_multi
+        body:
+          settings:
+            number_of_shards: 1
+            analysis:
+              normalizer:
+                lower:
+                  type: custom
+                  filter: [ lowercase ]
+          mappings:
+            properties:
+              id:
+                type: keyword
+              parent_tag:
+                type: keyword
+                normalizer: lower
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                  tag:
+                    type: keyword
+                    normalizer: lower
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_match_multi", "_id": "a" } }
+          - { "id": "a", "parent_tag": "X1", "items": [ { "note": [ "alpha beta", "gamma delta" ], "tag": [ "X1", "Y" ] } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_multi | NESTED_EXPAND items | WHERE MATCH(items.note, "gamma") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_multi | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, "beta gamma") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_multi | WHERE MATCH(parent_tag, "X1") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_multi | NESTED_EXPAND items | WHERE MATCH(items.tag, "X1") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_multi | NESTED_EXPAND items | WHERE MATCH(items.tag, "x1") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+
+---
+"Full-text matching on a text child uses its mapped analyzer but neither its mapped position gap nor its search analyzer":
+  - do:
+      indices.create:
+        index: ne_match_analyzer
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              parent_note:
+                type: text
+                analyzer: english
+                position_increment_gap: 0
+              parent_search:
+                type: text
+                search_analyzer: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                    analyzer: english
+                    position_increment_gap: 0
+                  search:
+                    type: text
+                    search_analyzer: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_match_analyzer", "_id": "a" } }
+          - { "id": "a", "parent_note": [ "alpha beta", "gamma delta" ], "parent_search": "hello world", "items": [ { "note": [ "alpha beta", "gamma delta" ], "search": "hello world" } ] }
+          - { "index": { "_index": "ne_match_analyzer", "_id": "b" } }
+          - { "id": "b", "parent_note": "running dogs", "items": [ { "note": "running dogs" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | WHERE MATCH(parent_note, "run") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["b"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | NESTED_EXPAND items | WHERE MATCH(items.note, "run") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["b"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | WHERE MATCH_PHRASE(parent_note, "beta gamma") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, "beta gamma") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | WHERE MATCH(parent_search, "Hello") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_match_analyzer | NESTED_EXPAND items | WHERE MATCH(items.search, "Hello") | KEEP id | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a"] }
+
+---
+"Expanded children of other types are plain columns, and KNN over a vector child is an exact search":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand]
+      reason: "NESTED_EXPAND is snapshot-only"
+  - do:
+      allowed_warnings:
+        - "Parameter [default_metric] is deprecated and will be removed in a future version"
+      indices.create:
+        index: ne_columns
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  vec:
+                    type: dense_vector
+                    dims: 3
+                    index: true
+                    similarity: l2_norm
+                  m:
+                    type: aggregate_metric_double
+                    metrics: [ min, max ]
+                    default_metric: max
+                  tag:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_columns", "_id": "a" } }
+          - { "id": "a", "items": [ { "vec": [ 1, 0, 0 ], "m": { "min": 1, "max": 2 }, "tag": "t" }, { "vec": [ 0, 1, 0 ], "m": { "min": 3, "max": 4 }, "tag": "u" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_columns | NESTED_EXPAND items | KEEP id, items.vec | LIMIT 10'
+  - length: { values: 2 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_columns METADATA _score | NESTED_EXPAND items | WHERE KNN(items.vec, [1, 0, 0]) | SORT _score DESC | LIMIT 1 | KEEP id, items.tag'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "t"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_columns | NESTED_EXPAND items | STATS mx = MAX(items.m) | LIMIT 10'
+  - match: { values.0.0: 4.0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_columns | NESTED_EXPAND items | WHERE MATCH(TO_TEXT(items.tag, {"analyzer": "standard"}), "t") | KEEP id, items.tag | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "t"] }
+
+---
+"Full-text matching on a keyword cast of an expanded child searches the converted values":
+  - do:
+      indices.create:
+        index: ne_cast_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  v:
+                    type: long
+  - do:
+      indices.create:
+        index: ne_cast_keyword
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  v:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_cast_long", "_id": "a" } }
+          - { "id": "a", "items": [ { "v": 7 }, { "v": 8 } ] }
+          - { "index": { "_index": "ne_cast_keyword", "_id": "b" } }
+          - { "id": "b", "items": [ { "v": "7" }, { "v": "9" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_cast_long, ne_cast_keyword | NESTED_EXPAND items | WHERE MATCH(items.v::keyword, "7") | KEEP id | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a"] }
+  - match: { values.1: ["b"] }
+  - do:
+      catch: '/Full-text matching on expanded nested fields is not supported yet/'
+      esql.query:
+        body:
+          query: 'FROM ne_cast_long, ne_cast_keyword | NESTED_EXPAND items | WHERE MATCH(items.v::long, 7) | KEEP id | LIMIT 10'
 
 ---
 "A runtime child converts like an indexed one when another index maps the field with a different type":

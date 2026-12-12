@@ -110,3 +110,298 @@ id:keyword | items.sku:keyword | events.start:integer
 3          | c                 | 30
 3          | c                 | 31
 ;
+
+matchOnTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+colonOnTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE items.note : "hello"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchPhraseOnTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH_PHRASE(items.note, "hello world")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+matchOnKeywordChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.tag, "x1")
+| KEEP id, items.tag
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword
+a          | x1
+d          | x1
+;
+
+matchOnChildOrParentCondition
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello") OR id == "d"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+notMatchOnChildKeepsRowsWithoutTheField
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE NOT MATCH(items.note, "hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+c          | null
+d          | nothing
+;
+
+matchOnChildAfterRename
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| RENAME items.note AS note
+| WHERE MATCH(note, "hello")
+| KEEP id, note
+| SORT id, note
+;
+
+id:keyword | note:text
+a          | hello world
+b          | say Hello there
+;
+
+matchOnChildScoresEachMatchingRowAsOne
+required_capability: nested_expand
+
+FROM nested_notes METADATA _score
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| EVAL s = ROUND(_score, 4)
+| KEEP id, s
+| SORT id
+;
+
+id:keyword | s:double
+a          | 1.0
+b          | 1.0
+;
+
+matchOnParentFieldAfterExpansionStillWorks
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(id, "a")
+| KEEP id, items.note
+| SORT items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+a          | hello world
+;
+
+matchWithOptionsOnTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "world hello", {"operator": "AND"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+matchOnChildAndParentCondition
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello") AND id == "b"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+b          | say Hello there
+;
+
+matchOnNumericChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, 1)
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 1
+d          | 1
+;
+
+matchOnNumericChildWithStringValue
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, "2")
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 2
+b          | 2
+;
+
+matchOnNumericParentWithStringValue
+required_capability: nested_expand
+
+FROM nested_notes
+| WHERE MATCH(rank, "1")
+| KEEP id, rank
+| SORT id
+;
+
+id:keyword | rank:integer
+a          | 1
+d          | 1
+;
+
+matchOnBooleanChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.flag, true)
+| KEEP id, items.flag
+| SORT id, items.flag
+;
+
+id:keyword | items.flag:boolean
+a          | true
+b          | true
+;
+
+matchOnBooleanChildWithStringValue
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.flag, "false")
+| KEEP id, items.flag
+| SORT id, items.flag
+;
+
+id:keyword | items.flag:boolean
+a          | false
+d          | false
+;
+
+matchOnNumericChildWithNonNumericValueMatchesNothing
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.qty, "abc")
+| KEEP id, items.qty
+;
+
+id:keyword | items.qty:integer
+;
+
+matchOnNumericParentWithNonNumericValueMatchesNothing
+required_capability: nested_expand
+
+FROM nested_notes
+| WHERE MATCH(rank, "abc")
+| KEEP id, rank
+;
+
+id:keyword | rank:integer
+;
+
+statsByTextChild
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| STATS c = COUNT(*) BY items.note
+| SORT items.note
+;
+
+c:long | items.note:text
+1      | goodbye
+1      | hello world
+1      | nothing
+1      | say Hello there
+1      | null
+;
+
+statsByTextChildAfterMatch
+required_capability: nested_expand
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE MATCH(items.note, "hello")
+| STATS c = COUNT(*) BY items.note
+| SORT items.note
+;
+
+c:long | items.note:text
+1      | hello world
+1      | say Hello there
+;

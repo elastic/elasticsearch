@@ -42,6 +42,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -378,7 +379,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             harness.capturedQuery,
             equalTo(ESQL_QUERY + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2")
         );
-        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.CCS_ONLY));
+        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.ALWAYS));
     }
 
     public void testValidateAtStartGivenSkippedClustersWithoutColumnsShouldFail() {
@@ -450,13 +451,17 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
     }
 
     private Exception validateAtStartFailure(ValidatorHarness harness) {
+        return validateAtStartFailure(harness, TIME_FIELD);
+    }
+
+    private Exception validateAtStartFailure(ValidatorHarness harness, String timeField) {
         AtomicReference<Exception> failure = new AtomicReference<>();
         harness.validator.validateAtStart(
             null,
             Collections.emptyMap(),
             ESQL_QUERY,
             null,
-            TIME_FIELD,
+            timeField,
             null,
             HARNESS_BUCKET_SPAN,
             null,
@@ -512,7 +517,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             harness.capturedQuery,
             equalTo(ESQL_QUERY + "\n| DESCRIBE\n| WHERE name IN (?describeTimeColumn, ?describeCountColumn)\n| LIMIT 2")
         );
-        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.CCS_ONLY));
+        assertThat(harness.capturedMetadata, equalTo(ExecutionMetadata.ALWAYS));
         assertThat(harness.capturedParams, equalTo(describeParams("@timestamp", "@timestamp")));
     }
 
@@ -973,6 +978,142 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(harness.response.hasReferences(), is(false));
     }
 
+    private static final String PROBE_SETTINGS = "SET unmapped_fields=\"default\";\n";
+    private static final String UNKNOWN_TIME_COLUMN_ERROR = "Found 1 problem\nline 1:20: Unknown column [%s]";
+
+    private static EsqlClusterInfo localLogs() {
+        return new EsqlClusterInfo("", "logs-*", EsqlClusterInfo.Status.SUCCESSFUL);
+    }
+
+    public void testComputedTimeColumnWithoutSourceFieldShouldFailValidation() {
+        // The shape of a PROMQL step column, or of STATS BY t = BUCKET(@timestamp, 1 hour) with time_field t.
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(localLogs())
+            .withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        Exception failure = assertValidationFails(harness, validation().timeField("step"));
+
+        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(failure.getMessage(), containsString("time column [step] is computed and is not a field of the source"));
+        assertThat(harness.capturedProbeQuery, equalTo(PROBE_SETTINGS + "FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
+        assertThat(harness.capturedProbeParams.get(0).value(), equalTo("step"));
+    }
+
+    public void testBucketAliasTimeColumnWithoutSourceFieldShouldFailValidation() {
+        ValidatorHarness harness = harness(row("t", "date", "1 hour")).withClusters(localLogs())
+            .withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "t")));
+
+        Exception failure = assertValidationFails(harness, validation().timeField("t"));
+
+        assertThat(failure.getMessage(), containsString("time column [t] is computed and is not a field of the source"));
+    }
+
+    public void testComputedTimeColumnNamedLikeSourceFieldShouldPassValidation() {
+        // BY @timestamp = BUCKET(@timestamp, 1 hour) and EVAL @timestamp = step are computed, but @timestamp is a source field.
+        ValidatorHarness harness = harness(row("@timestamp", "date", "1 hour")).withClusters(localLogs());
+
+        assertValidationSucceeds(harness, validation());
+        assertThat(harness.capturedProbeQuery, equalTo(PROBE_SETTINGS + "FROM logs-*\n| KEEP ??timeField\n| LIMIT 0"));
+    }
+
+    public void testMappedTimeColumnShouldRunNoSourceProbe() {
+        ValidatorHarness harness = harness(Arrays.asList("@timestamp", "date", "time", "@timestamp", "mapped", null, null)).withClusters(
+            localLogs()
+        );
+
+        assertValidationSucceeds(harness, validation());
+        assertThat(harness.capturedProbeQuery, nullValue());
+    }
+
+    public void testSourceProbeShouldUseAllClustersAndTheDescribeRouting() {
+        ValidatorHarness harness = harness(row("@timestamp", "date")).withClusters(
+            localLogs(),
+            new EsqlClusterInfo("east", "metrics-*,logs-*", EsqlClusterInfo.Status.SUCCESSFUL)
+        );
+
+        assertValidationSucceeds(harness, validation().projectRouting("_alias:*"));
+
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM logs-*,east:metrics-*,east:logs-*\n| KEEP ??timeField\n| LIMIT 0")
+        );
+        assertThat(harness.capturedProbeRouting, equalTo("_alias:*"));
+    }
+
+    public void testSourceProbeWithoutIndexExpressionShouldBeSkipped() {
+        for (String expression : new String[] { null, "" }) {
+            ValidatorHarness harness = harness(row("step", "date")).withClusters(
+                localLogs(),
+                new EsqlClusterInfo("east", expression, EsqlClusterInfo.Status.SUCCESSFUL)
+            ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+            assertValidationSucceeds(harness, validation().timeField("step"));
+            assertThat(harness.capturedProbeQuery, nullValue());
+        }
+    }
+
+    public void testSourceProbeShouldQuoteIndexPatternsThatNeedQuotes() {
+        ValidatorHarness harness = harness(row("@timestamp", "date")).withClusters(
+            new EsqlClusterInfo("", "logs(2024),plain-*", EsqlClusterInfo.Status.SUCCESSFUL),
+            new EsqlClusterInfo("east", "a(b)", EsqlClusterInfo.Status.SUCCESSFUL)
+        );
+
+        assertValidationSucceeds(harness, validation());
+
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM \"logs(2024)\",plain-*,\"east:a(b)\"\n| KEEP ??timeField\n| LIMIT 0")
+        );
+    }
+
+    public void testSourceProbeKeepsExclusionsPerCluster() {
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(
+            new EsqlClusterInfo("", "logs-*,-logs-old", EsqlClusterInfo.Status.SUCCESSFUL),
+            new EsqlClusterInfo("east", "metrics-*,-metrics-old", EsqlClusterInfo.Status.SUCCESSFUL)
+        ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        assertValidationFails(harness, validation().timeField("step"));
+        assertThat(
+            harness.capturedProbeQuery,
+            equalTo(PROBE_SETTINGS + "FROM logs-*,-logs-old,east:metrics-*,east:-metrics-old\n| KEEP ??timeField\n| LIMIT 0")
+        );
+    }
+
+    public void testSourceProbeWithUninspectedClusterShouldBeSkipped() {
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(
+            localLogs(),
+            new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SKIPPED)
+        ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        assertValidationSucceeds(harness, validation().timeField("step"));
+        assertThat(harness.capturedProbeQuery, nullValue());
+    }
+
+    public void testSourceProbeFailingOtherwiseShouldAcceptTheDatafeed() {
+        for (Exception probeFailure : List.of(
+            new RuntimeException("remote unavailable"),
+            new ElasticsearchStatusException("unauthorized", RestStatus.FORBIDDEN),
+            new VerificationException("Found 1 problem\nline 1:1: Unknown column [other]"),
+            new VerificationException("Found 1 problem\nline 1:1: Unknown index [logs-*]")
+        )) {
+            ValidatorHarness harness = harness(row("step", "date")).withClusters(localLogs()).withProbeFailure(probeFailure);
+
+            assertValidationSucceeds(harness, validation().timeField("step"));
+            assertThat(harness.capturedProbeQuery, notNullValue());
+        }
+    }
+
+    public void testSourceProbeShouldRunAtStartAndReturnRemoteSources() {
+        ValidatorHarness harness = harness(row("step", "date")).withClusters(
+            localLogs(),
+            new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SUCCESSFUL)
+        ).withProbeFailure(new VerificationException(String.format(Locale.ROOT, UNKNOWN_TIME_COLUMN_ERROR, "step")));
+
+        Exception failure = validateAtStartFailure(harness, "step");
+
+        assertThat(failure.getMessage(), containsString("time column [step] is computed and is not a field of the source"));
+    }
+
     private static final List<String> DESCRIBE_COLUMNS = List.of("name", "type", "role", "field", "origin", "interval", "time_zone");
 
     /** A DESCRIBE row of a computed column: the validator reads name, type, field, origin, interval and time zone. */
@@ -1076,6 +1217,10 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         String capturedRouting;
         List<EsqlQueryRequestBuilder.EsqlQueryParam> capturedParams;
         ExecutionMetadata capturedMetadata;
+        String capturedProbeQuery;
+        String capturedProbeRouting;
+        List<EsqlQueryRequestBuilder.EsqlQueryParam> capturedProbeParams;
+        private Exception probeFailure;
         private final Exception failure;
         private List<List<Object>> describeRows;
 
@@ -1102,8 +1247,26 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             return this;
         }
 
+        ValidatorHarness withProbeFailure(Exception probeFailure) {
+            this.probeFailure = probeFailure;
+            return this;
+        }
+
         private EsqlDatafeedQueryValidator newValidator() {
             return new EsqlDatafeedQueryValidator((client, query, filter, headers, projectRouting, params, metadata, listener) -> {
+                if (query.endsWith("| KEEP ??timeField\n| LIMIT 0")) {
+                    capturedProbeQuery = query;
+                    capturedProbeRouting = projectRouting;
+                    capturedProbeParams = params;
+                    if (probeFailure != null) {
+                        listener.onFailure(probeFailure);
+                    } else {
+                        @SuppressWarnings("unchecked")
+                        ActionListener<RefCounted> probeListener = (ActionListener<RefCounted>) (ActionListener<?>) listener;
+                        ActionListener.respondAndRelease(probeListener, refCountedEmptyMintProbeResponse());
+                    }
+                    return;
+                }
                 capturedQuery = query;
                 capturedRouting = projectRouting;
                 capturedParams = params;

@@ -39,6 +39,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.VALUE;
 
 /**
@@ -53,6 +54,13 @@ public class EsqlDatafeedQueryValidator {
      * Must match the {@code "renamed"} origin that ES|QL's {@code ColumnDescription} emits.
      */
     private static final String RENAMED_ORIGIN = "renamed";
+
+    /** The {@code DESCRIBE} origin of a column that no source field backs, such as a {@code BUCKET} alias or a PROMQL step. */
+    private static final String COMPUTED_ORIGIN = "computed";
+    /** Makes an unmapped time column fail the probe, whatever the cluster default for {@code unmapped_fields} is. */
+    private static final String SOURCE_PROBE_SETTINGS = "SET unmapped_fields=\"default\";\n";
+    private static final String SOURCE_PROBE_PIPE = "\n| KEEP ??timeField\n| LIMIT 0";
+    private static final java.util.regex.Pattern PLAIN_INDEX_PATTERN = java.util.regex.Pattern.compile("[A-Za-z0-9_.*:-]+");
 
     private final EsqlQueryRunner queryRunner;
 
@@ -228,7 +236,13 @@ public class EsqlDatafeedQueryValidator {
                 listener.onFailure(e);
                 return;
             }
-            listener.onResponse(List.copyOf(remote));
+            List<String> remoteSources = List.copyOf(remote);
+            String probeQuery = sourceProbeQuery(response, timeField, datafeedId);
+            if (probeQuery == null) {
+                listener.onResponse(remoteSources);
+                return;
+            }
+            probeTimeFieldInSource(probeQuery, client, headers, projectRouting, timeField, datafeedId, remoteSources, listener);
         }, e -> {
             Throwable cause = ExceptionsHelper.unwrapCause(e);
             // A source that does not exist yet or an unreachable remote does not fail PUT, same as a DSL datafeed. Start checks remotes.
@@ -241,6 +255,97 @@ public class EsqlDatafeedQueryValidator {
             }
         });
         describeRequiredColumns(queryRunner, client, headers, esqlQuery, projectRouting, timeField, summaryCountField, responseListener);
+    }
+
+    /**
+     * The probe query for a computed time column, or {@code null} when no probe is needed or possible. The datafeed filters the source
+     * on the time column name, so a computed column that is not a field of the source extracts no rows. {@code DESCRIBE} cannot tell
+     * that case from a computed column named like a source field, so the probe asks ES|QL to keep the name from the sources
+     * {@code DESCRIBE} resolved. Without an index expression for every cluster the probe would guess the sources, so it is skipped.
+     * {@code DESCRIBE} requests execution metadata for every query, so a local-only query also reports its index expression.
+     */
+    @Nullable
+    private static String sourceProbeQuery(EsqlQueryResponse response, String timeField, @Nullable String datafeedId) {
+        String origin = EsqlQueryDescription.from(response.response()).columnOrigins().get(timeField);
+        if (COMPUTED_ORIGIN.equals(origin) == false) {
+            return null;
+        }
+        List<String> sources = new ArrayList<>();
+        for (EsqlClusterInfo cluster : response.response().clusters()) {
+            String expression = cluster.indexExpression();
+            if (Strings.hasText(expression) == false) {
+                logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. No index expression for cluster [" + cluster + "].");
+                return null;
+            }
+            if (cluster.status() != EsqlClusterInfo.Status.SUCCESSFUL && cluster.status() != EsqlClusterInfo.Status.PARTIAL) {
+                // An unknown column is only definitive when every source was inspected. Start validates the sources again.
+                logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. Cluster [" + cluster + "] was not inspected.");
+                return null;
+            }
+            String alias = cluster.clusterAlias();
+            for (String pattern : expression.split(",")) {
+                String trimmed = pattern.trim();
+                if (trimmed.isEmpty() || trimmed.equals("-")) {
+                    logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. Unsupported pattern in [" + expression + "].");
+                    return null;
+                }
+                sources.add(probeSource(alias, trimmed));
+            }
+        }
+        return sources.isEmpty() ? null : SOURCE_PROBE_SETTINGS + "FROM " + String.join(",", sources) + SOURCE_PROBE_PIPE;
+    }
+
+    /** One index pattern as a {@code FROM} source, with the cluster alias as a prefix and quotes when the pattern needs them. */
+    private static String probeSource(String clusterAlias, String pattern) {
+        // An exclusion stays inside its cluster, as in east:-logs-old. A leading minus before the alias would drop the whole cluster.
+        String source = clusterAlias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
+            ? pattern
+            : clusterAlias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + pattern;
+        return PLAIN_INDEX_PATTERN.matcher(source).matches() ? source : "\"" + source.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    /**
+     * Runs the source probe. Only an ES|QL error that names the time column as unknown rejects the datafeed. Any other failure, such as
+     * an unavailable remote or missing authorization, accepts it, because start validates availability.
+     */
+    private void probeTimeFieldInSource(
+        String probeQuery,
+        Client client,
+        Map<String, String> headers,
+        @Nullable String projectRouting,
+        String timeField,
+        @Nullable String datafeedId,
+        List<String> remoteSources,
+        ActionListener<List<String>> listener
+    ) {
+        queryRunner.executeAsync(
+            client,
+            probeQuery,
+            null,
+            headers,
+            projectRouting,
+            List.of(new EsqlQueryParam("timeField", timeField, IDENTIFIER)),
+            ExecutionMetadata.NEVER,
+            ActionListener.wrap(probeResponse -> listener.onResponse(remoteSources), e -> {
+                Throwable cause = ExceptionsHelper.unwrapCause(e);
+                if (cause instanceof ElasticsearchException esException
+                    && esException.status() == RestStatus.BAD_REQUEST
+                    && esException.getDetailedMessage().contains("Unknown column [" + timeField + "]")) {
+                    listener.onFailure(
+                        ExceptionsHelper.badRequestException(
+                            Messages.getMessage(
+                                Messages.DATAFEED_ESQL_TIME_COLUMN_NOT_SOURCE_FIELD,
+                                esqlDatafeedSubject(datafeedId),
+                                timeField
+                            )
+                        )
+                    );
+                } else {
+                    logger.debug(() -> "[" + datafeedId + "] ES|QL source probe failed with [" + cause + "]. Accepting the datafeed.", e);
+                    listener.onResponse(remoteSources);
+                }
+            })
+        );
     }
 
     /**
@@ -264,7 +369,7 @@ public class EsqlDatafeedQueryValidator {
             headers,
             projectRouting,
             describeParams(timeField, summaryCountField),
-            ExecutionMetadata.CCS_ONLY,
+            ExecutionMetadata.ALWAYS,
             listener
         );
     }

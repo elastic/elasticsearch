@@ -35,6 +35,7 @@ import org.elasticsearch.columnar.string.DictionaryStringColumnReader;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.core.CheckedConsumer;
@@ -188,14 +189,21 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
             values.add(identifier(segment));
             segments.add(values);
         }
+        final FormatVersion version = ColumnarTestUtils.LAST_VERSION_WITH_NULL_SLOTS;
         try (Directory dir = newDirectory()) {
-            flushSegments(dir, segments, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
+            flushSegments(dir, segments, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY, version);
             try (DirectoryReader flushed = DirectoryReader.open(dir)) {
                 for (LeafReaderContext leaf : flushed.leaves()) {
                     assertTrue("each flush named its head term", stringColumn(leaf.reader()).hasDictionary());
                 }
             }
-            forceMerge(dir, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
+            forceMerge(
+                dir,
+                StringColumnOptions.DEFAULT_DICTIONARY,
+                StringColumnOptions.DEFAULT_SUMMARY,
+                LogDocMergePolicy.DEFAULT_MERGE_FACTOR,
+                version
+            );
             withMergedColumn(dir, column -> {
                 assertTrue("and the merge kept one", column.hasDictionary());
                 assertEquals("the values a dictionary has to name, the twenty nulls aside", 22, column.summaryValues());
@@ -880,7 +888,17 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         DictionaryPolicy dictionaryPolicy,
         SummaryPolicy summaryPolicy
     ) throws IOException {
-        try (IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, dictionaryPolicy, summaryPolicy))) {
+        flushSegments(dir, segments, dictionaryPolicy, summaryPolicy, FormatVersion.CURRENT);
+    }
+
+    private static void flushSegments(
+        Directory dir,
+        List<List<String>> segments,
+        DictionaryPolicy dictionaryPolicy,
+        SummaryPolicy summaryPolicy,
+        FormatVersion version
+    ) throws IOException {
+        try (IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, dictionaryPolicy, summaryPolicy, version))) {
             for (List<String> values : segments) {
                 for (String value : values) {
                     final Document doc = new Document();
@@ -916,28 +934,47 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
     }
 
     private static void forceMerge(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy) throws IOException {
-        forceMerge(dir, dictionaryPolicy, summaryPolicy, LogDocMergePolicy.DEFAULT_MERGE_FACTOR);
+        forceMerge(dir, dictionaryPolicy, summaryPolicy, LogDocMergePolicy.DEFAULT_MERGE_FACTOR, FormatVersion.CURRENT);
+    }
+
+    private static void forceMerge(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy, int mergeFactor)
+        throws IOException {
+        forceMerge(dir, dictionaryPolicy, summaryPolicy, mergeFactor, FormatVersion.CURRENT);
     }
 
     // NOTE: the merge factor bounds how many segments one merge reads, so a force-merge of more than that
     // cascades and the run holds several decisions rather than the one a census row stands for.
-    private static void forceMerge(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy, int mergeFactor)
-        throws IOException {
+    private static void forceMerge(
+        Directory dir,
+        DictionaryPolicy dictionaryPolicy,
+        SummaryPolicy summaryPolicy,
+        int mergeFactor,
+        FormatVersion version
+    ) throws IOException {
         final LogDocMergePolicy mergePolicy = new LogDocMergePolicy();
         mergePolicy.setMergeFactor(mergeFactor);
         mergePolicy.setNoCFSRatio(0.0);
-        try (IndexWriter writer = new IndexWriter(dir, writerConfig(mergePolicy, dictionaryPolicy, summaryPolicy))) {
+        try (IndexWriter writer = new IndexWriter(dir, writerConfig(mergePolicy, dictionaryPolicy, summaryPolicy, version))) {
             writer.forceMerge(1);
         }
     }
 
     private static IndexWriterConfig writerConfig(MergePolicy mergePolicy, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy) {
+        return writerConfig(mergePolicy, dictionaryPolicy, summaryPolicy, FormatVersion.CURRENT);
+    }
+
+    private static IndexWriterConfig writerConfig(
+        MergePolicy mergePolicy,
+        DictionaryPolicy dictionaryPolicy,
+        SummaryPolicy summaryPolicy,
+        FormatVersion version
+    ) {
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (f, t) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            dictionaryPolicy,
-            summaryPolicy
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy, summaryPolicy)),
+            version
         );
         return new IndexWriterConfig().setCodec(columnarCodec(format)).setUseCompoundFile(false).setMergePolicy(mergePolicy);
     }

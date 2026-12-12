@@ -40,6 +40,9 @@ import java.io.IOException;
  * stores a null as a code of its own in its lengths, below every length. {@link Dictionary}
  * names a null with a reserved ordinal, which costs no table and keeps a null out of every term's ordinal
  * range — so a query answered from the ordinals alone is not also answering for the empty term.
+ *
+ * <p>From {@link FormatVersion#VERSION_NO_NULL_SLOTS} a column holds no null slot and records no null count.
+ * The null code and the null ordinal stay reserved, so every version decodes the same codes, but are never written.
  */
 public sealed interface StringColumnMetadata extends ColumnMetadata permits StringColumnMetadata.Plain, StringColumnMetadata.Dictionary {
 
@@ -497,7 +500,13 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             return;
         }
         out.writeVLong(numValues());
-        out.writeVLong(numNullSlots());
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) == false) {
+            out.writeVLong(numNullSlots());
+        } else if (numNullSlots() != 0) {
+            throw new IllegalStateException(
+                "format version [" + formatVersion.version() + "] has no room for null slots, but the column holds " + numNullSlots()
+            );
+        }
         out.writeVLong(valueBytes());
         // Shifted by one, since a column holding only nulls has no length at all.
         out.writeVInt(minLength() + 1);
@@ -547,7 +556,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             return empty(iterator);
         }
         long numValues = in.readVLong();
-        long numNullSlots = in.readVLong();
+        long numNullSlots = formatVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) ? 0 : in.readVLong();
         long valueBytes = in.readVLong();
         int minLength = in.readVInt() - 1;
         int maxLength = in.readVInt() - 1;

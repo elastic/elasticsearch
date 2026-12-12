@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -434,7 +435,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     private static ExternalRelation externalRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            ExternalSchema.fieldsOf(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,
@@ -1315,7 +1316,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     }
 
     private static List<String> schemaNames(SplitDiscoveryContext context) {
-        return context.querySchema().attributes().stream().map(Attribute::name).toList();
+        return context.querySchema().attributes().stream().map(DatasetField::name).toList();
     }
 
     private static void discoverAsync(PhysicalPlan plan, Map<String, ExternalSourceFactory> factories) {

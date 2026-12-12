@@ -23,14 +23,14 @@ import java.util.stream.Collectors;
 /**
  * Coordinator-only carrier for the four-schema-model units (File, Unified, Query, Per-file Query —
  * see {@link SchemaReconciliation}) inside the datasources subsystem. Pairs a positional
- * {@code List<Attribute>} with a name set built eagerly at construction for O(1) membership tests
+ * {@code List<DatasetField>} with a name set built eagerly at construction for O(1) membership tests
  * at the prune / skip / map-filter seams. Not a wire form — schemas that travel across nodes go
  * through their own paths (post-prune {@code attributes} on {@code ExternalSourceExec} via the
  * planner contract, and {@code FileSplit.readSchema} via primitive {@code (name, type, nullable)}
  * tuples). It also hosts {@link #fieldsOf}, the stateless conversion of schema attributes to
  * {@link DatasetField}s.
  */
-public final class ExternalSchema implements Iterable<Attribute> {
+public final class ExternalSchema implements Iterable<DatasetField> {
 
     public static final ExternalSchema EMPTY = new ExternalSchema(List.of());
 
@@ -74,6 +74,20 @@ public final class ExternalSchema implements Iterable<Attribute> {
                 data.add(attr);
             }
         }
+        return new ExternalSchema(fieldsOf(data));
+    }
+
+    /**
+     * {@code fields} without the Hive-style partition columns named in {@code partitionColumnNames}, relative order
+     * preserved: the {@link #dataAttributesOf(List, Set)} filter for a source's own schema, which holds no virtual columns.
+     */
+    public static ExternalSchema withoutPartitionColumns(List<DatasetField> fields, Set<String> partitionColumnNames) {
+        List<DatasetField> data = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            if (partitionColumnNames.contains(field.name()) == false) {
+                data.add(field);
+            }
+        }
         return new ExternalSchema(data);
     }
 
@@ -89,15 +103,15 @@ public final class ExternalSchema implements Iterable<Attribute> {
         return fields;
     }
 
-    private final List<Attribute> attributes;
+    private final List<DatasetField> attributes;
     private final Set<String> names;
 
-    public ExternalSchema(List<Attribute> attributes) {
+    public ExternalSchema(List<DatasetField> attributes) {
         this.attributes = List.copyOf(attributes);
-        this.names = this.attributes.stream().map(Attribute::name).collect(Collectors.toUnmodifiableSet());
+        this.names = this.attributes.stream().map(DatasetField::name).collect(Collectors.toUnmodifiableSet());
     }
 
-    public List<Attribute> attributes() {
+    public List<DatasetField> attributes() {
         return attributes;
     }
 
@@ -113,12 +127,12 @@ public final class ExternalSchema implements Iterable<Attribute> {
         return attributes.isEmpty();
     }
 
-    public Attribute get(int index) {
+    public DatasetField get(int index) {
         return attributes.get(index);
     }
 
     @Override
-    public Iterator<Attribute> iterator() {
+    public Iterator<DatasetField> iterator() {
         return attributes.iterator();
     }
 

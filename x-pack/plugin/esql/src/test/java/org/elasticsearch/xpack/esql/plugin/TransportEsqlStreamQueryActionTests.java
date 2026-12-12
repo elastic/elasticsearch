@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
@@ -20,7 +21,9 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -43,6 +46,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -54,6 +58,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.Versioned;
 
 import java.util.Arrays;
 import java.util.List;
@@ -62,6 +67,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.workDoneBeforeFailure;
 import static org.hamcrest.Matchers.equalTo;
 
 public class TransportEsqlStreamQueryActionTests extends ESTestCase {
@@ -485,7 +491,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         ReferenceAttribute col = new ReferenceAttribute(Source.EMPTY, "data_col", DataType.KEYWORD);
         List<Attribute> output = List.of(col);
         String path = "s3://bucket/data.parquet";
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "test", path);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", path);
         ExternalRelation relation = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "ds");
         FragmentExec plan = new FragmentExec(relation);
         Set<String> names = TransportEsqlStreamQueryAction.collectIndexNames(plan);
@@ -507,6 +513,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -532,6 +539,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -565,6 +573,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -607,6 +616,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             ex,
             executionInfo,
             DriverCompletionInfo.EMPTY,
+            0L,
             new ThreadContext(Settings.EMPTY)
         );
 
@@ -627,6 +637,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new RuntimeException("boom"),
             executionInfo,
             DriverCompletionInfo.EMPTY,
+            0L,
             threadContext
         );
 
@@ -907,6 +918,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             cause,
             executionInfo,
             DriverCompletionInfo.EMPTY,
+            0L,
             threadContext
         );
 
@@ -930,6 +942,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             200,
             300,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -942,10 +955,51 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new RuntimeException("boom"),
             executionInfo,
             nonEmpty,
+            0L,
             threadContext
         );
 
         assertNull("stats must always be omitted from failure footers", footer.completionInfo());
+    }
+
+    /**
+     * A failure footer omits the stats but keeps the highest peak memory known, of the computes that failed or of the work that
+     * completed before.
+     */
+    public void testFailureFooterKeepsTheHighestPeakMemory() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        long completedPeak = randomLongBetween(1, 1_000_000);
+        long failedPeak = randomLongBetween(1, 1_000_000);
+        DriverCompletionInfo completedWork = new DriverCompletionInfo(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            completedPeak,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
+
+        PageStreamPublisher.StreamFooter footer = TransportEsqlStreamQueryAction.failureFooter(
+            new RuntimeException("boom"),
+            executionInfo,
+            completedWork,
+            failedPeak,
+            new ThreadContext(Settings.EMPTY)
+        );
+
+        assertNull(footer.completionInfo());
+        assertThat(footer.failedPeakMemoryBytes(), equalTo(Math.max(completedPeak, failedPeak)));
     }
 
     public void testFailureFooterMergesWarningsFromCompletedWorkAndThreadContext() {
@@ -964,6 +1018,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -976,6 +1031,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new RuntimeException("boom"),
             executionInfo,
             completedWork,
+            0L,
             threadContext
         );
 
@@ -999,6 +1055,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -1011,6 +1068,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             new RuntimeException("boom"),
             executionInfo,
             partialWork,
+            0L,
             new ThreadContext(Settings.EMPTY)
         );
 
@@ -1035,6 +1093,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
                 0,
                 0,
                 SearchLoadMetrics.EMPTY,
+                0,
                 List.of(),
                 List.of(),
                 Map.of(),
@@ -1070,6 +1129,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
                 0,
                 0,
                 SearchLoadMetrics.EMPTY,
+                0,
                 List.of(),
                 List.of(),
                 Map.of(),
@@ -1088,6 +1148,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
                     new RuntimeException("boom"),
                     executionInfo,
                     completedWork.finish(),
+                    0,
                     threadContext
                 ).warnings()
             )
@@ -1114,6 +1175,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             SearchLoadMetrics.EMPTY,
+            0L,
             List.of(),
             List.of(),
             Map.of(),
@@ -1125,16 +1187,37 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
 
     /**
      * A query that failed has done what the computes that failed and the sub-plans that completed before them did; if its final
-     * compute completed, its completion info is everything it did, as it includes the intermediate computes.
+     * compute completed, its completion info is everything it did, as it includes the intermediate computes. Its peak memory is at
+     * least the one of its coordination.
      */
     public void testWorkDoneBeforeFailure() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        assertThat(TransportEsqlStreamQueryAction.workDoneBeforeFailure(executionInfo, null).bytesRead(), equalTo(0L));
+        QueryScheduler.QueryPart coordination = new QueryScheduler(System::nanoTime).part(new TaskId("node", 1), 1);
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination), equalTo(DriverCompletionInfo.EMPTY));
+        coordination.breaker().addWithoutBreaking(50, "test");
+        coordination.breaker().addWithoutBreaking(-50, "test");
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination).peakMemoryBytes(), equalTo(50L));
         executionInfo.addFailedWork(usageWithBytesRead(1));
         executionInfo.addFailedWork(usageWithBytesRead(10));
-        Result finalResult = new Result(List.of(), List.of(), null, null, usageWithBytesRead(100), executionInfo, null);
 
-        assertThat(TransportEsqlStreamQueryAction.workDoneBeforeFailure(executionInfo, null).bytesRead(), equalTo(11L));
-        assertThat(TransportEsqlStreamQueryAction.workDoneBeforeFailure(executionInfo, finalResult).bytesRead(), equalTo(100L));
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination).bytesRead(), equalTo(11L));
+        DriverCompletionInfo work = workDoneBeforeFailure(executionInfo, usageWithBytesRead(100), coordination);
+        assertThat(work.bytesRead(), equalTo(100L));
+        assertThat(work.peakMemoryBytes(), equalTo(50L));
+    }
+
+    /**
+     * A query that succeeds without a compute, such as one stopped during its planning, reports the peak memory of its coordination.
+     */
+    public void testResultWithoutComputeReportsThePeakOfItsCoordination() {
+        QueryScheduler.QueryPart coordination = new QueryScheduler(System::nanoTime).part(new TaskId("node", 1), 1);
+        coordination.breaker().addWithoutBreaking(50, "test");
+        coordination.breaker().addWithoutBreaking(-50, "test");
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, null, null);
+        Versioned<Result> reported = TransportEsqlQueryAction.withPeakMemory(
+            new Versioned<>(result, TransportVersion.current()),
+            coordination
+        );
+        assertThat(reported.inner().completionInfo().peakMemoryBytes(), equalTo(50L));
     }
 }

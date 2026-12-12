@@ -64,10 +64,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
@@ -84,6 +80,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -1125,7 +1122,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Records per-column materialization mode (eager/late) for each projected, non-NULL column.
      */
     private void recordPerColumnMaterialization(
-        List<Attribute> projectedAttributes,
+        List<DatasetField> projectedAttributes,
         boolean useOptimized,
         @Nullable ParquetReaderCounters counters
     ) {
@@ -1134,7 +1131,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
-        for (Attribute attr : projectedAttributes) {
+        for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
                 continue;
             }
@@ -1623,7 +1620,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ParquetMetadata footer = parsed.metadata();
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
-        List<Attribute> schema = convertParquetSchemaToAttributes(parquetSchema);
+        List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
         return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
     }
@@ -2266,7 +2263,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     @SuppressWarnings("rawtypes")
     private SourceStatistics extractStatistics(
         List<BlockMetaData> rowGroups,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         MessageType parquetSchema,
         ParsedParquetFooter.BoundExactness exactness
     ) {
@@ -2423,7 +2420,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // groups surface as UNSUPPORTED here exactly so this filter removes them. Names match
         // the collection-loop's col.getPath().toDotString() exactly because
         // {@link #collectAttributes} concatenates the same Parquet child names with '.'.
-        for (Attribute attribute : attributes) {
+        for (DatasetField attribute : attributes) {
             if (attribute.dataType() == DataType.UNSUPPORTED) {
                 continue;
             }
@@ -2804,7 +2801,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      */
     @Nullable
     private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
-        List<Attribute> attributes;
+        List<DatasetField> attributes;
         try {
             attributes = convertParquetSchemaToAttributes(parquetSchema);
         } catch (ExternalClientException e) {
@@ -2812,7 +2809,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return null;
         }
         Map<String, DataType> types = new HashMap<>(attributes.size());
-        for (Attribute attribute : attributes) {
+        for (DatasetField attribute : attributes) {
             types.put(attribute.name(), attribute.dataType());
         }
         return Collections.unmodifiableMap(types);
@@ -3281,7 +3278,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         List<String> projectedColumns,
         int batchSize,
         int rowLimit,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ParquetMetadata fullFooter,
         long[] rangeBlockGlobalOffsets,
         FilteredReopener reopener,
@@ -3317,7 +3314,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             // The framework passes planning-time resolved attributes for this query (AsyncExternalSourceOperatorFactory).
             // Reuse them to avoid redundant schema conversion work per split. We still read Parquet metadata to drive row groups.
-            List<Attribute> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
+            List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
                 : convertParquetSchemaToAttributes(parquetSchema);
 
@@ -3340,7 +3337,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
                 return new ParquetCountOnlyIterator(reader, batchSize, rowLimit);
             }
-            List<Attribute> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
+            List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
 
             MessageType projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
             String createdBy = fileMetaData.getCreatedBy();
@@ -3394,7 +3391,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private CloseableIterator<Page> createOptimizedIterator(
         ParquetFileReader reader,
         MessageType projectedSchema,
-        List<Attribute> projectedAttributes,
+        List<DatasetField> projectedAttributes,
         int batchSize,
         int rowLimit,
         String createdBy,
@@ -4121,11 +4118,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * to the first page produced so that row-group-pruned files (zero rows) do not emit spurious
      * absent-column warnings.
      */
-    private static String[] buildAbsentColumnWarnings(List<Attribute> attributes, ColumnInfo[] columnInfos) {
+    private static String[] buildAbsentColumnWarnings(List<DatasetField> attributes, ColumnInfo[] columnInfos) {
         List<String> names = null;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] == null) {
-                Attribute attr = attributes.get(i);
+                DatasetField attr = attributes.get(i);
                 if (attr.dataType() != DataType.NULL
                     && attr.dataType() != DataType.UNSUPPORTED
                     && ColumnExtractor.ROW_POSITION_COLUMN.equals(attr.name()) == false) {
@@ -4235,7 +4232,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /** Formatter-free overload for callers with no declared date formats (tests, extractor paths). */
-    static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<Attribute> attributes) {
+    static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes) {
         return buildColumnInfos(projectedSchema, attributes, Map.of());
     }
 
@@ -4250,7 +4247,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Top-level fields are recognised via {@link MessageType#containsField}; leaf paths are
      * joined with {@code "."} (mirroring {@link ColumnChunkPrefetcher}'s prefetch key).
      */
-    static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<Attribute> attributes, Map<String, String> dateFormats) {
+    static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes, Map<String, String> dateFormats) {
         ColumnInfo[] columnInfos = new ColumnInfo[attributes.size()];
         // Per-top-level-field descriptors handle LIST<primitive> and other cases where the
         // descriptor's first path segment is the user-visible field name. This map wins over
@@ -4273,7 +4270,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
         for (int i = 0; i < attributes.size(); i++) {
-            Attribute attr = attributes.get(i);
+            DatasetField attr = attributes.get(i);
             // Synthetic file-global row position. The iterator fills its slot from the row group
             // index + the per-row position info already in scope on each emit path; there is no
             // Parquet column to bind, so the descriptor stays null.
@@ -4311,18 +4308,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
-    private List<Attribute> buildProjectedAttributes(List<String> projectedColumns, List<Attribute> fileAttributes) {
+    private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
         if (projectedColumns == null || projectedColumns.isEmpty()) {
             return fileAttributes;
         }
-        Map<String, Attribute> attributeMap = new HashMap<>();
-        for (Attribute attr : fileAttributes) {
+        Map<String, DatasetField> attributeMap = new HashMap<>();
+        for (DatasetField attr : fileAttributes) {
             attributeMap.put(attr.name(), attr);
         }
-        List<Attribute> result = new ArrayList<>();
+        List<DatasetField> result = new ArrayList<>();
         Set<String> included = new HashSet<>(projectedColumns);
         for (String columnName : projectedColumns) {
-            Attribute attr = attributeMap.get(columnName);
+            DatasetField attr = attributeMap.get(columnName);
             if (attr == null) {
                 // The deferred-extraction synthetic column has no presence in the file's schema;
                 // the iterator materialises it. We must give it a real {@link DataType#LONG} so
@@ -4331,8 +4328,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // (non-nullable); an absent file column is always null at runtime (nullable).
                 boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
                 DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
-                Nullability nullability = isRowPosition ? Nullability.FALSE : Nullability.TRUE;
-                attr = new ReferenceAttribute(Source.EMPTY, null, columnName, type, nullability, null, false);
+                attr = DatasetField.value(columnName, type, isRowPosition == false);
             }
             result.add(attr);
         }
@@ -4347,14 +4343,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return result;
     }
 
-    private static MessageType buildProjectedSchema(MessageType fullSchema, List<Attribute> projectedAttributes) {
+    private static MessageType buildProjectedSchema(MessageType fullSchema, List<DatasetField> projectedAttributes) {
         // Resolve each attribute to a path of segments. Exact top-level match wins over
         // dotted-path traversal so that literal-dot top-level field names keep resolving to
         // themselves. Each entry maps the resolved top-level field name -> ordered, deduplicated
         // child paths (each a list of segments below that top-level field; empty for a literal
         // top-level match).
         Map<String, LinkedHashMap<List<String>, Boolean>> topLevelToChildPaths = new LinkedHashMap<>();
-        for (Attribute attr : projectedAttributes) {
+        for (DatasetField attr : projectedAttributes) {
             String name = attr.name();
             if (fullSchema.containsField(name)) {
                 topLevelToChildPaths.computeIfAbsent(name, k -> new LinkedHashMap<>()).put(List.of(), Boolean.TRUE);
@@ -4605,7 +4601,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     static final int MAX_STRUCT_FLATTENING_DEPTH = 64;
 
     /**
-     * Recursively converts a Parquet {@link MessageType} into ESQL {@link Attribute}s, flattening
+     * Recursively converts a Parquet {@link MessageType} into {@link DatasetField}s, flattening
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
@@ -4626,20 +4622,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * cannot distinguish {@code event.action} from {@code `event.action`} so we cannot
      * disambiguate at parse time.
      *
-     * <p>Nullability follows Parquet repetition: a dotted leaf is {@link Nullability#FALSE} iff
+     * <p>Nullability follows Parquet repetition: a dotted leaf is non-nullable iff
      * every field on the path is {@link Type.Repetition#REQUIRED}. Anything else
      * ({@link Type.Repetition#OPTIONAL} or {@link Type.Repetition#REPEATED} anywhere on the path)
      * is nullable from the planner's perspective. Element-level nullability inside a {@code LIST}
-     * group is independent and not modelled here. Defaulting everything to non-nullable — as the
-     * 3-arg {@link ReferenceAttribute} constructor does — would cause planner rules
+     * group is independent and not modelled here. Defaulting everything to non-nullable would cause
+     * planner rules
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
      */
-    private List<Attribute> convertParquetSchemaToAttributes(MessageType schema) {
+    private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
         // does not bound, still trips the breaker part-way through a footer with millions of leaves.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
-            List<Attribute> attributes = new ArrayList<>();
+            List<DatasetField> attributes = new ArrayList<>();
             for (Type field : schema.getFields()) {
                 collectAttributes(field, field.getName(), 1, field.isRepetition(Type.Repetition.REQUIRED), attributes, budget);
             }
@@ -4690,7 +4686,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         String dottedPath,
         int depth,
         boolean pathAllRequired,
-        List<Attribute> out,
+        List<DatasetField> out,
         SchemaBudget budget
     ) {
         // Stop at the cap rather than finish the list: a schema is flattened to one attribute per leaf, so a narrow
@@ -4705,12 +4701,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dottedPath,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
+            out.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
             return;
         }
-        Nullability leafNullability = pathAllRequired ? Nullability.FALSE : Nullability.TRUE;
+        boolean leafNullable = pathAllRequired == false;
         if (field.isPrimitive()) {
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertParquetTypeToEsql(field), leafNullability, null, false));
+            out.add(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable));
             return;
         }
         GroupType group = field.asGroupType();
@@ -4718,7 +4714,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertGroupTypeToEsql(group), leafNullability, null, false));
+            out.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
             return;
         }
         for (Type child : group.getFields()) {
@@ -4871,7 +4867,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         Logger logger,
         String fileLocation,
         ParquetFileReader reader,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
         Set<String> declaredTypeColumns,
         ErrorPolicy errorPolicy,
@@ -4887,7 +4883,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (columnInfos[i] == null) {
                 continue;
             }
-            Attribute attr = attributes.get(i);
+            DatasetField attr = attributes.get(i);
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
                 continue;
             }
@@ -4967,7 +4963,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static class ParquetColumnIterator implements CloseableIterator<Page> {
         private final ParquetFileReader reader;
         private final MessageType projectedSchema;
-        private final List<Attribute> attributes;
+        private final List<DatasetField> attributes;
         private final int batchSize;
         private final BlockFactory blockFactory;
         private final String createdBy;
@@ -4977,7 +4973,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         private final ParquetReaderCounters counters;
         private int rowBudget;
 
-        /** Per-attribute column metadata; null for attributes not present in the file. */
+        /** Per-column metadata; null for attributes not present in the file. */
         private final ColumnInfo[] columnInfos;
         private final boolean hasListColumns;
         /**
@@ -5090,7 +5086,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ParquetColumnIterator(
             ParquetFileReader reader,
             MessageType projectedSchema,
-            List<Attribute> attributes,
+            List<DatasetField> attributes,
             int batchSize,
             BlockFactory blockFactory,
             int rowLimit,
@@ -5376,7 +5372,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         } catch (CircuitBreakingException e) {
                             throw e;
                         } catch (Exception e) {
-                            Attribute attr = attributes.get(col);
+                            DatasetField attr = attributes.get(col);
                             throw ParquetReadFailures.wrap(
                                 e,
                                 "Failed to read Parquet column ["

@@ -14,7 +14,6 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 
-import java.io.IOException;
 import java.util.Map;
 
 public class GoogleCloudStorageService {
@@ -58,12 +57,12 @@ public class GoogleCloudStorageService {
      * @return a cached client storage instance that can be used to manage objects
      *         (blobs)
      */
-    public MeteredStorage client(
+    public StorageReference client(
         @Nullable final ProjectId projectId,
         final String clientName,
         final String repositoryName,
         final GcsRepositoryStatsCollector statsCollector
-    ) throws IOException {
+    ) {
         return clientsManager.client(projectId, clientName, repositoryName, statsCollector);
     }
 

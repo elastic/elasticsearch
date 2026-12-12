@@ -75,6 +75,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
@@ -261,8 +262,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         ActionListener<ActionResponse.Empty> streamListener
     ) {
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        // Close it before the caller listener, so work that listener starts does not observe this part as still open.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
-        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseAfter(streamListener, coordination);
+        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseBefore(coordination, streamListener);
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);
         AtomicBoolean streamStarted = new AtomicBoolean(false);
@@ -301,6 +303,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
+        // the completion info of the final compute, once it completed
+        AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
 
         PlanRunner planRunner = new PlanRunner() {
             @Override
@@ -450,8 +454,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             externalSourceConcurrency(),
             (CancellableTask) task,
             coordination.breaker(),
-            ActionListener.wrap(versionedResult -> {
+            ActionListener.wrap(completed -> {
+                Versioned<Result> versionedResult = TransportEsqlQueryAction.withPeakMemory(completed, coordination);
                 Result result = versionedResult.inner();
+                finalWork.set(result.completionInfo());
                 try {
                     TransportEsqlQueryAction.failIfCancelled(task, result);
                 } catch (TaskCancelledException cancelled) {
@@ -526,18 +532,20 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }, ex -> {
                 computeDone.set(true);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
-                transportEsqlQueryAction.collectMetricsOnce(
-                    metricsCollected,
+                DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
                     executionInfo,
-                    workDoneBeforeFailure(executionInfo, resultRef.get()),
-                    PlanExecutor.outcomeOf(ex)
+                    finalWork.get(),
+                    coordination
                 );
+                transportEsqlQueryAction.collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
                 PageStreamPublisher.StreamFooter footer = failureFooter(
                     ex,
                     executionInfo,
                     completedWork.finish(),
+                    workDone.peakMemoryBytes(),
                     threadPool.getThreadContext()
                 );
+                executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
                 } else {
@@ -945,10 +953,15 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return () -> executionInfo.isPartial() || completedWork.partial();
     }
 
+    /**
+     * The footer of a failed query. It reports no stats, but the peak memory, the highest of {@code peakMemoryBytes} and the peak of
+     * {@code completedWork}, since it tells how close the query came to the memory limits.
+     */
     static PageStreamPublisher.StreamFooter failureFooter(
         Exception ex,
         EsqlExecutionInfo executionInfo,
         DriverCompletionInfo completedWork,
+        long peakMemoryBytes,
         ThreadContext threadContext
     ) {
         return new PageStreamPublisher.StreamFooter(
@@ -959,7 +972,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             null,
             null,
             ex,
-            null
+            null,
+            Math.max(peakMemoryBytes, completedWork.peakMemoryBytes())
         );
     }
 

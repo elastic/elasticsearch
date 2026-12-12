@@ -19,10 +19,12 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -1321,8 +1323,17 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     private void assertNestedLeafArrayRoundTrip(String leafType, CheckedConsumer<XContentBuilder, IOException> doc, String expected)
         throws IOException {
+        assertNestedLeafArrayRoundTrip(IndexVersion.current(), leafType, doc, expected);
+    }
+
+    private void assertNestedLeafArrayRoundTrip(
+        IndexVersion version,
+        String leafType,
+        CheckedConsumer<XContentBuilder, IOException> doc,
+        String expected
+    ) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> {
             b.startObject("comments");
             {
                 b.field("type", "nested");
@@ -1346,6 +1357,15 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     public void testStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
         assertNestedLeafArrayRoundTrip("long", b -> {
+            b.startArray("comments");
+            b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
+            b.endArray();
+        }, """
+            {"comments":{"v":[50,30]}}""");
+    }
+
+    public void testLegacyStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
+        assertNestedLeafArrayRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), "long", b -> {
             b.startArray("comments");
             b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
             b.endArray();

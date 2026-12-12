@@ -80,6 +80,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -132,6 +133,10 @@ public class WildcardFieldMapper extends FieldMapper {
 
     public static final String CONTENT_TYPE = "wildcard";
     public static final short MAX_CLAUSES_IN_APPROXIMATION_QUERY = 10;
+    /**
+     * Maximum ngrams to use when building an approximation query
+     */
+    static final int MAX_NGRAMS_PER_VALUE = 8;
     /**
      * The most indexed forms a single ngram of a case-insensitive query is looked up under before it is left unconstrained. This is a
      * safety net. The index stores ngrams of {@link #NGRAM_SIZE} (3) characters, and no character currently has more than three
@@ -451,14 +456,35 @@ public class WildcardFieldMapper extends FieldMapper {
                 return null;
             }
             int clauseCount = 0;
-            for (QueryNgram ngram : tokens) {
-                if (clauseCount >= MAX_CLAUSES_IN_APPROXIMATION_QUERY) {
-                    break;
-                }
+            for (QueryNgram ngram : selectNgrams(tokens)) {
                 addFormsClause(ngram, rewritten, Occur.MUST);
                 clauseCount++;
             }
             return clauseCount;
+        }
+
+        /**
+         * Picks the ngrams that a value is looked up by. Every one of them must be present in a
+         * matching document, so any subset still finds every match.
+         * <p>
+         * Ngrams that leave their text unconstrained match every document and are never chosen, unless
+         * nothing else is left: then one is kept, so that the caller still sees a pattern it has
+         * understood. Up to {@link #MAX_NGRAMS_PER_VALUE} of the others are all used. When there are
+         * more, they are spread evenly over the value, always including its first and last.
+         */
+        static List<QueryNgram> selectNgrams(Set<QueryNgram> ngrams) {
+            List<QueryNgram> constrained = ngrams.stream().filter(ngram -> ngram.forms().isEmpty() == false).toList();
+            if (constrained.isEmpty()) {
+                return ngrams.isEmpty() ? List.of() : List.of(ngrams.iterator().next());
+            }
+            if (constrained.size() <= MAX_NGRAMS_PER_VALUE) {
+                return constrained;
+            }
+            List<QueryNgram> selected = new ArrayList<>(MAX_NGRAMS_PER_VALUE);
+            for (int i = 0; i < MAX_NGRAMS_PER_VALUE; i++) {
+                selected.add(constrained.get((int) Math.round((double) i * (constrained.size() - 1) / (MAX_NGRAMS_PER_VALUE - 1))));
+            }
+            return selected;
         }
 
         private <T> boolean breakIntoTokens(String wildcardPattern, Set<T> tokens, BiConsumer<Set<T>, String> tokenizer) {
@@ -805,7 +831,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 Set<QueryNgram> tokens = new LinkedHashSet<>();
                 ngrams.addTokens(tokens, s);
                 BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
-                for (QueryNgram ngram : tokens) {
+                for (QueryNgram ngram : selectNgrams(tokens)) {
                     addFormsClause(ngram, rewritten, Occur.FILTER);
                 }
                 return rewritten.build();
@@ -1518,7 +1544,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } else {
                 createFields(value, parseDoc, fields);
             }
-        } else if (fieldType().usesArrayOrderBinaryDocValues() && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexMode)) {
+        } else if (fieldType().usesArrayOrderBinaryDocValues() && ColumnarNullPolicy.keepsNullSlot(context)) {
             // In-order path: preserve the null's position. A value that tripped ignore_above (value != null) records no slot,
             // matching the legacy sort-and-dedup path where ignored values are simply dropped. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
@@ -1623,6 +1649,7 @@ public class WildcardFieldMapper extends FieldMapper {
             int lastValueLength = 0;
             boolean hasNonNull = false;
             final boolean strictColumnar = indexMode.isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexMode, indexVersionCreated);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1655,8 +1682,10 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (nullValueBytes != null) {
                         binaryValue = nullValueBytes;
                     } else {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
-                        docSlotCount++;
+                        if (dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
+                            docSlotCount++;
+                        }
                         continue;
                     }
                 }

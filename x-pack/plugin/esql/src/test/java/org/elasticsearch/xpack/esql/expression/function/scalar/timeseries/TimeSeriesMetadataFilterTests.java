@@ -65,6 +65,16 @@ public class TimeSeriesMetadataFilterTests extends AbstractScalarFunctionTestCas
         );
         suppliers.add(keep("source document, emptied objects", source, List.of("pod"), "{\"pod\":\"a\"}"));
         suppliers.add(keep("source document, no key", source, List.of("missing"), "{}"));
+        // A Prometheus label value is a string: a numeric or boolean dimension keeps its text, so it equals the label written
+        // from a column.
+        suppliers.add(
+            keep(
+                "numeric and boolean values",
+                "{\"big\":18446744073709551615,\"ok\":true,\"ratio\":1.25,\"shard\":1,\"shards\":[2,1]}",
+                List.of("big", "ok", "ratio", "shard", "shards"),
+                "{\"big\":\"18446744073709551615\",\"ok\":\"true\",\"ratio\":\"1.25\",\"shard\":\"1\",\"shards\":[\"2\",\"1\"]}"
+            )
+        );
         return parameterSuppliersFromTypedData(suppliers);
     }
 

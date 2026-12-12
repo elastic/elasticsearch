@@ -1967,8 +1967,9 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
-     * A globstar walk that cannot prune (first folder has no filter) still falls through to a flat listing.
-     * When that listing then hits {@code max_listed_objects}, the error names the unfiltered key.
+     * A globstar walk that reaches a hinted key but prunes nothing still falls through to a flat listing.
+     * When that listing then hits {@code max_listed_objects}, the error names the unfiltered key and the
+     * hinted key that matched every folder.
      */
     public void testListedObjectsCapAfterWalkWithdrawNamesUnfilteredKeys() {
         assertListedObjectsCapAfterWalkWithdraw(false);
@@ -1996,8 +1997,10 @@ public class GlobExpanderTests extends ESTestCase {
         });
         assertThat(e.getMessage(), containsString("listed too many objects"));
         assertThat(e.getMessage(), containsString("esql.external.max_listed_objects"));
+        assertThat(e.getMessage(), containsString("nothing was pruned"));
         assertThat(e.getMessage(), containsString("No filter on [account]"));
-        assertThat(e.getMessage(), containsString("The folder walk did not reach [year]"));
+        assertThat(e.getMessage(), containsString("[year] matched every folder"));
+        assertThat(e.getMessage(), not(containsString("did not reach [year]")));
         assertThat(e.getMessage(), containsString("folder walk"));
         assertThat(e.getMessage(), not(containsString("did not bind to a folder")));
     }
@@ -5721,8 +5724,16 @@ public class GlobExpanderTests extends ESTestCase {
         // k=1, three hour survivors: remaining 2 pages vs 1 prefix page, so flatten after measuring.
     }
 
-    /** {@code **} on the same AWS tree still withdraws at unhinted {@code aws-account-id}. */
-    public void testGlobstarOnAwsTreeStillWithdrawsAtUnhintedAccountId() throws IOException {
+    /** {@code **} on the AWS tree crosses unhinted account/service/region and prunes {@code year}. */
+    public void testGlobstarOnAwsTreePrunesPastUnhintedAccountId() throws Exception {
+        assertGlobstarOnAwsTreePrunesPastUnhintedAccountId(false);
+    }
+
+    public void testGlobstarOnAwsTreePrunesPastUnhintedAccountIdAsync() throws Exception {
+        assertGlobstarOnAwsTreePrunesPastUnhintedAccountId(true);
+    }
+
+    private void assertGlobstarOnAwsTreePrunesPastUnhintedAccountId(boolean async) throws Exception {
         List<StorageEntry> files = List.of(
             entry(
                 "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/"
@@ -5739,7 +5750,9 @@ public class GlobExpanderTests extends ESTestCase {
         TreeStubProvider provider = new TreeStubProvider(files);
         @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
         String globstar = "s3://bucket/AWSLogs/**/*.parquet";
-        FileList result = GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
         assertEquals(1, result.fileCount());
         assertEquals(
             List.of(
@@ -5748,7 +5761,230 @@ public class GlobExpanderTests extends ESTestCase {
             ),
             paths(result)
         );
-        assertTrue("** glob must flat-list AWSLogs/ after withdrawing", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertFalse("** glob must not flat-list AWSLogs/", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertFalse(provider.enumeratedFiles.stream().anyMatch(p -> p.contains("year=2025")));
+    }
+
+    /**
+     * Single-day equality on a bare {@code **}, with three accounts so finishing the day is more LIST pages
+     * than one flat page of this small tree. That gap is within the {@code listChildren} calls already spent
+     * crossing account/service/region, so the day is still finished. Zero-padded {@code month=01}/{@code day=01}
+     * still match. A {@code _temporary} sibling is kept in the frontier and excluded, and the root is not listed.
+     */
+    public void testGlobstarSingleDayListsOnlyThatDay() throws Exception {
+        assertGlobstarSingleDayListsOnlyThatDay(false);
+    }
+
+    public void testGlobstarSingleDayListsOnlyThatDayAsync() throws Exception {
+        assertGlobstarSingleDayListsOnlyThatDay(true);
+    }
+
+    private void assertGlobstarSingleDayListsOnlyThatDay(boolean async) throws Exception {
+        List<StorageEntry> files = new ArrayList<>();
+        for (String account : List.of("111", "222", "333")) {
+            files.add(awsDay(account, "2026", "01", "01", "a.parquet"));
+            files.add(awsDay(account, "2026", "01", "02", "other-day.parquet"));
+        }
+        files.add(awsDay("111", "2025", "01", "01", "other-year.parquet"));
+        files.add(entry("s3://bucket/AWSLogs/_temporary/x.parquet", 100));
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026),
+            hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 1),
+            hint("day", PartitionFilterHintExtractor.Operator.EQUALS, 1)
+        );
+        TreeStubProvider provider = new TreeStubProvider(files);
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(
+            Set.of(
+                "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+                    + "year=2026/month=01/day=01/a.parquet",
+                "s3://bucket/AWSLogs/aws-account-id=222/aws-service=vpcflowlogs/aws-region=us-east-1/"
+                    + "year=2026/month=01/day=01/a.parquet",
+                "s3://bucket/AWSLogs/aws-account-id=333/aws-service=vpcflowlogs/aws-region=us-east-1/"
+                    + "year=2026/month=01/day=01/a.parquet"
+            ),
+            new LinkedHashSet<>(paths(result))
+        );
+        assertFalse(provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertFalse(provider.enumeratedFiles.stream().anyMatch(p -> p.contains("day=02") || p.contains("year=2025")));
+    }
+
+    /**
+     * One account, so the pruned day is the lone peek. That day is over the children cap ({@code listChildren}
+     * returns null). The walk keeps {@code day=01} and must not fall back to a flat listing of {@code AWSLogs/}.
+     */
+    public void testGlobstarLonePrunedDayOverChildrenCapStillFinishes() throws Exception {
+        assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(false);
+    }
+
+    public void testGlobstarLonePrunedDayOverChildrenCapStillFinishesAsync() throws Exception {
+        assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(true);
+    }
+
+    private void assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(boolean async) throws Exception {
+        List<StorageEntry> files = List.of(
+            awsDay("111", "2026", "01", "01", "a.parquet"),
+            awsDay("111", "2026", "01", "02", "other-day.parquet")
+        );
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026),
+            hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 1),
+            hint("day", PartitionFilterHintExtractor.Operator.EQUALS, 1)
+        );
+        TreeStubProvider provider = new TreeStubProvider(files);
+        provider.nullListChildrenContaining = "day=02";
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(
+            List.of(
+                "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+                    + "year=2026/month=01/day=01/a.parquet"
+            ),
+            paths(result)
+        );
+        assertFalse(
+            "a failed peek of the pruned day must not flat-list AWSLogs/",
+            provider.listedPrefixes.contains("s3://bucket/AWSLogs/")
+        );
+        assertFalse(provider.enumeratedFiles.stream().anyMatch(p -> p.contains("day=02")));
+    }
+
+    /**
+     * One pruned year after the account/service/region prefix, with {@code month=abc} only under that year.
+     * The terminal peek widens {@code month}, the walk is rejected, and the closed year range must not
+     * drop the widened file from the flat re-list.
+     */
+    public void testGlobstarLonePrunedYearClosedRangeKeepsWidenedFile() throws Exception {
+        assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(false);
+    }
+
+    public void testGlobstarLonePrunedYearClosedRangeKeepsWidenedFileAsync() throws Exception {
+        assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(true);
+    }
+
+    private void assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(boolean async) throws Exception {
+        String widened = "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+            + "year=2025/month=abc/a.parquet";
+        String kept = "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+            + "year=2026/month=06/b.parquet";
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, 2026),
+            hint("year", PartitionFilterHintExtractor.Operator.LESS_THAN_OR_EQUAL, 2030)
+        );
+        TreeStubProvider provider = new TreeStubProvider(List.of(entry(widened, 100), entry(kept, 100)));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(Set.of(widened, kept), new LinkedHashSet<>(paths(result)));
+        assertEquals(DataType.KEYWORD, result.partitionMetadata().partitionColumns().get("month"));
+        assertTrue("the rejected walk re-lists the prefix", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+    }
+
+    /**
+     * One pruned year out of ten, after account/service/region. Finishing the nine survivors costs more
+     * extra LIST pages than the {@code listChildren} calls already spent, so the probe still flat-lists
+     * the prefix instead of one recursive LIST per year.
+     */
+    public void testGlobstarWeakYearPruneAfterIdentityStillFlattens() throws Exception {
+        assertGlobstarWeakYearPruneAfterIdentityStillFlattens(false);
+    }
+
+    public void testGlobstarWeakYearPruneAfterIdentityStillFlattensAsync() throws Exception {
+        assertGlobstarWeakYearPruneAfterIdentityStillFlattens(true);
+    }
+
+    private void assertGlobstarWeakYearPruneAfterIdentityStillFlattens(boolean async) throws Exception {
+        List<StorageEntry> files = new ArrayList<>();
+        for (int year = 2016; year <= 2025; year++) {
+            files.add(
+                entry(
+                    "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/year=" + year + "/a.parquet",
+                    100
+                )
+            );
+        }
+        var hints = List.of(hint("year", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, 2017));
+        TreeStubProvider provider = new TreeStubProvider(files);
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(9, result.fileCount());
+        assertTrue("a weak prune still flat-lists the prefix", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertEquals(
+            "probe one survivor, then the prefix -- not one LIST per kept year",
+            1,
+            provider.listedPrefixes.stream().filter(p -> p.contains("year=")).count()
+        );
+    }
+
+    /** A hint that is not a folder key still flat-lists the root instead of walking every day. */
+    public void testGlobstarDataColumnHintStillFlatListsRoot() {
+        assertGlobstarDataColumnHintStillFlatListsRoot(false);
+    }
+
+    public void testGlobstarDataColumnHintStillFlatListsRootAsync() throws Exception {
+        assertGlobstarDataColumnHintStillFlatListsRoot(true);
+    }
+
+    private void assertGlobstarDataColumnHintStillFlatListsRoot(boolean async) {
+        TreeStubProvider provider = new TreeStubProvider(
+            List.of(
+                entry(
+                    "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/"
+                        + "aws-region=us-east-1/year=2026/month=01/day=01/a.parquet",
+                    100
+                ),
+                entry(
+                    "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/"
+                        + "aws-region=us-east-1/year=2026/month=01/day=02/b.parquet",
+                    100
+                )
+            )
+        );
+        var hints = List.of(hint("action", PartitionFilterHintExtractor.Operator.EQUALS, "REJECT"));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> {
+            if (async) {
+                expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, 1, Integer.MAX_VALUE, 4, () -> false);
+            } else {
+                GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX, 1);
+            }
+        });
+        assertThat(e.getMessage(), containsString("did not reach [action]"));
+        assertThat(e.getMessage(), not(containsString("did not reach [year]")));
+        assertTrue(provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+        assertFalse(
+            "the walk stops before listing inside each year",
+            provider.childListedPrefixes.stream().anyMatch(p -> p.contains("year="))
+        );
+    }
+
+    private static StorageEntry awsDay(String account, String year, String month, String day, String file) {
+        return entry(
+            "s3://bucket/AWSLogs/aws-account-id="
+                + account
+                + "/aws-service=vpcflowlogs/aws-region=us-east-1/year="
+                + year
+                + "/month="
+                + month
+                + "/day="
+                + day
+                + "/"
+                + file,
+            100
+        );
     }
 
     /** The paths a listing returned, for asserting what was — and was not — enumerated. */
@@ -6160,8 +6396,9 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
-     * A hint on a column that is not the tree's leading partition key aborts the walk after one probe listing —
-     * walking a whole tree speculatively for a data-column filter would multiply LIST requests for nothing.
+     * A hint that is not a folder key is crossed for the bounded unhinted run, then the walk flat-lists.
+     * {@link #hiveTree} is only {@code year}/{@code month}, both inside that run, so both levels are probed.
+     * The flat listing of the prefix still runs; the months are not finished one by one.
      */
     public void testGlobstarUnhintedLeadingLevelFallsBackToFlatListing() throws IOException {
         TreeStubProvider provider = hiveTree();
@@ -6170,8 +6407,23 @@ public class GlobExpanderTests extends ESTestCase {
         FileList result = GlobExpander.expand("s3://bucket/data/**", provider, hints, HIVE_ON, MAX, MAX);
 
         assertEquals(4, result.fileCount());
-        assertTrue("at most one probe listing before giving up", provider.childListedPrefixes.size() <= 1);
-        assertTrue("the flat listing must run", provider.listedPrefixes.contains("s3://bucket/data/"));
+        assertEquals(
+            List.of(
+                "s3://bucket/data/",
+                "s3://bucket/data/year=2024/",
+                "s3://bucket/data/year=2025/",
+                "s3://bucket/data/year=2024/month=01/",
+                "s3://bucket/data/year=2024/month=06/",
+                "s3://bucket/data/year=2025/month=01/",
+                "s3://bucket/data/year=2025/month=06/"
+            ),
+            provider.childListedPrefixes
+        );
+        assertEquals(
+            "the flat listing of the prefix, not one finish listing per month",
+            List.of("s3://bucket/data/"),
+            provider.listedPrefixes
+        );
     }
 
     /**
@@ -8086,6 +8338,165 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals("one flat LIST", 1, provider.listedPrefixes.size());
     }
 
+    public void testFanOutPushesLiteralNamePrefixAndExcludesDecoyKeys() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/2023/010.csv", 10),
+            entry("s3://bucket/data/2023/019.csv", 10), // decoy: matches namePrefix "01", rejected by 01[0-1]*
+            entry("s3://bucket/data/2023/020.csv", 10), // outside namePrefix "01"
+            entry("s3://bucket/data/2024/011.csv", 10),
+            entry("s3://bucket/data/2024/019.csv", 10), // decoy
+            entry("s3://bucket/data/2024/999.csv", 10)  // outside namePrefix "01"
+        );
+        NamePrefixRecordingProvider serial = new NamePrefixRecordingProvider(entries);
+        serial.childrenUnsupported = true;
+        NamePrefixRecordingProvider fanOut = new NamePrefixRecordingProvider(entries);
+
+        String pattern = "s3://bucket/data/*/01[0-1]*.csv";
+        FileList serialResult = expandSync(pattern, serial, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList fanOutResult = expandSync(pattern, fanOut, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+
+        assertEquals(List.of("s3://bucket/data/2023/010.csv", "s3://bucket/data/2024/011.csv"), paths(serialResult));
+        assertEquals(paths(serialResult), paths(fanOutResult));
+        assertEquals(2, fanOut.recordedListCalls.size());
+        for (ListCall call : fanOut.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+            assertTrue(call.recursive());
+        }
+        assertFalse("non-01 key must be excluded by provider namePrefix", fanOut.enumeratedFiles.contains("s3://bucket/data/2023/020.csv"));
+        assertFalse("non-01 key must be excluded by provider namePrefix", fanOut.enumeratedFiles.contains("s3://bucket/data/2024/999.csv"));
+        assertTrue(
+            "decoy 019.csv passes namePrefix and is filtered by matcher",
+            fanOut.enumeratedFiles.contains("s3://bucket/data/2023/019.csv")
+        );
+    }
+
+    public void testFanOutTunnelThroughDepthAndNonPrefixedDirGuard() throws Exception {
+        // 1. Single-child root tunnels through only_region/ -> dirDepth=2 -> literalPrefixAtDepth(2) == "01".
+        List<StorageEntry> tunneledEntries = List.of(
+            entry("s3://bucket/data/only_region/sub_a/01a.csv", 10),
+            entry("s3://bucket/data/only_region/sub_a/99a.csv", 10),
+            entry("s3://bucket/data/only_region/sub_b/01b.csv", 10),
+            entry("s3://bucket/data/only_region/sub_b/99b.csv", 10)
+        );
+        NamePrefixRecordingProvider tunneledProvider = new NamePrefixRecordingProvider(tunneledEntries);
+        FileList tunneled = expandSync(
+            "s3://bucket/data/*/sub_*/01*.csv",
+            tunneledProvider,
+            null,
+            HIVE_ON,
+            MAX,
+            MAX,
+            MAX,
+            MAX,
+            4,
+            () -> false
+        );
+        assertEquals(List.of("s3://bucket/data/only_region/sub_a/01a.csv", "s3://bucket/data/only_region/sub_b/01b.csv"), paths(tunneled));
+        assertEquals(2, tunneledProvider.recordedListCalls.size());
+        for (ListCall call : tunneledProvider.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+        }
+        assertFalse(tunneledProvider.enumeratedFiles.contains("s3://bucket/data/only_region/sub_a/99a.csv"));
+
+        // 2. Non-prefixed child directories (shorter and longer than rootPrefixStr) fall back safely to namePrefix="".
+        StorageProvider nonPrefixedDirsProvider = new TreeStubProvider(List.of()) {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return new StorageChildren(
+                    List.of(),
+                    List.of(StoragePath.of("s3://b/x"), StoragePath.of("s3://other-bucket/very/long/root/sub"))
+                );
+            }
+        };
+        List<GlobExpander.Slot> nonPrefixedSlots = GlobExpander.buildFanOutSlots(
+            nonPrefixedDirsProvider,
+            StoragePath.of("s3://bucket/very/long/root/"),
+            "*/01*.csv",
+            MAX,
+            new AtomicInteger()
+        );
+        assertNotNull(nonPrefixedSlots);
+        assertEquals(2, nonPrefixedSlots.size());
+        for (GlobExpander.Slot slot : nonPrefixedSlots) {
+            GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slot;
+            assertEquals("", folder.namePrefix());
+        }
+
+        List<StorageEntry> nonPrefixedEntries = List.of(entry("s3://b/x/01a.csv", 10), entry("s3://b/y/01b.csv", 10));
+        NamePrefixRecordingProvider nonPrefixedExpand = new NamePrefixRecordingProvider(nonPrefixedEntries) {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return new StorageChildren(List.of(), List.of(StoragePath.of("s3://b/x"), StoragePath.of("s3://b/y")));
+            }
+        };
+        String nonPrefixedPattern = "s3://bucket/very/long/root/**" + "/01*.csv";
+        FileList nonPrefixedResult = expandSync(nonPrefixedPattern, nonPrefixedExpand, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(List.of("s3://b/x/01a.csv", "s3://b/y/01b.csv"), paths(nonPrefixedResult));
+        assertEquals(2, nonPrefixedExpand.recordedListCalls.size());
+        for (ListCall call : nonPrefixedExpand.recordedListCalls) {
+            assertEquals("", call.namePrefix());
+        }
+    }
+
+    public void testFanOutGlobstarFallbackAndPreGlobstarPrefixPushdown() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/2023/sub_a/nested/x.csv", 10),
+            entry("s3://bucket/data/2023/other/nested/x.csv", 10),
+            entry("s3://bucket/data/2024/sub_b/x.csv", 10),
+            entry("s3://bucket/data/2024/other/x.csv", 10),
+            entry("s3://bucket/data/2023/01a.csv", 10),
+            entry("s3://bucket/data/2024/nested/01b.csv", 10)
+        );
+
+        // 1. Globstar at or before dirDepth -> namePrefix == ""
+        for (String pattern : List.of("s3://bucket/data/**" + "/01*.csv", "s3://bucket/data/*/**" + "/01*.csv")) {
+            NamePrefixRecordingProvider provider = new NamePrefixRecordingProvider(entries);
+            FileList result = expandSync(pattern, provider, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+            assertEquals(List.of("s3://bucket/data/2023/01a.csv", "s3://bucket/data/2024/nested/01b.csv"), paths(result));
+            assertEquals(2, provider.recordedListCalls.size());
+            for (ListCall call : provider.recordedListCalls) {
+                assertEquals("", call.namePrefix());
+            }
+        }
+
+        // 2. Globstar AFTER dirDepth -> depth 1 still pushes namePrefix == "sub_"
+        NamePrefixRecordingProvider preGlobstar = new NamePrefixRecordingProvider(entries);
+        String preGlobstarPattern = "s3://bucket/data/*/sub_*/**" + "/x.csv";
+        FileList preGlobstarResult = expandSync(preGlobstarPattern, preGlobstar, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(List.of("s3://bucket/data/2023/sub_a/nested/x.csv", "s3://bucket/data/2024/sub_b/x.csv"), paths(preGlobstarResult));
+        assertEquals(2, preGlobstar.recordedListCalls.size());
+        for (ListCall call : preGlobstar.recordedListCalls) {
+            assertEquals("sub_", call.namePrefix());
+            assertTrue(call.recursive());
+        }
+        assertFalse(preGlobstar.enumeratedFiles.contains("s3://bucket/data/2023/other/nested/x.csv"));
+        assertFalse(preGlobstar.enumeratedFiles.contains("s3://bucket/data/2024/other/x.csv"));
+    }
+
+    public void testFanOutTrailingSlashEmptySegmentDepth() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/region//zone_a/01a.csv", 10),
+            entry("s3://bucket/data/region//zone_a/99a.csv", 10),
+            entry("s3://bucket/data/region//zone_b/01b.csv", 10),
+            entry("s3://bucket/data/region//zone_b/99b.csv", 10)
+        );
+        NamePrefixRecordingProvider serial = new NamePrefixRecordingProvider(entries);
+        serial.childrenUnsupported = true;
+        NamePrefixRecordingProvider fanOut = new NamePrefixRecordingProvider(entries);
+        fanOut.trailingSlashDirectories = true;
+
+        String pattern = "s3://bucket/data/*/*/zone_*/01*.csv";
+        FileList serialResult = expandSync(pattern, serial, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList fanOutResult = expandSync(pattern, fanOut, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+
+        assertEquals(List.of("s3://bucket/data/region//zone_a/01a.csv", "s3://bucket/data/region//zone_b/01b.csv"), paths(serialResult));
+        assertEquals(paths(serialResult), paths(fanOutResult));
+        assertEquals(2, fanOut.recordedListCalls.size());
+        for (ListCall call : fanOut.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+        }
+    }
+
     /**
      * Calls {@link GlobExpander#expandAsync} synchronously by providing a {@link PlainActionFuture} and a direct
      * executor. Exceptions from the expansion are re-thrown with their original type (RuntimeException direct,
@@ -8989,13 +9400,66 @@ public class GlobExpanderTests extends ESTestCase {
      * walk's whole point is what is NOT in {@code enumeratedFiles}. {@code listObjects} behaves like S3's:
      * prefix-based and effectively recursive.
      */
+    private record ListCall(String prefix, String namePrefix, boolean recursive) {}
+
+    private static class NamePrefixRecordingProvider extends TreeStubProvider {
+        final List<ListCall> recordedListCalls = Collections.synchronizedList(new ArrayList<>());
+
+        NamePrefixRecordingProvider(List<StorageEntry> allEntries) {
+            super(allEntries);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
+            return listObjects(prefix, "", recursive);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath directory, String namePrefix, boolean recursive) throws IOException {
+            String p = withTrailingSlash(directory.toString());
+            String lead = namePrefix == null ? "" : namePrefix;
+            listedPrefixes.add(p);
+            recordedListCalls.add(new ListCall(p, lead, recursive));
+            List<StorageEntry> under = new ArrayList<>();
+            for (StorageEntry e : allEntries) {
+                String path = e.path().toString();
+                if (path.startsWith(p) == false) {
+                    continue;
+                }
+                if (lead.isEmpty() || path.substring(p.length()).startsWith(lead)) {
+                    under.add(e);
+                }
+            }
+            Iterator<StorageEntry> it = under.iterator();
+            return new StorageIterator() {
+                @Override
+                public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override
+                public StorageEntry next() {
+                    StorageEntry e = it.next();
+                    enumeratedFiles.add(e.path().toString());
+                    keysPulled.merge(p, 1, Integer::sum);
+                    return e;
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+    }
+
     private static class TreeStubProvider implements StorageProvider {
-        private final List<StorageEntry> allEntries;
+        protected final List<StorageEntry> allEntries;
         final List<String> listedPrefixes = Collections.synchronizedList(new ArrayList<>());
         final List<String> childListedPrefixes = Collections.synchronizedList(new ArrayList<>());
         final List<String> enumeratedFiles = Collections.synchronizedList(new ArrayList<>());
         final Map<String, Integer> keysPulled = Collections.synchronizedMap(new LinkedHashMap<>());
         boolean childrenUnsupported = false;
+        /** {@link #listChildren} returns null when the prefix contains this fragment, as it does past the children cap. */
+        String nullListChildrenContaining;
         /**
          * Renders a child directory with the separator the store's own listing carries. Every provider in this repo
          * strips it before building the path, so the default is off and matches them; this spelling is what the
@@ -9028,7 +9492,7 @@ public class GlobExpanderTests extends ESTestCase {
             return listsInKeyOrder;
         }
 
-        private static String withTrailingSlash(String prefix) {
+        protected static String withTrailingSlash(String prefix) {
             return prefix.endsWith("/") ? prefix : prefix + "/";
         }
 
@@ -9069,6 +9533,9 @@ public class GlobExpanderTests extends ESTestCase {
             }
             String p = withTrailingSlash(prefix.toString());
             childListedPrefixes.add(p);
+            if (nullListChildrenContaining != null && p.contains(nullListChildrenContaining)) {
+                return null;
+            }
             List<StorageEntry> files = new ArrayList<>();
             Set<String> dirs = new LinkedHashSet<>();
             for (StorageEntry e : allEntries) {

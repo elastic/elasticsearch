@@ -195,11 +195,10 @@ public final class MetadataAttribute extends TypedAttribute {
     }
 
     /**
-     * The {@code METADATA} clause name of {@code requested}. {@link #create} returns a
-     * {@link MetadataAttribute} for names in {@link #ATTRIBUTES_MAP} and an
-     * {@link UnresolvedMetadataAttributeExpression} otherwise; the latter's {@link #name()} throws.
-     * The {@code EXTERNAL} shim uses a plain {@link UnresolvedAttribute}, so both unresolved shapes
-     * occur.
+     * The {@code METADATA} clause name of {@code requested}. The parser hands every name over as an
+     * {@link UnresolvedMetadataAttributeExpression}, whose {@link #name()} throws; the analyzer resolves
+     * it into a {@link MetadataAttribute}, and an injected {@code _doc} is one from the start. The
+     * {@code EXTERNAL} shim uses a plain {@link UnresolvedAttribute}, so both unresolved shapes occur.
      */
     public static String metadataName(NamedExpression requested) {
         return requested instanceof UnresolvedMetadataAttributeExpression unr ? unr.pattern() : requested.name();

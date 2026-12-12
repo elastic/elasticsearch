@@ -554,7 +554,7 @@ public class ElementLeavesTests extends ESTestCase {
         }
     }
 
-    private static AbstractTestStorageObject storageObject(byte[] data) {
+    static AbstractTestStorageObject storageObject(byte[] data) {
         // A fresh version per file, so no footer cached for an earlier file is ever served for this one.
         String version = "v" + VERSIONS.incrementAndGet();
         return new AbstractTestStorageObject() {
@@ -595,7 +595,7 @@ public class ElementLeavesTests extends ESTestCase {
         };
     }
 
-    private static OutputFile outputFile(ByteArrayOutputStream bytes) {
+    static OutputFile outputFile(ByteArrayOutputStream bytes) {
         return new OutputFile() {
             @Override
             public PositionOutputStream create(long blockSizeHint) {

@@ -337,7 +337,7 @@ public class ParquetListCorruptionTests extends ESTestCase {
      * Invalid-stream test double. Accessors and {@link #skip()} select the current physical value;
      * {@link #consume()} advances that cursor only after selection, while always advancing levels.
      */
-    private static final class FakeColumnReader implements ColumnReader {
+    static final class FakeColumnReader implements ColumnReader {
         private final int[] repetitionLevels;
         private final int[] definitionLevels;
         private final Object[] values;

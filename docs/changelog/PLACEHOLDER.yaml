@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: PLACEHOLDER
+summary: Fix IS NULL dropping rows and COUNT(*) failing on unread columns in Parquet and ORC reads
+type: bug

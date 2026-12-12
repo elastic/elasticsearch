@@ -1067,19 +1067,23 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     }
 
     /**
-     * Columns whose read can turn a stored cell into a null for this file, which makes an {@code IS NULL} unpushable
-     * over them: the stripe statistics count the stored nulls, and the cell is not one. Two causes, both facts about
-     * this file against the types being read rather than about who supplied those types: a declared date
-     * {@code format}, which parses per value; and a type pair that does not read losslessly, where a narrowing nulls a
-     * value out of range and a pair nothing converts nulls the whole column. A column absent from the file has no
-     * stripe statistics to push against, so it is not included.
+     * Columns a pushed null check names whose read can turn a stored cell into a null for this file, which makes an
+     * {@code IS NULL} unpushable over them: the stripe statistics count the stored nulls, and the cell is not one. Two
+     * causes: a declared date {@code format}, which parses per value; and a type pair that does not read without
+     * nulling ({@link DeclaredTypeCoercions#readsWithoutNulling}), where a declared narrowing nulls a value out of
+     * range and an undeclared pair that is not a widening nulls the whole column. A column absent from the file has
+     * no stripe statistics to push against, so it is not included. Package-private for tests.
      */
-    private Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes) {
+    Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes) {
         Set<String> canNull = new HashSet<>(declaredDateFormats.keySet());
+        Set<String> nullChecked = pushedExpressions.nullCheckedColumnNames();
+        if (nullChecked.isEmpty()) {
+            return canNull;
+        }
         List<String> topLevelNames = schema.getFieldNames();
         for (DatasetField attr : attributes) {
             DataType queryType = attr.dataType();
-            if (queryType == DataType.NULL || queryType == DataType.UNSUPPORTED) {
+            if (nullChecked.contains(attr.name()) == false || queryType == DataType.NULL || queryType == DataType.UNSUPPORTED) {
                 continue;
             }
             int topLevelIdx = topLevelNames.indexOf(attr.name());
@@ -1088,7 +1092,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 continue;
             }
             DataType fileType = convertOrcTypeToEsql(OrcPageIterator.leafTypeForPath(schema, path));
-            if (DeclaredTypeCoercions.readsLossless(fileType, queryType) == false) {
+            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, queryType) == false) {
                 canNull.add(attr.name());
             }
         }

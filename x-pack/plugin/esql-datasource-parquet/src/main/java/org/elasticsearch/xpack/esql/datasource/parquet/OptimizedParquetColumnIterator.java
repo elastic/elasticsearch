@@ -4446,7 +4446,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(emitCount);
         }
-        return blocks.length == 0 ? new Page(emitCount) : new Page(blocks);
+        return new Page(blocks);
     }
 
     /**

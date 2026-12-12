@@ -3108,6 +3108,7 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
     /**
      * A {@code BINARY DECIMAL} infers as {@code double}; declared {@code keyword} it reads {@code "12.34"} while its
      * statistics hold the unscaled integer bytes. No keyword bound compares against those, the implied range included.
+     * Nor does {@code IS NULL} push, since the same pair read without a declaration is nulled whole.
      */
     public void testKeywordOverBinaryDecimalBuildsNoValueBound() {
         MessageType schema = Types.buildMessage().required(BINARY).as(decimalType(2, 9)).named("amount").named("test");
@@ -3118,7 +3119,8 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         assertNull("equality", predicateFor(schema, eq("amount", DataType.KEYWORD, new BytesRef("12.34"))));
         assertNull("IN", predicateFor(schema, new In(Source.EMPTY, amount, List.of(lit(new BytesRef("12.34"), DataType.KEYWORD)))));
         assertNull("STARTS_WITH", predicateFor(schema, new StartsWith(Source.EMPTY, amount, lit(new BytesRef("12"), DataType.KEYWORD))));
-        assertNotNull("IS NULL reads only the null count", predicateFor(schema, new IsNull(Source.EMPTY, amount)));
+        // Read as keyword without a declaration the column is nulled whole, so IS NULL cannot prune on the null count.
+        assertNull("IS NULL", predicateFor(schema, new IsNull(Source.EMPTY, amount)));
 
         MessageType stringSchema = Types.buildMessage().required(BINARY).as(stringType()).named("amount").named("test");
         assertNotNull("a string leaf still pushes", predicateFor(stringSchema, bound));

@@ -245,17 +245,19 @@ public final class DeclaredTypeCoercions {
     }
 
     /**
-     * Whether every value of {@code from} reads as {@code to} without the read being able to fail, so no per-value
-     * conversion can produce a null or an error. "Lossless" is about failure, not precision: a {@code long} read as a
-     * {@code double} cannot fail and answers yes.
+     * Whether reading a file column of type {@code from} as {@code to} returns every stored value as a value, never a
+     * null, whether or not the column was declared. A filter that prunes on the stored null count, such as
+     * {@code IS NULL}, is only safe to push when this holds.
      * <p>
-     * {@link EsqlDataTypeConverter#commonType} naming {@code to} as the supertype is necessary but not sufficient:
-     * {@code unsigned_long} is the common type of itself and any signed whole number, yet a negative value cannot be
-     * read as one. In the other direction a string target is total for every source a reader renders, though
-     * {@code commonType} names no string type the supertype of a number, boolean or ip.
+     * The readers' own rule decides it: a column whose pair is neither equal nor a {@link EsqlDataTypeConverter#commonType}
+     * widening is nulled whole unless it was declared, and a declared pair that is not a widening converts each value
+     * and can fail on one. So the answer is the widening rule, less two cases it gets wrong for this question:
+     * {@code unsigned_long} is the common type of any signed whole number, yet a negative value cannot be read as one;
+     * and {@code NULL} or {@code UNSUPPORTED} is never read. A declared string target renders every source and cannot
+     * null, but the same pair over an undeclared column is nulled whole, so this answers no for it.
      */
-    public static boolean readsLossless(@Nullable DataType from, @Nullable DataType to) {
-        if (from == null || to == null) {
+    public static boolean readsWithoutNulling(@Nullable DataType from, @Nullable DataType to) {
+        if (from == null || to == null || isDecodable(from) == false || isDecodable(to) == false) {
             return false;
         }
         if (from == to) {
@@ -263,9 +265,6 @@ public final class DeclaredTypeCoercions {
         }
         if (to == DataType.UNSIGNED_LONG) {
             return false;
-        }
-        if (to == DataType.KEYWORD || to == DataType.TEXT) {
-            return supports(from, to);
         }
         DataType unified = EsqlDataTypeConverter.commonType(to, from);
         return unified != null && unified.equals(to);

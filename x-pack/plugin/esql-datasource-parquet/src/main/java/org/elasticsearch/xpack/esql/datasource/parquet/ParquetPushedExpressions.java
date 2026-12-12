@@ -582,7 +582,7 @@ final class ParquetPushedExpressions {
         // temporal arms decide this for their own pairs (nullPredicateOrDecline).
         if (value == null && op == PredicateOp.EQ && dataType != DataType.DATETIME && dataType != DataType.DATE_NANOS) {
             DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(resolveNestedPrimitive(schema, columnName));
-            if (DeclaredTypeCoercions.readsLossless(fileType, dataType) == false) {
+            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, dataType) == false) {
                 return null;
             }
         }

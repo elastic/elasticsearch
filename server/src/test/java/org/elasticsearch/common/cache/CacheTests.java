@@ -1303,6 +1303,297 @@ public class CacheTests extends ESTestCase {
         computation.join();
     }
 
+    public void testPutReplacingEntryNotYetLinked() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notifications::add).build();
+
+        runWhileHoldingLruLock(cache, () -> cache.put(1, "v1"), () -> cache.put(1, "v2"));
+
+        assertEquals("v2", cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(1, cache.count());
+        assertEquals(1, cache.weight());
+        assertEquals(1, notifications.size());
+        assertEquals(Integer.valueOf(1), notifications.get(0).getKey());
+        assertEquals("v1", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.REPLACED, notifications.get(0).getRemovalReason());
+    }
+
+    public void testInvalidateEntryNotYetLinked() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notifications::add).build();
+
+        runWhileHoldingLruLock(cache, () -> cache.put(1, "v1"), () -> cache.invalidate(1));
+
+        assertNull(cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(0, cache.count());
+        assertEquals(0, cache.weight());
+        assertEquals(1, notifications.size());
+        assertEquals(Integer.valueOf(1), notifications.get(0).getKey());
+        assertEquals("v1", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.INVALIDATED, notifications.get(0).getRemovalReason());
+    }
+
+    public void testInvalidateByKeyValueEntryNotYetLinked() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notifications::add).build();
+
+        runWhileHoldingLruLock(cache, () -> cache.put(1, "v1"), () -> {
+            cache.invalidate(1, "wrong");
+            cache.invalidate(1, "v1");
+        });
+
+        assertNull(cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(0, cache.count());
+        assertEquals(0, cache.weight());
+        assertEquals(1, notifications.size());
+        assertEquals(Integer.valueOf(1), notifications.get(0).getKey());
+        assertEquals("v1", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.INVALIDATED, notifications.get(0).getRemovalReason());
+    }
+
+    public void testRemoveIfEntryNotYetLinked() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notifications::add).build();
+
+        runWhileHoldingLruLock(cache, () -> cache.put(1, "v1"), () -> cache.removeIf(k -> k == 1));
+
+        assertNull(cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(0, cache.count());
+        assertEquals(0, cache.weight());
+        assertEquals(1, notifications.size());
+        assertEquals(Integer.valueOf(1), notifications.get(0).getKey());
+        assertEquals("v1", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.INVALIDATED, notifications.get(0).getRemovalReason());
+    }
+
+    public void testComputeIfAbsentEntryReplacedBeforeLinked() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().removalListener(notifications::add).build();
+
+        runWhileHoldingLruLock(cache, () -> {
+            try {
+                cache.computeIfAbsent(1, k -> "v1");
+            } catch (ExecutionException e) {
+                throw new AssertionError(e);
+            }
+        }, () -> cache.put(1, "v2"));
+
+        assertEquals("v2", cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(1, cache.count());
+        assertEquals(1, cache.weight());
+        assertEquals(1, notifications.size());
+        assertEquals("v1", notifications.get(0).getValue());
+        assertEquals(RemovalNotification.RemovalReason.REPLACED, notifications.get(0).getRemovalReason());
+    }
+
+    public void testEvictionKeepsReplacementWithEqualValue() throws Exception {
+        List<RemovalNotification<Integer, String>> notifications = new CopyOnWriteArrayList<>();
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder()
+            .setMaximumWeight(1)
+            .removalListener(notifications::add)
+            .build();
+        cache.put(1, "same");
+
+        // Replace key 1 with an equal value while lruLock is held; key 1's new entry is in the segment map
+        // while the old entry is still at the LRU tail. Putting key 2 evicts the old entry of key 1 from the LRU
+        // but must not remove key 1's replacement entry from the segment map.
+        runWhileHoldingLruLock(cache, () -> cache.put(1, "same"), () -> cache.put(2, "other"));
+
+        assertLruMatchesSegments(cache);
+        assertEquals(1, cache.count());
+        assertEquals(1, cache.weight());
+        assertEquals("same", cache.get(1));
+        assertNull(cache.get(2));
+        assertTrue(
+            notifications.stream().anyMatch(n -> n.getKey() == 1 && n.getRemovalReason() == RemovalNotification.RemovalReason.EVICTED)
+        );
+    }
+
+    public void testIteratorRemoveKeepsReplacementWithEqualValue() throws Exception {
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().build();
+        cache.put(1, "same");
+
+        Iterator<Integer> iterator = cache.keys().iterator();
+        assertTrue(iterator.hasNext());
+        assertEquals(Integer.valueOf(1), iterator.next());
+
+        // Replace key 1 with an equal value; the iterator still points to the old entry instance.
+        cache.put(1, "same");
+        iterator.remove();
+
+        assertEquals("same", cache.get(1));
+        assertLruMatchesSegments(cache);
+        assertEquals(1, cache.count());
+        assertEquals(1, cache.weight());
+    }
+
+    public void testPutWaitingOnComputeIfAbsentDoesNotDeadlockWithEviction() throws Exception {
+        // Keys 0 and 256 hash to the same segment (key.hashCode() & 0xff == 0), while key 1 hashes to segment 1.
+        final int sameSegmentKey1 = 0;
+        final int sameSegmentKey2 = Cache.NUMBER_OF_SEGMENTS;
+        final int otherSegmentKey = 1;
+
+        Cache<Integer, String> cache = CacheBuilder.<Integer, String>builder().setMaximumWeight(1).build();
+        cache.put(sameSegmentKey2, "evict-me");
+
+        SlowComputation slow = new SlowComputation(cache, sameSegmentKey1, "loaded");
+        Thread putThread = null;
+        Thread evictThread = null;
+        try {
+            CountDownLatch putEntered = new CountDownLatch(1);
+            CountDownLatch putDone = new CountDownLatch(1);
+            putThread = new Thread(() -> {
+                putEntered.countDown();
+                cache.put(sameSegmentKey1, "put-value");
+                putDone.countDown();
+            });
+            putThread.start();
+            assertTrue(putEntered.await(5, TimeUnit.SECONDS));
+            final Thread putRef = putThread;
+            assertBusy(() -> assertEquals(Thread.State.WAITING, putRef.getState()));
+
+            CountDownLatch evictDone = new CountDownLatch(1);
+            evictThread = new Thread(() -> {
+                cache.put(otherSegmentKey, "trigger-evict");
+                evictDone.countDown();
+            });
+            evictThread.start();
+
+            assertBusy(() -> assertTrue(evictDone.getCount() == 0 || cache.getLruLock().isLocked()));
+            slow.complete();
+
+            assertTrue("evictThread deadlocked", evictDone.await(5, TimeUnit.SECONDS));
+            assertTrue("putThread deadlocked", putDone.await(5, TimeUnit.SECONDS));
+            slow.thread.join(5000);
+            assertFalse("computeIfAbsent thread deadlocked", slow.thread.isAlive());
+        } finally {
+            slow.complete();
+            if (putThread != null) {
+                joinThreadSafely(putThread);
+            }
+            if (evictThread != null) {
+                joinThreadSafely(evictThread);
+            }
+            joinThreadSafely(slow.thread);
+        }
+
+        assertLruMatchesSegments(cache);
+        assertEquals(1, cache.count());
+    }
+
+    public void testConcurrentOperationsLeaveNoGhostEntries() throws Exception {
+        int threads = randomIntBetween(4, 12);
+        Cache<Integer, Integer> unbounded = CacheBuilder.<Integer, Integer>builder().build();
+        startInParallel(threads, threadIndex -> {
+            for (int i = 0; i < 1500; i++) {
+                int key = (i + threadIndex * 7) & 63;
+                if (i % 19 == 0) {
+                    unbounded.invalidate(key);
+                } else if (i % 29 == 0) {
+                    unbounded.invalidate(key, key);
+                } else if (i % 97 == 0) {
+                    unbounded.removeIf(k -> (k & 7) == (threadIndex & 7));
+                } else {
+                    unbounded.put(key, key);
+                }
+            }
+        });
+        assertLruMatchesSegments(unbounded);
+        assertEquals(unbounded.count(), unbounded.weight());
+
+        Cache<Integer, Integer> bounded = CacheBuilder.<Integer, Integer>builder().setMaximumWeight(32).build();
+        startInParallel(threads, threadIndex -> {
+            for (int i = 0; i < 1500; i++) {
+                int key = (i + threadIndex * 7) & 63;
+                if (i % 31 == 0) {
+                    bounded.invalidate(key);
+                } else if (i % 61 == 0) {
+                    bounded.removeIf(k -> (k & 7) == (threadIndex & 7));
+                } else if (i % 13 == 0) {
+                    try {
+                        bounded.computeIfAbsent(key, k -> k);
+                    } catch (ExecutionException e) {
+                        throw new AssertionError(e);
+                    }
+                } else {
+                    bounded.put(key, key);
+                }
+            }
+        });
+        assertLruMatchesSegments(bounded);
+        assertEquals(bounded.count(), bounded.weight());
+        assertTrue(bounded.weight() <= 32);
+    }
+
+    private static void runWhileHoldingLruLock(Cache<?, ?> cache, Runnable backgroundAction, Runnable whileLockedAction) throws Exception {
+        AtomicReference<Throwable> backgroundFailure = new AtomicReference<>();
+        Thread backgroundThread = new Thread(() -> {
+            try {
+                backgroundAction.run();
+            } catch (Throwable t) {
+                backgroundFailure.set(t);
+            }
+        });
+        boolean started = false;
+        cache.getLruLock().lock();
+        try {
+            backgroundThread.start();
+            started = true;
+            assertBusy(() -> {
+                if (backgroundFailure.get() != null) {
+                    return;
+                }
+                assertTrue(cache.getLruLock().hasQueuedThread(backgroundThread));
+            });
+            assertNull("background thread failed unexpectedly", backgroundFailure.get());
+            whileLockedAction.run();
+        } finally {
+            cache.getLruLock().unlock();
+            if (started) {
+                joinThreadSafely(backgroundThread);
+            }
+        }
+        assertFalse("background thread did not finish", backgroundThread.isAlive());
+        assertNull("background thread failed unexpectedly", backgroundFailure.get());
+    }
+
+    private static void joinThreadSafely(Thread thread) throws InterruptedException {
+        thread.join(5000);
+        if (thread.isAlive()) {
+            thread.interrupt();
+            thread.join(5000);
+        }
+    }
+
+    private static <K, V> void assertLruMatchesSegments(Cache<K, V> cache) {
+        Map<K, V> segmentEntries = new HashMap<>();
+        cache.forEach(segmentEntries::put);
+        List<K> lruKeys = new ArrayList<>();
+        for (K key : cache.keys()) {
+            lruKeys.add(key);
+        }
+        List<V> lruValues = new ArrayList<>();
+        for (V value : cache.values()) {
+            lruValues.add(value);
+        }
+        assertEquals("count() must match segment map size", segmentEntries.size(), cache.count());
+        assertEquals("LRU key list length must match segment map size", segmentEntries.size(), lruKeys.size());
+        assertEquals("LRU value list length must match segment map size", segmentEntries.size(), lruValues.size());
+        assertEquals("LRU keys must be unique and match segment map keys", segmentEntries.keySet(), new HashSet<>(lruKeys));
+        for (int i = 0; i < lruKeys.size(); i++) {
+            assertEquals(
+                "LRU value must match segment map value for key " + lruKeys.get(i),
+                segmentEntries.get(lruKeys.get(i)),
+                lruValues.get(i)
+            );
+        }
+    }
+
     /**
      * A slow in-flight computation on a background thread. The loader blocks until
      * {@link #complete()} is called, letting tests set up waiting threads first.

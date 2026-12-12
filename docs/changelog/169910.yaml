@@ -1,0 +1,4 @@
+pr: 169910
+summary: Fix native memory leak from unclosed Inflater/Deflater in SAML processing
+area: Authentication
+type: bug

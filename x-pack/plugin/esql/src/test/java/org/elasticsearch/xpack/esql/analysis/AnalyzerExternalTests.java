@@ -1078,6 +1078,21 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A {@code METADATA} name that reaches a dataset already resolved, though the dataset answers it, fails analysis rather than
+     * being dropped from the relation's columns without a word.
+     */
+    public void testResolvedMetadataNameTheDatasetAnswersFails() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan read = datasetRead(sources, "sales", List.of(datasetColumn("id", LONG, false)), metadata);
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> analyzeUnion(testAnalyzer, List.of(read)));
+        assertThat(e.getMessage(), equalTo("Unexpected resolved metadata [_index] on a dataset: " + MetadataAttribute.class.getName()));
+    }
+
+    /**
      * Two branches that output one name while reading different columns of a dataset, {@code RENAME id AS x} beside the
      * dataset's own {@code x}, do not make a dataset column, in either order.
      */

@@ -89,11 +89,17 @@ final class MetadataResolution {
 
     /**
      * {@code requested} resolved against {@code vocabulary}, in order. An item that is already resolved, such as the {@code _doc}
-     * an info command injects, is kept as it is. Any other is looked up by its name, read without resolving it: each attribute the
-     * vocabulary answers takes the place of an earlier item of its name, at the end, and a name it answers nothing for is kept,
-     * unresolved, for the caller to report.
+     * an info command injects, is kept as it is, without asking the vocabulary. Any other is looked up by its name, read without
+     * resolving it, and a name the vocabulary answers nothing for is kept, unresolved, for the caller to report.
+     * <p>
+     * A resolved item and each attribute the vocabulary answers take the place of an earlier item of their name, an unresolved
+     * one included, and move to the end. So an injected {@code _doc} after a {@code _doc} the user wrote would erase the user's
+     * item and the error it carries; that is closed only by the info command not injecting {@code _doc} when the user wrote it.
      */
     static List<NamedExpression> resolve(List<? extends NamedExpression> requested, Vocabulary vocabulary) {
+        if (requested.isEmpty()) {
+            return List.of();
+        }
         LinkedHashMap<String, NamedExpression> resolved = new LinkedHashMap<>();
         for (NamedExpression item : requested) {
             if (item.resolved()) {

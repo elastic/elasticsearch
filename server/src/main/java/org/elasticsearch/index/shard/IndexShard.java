@@ -2097,9 +2097,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     // can be rejected with 429 (retriable); parked listeners still drain with IndexShardClosedException.
                     searchReadyGate.onClosed(shardId);
                     final Engine engine = getAndSetCurrentEngine(null);
+                    store.recordCloseEvent("engine close queued");
                     closeExecutor.execute(ActionRunnable.run(closeListener, new CheckedRunnable<>() {
                         @Override
                         public void run() throws Exception {
+                            store.recordCloseEvent("engine close started");
                             try {
                                 if (engine != null && flushEngine) {
                                     engine.flushAndClose();

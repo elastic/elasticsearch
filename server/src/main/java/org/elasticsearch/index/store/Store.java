@@ -147,6 +147,23 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         Property.IndexScope
     );
 
+    /// If closing a shard's store takes at least this long, from [#beforeClose()] until the shard lock is released, then an INFO
+    /// message with a timeline of the close is logged when the shard lock is eventually released. A value of `-1` disables this.
+    ///
+    /// The default is half of the default of `indices.store.shard_lock_retry.timeout`, which is how long a new copy of the shard waits
+    /// for the lock of the closing one before it gives up. A close that is nowhere near that long cannot cause such a timeout, whereas
+    /// a close that takes this long might be heading for one. Note that the time includes any time the close spends queued behind other
+    /// shard closes.
+    public static final Setting<TimeValue> SLOW_CLOSE_LOG_THRESHOLD_SETTING = Setting.timeSetting(
+        "indices.store.slow_close.log_threshold",
+        TimeValue.timeValueSeconds(30),
+        TimeValue.MINUS_ONE,
+        Property.NodeScope
+    );
+
+    /// The most events [#recordCloseEvent] keeps for one close, so that the timeline stays bounded whatever happens.
+    private static final int MAX_CLOSE_EVENTS = 32;
+
     /** Whether to track the bytes read from the store. Defaults to {@code true} on stateless nodes only. */
     public static final Setting<Boolean> STORE_METRICS_ENABLED_SETTING = Setting.boolSetting(
         "indices.store.metrics.enabled",
@@ -178,6 +195,19 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     private final OnClose onClose;
 
     private final AbstractRefCounted refCounter = AbstractRefCounted.of(this::closeInternal); // close us once we are done
+
+    private final TimeValue slowCloseLogThreshold;
+
+    /// Guards the state below. The shard lock must only be updated by its holder, so [#recordCloseEvent] only updates it while
+    /// `shardLockReleased` is false, and [#closeInternal()] sets that before it releases the lock, under the same monitor.
+    private final Object closeEventsMutex = new Object();
+    private long closeStartedNanos; // guarded by closeEventsMutex, zero until beforeClose
+    private boolean closeStarted; // guarded by closeEventsMutex
+    private boolean shardLockReleased; // guarded by closeEventsMutex
+    private final List<CloseEvent> closeEvents = new ArrayList<>(); // guarded by closeEventsMutex
+
+    private record CloseEvent(long nanos, String description, int refCount) {}
+
     private boolean hasIndexSort;
 
     public Store(ShardId shardId, IndexSettings indexSettings, Directory directory, ShardLock shardLock) {
@@ -226,6 +256,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         this.shardLock = shardLock;
         this.onClose = onClose;
         this.hasIndexSort = hasIndexSort;
+        this.slowCloseLogThreshold = SLOW_CLOSE_LOG_THRESHOLD_SETTING.get(indexSettings.getNodeSettings());
 
         assert onClose != null;
         assert shardLock != null;
@@ -475,6 +506,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         if (isClosed.compareAndSet(false, true)) {
             // only do this once!
             decRef();
+            recordCloseEvent("store closed by the shard closer");
             logger.debug("store reference count on close: {}", refCounter.refCount());
         }
     }
@@ -489,6 +521,8 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     private void closeInternal() {
+        markShardLockReleased();
+        final long lastReferenceReleasedNanos = System.nanoTime();
         // Leverage try-with-resources to close the shard lock for us
         try (Closeable c = shardLock) {
             try {
@@ -500,6 +534,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
             assert false : e;
             logger.warn(() -> "exception on closing store for [" + shardId + "]", e);
         }
+        logSlowClose(lastReferenceReleasedNanos);
     }
 
     private static ByteSizeDirectory byteSizeDirectory(Directory directory, IndexSettings indexSettings, Logger logger) {
@@ -791,7 +826,95 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     public void beforeClose() {
-        shardLock.setDetails("closing shard");
+        synchronized (closeEventsMutex) {
+            if (closeStarted == false) {
+                closeStarted = true;
+                closeStartedNanos = System.nanoTime();
+                closeEvents.add(new CloseEvent(closeStartedNanos, "close began", refCounter.refCount()));
+            }
+            shardLock.setDetails("closing shard");
+        }
+    }
+
+    /// Records progress of closing the shard that owns this store, for diagnosing a close that keeps the shard lock for a long time.
+    /// Updates the details of the shard lock, which are included in the message of a [ShardLockObtainFailedException] when another
+    /// copy of the shard cannot get the lock, so that it says how far the close got and how many references to this store are still held.
+    /// When the lock is eventually released, a timeline of the recorded events is logged if the close took at least
+    /// [#SLOW_CLOSE_LOG_THRESHOLD_SETTING].
+    ///
+    /// The age that [ShardLockObtainFailedException] reports is the time since the last update, so the time since [#beforeClose()] is
+    /// included in the details.
+    ///
+    /// Does nothing unless [#beforeClose()] has been called, and after the shard lock was released. Never throws.
+    ///
+    /// @param event a short description of what has just happened, for example `"engine close queued"`
+    public void recordCloseEvent(String event) {
+        try {
+            synchronized (closeEventsMutex) {
+                if (closeStarted == false || shardLockReleased) {
+                    return;
+                }
+                final int refCount = refCounter.refCount();
+                final long now = System.nanoTime();
+                if (closeEvents.size() < MAX_CLOSE_EVENTS) {
+                    closeEvents.add(new CloseEvent(now, event, refCount));
+                }
+                shardLock.setDetails(
+                    Strings.format(
+                        "closing shard: %s, %d store reference(s) held, %s after the close began",
+                        event,
+                        refCount,
+                        TimeValue.timeValueNanos(now - closeStartedNanos)
+                    )
+                );
+            }
+        } catch (Exception e) {
+            assert false : e;
+            logger.debug("failed to record close event [" + event + "]", e);
+        }
+    }
+
+    /// Called when the last reference is released, before anything else is done to release the shard lock. Stops [#recordCloseEvent]
+    /// from touching the lock.
+    private void markShardLockReleased() {
+        synchronized (closeEventsMutex) {
+            shardLockReleased = true;
+        }
+    }
+
+    /// Logs a timeline of the close if it took at least [#SLOW_CLOSE_LOG_THRESHOLD_SETTING], from [#beforeClose()] until the shard lock
+    /// was released. Called once the shard lock has been released, as it is still held while the directory is closed and the [OnClose]
+    /// callback runs, which can take long, for instance to delete the files of the shard when its index was deleted.
+    ///
+    /// @param lastReferenceReleasedNanos the time at which the last reference to the store was released
+    private void logSlowClose(long lastReferenceReleasedNanos) {
+        final String description;
+        synchronized (closeEventsMutex) {
+            if (closeStarted == false || slowCloseLogThreshold.millis() < 0) {
+                return;
+            }
+            final long lockReleasedNanos = System.nanoTime();
+            final var took = TimeValue.timeValueNanos(lockReleasedNanos - closeStartedNanos);
+            if (took.millis() < slowCloseLogThreshold.millis()) {
+                return;
+            }
+            final var timeline = new StringBuilder();
+            for (CloseEvent event : closeEvents) {
+                timeline.append(" [+")
+                    .append(TimeValue.timeValueNanos(event.nanos - closeStartedNanos))
+                    .append(' ')
+                    .append(event.description)
+                    .append(", ")
+                    .append(event.refCount)
+                    .append(" store reference(s) held]");
+            }
+            timeline.append(" [+")
+                .append(TimeValue.timeValueNanos(lastReferenceReleasedNanos - closeStartedNanos))
+                .append(" last store reference released]");
+            timeline.append(" [+").append(took).append(" shard lock released]");
+            description = Strings.format("shard lock released [%s] after the close began, timeline:%s", took, timeline);
+        }
+        logger.info("slow shard close: {}", description);
     }
 
     static final class StoreDirectory extends ByteSizeDirectory {

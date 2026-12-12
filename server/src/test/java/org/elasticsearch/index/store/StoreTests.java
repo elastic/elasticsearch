@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.index.store;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
@@ -69,6 +70,7 @@ import org.elasticsearch.indices.store.TransportNodesListShardStoreMetadata;
 import org.elasticsearch.test.DummyShardLock;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
+import org.elasticsearch.test.MockLog;
 import org.hamcrest.Matchers;
 
 import java.io.ByteArrayInputStream;
@@ -85,6 +87,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongUnaryOperator;
@@ -102,11 +105,13 @@ import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 
 public class StoreTests extends ESTestCase {
 
@@ -1259,6 +1264,158 @@ public class StoreTests extends ESTestCase {
                     }
                 }
             }
+        }
+    }
+
+    /// A shard lock that records the details it is given, for tests that check how the close of a store updates them.
+    private static class RecordingShardLock extends DummyShardLock {
+        final List<String> details = new CopyOnWriteArrayList<>();
+
+        RecordingShardLock(ShardId id) {
+            super(id);
+        }
+
+        @Override
+        public void setDetails(String details) {
+            this.details.add(details);
+        }
+
+        String lastDetails() {
+            return details.get(details.size() - 1);
+        }
+    }
+
+    public void testCloseEventsUpdateTheShardLockDetails() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var lock = new RecordingShardLock(shardId);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), lock);
+        store.incRef(); // held by something else, so that closing the store does not release the shard lock
+
+        store.recordCloseEvent("not a close yet");
+        assertThat("events before the close began are ignored", lock.details, empty());
+
+        store.beforeClose();
+        assertThat(lock.lastDetails(), equalTo("closing shard"));
+
+        store.recordCloseEvent("engine close queued");
+        assertThat(
+            lock.lastDetails(),
+            allOf(startsWith("closing shard: engine close queued, 2 store reference(s) held, "), endsWith(" after the close began"))
+        );
+
+        store.close();
+        assertThat(lock.lastDetails(), startsWith("closing shard: store closed by the shard closer, 1 store reference(s) held, "));
+
+        final int updates = lock.details.size();
+        store.decRef(); // the last reference, which releases the shard lock
+        store.recordCloseEvent("too late");
+        assertThat("the shard lock is not updated once it was released", lock.details, hasSize(updates));
+    }
+
+    public void testSlowCloseIsLoggedWhenTheLastReferenceIsReleased() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.ZERO).build()
+        );
+        final Store store = new Store(shardId, indexSettings, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "slow close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close: shard lock released [*] after the close began, timeline: [+* close began, 2 store reference(s) held]"
+                        + " [+* engine close queued, 2 store reference(s) held]"
+                        + " [+* store closed by the shard closer, 1 store reference(s) held]"
+                        + " [+* last store reference released]"
+                        + " [+* shard lock released]"
+                )
+            );
+            store.beforeClose();
+            store.recordCloseEvent("engine close queued");
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testTimeSpentWhileReleasingTheShardLockIsPartOfASlowClose() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.timeValueMillis(200)).build()
+        );
+        // As the callback that runs while the lock is held, for instance to delete the files of the shard, is the only thing that takes
+        // time, the close is only slow if the time that it takes is counted.
+        final Store store = new Store(
+            shardId,
+            indexSettings,
+            newDirectory(random()),
+            new DummyShardLock(shardId),
+            lock -> safeSleep(400),
+            false
+        );
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "slow close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close: shard lock released [*] after the close began, timeline: [+* close began, 1 store reference(s) held]"
+                        + " [+* last store reference released] [+* shard lock released]"
+                )
+            );
+            store.beforeClose();
+            store.close();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testFastCloseIsNotLogged() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no log for a fast close",
+                    Store.class.getCanonicalName(),
+                    Level.INFO,
+                    "slow shard close*"
+                )
+            );
+            store.beforeClose();
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testSlowCloseLoggingCanBeDisabled() throws IOException {
+        final ShardId shardId = new ShardId("index", "_na_", 1);
+        final var indexSettings = IndexSettingsModule.newIndexSettings(
+            shardId.getIndex(),
+            Settings.EMPTY,
+            Settings.builder().put(Store.SLOW_CLOSE_LOG_THRESHOLD_SETTING.getKey(), TimeValue.MINUS_ONE).build()
+        );
+        final Store store = new Store(shardId, indexSettings, newDirectory(random()), new DummyShardLock(shardId));
+        store.incRef();
+
+        try (var mockLog = MockLog.capture(Store.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("disabled", Store.class.getCanonicalName(), Level.INFO, "slow shard close*")
+            );
+            store.beforeClose();
+            store.close();
+            store.decRef();
+            mockLog.assertAllExpectationsMatched();
         }
     }
 }

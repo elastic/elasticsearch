@@ -699,6 +699,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             try {
                 listener.beforeIndexShardClosed(sId, indexShard, indexSettings);
             } finally {
+                recordCloseEvent(store, "before-closed listeners done");
                 // this logic is tricky, we want to close the engine so we rollback the changes done to it
                 // and close the shard so no operations are allowed to it
                 if (indexShard != null) {
@@ -712,6 +713,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                         @Override
                         public void onResponse(Void unused) {
                             try {
+                                recordCloseEvent(store, "engine closed");
                                 // call this before we close the store, so we can release resources for it
                                 listener.afterIndexShardClosed(sId, indexShard, indexSettings);
                             } catch (Exception e) {
@@ -722,6 +724,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                                     if (hasStoreRef) {
                                         store.decRef();
                                     }
+                                    // whatever references remain now are held by something other than the shard close itself
+                                    recordCloseEvent(store, "after-closed listeners done, waiting for the other store references");
                                 } finally {
                                     shardClosedRef.close();
                                 }
@@ -747,6 +751,12 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             } catch (Exception e) {
                 logger.warn(() -> format("[%s] failed to close store on shard removal (reason: [%s])", shardId, reason), e);
             }
+        }
+    }
+
+    private static void recordCloseEvent(@Nullable Store store, String event) {
+        if (store != null) {
+            store.recordCloseEvent(event);
         }
     }
 

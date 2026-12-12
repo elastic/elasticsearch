@@ -124,7 +124,8 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     defaults.slotCountsBlockSize(),
                     defaults.lengthBlockSize()
                 )
-            );
+            )
+            .withAdaptivePlainSkipIndex(true);
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,

@@ -280,7 +280,7 @@ public enum StringFormat {
             StringColumnOptionsSelector.always(
                 StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy(), summaryPolicy())
                     .withPlainSkipIndex(this == COLUMNAR_PLAIN_BOUNDED)
-                    .withAdaptivePlainSkipIndex(this == COLUMNAR_PLAIN_ADAPTIVE || this == COLUMNAR)
+                    .withAdaptivePlainSkipIndex(this == COLUMNAR_PLAIN_ADAPTIVE)
             ),
             FormatVersion.CURRENT
         );

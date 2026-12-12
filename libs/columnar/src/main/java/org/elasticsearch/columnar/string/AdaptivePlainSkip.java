@@ -12,6 +12,16 @@ package org.elasticsearch.columnar.string;
  * How a plain column that is not in order gets a skip region: whether it may, how much of its values the bounds of a
  * chunk keep, and the rule that decides whether the bounds are worth keeping.
  *
+ * <p>The bounds follow this path. They are off in {@link StringColumnOptions#DEFAULT}, and whoever writes the column opts
+ * in, because collecting them costs time whether or not they are kept: a column that is rejected still pays for them at
+ * flush and at merge, and only a column whose values are clustered in document order gets that time back from queries.
+ * A writer that is opted in collects, for every compressed chunk, the smallest and the largest value, cut to
+ * {@code boundBytes} beyond what the two share. At the end of the column, {@link SkipEligibility} scores the bounds and
+ * keeps them, which writes the region, or rejects them, which writes none and records the rejection, or concludes
+ * nothing. A merge takes over a recorded rejection from its inputs and does not collect again, see
+ * {@link InheritedRejection}. A reader uses the region of a column for a query only if it rules out at least one chunk
+ * of that query.
+ *
  * <p>None of it is recorded in the column. A reader takes the length of each bound from the region, so these settings
  * change what a writer does and nothing a reader needs.
  *

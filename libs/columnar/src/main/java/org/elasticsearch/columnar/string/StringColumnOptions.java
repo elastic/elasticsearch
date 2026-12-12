@@ -208,7 +208,11 @@ public record StringColumnOptions(
 
     public static final boolean DEFAULT_ENABLE_PLAIN_SKIP_INDEX = false;
 
-    public static final boolean DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX = true;
+    /**
+     * Off, because collecting the bounds of every chunk costs time at flush and at merge whether or not the column
+     * keeps them. See {@link AdaptivePlainSkip}.
+     */
+    public static final boolean DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX = false;
 
     public static final StringColumnOptions DEFAULT = new StringColumnOptions(
         DEFAULT_DICTIONARY,

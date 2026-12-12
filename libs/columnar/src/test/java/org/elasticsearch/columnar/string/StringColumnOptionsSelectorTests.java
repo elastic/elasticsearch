@@ -158,13 +158,12 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
         );
     }
 
-    public void testTheBoundsOfChunksAreOnByDefaultExceptForPayloads() {
-        assertTrue(StringColumnOptions.DEFAULT.enableAdaptivePlainSkipIndex());
+    public void testTheBoundsOfChunksAreOffByDefault() {
+        assertFalse(StringColumnOptions.DEFAULT.enableAdaptivePlainSkipIndex());
         assertFalse(StringColumnOptions.PAYLOADS.enableAdaptivePlainSkipIndex());
-        final StringColumnOptions off = StringColumnOptions.DEFAULT.withAdaptivePlainSkipIndex(false);
-        assertFalse(off.enableAdaptivePlainSkipIndex());
-        assertFalse(off.withPlainSkipIndex(true).withSingleValued(true).withoutSkipIndex().enableAdaptivePlainSkipIndex());
-        assertEquals(StringColumnOptions.DEFAULT, off.withAdaptivePlainSkipIndex(true));
+        final StringColumnOptions on = StringColumnOptions.DEFAULT.withAdaptivePlainSkipIndex(true);
+        assertTrue(on.enableAdaptivePlainSkipIndex());
+        assertEquals(StringColumnOptions.DEFAULT, on.withAdaptivePlainSkipIndex(false));
     }
 
     private static StringColumnOptions.Sizes withValuesPerBlock(StringColumnOptions.Sizes sizes, int size) {

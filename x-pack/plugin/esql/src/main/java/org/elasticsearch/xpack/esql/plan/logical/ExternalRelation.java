@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerializer;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -72,6 +73,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private static final TransportVersion ESQL_EXTERNAL_DATASET_NAME = TransportVersion.fromName("esql_external_dataset_name");
     private static final TransportVersion DATASET_DECLARED_SCHEMA = TransportVersion.fromName("dataset_declared_schema");
     private static final TransportVersion ESQL_EXTERNAL_PAGED_LISTING = TransportVersion.fromName("esql_external_paged_listing");
+    private static final TransportVersion ESQL_DATASET_FIELD_CHILDREN = TransportVersion.fromName("esql_dataset_field_children");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -247,6 +249,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             ? DeclaredReadSpec.readFrom(in)
             : DeclaredReadSpec.NONE;
         boolean pagedListing = in.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING) && in.readBoolean();
+        if (carriesChildren(in.getTransportVersion())) {
+            sourceSchema = withChildren(sourceSchema, in);
+        }
         var metadata = new SimpleSourceMetadata(sourceSchema, sourceType, sourcePath, null, null, sourceMetadata, config);
         ExternalRelation relation = new ExternalRelation(
             source,
@@ -292,6 +297,32 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         } else if (paged) {
             throw new IllegalArgumentException("paged listing is not supported on all nodes in the cluster; retry after the upgrade");
         }
+        // A peer without children support has no code that reads them, so it sees each column as before.
+        if (carriesChildren(out.getTransportVersion())) {
+            for (DatasetField field : metadata.schema()) {
+                DatasetFieldSerializer.writeChildren(out, field);
+            }
+        }
+    }
+
+    /**
+     * Children are sent only alongside the schema slot, so they are never read against the fallback fields built from
+     * {@code output}.
+     */
+    private static boolean carriesChildren(TransportVersion version) {
+        return version.supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA) && version.supports(ESQL_DATASET_FIELD_CHILDREN);
+    }
+
+    /**
+     * The schema slot carries attributes, which have no children, so each field's children follow at the end of the
+     * stream, one entry per schema field in the same order.
+     */
+    private static List<DatasetField> withChildren(List<DatasetField> fields, StreamInput in) throws IOException {
+        List<DatasetField> result = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            result.add(new DatasetField(field.name(), field.dataType(), field.nullable(), DatasetFieldSerializer.readChildren(in)));
+        }
+        return result;
     }
 
     /**

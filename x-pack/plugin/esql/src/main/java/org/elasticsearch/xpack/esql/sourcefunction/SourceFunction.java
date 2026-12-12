@@ -85,9 +85,10 @@ public interface SourceFunction {
      * And every place has to come back with its own relation. A function whose rows follow from its arguments is
      * the one tempted to answer twice from a cached instance, and a relation the engine does not complete cannot
      * stand in two places: one block is released by whichever consumer reads it first, and one set of attribute
-     * ids would sit under two parents. Both are checked rather than taken on trust, and a new wrapper around a held
-     * page, block, vector or column list is refused, naming the function, exactly as returning the same relation
-     * twice is.
+     * ids would sit under two parents. Both are checked rather than taken on trust: the same block, or the vector a
+     * block's {@code asVector()} returns, at two places is refused, naming the function, whatever its reference count
+     * -- a block shared under {@code incRef} is refused by rule. The check goes no deeper, so a function must not hold
+     * anything a block it returns would close.
      * That holds for a relation the engine completes as well: what runs downstream keys a leaf by identity and pairs
      * it with a scope that varies per place, so one object at two places is resolved once and the other place
      * inherits that answer.

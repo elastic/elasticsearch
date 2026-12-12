@@ -42,8 +42,8 @@ import java.util.concurrent.Executor;
  * The whole of what is common to every source function lives here. Four steps per call — resolve the name, check
  * the shape, run the function's own validation, bind — and what the facility owns on every query's behalf: the
  * ceiling on how many calls one query may make, refusing a returned relation that names a view, and refusing an
- * answer no two places can hold, which is a relation, a block (or the vector inside one) or a column id
- * returned twice. It also refuses a function that bound nothing and one that answered with another call.
+ * answer no two places can hold, which is a relation, a block (or the vector its {@code asVector()} returns) or a
+ * column id returned twice. It also refuses a function that bound nothing and one that answered with another call.
  * Everything else a particular function needs — a privilege, a round-trip, a collaborator — belongs to that
  * function, not here. Nothing here reads a function's arguments, holds a collaborator, or itself checks a
  * privilege.

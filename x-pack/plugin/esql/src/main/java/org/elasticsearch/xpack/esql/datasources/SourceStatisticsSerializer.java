@@ -558,6 +558,16 @@ public final class SourceStatisticsSerializer {
                 }
             }
         }
+        // A file column named like a renamed column's logical name, but not the column that logical name is read from,
+        // is not what the query reads under that name: the scan reads the rename's source. Its statistics are dropped
+        // rather than served under the logical name, whether or not the source is present in this file.
+        for (String logical : physicalToLogical.values()) {
+            if (shadowedByRename(logical, physicalToLogical)) {
+                for (String suffix : COLUMN_STAT_SUFFIXES) {
+                    out.remove(STATS_COL_PREFIX + logical + suffix);
+                }
+            }
+        }
         out.putAll(staged);
         for (String column : poisonColumns) {
             poisonColumnExtrema(out, column);        // drops .min/.max, writes both unservable markers
@@ -565,6 +575,16 @@ public final class SourceStatisticsSerializer {
             out.remove(columnNullCountKey(column));  // to -1 -> COUNT(col) safe-misses; COUNT(*) is unaffected
         }
         return out;
+    }
+
+    /**
+     * Whether the file column {@code physical} carries the logical name of a column a {@code path} rename reads from
+     * another file column, so that no logical column is read from it under its own name.
+     *
+     * @param physicalToLogical physical&rarr;logical name moves (the inverse of {@code DeclaredReadSpec#renames})
+     */
+    static boolean shadowedByRename(String physical, Map<String, String> physicalToLogical) {
+        return physicalToLogical.containsKey(physical) == false && physicalToLogical.containsValue(physical);
     }
 
     /**
@@ -650,6 +670,9 @@ public final class SourceStatisticsSerializer {
                 continue;
             }
             String physical = inferred.getKey();
+            if (shadowedByRename(physical, moves)) {
+                continue;
+            }
             String logical = moves.getOrDefault(physical, physical);
             EpochScale epochScale = epochScales.get(logical);
             if (epochScale == null) {

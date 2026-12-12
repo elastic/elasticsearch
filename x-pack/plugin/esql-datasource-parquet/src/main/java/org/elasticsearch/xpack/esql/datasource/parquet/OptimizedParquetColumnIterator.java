@@ -1899,17 +1899,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             || ParquetColumnDecoding.decodeCanFailOrWarn(info);
     }
 
-    private static boolean isDeferredCast(ColumnInfo info) {
-        return info != null && needsCastOrWarn(info) && (info.maxRepLevel() == 0 || info.esqlType() == DataType.IP);
-    }
-
     /**
      * Partitions pushed conjuncts into ordered evaluation stages so non-cast predicates run first
      * and each deferred cast predicate column narrows survivors before the next cast column
-     * (with {@code DataType.IP} placed last). Non-{@code IP} {@code LIST} predicate columns
-     * ({@code maxRepLevel() > 0}) stay in the eager decode set before the first filter mask so
-     * their casts remain deterministic across batch boundaries; {@code IP} {@code LIST} columns are
-     * deferred so zero-survivor earlier stages skip them via {@code skipListValues}.
+     * (with {@code DataType.IP} placed last). {@code LIST} predicate columns ({@code maxRepLevel() > 0})
+     * stay in the eager decode set before the first filter mask when non-{@code IP} or referenced by
+     * a parent-admitted ({@code canConvertWithoutIp}) expression so parent expressions preserve their
+     * stage placement; newly admitted {@code IP} {@code LIST} columns stay deferred so zero-survivor
+     * earlier stages skip them via {@code skipListValues}.
      *
      * <p>Note on standalone mixed {@code OR} (e.g. {@code (keep == 1 AND src_ip == ...) OR tag == "ok"}):
      * {@code ParquetFilterPushdownSupport} pushes the whole {@code OR} as one top-level conjunct,
@@ -1923,18 +1920,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         boolean[] isPredicateColumn,
         ParquetPushedExpressions pushed
     ) {
-        boolean anyDeferredScalarCast = false;
-        for (int col = 0; col < columnInfos.length; col++) {
-            ColumnInfo info = columnInfos[col];
-            if (isPredicateColumn[col] && isDeferredCast(info)) {
-                anyDeferredScalarCast = true;
-                break;
-            }
-        }
-        if (anyDeferredScalarCast == false) {
-            return List.of();
-        }
-
         Map<String, Integer> predNameToCol = new HashMap<>();
         boolean[] eagerCol = new boolean[columnInfos.length];
         for (int col = 0; col < columnInfos.length; col++) {
@@ -1945,6 +1930,28 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0 && columnInfos[col].esqlType() != DataType.IP) {
                 eagerCol[col] = true;
             }
+        }
+        for (Expression expr : pushed.expressions()) {
+            if (ParquetFilterPushdownSupport.canConvertWithoutIp(expr)) {
+                for (String name : ParquetPushedExpressions.columnNamesOf(expr)) {
+                    Integer col = predNameToCol.get(name);
+                    if (col != null && columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
+                        eagerCol[col] = true;
+                    }
+                }
+            }
+        }
+        boolean[] deferredCastCol = new boolean[columnInfos.length];
+        boolean anyDeferredCast = false;
+        for (int col = 0; col < columnInfos.length; col++) {
+            ColumnInfo info = columnInfos[col];
+            if (isPredicateColumn[col] && info != null && eagerCol[col] == false && needsCastOrWarn(info)) {
+                deferredCastCol[col] = true;
+                anyDeferredCast = true;
+            }
+        }
+        if (anyDeferredCast == false) {
+            return List.of();
         }
 
         List<Expression> stage0Exprs = new ArrayList<>();
@@ -1964,10 +1971,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     continue;
                 }
                 cols[count++] = col;
-                ColumnInfo info = columnInfos[col];
-                if (isDeferredCast(info)) {
+                if (deferredCastCol[col]) {
                     touchesScalarCast = true;
-                    if (info.esqlType() == DataType.IP) {
+                    if (columnInfos[col].esqlType() == DataType.IP) {
                         touchesIp = true;
                     }
                 }

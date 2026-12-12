@@ -3386,6 +3386,87 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Strict guard (Round 3 P2): parent-admitted {@code ((MV_CONTAINS(ips, ipA) AND k == "keep") OR j == "alt")}
+     * referencing a {@code LIST<IP>} column must stay in stage 0 ahead of scalar cast {@code x >= 40},
+     * so a batch rejected by {@code k}/{@code j} with malformed {@code x} is skipped under {@code STRICT}.
+     */
+    public void testParentCompoundIpListOrRejectsMalformedScalarCastBatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("element")
+            .named("list")
+            .named("ips")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("k")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("j")
+            .named("ip_list_compound_order_schema");
+
+        byte[] data = buildParquetWithoutDictionary(schema, 4, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("id", (long) i);
+            Group list = g.addGroup("ips");
+            if (i < 2) {
+                g.append("x", "not-a-long-" + i).append("k", "drop").append("j", "nope");
+                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
+            } else if (i == 2) {
+                g.append("x", "50").append("k", "keep").append("j", "nope");
+                list.addGroup("list").append("element", Binary.fromString("10.0.0.1"));
+            } else {
+                g.append("x", "30").append("k", "drop").append("j", "alt");
+                list.addGroup("list").append("element", Binary.fromString("10.0.0.2"));
+            }
+            return g;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        ReferenceAttribute xAttr = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        ReferenceAttribute ipsAttr = new ReferenceAttribute(Source.EMPTY, "ips", DataType.IP);
+        ReferenceAttribute kAttr = new ReferenceAttribute(Source.EMPTY, "k", DataType.KEYWORD);
+        ReferenceAttribute jAttr = new ReferenceAttribute(Source.EMPTY, "j", DataType.KEYWORD);
+        List<Attribute> readSchema = List.of(idAttr, xAttr, ipsAttr, kAttr, jAttr);
+
+        BytesRef ipA = StringUtils.parseIP("10.0.0.1");
+        Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, xAttr, new Literal(Source.EMPTY, 40L, DataType.LONG), null);
+        Expression compoundOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new MvContains(Source.EMPTY, ipsAttr, new Literal(Source.EMPTY, ipA, DataType.IP)),
+                new Equals(Source.EMPTY, kAttr, new Literal(Source.EMPTY, new BytesRef("keep"), DataType.KEYWORD), null)
+            ),
+            new Equals(Source.EMPTY, jAttr, new Literal(Source.EMPTY, new BytesRef("alt"), DataType.KEYWORD), null)
+        );
+        FilterPushdownSupport.PushdownResult pushResult = new ParquetFilterPushdownSupport().pushFilters(List.of(xGte40, compoundOr));
+        assertTrue(pushResult.hasPushedFilter());
+
+        FormatReadContext ctx = FormatReadContext.builder().batchSize(2).readSchema(readSchema).errorPolicy(ErrorPolicy.STRICT).build();
+        for (boolean nativeAsync : List.of(false, true)) {
+            ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+                pushResult.pushedFilter()
+            ).withDeclaredTypeColumns(Set.of("x", "ips"));
+            List<Page> pages = readAllPages(reader, new CountingStorageObject(data, nativeAsync), ctx, null, null);
+            try {
+                assertEquals(Set.of(2L), collectIds(pages));
+            } finally {
+                pages.forEach(Page::releaseBlocks);
+            }
+        }
+    }
+
     private byte[] buildThreeRowGroupPlainIpFixture() throws IOException {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.BINARY)

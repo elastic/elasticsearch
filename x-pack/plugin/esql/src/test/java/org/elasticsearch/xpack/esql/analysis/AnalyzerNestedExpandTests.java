@@ -29,6 +29,8 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.junit.Before;
 
@@ -191,6 +193,81 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             contains("$$items.v$converted_to$long", "$$items.v$converted_to$keyword")
         );
         assertConsistent(plan);
+    }
+
+    public void testKeepAfterExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku"));
+    }
+
+    public void testRenameBeforeExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku"));
+    }
+
+    public void testDropBeforeExpansionIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | NESTED_EXPAND items | KEEP items.sku"));
+    }
+
+    public void testRenameBeforeExpansionKeepsExpandedChildren() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku");
+        assertThat(names(plan.output()), contains("x", "items.sku"));
+        assertThat(names(expand(plan).expanded()), contains("items.loc", "items.qty", "items.sku"));
+    }
+
+    public void testDropBeforeTwoExpansionsIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | NESTED_EXPAND items | NESTED_EXPAND events | KEEP items.sku"));
+    }
+
+    public void testRenameBeforeExpansionInForkBranchIsConsistent() {
+        assertConsistent(
+            nestedAnalyzer().query(
+                "FROM ne | FORK (RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku) "
+                    + "(RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)"
+            )
+        );
+    }
+
+    public void testExpansionInForkBranchWithoutKeepIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | FORK (NESTED_EXPAND items) (NESTED_EXPAND items)"));
+    }
+
+    public void testDropAfterForkOfExpansionsIsConsistent() {
+        assertConsistent(nestedAnalyzer().query("FROM ne | FORK (NESTED_EXPAND items) (NESTED_EXPAND items) | DROP id"));
+    }
+
+    public void testExpansionInSubqueryIsConsistent() {
+        assertConsistentOnceAligned(nestedAnalyzer().query("FROM ne, (FROM ne | NESTED_EXPAND items | KEEP id, items.sku)"));
+    }
+
+    public void testExpansionInSubqueryWithoutKeepIsConsistent() {
+        assertConsistentOnceAligned(nestedAnalyzer().query("FROM ne, (FROM ne | NESTED_EXPAND items)"));
+    }
+
+    public void testExpansionInSubqueryNextToIndexWithoutNestedIsConsistent() {
+        assertConsistentOnceAligned(nestedAnalyzer().query("FROM ne_orders, (FROM ne | NESTED_EXPAND items)"));
+    }
+
+    public void testExpansionInTwoSubqueriesIsConsistent() {
+        assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM (FROM ne | NESTED_EXPAND items), (FROM ne | WHERE id == \"1\" | NESTED_EXPAND items)")
+        );
+    }
+
+    public void testRenameBeforeExpansionInSubqueryIsConsistent() {
+        assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM ne, (FROM ne | RENAME id AS x | NESTED_EXPAND items | KEEP x, items.sku)")
+        );
+    }
+
+    /** A union's output holds the nested schema as reference attributes, which the expansion does not read. */
+    public void testExpansionAfterSubqueryIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
+            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
+            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
     }
 
     public void testMatchOnExpandedChildIsRejected() {
@@ -550,10 +627,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(nullified.getFirst().dataType(), equalTo(DataType.NULL));
     }
 
-    private static void assertConsistent(LogicalPlan plan) {
+    static void assertConsistent(LogicalPlan plan) {
         Failures failures = new Failures();
         plan.forEachDown(node -> PlanConsistencyChecker.checkPlan(node, failures));
         assertThat(failures.failures(), is(empty()));
+    }
+
+    /**
+     * The optimizer aligns a union's branches with its output, so the analyzed plan is checked once aligned. The alignment fills a
+     * column a branch lacks with nulls, so a nested scope column left in the union's output is checked for separately.
+     */
+    static void assertConsistentOnceAligned(LogicalPlan plan) {
+        plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith(NestedScopeField.PREFIX)))));
+        assertConsistent(plan.transformUp(MergePlan.class, MergeBranchAlignment::alignBranches));
     }
 
     private static NestedExpand expand(LogicalPlan plan) {

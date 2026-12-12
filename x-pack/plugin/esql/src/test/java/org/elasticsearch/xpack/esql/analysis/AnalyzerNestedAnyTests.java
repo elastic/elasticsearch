@@ -86,6 +86,52 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDropBeforePredicateIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistent(nestedAnalyzer().query("FROM ne | DROP id | WHERE NESTED_ANY(items.sku == \"a\")"));
+    }
+
+    public void testRenameBeforePredicateIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistent(
+            nestedAnalyzer().query("FROM ne | RENAME id AS x | WHERE NESTED_ANY(items.sku == \"a\") | KEEP x")
+        );
+    }
+
+    public void testPredicateInSubqueryIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM ne, (FROM ne | WHERE NESTED_ANY(items.sku == \"a\"))")
+        );
+    }
+
+    public void testPredicateInSubqueryNextToIndexWithoutNestedIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM ne_orders, (FROM ne | WHERE NESTED_ANY(items.sku == \"a\"))")
+        );
+    }
+
+    public void testPredicateInTwoSubqueriesIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM (FROM ne | WHERE NESTED_ANY(items.sku == \"a\")), (FROM ne | WHERE NESTED_ANY(items.qty > 1))")
+        );
+    }
+
+    public void testRenameBeforePredicateInSubqueryIsConsistent() {
+        AnalyzerNestedExpandTests.assertConsistentOnceAligned(
+            nestedAnalyzer().query("FROM ne, (FROM ne | RENAME id AS x | WHERE NESTED_ANY(items.sku == \"a\") | KEEP x)")
+        );
+    }
+
+    /** A union's output holds the nested schema as reference attributes, which the predicate does not read. */
+    public void testPredicateAfterSubqueryIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")",
+            containsString("Unknown column [items.sku]")
+        );
+        nestedAnalyzer().error(
+            "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
+            containsString("Unknown column [items.sku]")
+        );
+    }
+
     public void testChildNamesAreNotColumns() {
         nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP items.sku",

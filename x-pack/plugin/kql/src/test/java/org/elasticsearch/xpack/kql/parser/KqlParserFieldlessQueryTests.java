@@ -81,6 +81,11 @@ public class KqlParserFieldlessQueryTests extends AbstractKqlParserTestCase {
         assertQueryStringBuilder(parseKqlQuery("* foo bar"), "* foo bar");
         assertQueryStringBuilder(parseKqlQuery("foo bar *"), "foo bar *");
 
+        // Escaped wildcards are literals and must stay escaped in the query string
+        assertQueryStringBuilder(parseKqlQuery("\\**"), "\\**");
+        assertQueryStringBuilder(parseKqlQuery("*\\*"), "*\\*");
+        assertQueryStringBuilder(parseKqlQuery("fo* \\* bar"), "fo* \\* bar");
+
         // Check Lucene query string special chars are escaped
         assertQueryStringBuilder(parseKqlQuery("foo*[bar]"), "foo*\\[bar\\]");
         assertQueryStringBuilder(parseKqlQuery("+foo* -bar"), "\\+foo* \\-bar");

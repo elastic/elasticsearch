@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 144028
+pr: 169795
+summary: Detect KQL wildcards that follow an escaped character in unquoted terms
+type: bug

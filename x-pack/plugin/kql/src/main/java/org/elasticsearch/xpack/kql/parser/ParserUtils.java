@@ -17,7 +17,6 @@ import org.apache.lucene.queryparser.classic.QueryParser;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.regex.Pattern;
 
 /**
  * Utility class for parsing and processing KQL expressions.
@@ -29,7 +28,7 @@ public final class ParserUtils {
     private static final char ESCAPE_CHAR = '\\';
     private static final char QUOTE_CHAR = '"';
     private static final char WILDCARD_CHAR = '*';
-    private static final Pattern UNESCAPED_WILDCARD_PATTERN = Pattern.compile("[^\\\\]*[*].*");
+    private static final char SINGLE_CHAR_WILDCARD_CHAR = '?';
 
     private ParserUtils() {
         throw new UnsupportedOperationException("No need to instantiate this class");
@@ -74,6 +73,26 @@ public final class ParserUtils {
     }
 
     /**
+     * Extracts a wildcard pattern from a parser tree context that contains at least one unescaped wildcard.
+     *
+     * <p>{@link #extractText(ParserRuleContext)} unescapes {@code \*} to {@code *}, which makes an escaped asterisk
+     * indistinguishable from a wildcard. This method keeps the difference: unescaped {@code *} characters are kept as
+     * wildcards, while any character that is a literal in the KQL query (including {@code *} from an escaped sequence or
+     * from a quoted string) is written escaped with a backslash when it has a special meaning in a wildcard pattern
+     * ({@code *}, {@code ?} and {@code \}).
+     *
+     * <p>The result can be used as is for a {@code wildcard} query, and converted with
+     * {@link #wildcardPatternToQueryString(String)} for a {@code query_string} query.
+     *
+     * @param ctx The parser tree context
+     *
+     * @return The wildcard pattern
+     */
+    public static String extractWildcardPattern(ParserRuleContext ctx) {
+        return String.join(UNQUOTED_LITERAL_TERM_DELIMITER, extractWildcardPatternTokens(ctx));
+    }
+
+    /**
      * Checks if the given context contains any unescaped wildcard characters.
      *
      * @param ctx The tree context to check
@@ -85,7 +104,7 @@ public final class ParserUtils {
                 Token token = terminalNode.getSymbol();
                 return switch (token.getType()) {
                     case KqlBaseParser.WILDCARD -> true;
-                    case KqlBaseParser.UNQUOTED_LITERAL -> UNESCAPED_WILDCARD_PATTERN.matcher(token.getText()).matches();
+                    case KqlBaseParser.UNQUOTED_LITERAL -> containsUnescapedWildcard(token.getText());
                     default -> false;
                 };
             } else if (childNode instanceof ParserRuleContext childCtx && hasWildcard(childCtx)) {
@@ -94,6 +113,22 @@ public final class ParserUtils {
 
             return false;
         });
+    }
+
+    /**
+     * Checks if the text contains a wildcard character that is not escaped by a preceding backslash.
+     * An escaped backslash does not escape the character that follows it (e.g. {@code foo\\*} contains a wildcard).
+     */
+    private static boolean containsUnescapedWildcard(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == ESCAPE_CHAR) {
+                i++; // skip the escaped character
+            } else if (c == WILDCARD_CHAR) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -121,6 +156,91 @@ public final class ParserUtils {
         }
 
         return QueryParser.escape(queryText);
+    }
+
+    /**
+     * Converts a wildcard pattern (see {@link #extractWildcardPattern(ParserRuleContext)}) to a Lucene query string.
+     * Unescaped {@code *} characters are kept as wildcards, every other character (including the ones escaped with a
+     * backslash in the pattern) is a literal and is escaped for the Lucene query parser.
+     *
+     * @param wildcardPattern The wildcard pattern
+     * @return The query string
+     */
+    public static String wildcardPatternToQueryString(String wildcardPattern) {
+        StringBuilder queryString = new StringBuilder(wildcardPattern.length());
+        StringBuilder literal = new StringBuilder(wildcardPattern.length());
+
+        for (int i = 0; i < wildcardPattern.length(); i++) {
+            char currentChar = wildcardPattern.charAt(i);
+            if (currentChar == ESCAPE_CHAR && i + 1 < wildcardPattern.length()) {
+                literal.append(wildcardPattern.charAt(++i));
+            } else if (currentChar == WILDCARD_CHAR) {
+                queryString.append(QueryParser.escape(literal.toString())).append(WILDCARD_CHAR);
+                literal.setLength(0);
+            } else {
+                literal.append(currentChar);
+            }
+        }
+
+        return queryString.append(QueryParser.escape(literal.toString())).toString();
+    }
+
+    private static List<String> extractWildcardPatternTokens(ParserRuleContext ctx) {
+        assert ctx.children != null;
+        List<String> patternTokens = new ArrayList<>(ctx.children.size());
+
+        for (ParseTree currentNode : ctx.children) {
+            if (currentNode instanceof TerminalNode terminalNode) {
+                patternTokens.add(extractWildcardPattern(terminalNode));
+            } else if (currentNode instanceof ParserRuleContext childCtx) {
+                patternTokens.addAll(extractWildcardPatternTokens(childCtx));
+            } else {
+                throw new KqlParsingException("Unable to extract text from ctx", ctx.start.getLine(), ctx.start.getCharPositionInLine());
+            }
+        }
+
+        return patternTokens;
+    }
+
+    private static String extractWildcardPattern(TerminalNode node) {
+        return switch (node.getSymbol().getType()) {
+            case KqlBaseParser.WILDCARD -> String.valueOf(WILDCARD_CHAR);
+            case KqlBaseParser.QUOTED_STRING -> escapeWildcardLiteral(unescapeQuotedString(node));
+            case KqlBaseParser.UNQUOTED_LITERAL -> {
+                // Only the unescaped wildcards are wildcards: split on them, unescape the parts and join them back.
+                String inputText = node.getText();
+                StringBuilder pattern = new StringBuilder(inputText.length());
+                int partStart = 0;
+                for (int i = 0; i < inputText.length(); i++) {
+                    char currentChar = inputText.charAt(i);
+                    if (currentChar == ESCAPE_CHAR) {
+                        i++; // skip the escaped character
+                    } else if (currentChar == WILDCARD_CHAR) {
+                        pattern.append(escapeWildcardLiteral(unescapeUnquotedLiteral(node, inputText.substring(partStart, i), partStart)));
+                        pattern.append(WILDCARD_CHAR);
+                        partStart = i + 1;
+                    }
+                }
+                yield pattern.append(escapeWildcardLiteral(unescapeUnquotedLiteral(node, inputText.substring(partStart), partStart)))
+                    .toString();
+            }
+            default -> escapeWildcardLiteral(node.getText());
+        };
+    }
+
+    /**
+     * Escapes the characters that have a special meaning in a wildcard pattern so they are matched literally.
+     */
+    private static String escapeWildcardLiteral(String text) {
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char currentChar = text.charAt(i);
+            if (currentChar == ESCAPE_CHAR || currentChar == WILDCARD_CHAR || currentChar == SINGLE_CHAR_WILDCARD_CHAR) {
+                sb.append(ESCAPE_CHAR);
+            }
+            sb.append(currentChar);
+        }
+        return sb.toString();
     }
 
     private static List<String> extractTextTokens(ParserRuleContext ctx) {
@@ -164,7 +284,7 @@ public final class ParserUtils {
                     case 't' -> sb.append('\t');
                     case 'n' -> sb.append('\n');
                     case 'r' -> sb.append('\r');
-                    case 'u' -> i = handleUnicodeSequemce(ctx, sb, inputText, i);
+                    case 'u' -> i = handleUnicodeSequemce(ctx, sb, inputText, i, 0);
                     case QUOTE_CHAR -> sb.append('\"');
                     case ESCAPE_CHAR -> sb.append(ESCAPE_CHAR);
                     default -> sb.append(ESCAPE_CHAR).append(currentChar);
@@ -178,7 +298,17 @@ public final class ParserUtils {
     }
 
     private static String unescapeUnquotedLiteral(TerminalNode ctx) {
-        String inputText = ctx.getText();
+        return unescapeUnquotedLiteral(ctx, ctx.getText(), 0);
+    }
+
+    /**
+     * Unescapes a part of an unquoted literal.
+     *
+     * @param ctx The node of the literal
+     * @param inputText The part of the literal text to unescape
+     * @param offset The position of the part in the literal text, used to report errors
+     */
+    private static String unescapeUnquotedLiteral(TerminalNode ctx, String inputText, int offset) {
 
         if (inputText == null || inputText.isEmpty()) {
             return inputText;
@@ -198,7 +328,7 @@ public final class ParserUtils {
                         case 't' -> sb.append('\t');
                         case 'n' -> sb.append('\n');
                         case 'r' -> sb.append('\r');
-                        case 'u' -> i = handleUnicodeSequemce(ctx, sb, inputText, i);
+                        case 'u' -> i = handleUnicodeSequemce(ctx, sb, inputText, i, offset);
                         case QUOTE_CHAR -> sb.append('\"');
                         case ESCAPE_CHAR -> sb.append(ESCAPE_CHAR);
                         case '(', ')', ':', '<', '>', '*', '{', '}' -> sb.append(currentChar);
@@ -229,7 +359,7 @@ public final class ParserUtils {
         return "";
     }
 
-    private static int handleUnicodeSequemce(TerminalNode ctx, StringBuilder sb, String text, int startIdx) {
+    private static int handleUnicodeSequemce(TerminalNode ctx, StringBuilder sb, String text, int startIdx, int offset) {
         int endIdx = startIdx + 4;
         String hex = text.substring(startIdx, endIdx);
 
@@ -241,7 +371,7 @@ public final class ParserUtils {
                 throw new KqlParsingException(
                     "Invalid unicode character code, [{}] is a surrogate code",
                     ctx.getSymbol().getLine(),
-                    ctx.getSymbol().getCharPositionInLine() + startIdx,
+                    ctx.getSymbol().getCharPositionInLine() + offset + startIdx,
                     hex
                 );
             }
@@ -250,7 +380,7 @@ public final class ParserUtils {
             throw new KqlParsingException(
                 "Invalid unicode character code [{}]",
                 ctx.getSymbol().getLine(),
-                ctx.getSymbol().getCharPositionInLine() + startIdx,
+                ctx.getSymbol().getCharPositionInLine() + offset + startIdx,
                 hex
             );
         }

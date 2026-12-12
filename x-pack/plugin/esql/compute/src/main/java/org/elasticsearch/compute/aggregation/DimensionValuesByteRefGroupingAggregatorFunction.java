@@ -8,6 +8,7 @@ package org.elasticsearch.compute.aggregation;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.util.BytesRefHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -17,6 +18,8 @@ import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
+import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
@@ -59,16 +62,70 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
 
     static final List<IntermediateStateDesc> INTERMEDIATE_STATE_DESC = List.of(new IntermediateStateDesc("values", ElementType.BYTES_REF));
 
-    private final BytesRefBlock.Builder builder;
+    /*
+     * A dimension is the same on every row of a series, so a group (series and time bucket) keeps an ordinal into one
+     * dictionary of the distinct values instead of a copy of the value: a dictionary encoded input is hashed once per entry
+     * per page, and the output is dictionary encoded again over the entries the page selects.
+     */
+    private final BytesRefHash dictionary;
+    private int[] groupOrds = filled(new int[4096]);
+
+    private static int[] filled(int[] a) {
+        Arrays.fill(a, -1);
+        return a;
+    }
+
     private final int channel;
     private final DriverContext driverContext;
     private int maxGroupId = -1;
     private BytesRefBlock values;
 
+    /** Packed label sets (PACKDIMSAGG): always dictionary encoded and marked retained, however small. */
+    private final boolean packed;
+
     public DimensionValuesByteRefGroupingAggregatorFunction(List<Integer> channels, DriverContext driverContext) {
+        this(channels, driverContext, false);
+    }
+
+    public DimensionValuesByteRefGroupingAggregatorFunction(List<Integer> channels, DriverContext driverContext, boolean packed) {
+        this.packed = packed;
         this.channel = channels.getFirst();
         this.driverContext = driverContext;
-        this.builder = driverContext.blockFactory().newBytesRefBlockBuilder(4096);
+        this.dictionary = new BytesRefHash(1024, driverContext.bigArrays());
+    }
+
+    private int intern(BytesRef value) {
+        long ord = dictionary.add(value);
+        return Math.toIntExact(ord < 0 ? -1 - ord : ord);
+    }
+
+    private void set(int groupId, int ord) {
+        if (groupId >= groupOrds.length) {
+            int old = groupOrds.length;
+            groupOrds = Arrays.copyOf(groupOrds, Math.max(groupId + 1, old * 2));
+            Arrays.fill(groupOrds, old, groupOrds.length, -1);
+        }
+        groupOrds[groupId] = ord;
+    }
+
+    private int ordOf(int groupId) {
+        return groupId <= maxGroupId && groupId < groupOrds.length ? groupOrds[groupId] : -1;
+    }
+
+    /** The values of every group in a flat block, for the partitioned paths. */
+    private BytesRefBlock materialize() {
+        BytesRef scratch = new BytesRef();
+        try (var b = driverContext.blockFactory().newBytesRefBlockBuilder(maxGroupId + 1)) {
+            for (int g = 0; g <= maxGroupId; g++) {
+                int ord = ordOf(g);
+                if (ord < 0) {
+                    b.appendNull();
+                } else {
+                    b.appendBytesRef(dictionary.get(ord, scratch));
+                }
+            }
+            return b.build();
+        }
     }
 
     @Override
@@ -145,7 +202,9 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
                 final int groupId = groups.getInt(g);
                 if (maxGroupId < groupId) {
                     fillNullsUpTo(groupId);
-                    builder.copyFrom(valueBlock, valuePosition, scratch);
+                    if (valueBlock.isNull(valuePosition) == false) {
+                        set(groupId, intern(valueBlock.getBytesRef(valueBlock.getFirstValueIndex(valuePosition), scratch)));
+                    }
                     maxGroupId = groupId;
                 }
             }
@@ -159,7 +218,9 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
             int groupId = groups.getInt(0);
             if (groupId > maxGroupId) {
                 fillNullsUpTo(groupId);
-                builder.copyFrom(valueBlock, positionOffset, scratch);
+                if (valueBlock.isNull(positionOffset) == false) {
+                    set(groupId, intern(valueBlock.getBytesRef(valueBlock.getFirstValueIndex(positionOffset), scratch)));
+                }
                 maxGroupId = groupId;
             }
         } else {
@@ -167,7 +228,10 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
                 int groupId = groups.getInt(p);
                 if (groupId > maxGroupId) {
                     fillNullsUpTo(groupId);
-                    builder.copyFrom(valueBlock, positionOffset + p, scratch);
+                    int position = positionOffset + p;
+                    if (valueBlock.isNull(position) == false) {
+                        set(groupId, intern(valueBlock.getBytesRef(valueBlock.getFirstValueIndex(position), scratch)));
+                    }
                     maxGroupId = groupId;
                 }
             }
@@ -177,11 +241,16 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
     void addInputValuesVector(int positionOffset, IntVector groups, BytesRefVector valueVector) {
         var scratch = new BytesRef();
         int positionCount = groups.getPositionCount();
+        OrdinalBytesRefVector ordinals = valueVector.asOrdinals();
+        int[] entryOrds = null;
+        if (ordinals != null) {
+            entryOrds = filled(new int[ordinals.getDictionaryVector().getPositionCount()]);
+        }
         if (groups.isConstant()) {
             int groupId = groups.getInt(0);
             if (groupId > maxGroupId) {
                 fillNullsUpTo(groupId);
-                builder.appendBytesRef(valueVector.getBytesRef(positionOffset, scratch));
+                set(groupId, intern(valueVector.getBytesRef(positionOffset, scratch)));
                 maxGroupId = groupId;
             }
         } else {
@@ -189,7 +258,18 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
                 int groupId = groups.getInt(p);
                 if (groupId > maxGroupId) {
                     fillNullsUpTo(groupId);
-                    builder.appendBytesRef(valueVector.getBytesRef(positionOffset + p, scratch));
+                    int ord;
+                    if (entryOrds != null) {
+                        int entry = ordinals.getOrdinalsVector().getInt(positionOffset + p);
+                        ord = entryOrds[entry];
+                        if (ord < 0) {
+                            ord = intern(ordinals.getDictionaryVector().getBytesRef(entry, scratch));
+                            entryOrds[entry] = ord;
+                        }
+                    } else {
+                        ord = intern(valueVector.getBytesRef(positionOffset + p, scratch));
+                    }
+                    set(groupId, ord);
                     maxGroupId = groupId;
                 }
             }
@@ -198,7 +278,7 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
 
     private void fillNullsUpTo(int groupId) {
         for (int i = maxGroupId + 1; i < groupId; i++) {
-            builder.appendNull();
+            set(i, -1);
         }
     }
 
@@ -244,7 +324,6 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
         IntVector selected,
         GroupingAggregatorEvaluationContext ctx
     ) {
-        values = builder.build();
         return this::writeSelectedValues;
     }
 
@@ -257,12 +336,14 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
     }
 
     private void writeSelectedValues(Block[] blocks, int offset, IntVector selectedInPage) {
-        if (selectsEveryGroupInOrder(selectedInPage)) {
-            values.incRef();
-            blocks[offset] = values;
+        final int positionCount = selectedInPage.getPositionCount();
+        blocks[offset] = writeDictionary(selectedInPage);
+        if (blocks[offset] != null) {
             return;
         }
-        final int positionCount = selectedInPage.getPositionCount();
+        if (values == null) {
+            values = materialize();
+        }
         final BytesRef scratch = new BytesRef();
         try (var outputBuilder = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
             for (int p = 0; p < positionCount; p++) {
@@ -274,6 +355,64 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
                 }
             }
             blocks[offset] = outputBuilder.build();
+        }
+    }
+
+    /**
+     * The selected groups' values as a dictionary over the distinct entries they reference, or null when a page holds
+     * as many distinct values as half its rows or a group has none.
+     */
+    private BytesRefBlock writeDictionary(IntVector selected) {
+        int positions = selected.getPositionCount();
+        int[] newOrds = new int[positions];
+        int[] remap = new int[Math.toIntExact(dictionary.size())];
+        Arrays.fill(remap, -1);
+        int[] entries = new int[Math.min(positions, remap.length)];
+        int distinct = 0;
+        for (int p = 0; p < positions; p++) {
+            int ord = ordOf(selected.getInt(p));
+            if (ord < 0) {
+                return null;
+            }
+            int n = remap[ord];
+            if (n < 0) {
+                n = distinct++;
+                remap[ord] = n;
+                entries[n] = ord;
+            }
+            newOrds[p] = n;
+        }
+        if (OrdinalBytesRefBlock.isDense(positions, distinct) == false) {
+            return null;
+        }
+        // small dimension values are cheaper to copy out than to carry ordinals for, unlike a packed label set
+        long bytes = 0;
+        BytesRef sizeScratch = new BytesRef();
+        for (int i = 0; i < distinct; i++) {
+            bytes += dictionary.get(entries[i], sizeScratch).length;
+        }
+        if (packed == false && bytes / Math.max(1, distinct) < OrdinalBytesRefBlock.LARGE_ENTRY_BYTES) {
+            return null;
+        }
+        BlockFactory factory = driverContext.blockFactory();
+        IntVector ords = null;
+        BytesRefVector dict = null;
+        try {
+            ords = factory.newIntArrayVector(newOrds, positions);
+            BytesRef scratch = new BytesRef();
+            try (var b = factory.newBytesRefVectorBuilder(distinct)) {
+                for (int i = 0; i < distinct; i++) {
+                    b.appendBytesRef(dictionary.get(entries[i], scratch));
+                }
+                dict = b.build();
+            }
+            OrdinalBytesRefVector vector = new OrdinalBytesRefVector(ords, dict);
+            var result = (packed ? vector.retain() : vector).asBlock();
+            ords = null;
+            dict = null;
+            return result;
+        } finally {
+            Releasables.close(ords, dict);
         }
     }
 
@@ -303,7 +442,7 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
     @Override
     public PartitionSplitter createPartitioningSplitter(CircuitBreaker breaker) {
         if (values == null) {
-            values = builder.build();
+            values = materialize();
         }
         return new BlocksPartitionSplitter(values, driverContext.blockFactory());
     }
@@ -311,19 +450,14 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
     @Override
     public void combinePartition(PartitionedState source, int partition, boolean appendOnly, int[] dstIds, int length) {
         final BytesRefBlock block = ((BlocksPartitionedState) source).blocks[partition];
-        if (appendOnly && length > 0) {
-            assert dstIds[0] > maxGroupId && dstIds[length - 1] == dstIds[0] + length - 1 : "appendOnly ids must be new and consecutive";
-            fillNullsUpTo(dstIds[0]);
-            builder.copyFrom(block, 0, length);
-            maxGroupId = dstIds[length - 1];
-            return;
-        }
         final BytesRef scratch = new BytesRef();
         for (int i = 0; i < length; i++) {
             final int groupId = dstIds[i];
             if (groupId > maxGroupId) {
                 fillNullsUpTo(groupId);
-                builder.copyFrom(block, i, scratch);
+                if (block.isNull(i) == false) {
+                    set(groupId, intern(block.getBytesRef(block.getFirstValueIndex(i), scratch)));
+                }
                 maxGroupId = groupId;
             }
         }
@@ -422,7 +556,7 @@ public final class DimensionValuesByteRefGroupingAggregatorFunction implements G
 
     @Override
     public void close() {
-        Releasables.close(builder, values);
+        Releasables.close(dictionary, values);
     }
 
     @Override

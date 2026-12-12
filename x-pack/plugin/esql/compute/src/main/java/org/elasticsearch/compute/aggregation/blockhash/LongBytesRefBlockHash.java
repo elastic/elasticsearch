@@ -45,6 +45,8 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     private final int longChannel;
     private final int bytesChannel;
     private boolean seenNulls;
+    /** Whether a bytes key came in as a retained dictionary (a packed label set): its keys go out the same way. */
+    private boolean retainedInput;
     private BytesRefHashTable bytesHash;
     private final int emitBatchSize;
     private LongIntBlockHash longIntHash;
@@ -97,6 +99,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
 
     private IntVector addBytesVector(BytesRefVector bytesVector) {
         OrdinalBytesRefVector ordinals = bytesVector.asOrdinals();
+        retainedInput |= ordinals != null && ordinals.isRetained();
         if (ordinals != null && ordinals.isDense()) {
             ordinalAdds++;
             try (var dictHashOrds = addBytesVector(ordinals.getDictionaryVector())) {
@@ -122,6 +125,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
 
     private IntBlock addBytesBlock(BytesRefBlock bytesBlock) {
         OrdinalBytesRefBlock ordinals = bytesBlock.asOrdinals();
+        retainedInput |= ordinals != null && ordinals.isRetained();
         if (ordinals != null && ordinals.isDense()) {
             ordinalAdds++;
             try (var dictHashOrds = addBytesVector(ordinals.getDictionaryVector())) {
@@ -276,8 +280,18 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
             IntVector intVector = intBlock.asVector();
             final BytesRefBlock bytesRefBlock;
             if (intVector != null) {
-                if (OrdinalBytesRefBlock.isDense(selected.getPositionCount(), bytesHash.size())) {
+                // dense by the keys this page selects, not by every key in the hash: a page of a few rows over a large hash
+                // still repeats its few keys
+                boolean largeKeys = bytesHash.size() > 0
+                    && estimatedKeyBytes(bytesHash.getBytesRefs()) / bytesHash.size() >= OrdinalBytesRefBlock.LARGE_ENTRY_BYTES;
+                // a packed label set is too large to copy out per row, while small keys are cheap enough to keep the whole hash check
+                if (largeKeys || retainedInput
+                    ? OrdinalBytesRefBlock.isDense(selected.getPositionCount(), distinctOnPage(intVector))
+                    : OrdinalBytesRefBlock.isDense(selected.getPositionCount(), bytesHash.size())) {
                     bytesRefBlock = readBytesOrdinals(intVector);
+                    if (retainedInput) {
+                        ((OrdinalBytesRefBlock) bytesRefBlock).retain();
+                    }
                 } else {
                     bytesRefBlock = readBytesVector(intVector);
                 }
@@ -296,6 +310,27 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                 Releasables.close(keys);
             }
         }
+    }
+
+    /** The number of distinct ords on the page, counted with a small open-addressing set sized to the page. */
+    private static int distinctOnPage(IntVector ords) {
+        int positions = ords.getPositionCount();
+        int capacity = Integer.highestOneBit(Math.max(4, positions * 2 - 1)) << 1;
+        int[] slots = new int[capacity];
+        Arrays.fill(slots, -1);
+        int mask = capacity - 1, distinct = 0;
+        for (int p = 0; p < positions; p++) {
+            int ord = ords.getInt(p);
+            int i = (ord * 0x9E3779B9) >>> 1 & mask;
+            while (slots[i] != -1 && slots[i] != ord) {
+                i = (i + 1) & mask;
+            }
+            if (slots[i] == -1) {
+                slots[i] = ord;
+                distinct++;
+            }
+        }
+        return distinct;
     }
 
     BytesRefBlock readBytesBlock(IntBlock ords) {

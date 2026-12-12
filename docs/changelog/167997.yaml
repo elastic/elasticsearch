@@ -1,0 +1,6 @@
+area: Snapshot/Restore
+issues:
+ - 167856
+pr: 167997
+summary: "Fix `ByteBuf` leak when `cancel()` races `onNext` in Azure iterator"
+type: bug

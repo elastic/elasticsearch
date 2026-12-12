@@ -568,26 +568,69 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
     }
 
     private Executor buildSingleThreadedExecutor() {
-        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, searchCoordinationExecutor);
-        return r -> throttledTaskRunner.enqueueTask(new ActionListener<>() {
-            @Override
-            public void onResponse(Releasable releasable) {
-                try (releasable) {
-                    r.run();
-                }
-            }
+        return buildSingleThreadedExecutor(searchCoordinationExecutor);
+    }
 
+    /**
+     * Builds an executor that runs the submitted tasks one at a time on the given executor. Field caps uses one per request so that
+     * all the merging of responses happens sequentially. Transport response handlers are submitted as force-executed
+     * {@link AbstractRunnable}s, because every handler must be completed to release the request's resources, so this executor lets
+     * them bypass the queue-length limit of the given executor. Plain {@link Runnable}s, such as the timeout that
+     * {@link SubscribableListener#addTimeout} schedules on this executor for a linked cluster connection and the release of resources
+     * on cancellation, have no way to be notified of a rejection, so they are force-executed too. An {@link AbstractRunnable} that
+     * is rejected is notified via {@link AbstractRunnable#onRejection} and then {@link AbstractRunnable#onAfter}, as the thread pool
+     * does. A plain {@link Runnable} can then only be rejected because the executor is shut down, and is dropped.
+     */
+    static Executor buildSingleThreadedExecutor(Executor searchCoordinationExecutor) {
+        final ThrottledTaskRunner throttledTaskRunner = new ThrottledTaskRunner("field_caps", 1, searchCoordinationExecutor) {
             @Override
-            public void onFailure(Exception e) {
-                if (r instanceof AbstractRunnable abstractRunnable) {
-                    abstractRunnable.onFailure(e);
-                } else {
-                    // should be impossible, we should always submit an AbstractRunnable
-                    logger.error("unexpected failure running " + r, e);
-                    assert false : new AssertionError("unexpected failure running " + r, e);
-                }
+            protected boolean isForceExecution(ActionListener<Releasable> task) {
+                assert task instanceof ThrottledRunnable : task;
+                return ((ThrottledRunnable) task).isForceExecution();
             }
-        });
+        };
+        return r -> throttledTaskRunner.enqueueTask(new ThrottledRunnable(r));
+    }
+
+    /**
+     * Adapts a {@link Runnable} to the {@link ThrottledTaskRunner} task interface.
+     */
+    private record ThrottledRunnable(Runnable runnable) implements ActionListener<Releasable> {
+        boolean isForceExecution() {
+            if (runnable instanceof AbstractRunnable abstractRunnable) {
+                return abstractRunnable.isForceExecution();
+            }
+            return true;
+        }
+
+        @Override
+        public void onResponse(Releasable releasable) {
+            try (releasable) {
+                runnable.run();
+            }
+        }
+
+        /**
+         * Called by the {@link ThrottledTaskRunner} when the underlying executor rejects this task.
+         */
+        @Override
+        public void onFailure(Exception e) {
+            if (runnable instanceof AbstractRunnable abstractRunnable) {
+                try {
+                    abstractRunnable.onRejection(e);
+                } finally {
+                    abstractRunnable.onAfter();
+                }
+            } else {
+                // plain runnables are force-executed, so they are only rejected when the executor is shut down
+                LOGGER.debug(() -> "could not run [" + runnable + "]", e);
+            }
+        }
+
+        @Override
+        public String toString() {
+            return runnable.toString();
+        }
     }
 
     public interface LinkedRequestExecutor<R extends ActionResponse> {

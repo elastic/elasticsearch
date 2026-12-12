@@ -477,7 +477,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.fileList = fileList;
         this.schemaMap = schemaMap != null ? schemaMap : Map.of();
         // Route bound ExternalMetadataAttribute names through VirtualColumnIterator's constant-block
-        // path by unioning them into the partition-column set. Analyzer.bindMetadataFields builds
+        // path by unioning them into the partition-column set. Analyzer.ResolveExternalRelations builds
         // every ExternalMetadataAttribute from exactly two registries, so a third kind would fall
         // through both arms below and silently become an all-null column. Fail loud instead.
         Set<String> metadataNames = ExternalMetadataColumns.metadataNames(attributes);

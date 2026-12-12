@@ -11,6 +11,7 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
@@ -27,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -60,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -629,6 +632,131 @@ public class AnalyzerExternalTests extends ESTestCase {
             "FROM " + DATASET_NAME + " METADATA _bogus",
             containsString("Unresolved metadata pattern [_bogus]")
         );
+    }
+
+    /**
+     * The relation's columns are the dataset's schema, untouched and in order, followed by the {@code METADATA} columns in
+     * the order the clause names them, as an index relation's are.
+     */
+    public void testMetadataColumnsFollowTheSchemaInClauseOrder() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        var leafOutput = externalLeafOutput(
+            analyzeDataset(external(), S3_PATH, "FROM " + DATASET_NAME + " METADATA _file.path, _index, _id")
+        );
+
+        List<String> schema = employeesSchema().stream().map(Attribute::name).toList();
+        List<String> metadata = List.of(FileMetadataColumns.PATH, MetadataAttribute.INDEX, "_id");
+        assertThat(leafOutput.stream().map(Attribute::name).toList(), equalTo(CollectionUtils.concatLists(schema, metadata)));
+        for (Attribute column : leafOutput) {
+            assertThat(column.name(), column instanceof ExternalMetadataAttribute, equalTo(metadata.contains(column.name())));
+        }
+    }
+
+    /**
+     * Without a {@code METADATA} clause the relation's columns are exactly the dataset's schema, and nothing is shadowed.
+     */
+    public void testNoMetadataClauseLeavesTheSchemaAsIs() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        var leafOutput = externalLeafOutput(analyzeDataset(externalCollision(), S3_PATH, "FROM " + DATASET_NAME));
+
+        assertThat(leafOutput.stream().map(Attribute::name).toList(), equalTo(collisionSchema().stream().map(Attribute::name).toList()));
+        assertThat(leafOutput.stream().filter(ExternalMetadataAttribute.class::isInstance).toList(), hasSize(0));
+    }
+
+    /**
+     * A shadowed schema column leaves its place and the {@code METADATA} column of its name is appended after the schema,
+     * so the other schema columns keep their order.
+     */
+    public void testShadowedColumnLeavesItsPlaceAndMetadataGoesLast() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        var leafOutput = externalLeafOutput(analyzeDataset(externalCollision(), S3_PATH, "FROM " + DATASET_NAME + " METADATA _file.path"));
+
+        assertThat(
+            leafOutput.stream().map(Attribute::name).toList(),
+            equalTo(List.of("emp_no", "_id", "first_name", FileMetadataColumns.PATH))
+        );
+        assertThat(leafOutput.get(3), instanceOf(ExternalMetadataAttribute.class));
+        assertThat(leafOutput.get(1), not(instanceOf(ExternalMetadataAttribute.class)));
+        assertWarnings(Analyzer.shadowedExternalColumnsWarning(DATASET_NAME, List.of(FileMetadataColumns.PATH)));
+    }
+
+    /**
+     * In a clause mixing names a dataset answers with one it does not, only the unknown name is reported.
+     */
+    public void testOnlyTheUnknownNameInAMixedClauseIsReported() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        String message = datasetError(
+            external(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " METADATA _file.path, _bogus, _index",
+            containsString("Unresolved metadata pattern [_bogus]")
+        );
+        assertThat(message, not(containsString("[" + FileMetadataColumns.PATH + "]")));
+        assertThat(message, not(containsString("[" + MetadataAttribute.INDEX + "]")));
+    }
+
+    /**
+     * Every name a dataset answers, read from the two registries rather than listed here, binds to a column of its
+     * registered type, so a name added to either registry is covered without touching this test.
+     */
+    public void testEveryRegisteredMetadataNameBindsWithItsType() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        Map<String, DataType> expected = new LinkedHashMap<>();
+        for (String name : ExternalMetadataColumns.STANDARD_NAMES) {
+            expected.put(name, MetadataAttribute.dataType(name));
+        }
+        expected.putAll(FileMetadataColumns.COLUMNS);
+        for (var entry : expected.entrySet()) {
+            var leafOutput = externalLeafOutput(
+                analyzeDataset(external(), S3_PATH, "FROM " + DATASET_NAME + " METADATA " + entry.getKey())
+            );
+            Attribute column = leafOutput.get(leafOutput.size() - 1);
+            assertThat(entry.getKey(), column, instanceOf(ExternalMetadataAttribute.class));
+            assertThat(entry.getKey(), column.name(), equalTo(entry.getKey()));
+            assertThat(entry.getKey(), column.dataType(), equalTo(entry.getValue()));
+        }
+    }
+
+    /**
+     * Two reads of one dataset each get {@code METADATA} columns of their own, as two reads of an index do.
+     */
+    public void testEachReadGetsItsOwnMetadataColumns() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH));
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        List<DatasetField> schema = List.of(datasetColumn("id", LONG, false));
+        List<LogicalPlan> reads = List.of(datasetRead(sources, "sales", schema, metadata), datasetRead(sources, "sales", schema, metadata));
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        var leaves = new ArrayList<ExternalRelation>();
+        analyzeUnion(testAnalyzer, reads).forEachDown(ExternalRelation.class, leaves::add);
+
+        assertThat(leaves, hasSize(2));
+        Attribute first = leaves.get(0).output().get(1);
+        Attribute second = leaves.get(1).output().get(1);
+        assertThat(first, instanceOf(ExternalMetadataAttribute.class));
+        assertThat(second, instanceOf(ExternalMetadataAttribute.class));
+        assertThat(first.name(), equalTo(FileMetadataColumns.PATH));
+        assertThat(second.name(), equalTo(FileMetadataColumns.PATH));
+        assertNotEquals(first.id(), second.id());
+    }
+
+    /**
+     * A read whose source did not resolve is left unresolved, so the error names the missing source.
+     */
+    public void testUnresolvedSourceIsReported() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH));
+        LogicalPlan read = datasetRead(new HashMap<>(), "sales", List.of(datasetColumn("id", LONG, false)), metadata);
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(Map.of()));
+
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzeUnion(testAnalyzer, List.of(read)));
+        assertThat(e.getMessage(), containsString("Unknown external table or Parquet file [" + S3_PATH + "]"));
     }
 
     public void testMetadataIdWinsOverPhysicalColumn() {

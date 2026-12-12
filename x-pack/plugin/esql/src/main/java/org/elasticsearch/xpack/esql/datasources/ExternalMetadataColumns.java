@@ -89,7 +89,7 @@ public final class ExternalMetadataColumns {
     }
 
     /**
-     * Every standard metadata name an external relation can bind. {@code Analyzer.bindMetadataFields}
+     * Every standard metadata name an external relation can bind. {@code Analyzer.ResolveExternalRelations}
      * consults this set, so a standard name outside it resolves the way an unknown name does. It is
      * {@link #PER_FILE_CONSTANT_NAMES} plus the names a relation binds but the reader does not
      * produce. For namespace protection use {@link #RESERVED_NAMES}, which is wider.

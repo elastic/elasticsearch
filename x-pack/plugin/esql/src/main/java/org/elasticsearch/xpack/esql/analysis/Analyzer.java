@@ -1122,22 +1122,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * This rule creates {@link ExternalRelation} nodes from any SourceMetadata,
      * avoiding the need for source-specific logical plan nodes in core ESQL code.
      * <p>
-     * Binds the user's {@code METADATA ...} clause. Every name in
-     * {@link ExternalMetadataColumns#STANDARD_NAMES}
-     * ({@code _index}, {@code _score}, {@code _ignored}, ...) and every name in
-     * {@link FileMetadataColumns#COLUMNS}
-     * ({@code _file.path}, {@code _file.name}, ...) becomes an {@link ExternalMetadataAttribute} of
-     * the registered type. {@code _id}, {@code _version} and {@code _source} are among the standard
-     * names and bind to a column that is SQL NULL on every row, because a file holds no document
-     * identity, no document version and no stored source. A same-named physical column is dropped
-     * and a warning is deferred; the engine-generated value is used. Unknown names propagate as-is
-     * for the verifier to flag with the existing "Unresolved metadata pattern" diagnostic.
+     * The relation's columns are the source's schema followed by the resolved {@code METADATA} columns, as
+     * {@link ResolveTable} builds an index's. A schema column of the same name as one of those is dropped
+     * and a warning is deferred; the engine-generated value is used. The names that did not resolve are
+     * carried on {@link ExternalRelation#metadataFields()}, for the verifier to report, along with an injected
+     * {@code _doc}, which passes through.
      */
     private static class ResolveExternalRelations extends ParameterizedAnalyzerRule<UnresolvedExternalRelation, AnalyzerContext> {
 
         @Override
         protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
-            // Extract the table path from the expression
             String tablePath = extractTablePath(plan.tablePath());
             if (tablePath == null) {
                 // Path is not a simple literal (e.g., it's a parameter reference)
@@ -1153,108 +1147,68 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return plan;
             }
 
-            var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, datasetFieldsAsAttributes(plan.source(), metadata.schema()), context);
-            ExternalRelation relation = new ExternalRelation(
+            List<Attribute> metadata = new ArrayList<>();
+            List<NamedExpression> unresolvedMetadata = new ArrayList<>();
+            for (NamedExpression item : resolveMetadata(plan.source(), plan.metadataFields())) {
+                if (item instanceof ExternalMetadataAttribute resolved) {
+                    metadata.add(resolved);
+                } else {
+                    unresolvedMetadata.add(item);
+                }
+            }
+
+            var sourceMetadata = resolvedSource.metadata();
+            var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema());
+            dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
+            attributes.addAll(metadata);
+
+            return new ExternalRelation(
                 plan.source(),
                 tablePath,
-                metadata,
-                bindResult.schema(),
+                sourceMetadata,
+                attributes,
                 resolvedSource.fileList(),
                 resolvedSource.schemaMap(),
                 plan.datasetName(),
-                bindResult.unresolvedMetadata(),
+                List.copyOf(unresolvedMetadata),
                 resolvedSource.declaredReadSpec()
             );
-            return relation;
         }
 
         /**
-         * Result of {@link #bindMetadataFields}: the enriched schema (resolved standard /
-         * {@code _file.*} names appended to the base schema) and the list of metadata expressions the
-         * bind could not resolve. The unresolved list is threaded
-         * through to {@link ExternalRelation#metadataFields()} so the verifier's
-         * {@code checkUnresolvedAttributes} walk fires the indexed-equivalent
-         * {@code "Unresolved metadata pattern [...]"} error.
+         * Resolves the user's {@code METADATA ...} clause against the names a dataset answers, by exact name; unlike an
+         * index's, a dataset's clause expands no patterns, and the first occurrence of a name wins. Every name in
+         * {@link ExternalMetadataColumns#STANDARD_NAMES} ({@code _index}, {@code _score}, {@code _ignored}, ...) and every
+         * name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
+         * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
+         * {@code _source} are among the standard names and bind to a column that is SQL NULL on every row, because a file
+         * holds no document identity, no document version and no stored source. Any other name is returned as written.
          */
-        private record MetadataBindResult(List<Attribute> schema, List<? extends NamedExpression> unresolvedMetadata) {}
-
-        /**
-         * Walks the user's METADATA clause. Names in
-         * {@link ExternalMetadataColumns#STANDARD_NAMES} or
-         * {@link FileMetadataColumns#COLUMNS} are bound
-         * to an {@link ExternalMetadataAttribute} appended to the source's natural schema. A
-         * same-named physical column is dropped from that schema (every attribute of that name,
-         * so a repeated header cannot leave a survivor) and a warning is deferred through
-         * {@code context}. Names in neither stay as
-         * {@code UnresolvedMetadataAttributeExpression} in the returned {@code unresolvedMetadata}
-         * list: the verifier picks them up via the relation's expression walk and fires its native
-         * {@code "Unresolved metadata pattern [...]"} error, matching the diagnostic indexed
-         * {@code FROM x METADATA _typo} produces.
-         */
-        private static MetadataBindResult bindMetadataFields(
-            UnresolvedExternalRelation plan,
-            List<Attribute> baseSchema,
-            AnalyzerContext context
-        ) {
-            if (plan.metadataFields().isEmpty()) {
-                return new MetadataBindResult(baseSchema, List.of());
-            }
-            Set<String> baseNames = new LinkedHashSet<>();
-            for (Attribute a : baseSchema) {
-                baseNames.add(a.name());
-            }
-            Set<String> emitted = new LinkedHashSet<>();
-            List<String> shadowed = null;
-            List<Attribute> enriched = null;
-            List<NamedExpression> unresolved = null;
-            for (NamedExpression requested : plan.metadataFields()) {
+        private static List<NamedExpression> resolveMetadata(Source source, List<NamedExpression> requested) {
+            Set<String> bound = new HashSet<>();
+            List<NamedExpression> metadata = new ArrayList<>(requested.size());
+            for (NamedExpression item : requested) {
                 // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
-                // (whose name() throws); EXTERNAL's parser threads plain UnresolvedAttribute. Resolve
-                // the textual name from either shape without invoking the throwing accessor.
-                String name = MetadataAttribute.metadataName(requested);
-                if (emitted.contains(name)) {
-                    continue;
-                }
-                // The standard metadata names a dataset answers. _id, _version and _source are among
-                // them and bind to an all-NULL column: a file holds no document identity, version or
-                // stored source. The _file.* family is the other half, resolved just below.
+                // (whose name() throws); the parser's injected _file.* names are plain UnresolvedAttribute.
+                // Resolve the textual name from either shape without invoking the throwing accessor.
+                String name = MetadataAttribute.metadataName(item);
                 DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
                 if (type == null) {
                     type = FileMetadataColumns.COLUMNS.get(name);
                 }
                 if (type == null) {
                     // A name a dataset does not answer. Forwarded as-is: it already carries the message the
-                    // verifier reports through ExternalRelation#metadataFields(), and forwarding keeps _doc
-                    // (injected by TS_INFO / METRICS_INFO, never typed by the user) on its pass-through path.
-                    if (unresolved == null) {
-                        unresolved = new ArrayList<>();
-                    }
-                    unresolved.add(requested);
-                    continue;
+                    // verifier reports, and forwarding keeps _doc (injected by TS_INFO / METRICS_INFO, never
+                    // typed by the user) on its pass-through path.
+                    metadata.add(item);
+                } else if (bound.add(name)) {
+                    metadata.add(new ExternalMetadataAttribute(source, name, type));
                 }
-                if (enriched == null) {
-                    enriched = new ArrayList<>(baseSchema);
-                }
-                if (baseNames.contains(name)) {
-                    enriched.removeIf(a -> a.name().equals(name));
-                    if (shadowed == null) {
-                        shadowed = new ArrayList<>();
-                    }
-                    shadowed.add(name);
-                }
-                enriched.add(new ExternalMetadataAttribute(plan.source(), name, type));
-                emitted.add(name);
             }
-            if (shadowed != null) {
-                context.deferredHeaderWarnings().add(shadowedExternalColumnsWarning(plan.datasetName(), shadowed));
-            }
-            List<Attribute> resolvedSchema = enriched == null ? baseSchema : List.copyOf(enriched);
-            List<? extends NamedExpression> unresolvedList = unresolved == null ? List.of() : List.copyOf(unresolved);
-            return new MetadataBindResult(resolvedSchema, unresolvedList);
+            return metadata;
         }
 
-        private String extractTablePath(Expression tablePath) {
+        private static String extractTablePath(Expression tablePath) {
             if (tablePath instanceof Literal literal && literal.value() != null) {
                 Object value = literal.value();
                 if (value instanceof BytesRef) {
@@ -1263,6 +1217,30 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return value.toString();
             }
             return null;
+        }
+
+        /**
+         * Drops from {@code schema} every column a {@code METADATA} column shadows (every attribute of that name, so a
+         * repeated header cannot leave a survivor), and defers one warning naming them through {@code context}.
+         */
+        private static void dropShadowedColumns(
+            List<Attribute> schema,
+            List<Attribute> metadata,
+            String datasetName,
+            AnalyzerContext context
+        ) {
+            List<String> shadowed = null;
+            for (Attribute m : metadata) {
+                if (schema.removeIf(a -> a.name().equals(m.name()))) {
+                    if (shadowed == null) {
+                        shadowed = new ArrayList<>();
+                    }
+                    shadowed.add(m.name());
+                }
+            }
+            if (shadowed != null) {
+                context.deferredHeaderWarnings().add(shadowedExternalColumnsWarning(datasetName, shadowed));
+            }
         }
     }
 

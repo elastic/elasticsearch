@@ -13,14 +13,19 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
+import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.esql.datasource.gzip.GzipDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -34,24 +39,35 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.junit.After;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.SocketException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
+import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 
@@ -62,6 +78,8 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
 
     private static final int REGION_SIZE = 64 * 1024;
     private static final int CACHE_SIZE = 16 * REGION_SIZE;
+    /** The default region size, sixteen stream chunks. */
+    private static final int PRODUCTION_REGION_SIZE = 4 * 1024 * 1024;
     private static final DirectBufferFactory HEAP = length -> new DirectReadBuffer(ByteBuffer.allocate(length), () -> {});
 
     private DeterministicTaskQueue taskQueue;
@@ -74,11 +92,24 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
     }
 
     private void startCache(Executor fillExecutor, long maxFillHeap) throws IOException {
+        startCache(fillExecutor, maxFillHeap, Long.MAX_VALUE);
+    }
+
+    private void startCache(Executor fillExecutor, long maxFillHeap, long maxStreamHeap) throws IOException {
+        startCache(fillExecutor, maxFillHeap, maxStreamHeap, REGION_SIZE);
+    }
+
+    /**
+     * Starts the cache with {@code regionSize} regions, sixteen of them. The tests mostly use regions smaller than a stream chunk, so a
+     * chunk always ends at its region's end; {@link #PRODUCTION_REGION_SIZE} is the default region size, sixteen chunks long, where a
+     * chunk ends inside its region and one region is written by several chunks.
+     */
+    private void startCache(Executor fillExecutor, long maxFillHeap, long maxStreamHeap, int regionSize) throws IOException {
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
-            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(16L * REGION_SIZE).getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(REGION_SIZE).getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(REGION_SIZE).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(16L * regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
             .put("path.home", createTempDir())
             .build();
         taskQueue = new DeterministicTaskQueue();
@@ -93,7 +124,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             new DefaultEvictionPolicy<>(),
             DatasetByteCache.CACHE_FILE_NAME
         );
-        cache = new DatasetByteCache(service, fillExecutor, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, maxFillHeap);
+        cache = new DatasetByteCache(service, fillExecutor, EsqlPlugin.EXTERNAL_CACHE_FILL_THREAD_POOL_NAME, maxFillHeap, maxStreamHeap);
     }
 
     @After
@@ -135,6 +166,51 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("the second read must not reach the store", afterFirst, store.fetches.get());
     }
 
+    public void testStreamIsServedFromCacheAndSharedWithRangeReads() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE + 999;
+        byte[] content = store.put("s3://bucket/c.ndjson", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/c.ndjson"));
+
+        long start = 1000;
+        long length = size - 2000;
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("the span touches three regions and is still one request, as without the cache", 1, store.fetches.get());
+
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertArrayEquals(slice(content, 2 * REGION_SIZE, 4096), readBlocking(object, 2 * REGION_SIZE, 4096));
+        assertArrayEquals(slice(content, REGION_SIZE + 10, 300), readAsync(object, REGION_SIZE + 10, 300));
+        assertEquals("a cached stream and range reads inside it reach no store", 1, store.fetches.get());
+    }
+
+    /**
+     * A stream that starts inside a region, as a split of a text file does, still makes one request across the regions it spans. Read
+     * again, it reaches no store, although nothing ever read the start of its first region.
+     */
+    public void testColdStreamStartingInsideARegionIsOneRequest() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 4 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/split.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/split.csv"));
+
+        long start = REGION_SIZE / 2 + 5000;
+        long length = 2 * REGION_SIZE;
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("one request, as without the cache", 1, store.fetches.get());
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("the second stream reached no store", 1, store.fetches.get());
+    }
+
     /** A fill the retry layer retries allocates a buffer per attempt against one heap reservation, and succeeds. */
     public void testRetriedAsyncFillAllocatesPerAttempt() throws Exception {
         startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE, 1024 * 1024);
@@ -148,6 +224,99 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("the fill's heap reservation is released once, after its last buffer", 0L, cache.fillHeapInUse());
         assertArrayEquals(slice(content, 1000, 9000), readAsync(object, 1000, 9000));
         assertEquals("the second read is a hit", 1, store.fetches.get());
+    }
+
+    /**
+     * A reader that stops after a few kilobytes of a long cold stream, as a record-boundary probe does, fetches what it read: the
+     * stream's request is the uncached one, and its bytes are pulled at the reader's pace. Read again, the same bytes reach no store.
+     */
+    public void testColdStreamReadBrieflyFetchesWhatItReads() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/probe.csv", 5 * REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/probe.csv"));
+
+        try (InputStream in = object.newStream(0, 262_144)) {
+            assertArrayEquals(slice(content, 0, 8192), in.readNBytes(8192));
+        }
+        assertEquals(List.of(new Request(0, 262_144)), store.requests);
+        assertEquals("the bytes read and no more", 8192L, store.bytesRead.get());
+
+        fills.runAll();
+        try (InputStream in = object.newStream(0, 262_144)) {
+            assertArrayEquals(slice(content, 0, 8192), in.readNBytes(8192));
+        }
+        assertEquals("the second read reached no store", 1, store.fetches.get());
+        assertEquals(8192L, store.bytesRead.get());
+    }
+
+    /**
+     * A probe that starts and stops inside pages reads the partial page before its first byte and the rest of the page it stops in,
+     * so the pages are cached whole and the same probe run again reaches no store.
+     */
+    public void testColdProbeInsidePagesIsCachedWhole() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 4 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/probe.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/probe.csv"));
+
+        long start = 1000;
+        try (InputStream in = object.newStream(start, size - start)) {
+            assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
+        }
+        assertEquals(List.of(new Request(0, size)), store.requests);
+        assertEquals("the head pad, the bytes read, and the rest of the last page", 12_288L, store.bytesRead.get());
+        assertEquals(1000L + 3096L, (long) cache.counters().snapshot().get("stream_pad_bytes"));
+
+        fills.runAll();
+        try (InputStream in = object.newStream(start, size - start)) {
+            assertArrayEquals(slice(content, start, 8192), in.readNBytes(8192));
+        }
+        assertEquals("the second probe reached no store", 1, store.fetches.get());
+        assertEquals(12_288L, store.bytesRead.get());
+    }
+
+    /** A cold stream whose middle another read already cached reads through that part: one request, as without the cache. */
+    public void testColdStreamAroundACachedPartIsOneRequest() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE + 999;
+        byte[] content = store.put("s3://bucket/m.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/m.csv"));
+
+        assertArrayEquals(slice(content, REGION_SIZE + 8192, 4096), readAsync(object, REGION_SIZE + 8192, 4096));
+        assertEquals(1, store.fetches.get());
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertEquals("the stream made one request", 2, store.fetches.get());
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertEquals("the second stream reached no store", 2, store.fetches.get());
+    }
+
+    /** A split of an object larger than the cache is cached when the split itself fits: the guard is on the span read. */
+    public void testSplitOfAnObjectLargerThanTheCacheIsCached() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 2 * CACHE_SIZE;
+        byte[] content = store.put("s3://bucket/big.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/big.csv"));
+
+        long start = 4 * REGION_SIZE;
+        long length = 2 * REGION_SIZE;
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        int afterFirst = store.fetches.get();
+        try (InputStream in = object.newStream(start, length)) {
+            assertArrayEquals(slice(content, start, (int) length), in.readAllBytes());
+        }
+        assertEquals("the second read of the split must not reach the store", afterFirst, store.fetches.get());
     }
 
     public void testRewrittenObjectIsNotServedStale() throws Exception {
@@ -210,6 +379,67 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals(1, store.fetches.get());
     }
 
+    /** A blocking reader filling its own gap is woken by closing the storage object, as an uncached reader is. */
+    public void testBlockingReaderIsWokenByClosingTheObject() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.blockStreams = true;
+        store.put("s3://bucket/g.csv", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/g.csv"));
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        Thread reader = new Thread(() -> {
+            try (InputStream in = object.newStream(0, REGION_SIZE)) {
+                in.read(new byte[100]);
+            } catch (Exception e) {
+                failure.set(e);
+            } finally {
+                done.countDown();
+            }
+        });
+        reader.start();
+        assertTrue(store.streamParked.await(10, TimeUnit.SECONDS));
+        object.close();
+        assertTrue("the reader returns once the object is closed", done.await(10, TimeUnit.SECONDS));
+        assertNotNull(failure.get());
+        assertTrue(failure.get() instanceof IOException);
+    }
+
+    /**
+     * Closing a stream from another thread aborts its request and wakes its reader, as cancelling an uncached stream does, and leaves
+     * no heap reserved and nothing claimed in the cache.
+     */
+    public void testClosingAStreamFromAnotherThreadAbortsItsRequest() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.blockStreams = true;
+        byte[] content = store.put("s3://bucket/h.csv", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/h.csv"));
+        InputStream stream = object.newStream(0, REGION_SIZE);
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        Thread reader = new Thread(() -> {
+            try {
+                stream.read(new byte[100]);
+            } catch (Exception e) {
+                failure.set(e);
+            } finally {
+                done.countDown();
+            }
+        });
+        reader.start();
+        assertTrue(store.streamParked.await(10, TimeUnit.SECONDS));
+        stream.close();
+        assertTrue("the reader returns once its stream is closed", done.await(10, TimeUnit.SECONDS));
+        assertTrue(failure.get() instanceof IOException);
+        reader.join();
+        assertEquals(0L, cache.streamHeapInUse());
+        store.blockStreams = false;
+        assertArrayEquals("nothing was left claimed", slice(content, 0, 100), readAsync(object, 0, 100));
+    }
+
     /**
      * A reader cold on bytes another reader is fetching makes its own request, as it would without the cache, and does not wait for
      * the other one: the other's failure (a cancelled query's, say) is only the other's.
@@ -255,6 +485,28 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals("object changed", e.getMessage());
         assertEquals("the failed fetch is not issued a second time around the cache", 1, store.fetches.get());
         assertEquals(0, cache.counters().fallbacks.sum());
+    }
+
+    /** A stream whose refill failed returns no bytes of the refill before it on the next read. */
+    public void testReadAfterAFailedRefillReturnsNoStaleBytes() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/o.csv", 3 * REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/o.csv"));
+        // The first region is cached already, so the stream's first refill makes no request and the one for the second region is
+        // the stream's first.
+        assertArrayEquals(slice(content, 0, REGION_SIZE), readBlocking(object, 0, REGION_SIZE));
+        try (InputStream stream = object.newStream(0, content.length)) {
+            byte[] first = stream.readNBytes(REGION_SIZE);
+            assertArrayEquals(slice(content, 0, REGION_SIZE), first);
+            store.failRequests = new IllegalStateException("unavailable");
+            byte[] next = new byte[100];
+            expectThrows(IllegalStateException.class, () -> stream.read(next, 0, next.length));
+            expectThrows(IllegalStateException.class, () -> stream.read(next, 0, next.length));
+            store.failRequests = null;
+            assertEquals(next.length, stream.read(next, 0, next.length));
+            assertArrayEquals("the stream resumes where the failed refill was", slice(content, REGION_SIZE, next.length), next);
+        }
     }
 
     /** An async fill whose fetch throws as it starts fails its reader, and leaves no gap behind that later readers wait on forever. */
@@ -417,6 +669,1061 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertEquals(1L, cache.counters().fillsRefusedForHeap.sum());
         assertEquals(0L, cache.counters().fillBytes.sum());
         assertEquals(0L, cache.fillHeapInUse());
+    }
+
+    /**
+     * The bypass of a warm stream reads only the bytes the stream holds: it reaches no store, as there is no connection to drain.
+     */
+    public void testWithoutResumeOfAWarmStreamReadsOnlyWhatItHolds() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/n.ndjson", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/n.ndjson"));
+        try (InputStream in = object.newStream(0, size)) {
+            in.readAllBytes();
+        }
+        assertEquals(1, store.fetches.get());
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(slice(content, 0, 100), in.readNBytes(100));
+            InputStream bypass = ResumeBypassingStorageObject.withoutResume(object, in);
+            assertArrayEquals("the first cache read holds its region", slice(content, 100, REGION_SIZE - 100), bypass.readAllBytes());
+            assertEquals("the bypass reached no store", 1, store.fetches.get());
+        }
+    }
+
+    /**
+     * The bypass of a cold stream reads the rest of the stream's own request, as the bypass of an uncached stream does: no second
+     * request, a fault there reaches the reader, and the bytes read through it are still cached.
+     */
+    public void testWithoutResumeOfAColdStreamReadsItsRequest() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 3 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/w.ndjson", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/w.ndjson"));
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(slice(content, 0, 100), in.readNBytes(100));
+            InputStream bypass = ResumeBypassingStorageObject.withoutResume(object, in);
+            assertArrayEquals(slice(content, 100, size - 100), bypass.readAllBytes());
+        }
+        assertEquals(List.of(new Request(0, size)), store.requests);
+        fills.runAll();
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+        assertEquals("the bytes read through the bypass were cached", 1, store.fetches.get());
+
+        // A fault in the bypass reaches the reader and opens no second request.
+        store.put("s3://bucket/w2.ndjson", size, "v1");
+        StorageObject faulty = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/w2.ndjson"));
+        try (InputStream in = faulty.newStream(0, size)) {
+            in.readNBytes(100);
+            store.failAfterBytes = 5000;
+            InputStream bypass = ResumeBypassingStorageObject.withoutResume(faulty, in);
+            IOException e = expectThrows(IOException.class, bypass::readAllBytes);
+            assertEquals("connection reset", e.getMessage());
+        } finally {
+            store.failAfterBytes = -1;
+        }
+        assertEquals(2, store.fetches.get());
+    }
+
+    /** A cold stream makes the uncached stream's one request and reads its bytes; once written behind, the same stream reads nothing. */
+    public void testColdStreamIsTheUncachedRequestAndWarmStreamReadsNothing() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t1.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t1.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 70_000, null));
+        assertEquals(List.of(new Request(0, size)), store.requests);
+        assertEquals((long) size, store.bytesRead.get());
+
+        fills.runAll();
+        assertArrayEquals(content, readSpan(object, 0, size, size, 70_000, null));
+        assertEquals("the warm stream reached no store", 1, store.fetches.get());
+        assertEquals((long) size, store.bytesRead.get());
+        Map<String, Long> counters = cache.counters().snapshot();
+        assertEquals(1L, (long) counters.get("stream_requests"));
+        assertEquals(1L, (long) counters.get("streams_fully_cached"));
+        assertEquals((long) size, (long) counters.get("stream_bytes_from_cache"));
+        assertEquals((long) size, (long) counters.get("stream_bytes_from_store"));
+        assertEquals(0L, (long) counters.get("fallbacks"));
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A span that starts and ends inside pages is read with one request widened to whole pages, the most it reads beyond the uncached
+     * stream: 1,808 bytes before the span and 2,992 after it. Read again, the span reaches no store, although the start of its first
+     * region was never read.
+     */
+    public void testColdStreamInsidePagesReadsItsPadsOnce() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t2.csv", size, "v1");
+        StorageObject uncached = store.provider().newObject(StoragePath.of("s3://bucket/t2.csv"));
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t2.csv"));
+
+        assertArrayEquals(slice(content, 10_000, 200_000), readSpan(uncached, 10_000, 200_000, 200_000, 4096, null));
+        assertEquals(200_000L, store.bytesRead.get());
+        store.requests.clear();
+        store.bytesRead.set(0);
+
+        assertArrayEquals(slice(content, 10_000, 200_000), readSpan(object, 10_000, 200_000, 200_000, 4096, null));
+        assertEquals(List.of(new Request(8192, 204_800)), store.requests);
+        assertEquals(204_800L, store.bytesRead.get());
+        assertEquals(1808L + 2992L, (long) cache.counters().snapshot().get("stream_pad_bytes"));
+
+        fills.runAll();
+        int requests = store.requests.size();
+        long bytes = store.bytesRead.get();
+        assertArrayEquals(slice(content, 10_000, 200_000), readSpan(object, 10_000, 200_000, 200_000, 4096, null));
+        assertEquals(requests, store.requests.size());
+        assertEquals(bytes, store.bytesRead.get());
+    }
+
+    /**
+     * The reading thread does no cache work: with a fill pool that never runs, a cold stream returns every byte with its one request
+     * and the cache file is neither written nor read.
+     */
+    public void testColdStreamDoesNoCacheWorkOnTheReadingThread() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t4.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t4.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals(1, store.fetches.get());
+        assertEquals("no cache file write", 0L, service.getStats().writeCount());
+        assertEquals("no cache file read", 0L, service.getStats().readCount());
+        assertFalse("the writes wait on the fill pool", fills.tasks.isEmpty());
+    }
+
+    /** A fill pool that rejects the writes costs the reader nothing: its bytes are not cached, and the heap they held is released. */
+    public void testRejectedWritesAreDropped() throws Exception {
+        startCache(command -> { throw new EsRejectedExecutionException("rejected"); });
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t5.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t5.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals(1, store.fetches.get());
+        assertEquals((long) size, (long) cache.counters().snapshot().get("tee_bytes_dropped_rejected"));
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals("nothing was cached, so the second stream makes its own request", 2, store.fetches.get());
+    }
+
+    /** With no heap for the chunks to be written, a stream passes its bytes on and caches none, at no cost to the reader. */
+    public void testNoStreamHeapCachesNothing() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills, Long.MAX_VALUE, 0);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t6.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t6.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals(1, store.fetches.get());
+        assertTrue(fills.tasks.isEmpty());
+        assertEquals((long) size, (long) cache.counters().snapshot().get("tee_bytes_dropped_heap"));
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals("two requests, as without the cache", 2, store.fetches.get());
+    }
+
+    /**
+     * A stream that drops a chunk caches nothing after it, so the cache holds a prefix of the span and the next stream's one request
+     * reads only what is not cached. Were the chunks after the hole cached, that request would read them again from storage.
+     */
+    public void testStreamCachesNothingAfterADroppedChunk() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        AtomicInteger writes = new AtomicInteger();
+        startCache(command -> {
+            if (writes.incrementAndGet() == 2) {
+                throw new EsRejectedExecutionException("rejected");
+            }
+            fills.execute(command);
+        });
+        FakeStore store = new FakeStore();
+        int size = 5 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/t6b.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t6b.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals("only the chunk before the refused one is written", 1, fills.tasks.size());
+        fills.runAll();
+        Map<String, Long> counters = cache.counters().snapshot();
+        assertEquals((long) REGION_SIZE, (long) counters.get("fill_bytes"));
+        assertEquals((long) size - REGION_SIZE, (long) counters.get("tee_bytes_dropped_rejected"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        fills.runAll();
+        assertEquals(List.of(new Request(0, size), new Request(REGION_SIZE, size - REGION_SIZE)), store.requests);
+        counters = cache.counters().snapshot();
+        assertEquals("no byte the cache held was read from storage again", 0L, (long) counters.get("tee_bytes_already_cached"));
+        assertEquals((long) size, (long) counters.get("fill_bytes"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals("the third stream reached no store", 2, store.fetches.get());
+    }
+
+    /** Writes still queued when the cache closes fail on their own: the reader had its bytes, and the heap they held is released. */
+    public void testWritesQueuedWhenTheCacheClosesAreDropped() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t7.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t7.csv"));
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertTrue(cache.streamHeapInUse() > 0);
+        DatasetByteCache closed = cache;
+        cache = null;
+        closed.close();
+        fills.runAll();
+        assertEquals(0L, closed.streamHeapInUse());
+        assertEquals((long) size, (long) closed.counters().snapshot().get("tee_bytes_dropped_write_failed"));
+    }
+
+    /** A stream whose span starts cached serves the cached prefix and makes one request from the first byte that is not cached. */
+    public void testStreamServesItsCachedPrefixThenRequestsTheRest() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t8.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t8.csv"));
+        assertArrayEquals(slice(content, 0, 131_072), readBlocking(object, 0, 131_072));
+        fills.runAll();
+        store.requests.clear();
+        store.bytesRead.set(0);
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals(List.of(new Request(131_072, 196_608)), store.requests);
+        assertEquals(196_608L, store.bytesRead.get());
+        assertEquals(131_072L, (long) cache.counters().snapshot().get("stream_bytes_from_cache"));
+        assertEquals(1L, (long) cache.counters().snapshot().get("stream_switches_to_store"));
+    }
+
+    /**
+     * Once a stream has switched to its request it stays on it: cached bytes after the first gap come from the request too, never
+     * from a second one.
+     */
+    public void testStreamSwitchesToItsRequestOnce() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t9.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t9.csv"));
+        readBlocking(object, 0, 65_536);
+        readBlocking(object, 131_072, 65_536);
+        fills.runAll();
+        store.requests.clear();
+
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, null));
+        assertEquals(List.of(new Request(65_536, 262_144)), store.requests);
+        fills.runAll();
+        assertEquals(
+            "the cached region after the gap was read again and its write skipped",
+            65_536L,
+            (long) cache.counters().snapshot().get("tee_bytes_already_cached")
+        );
+    }
+
+    /** A warm stream whose regions are evicted under it makes one request, from where it is, and falls back to nothing else. */
+    public void testWarmStreamEvictedUnderItMakesOneRequest() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t10.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t10.csv"));
+        readSpan(object, 0, size, size, 70_000, null);
+        fills.runAll();
+        store.requests.clear();
+
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(slice(content, 0, REGION_SIZE), in.readNBytes(REGION_SIZE));
+            assertTrue(service.forceEvict(k -> true) > 0);
+            assertArrayEquals(slice(content, REGION_SIZE, size - REGION_SIZE), in.readAllBytes());
+        }
+        assertEquals(List.of(new Request(REGION_SIZE, size - REGION_SIZE)), store.requests);
+        assertEquals(0L, (long) cache.counters().snapshot().get("fallbacks"));
+    }
+
+    /** A cold stream whose regions are evicted while it reads carries on with its one request. */
+    public void testColdStreamEvictedUnderItKeepsItsRequest() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/t11.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t11.csv"));
+        assertArrayEquals(content, readSpan(object, 0, size, size, 10_000, () -> {
+            fills.runAll();
+            service.forceEvict(k -> true);
+        }));
+        assertEquals(1, store.fetches.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A stream does not wait for another reader's fetch of its bytes: with an async read's request in flight, the stream reads the
+     * range with its own request, as it would without the cache, and caches it; the async read's write behind it is then skipped.
+     */
+    public void testStreamDoesNotWaitForAnotherReadersFill() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        store.parkAsync = true;
+        byte[] content = store.put("s3://bucket/t12.parquet", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t12.parquet"));
+
+        PlainActionFuture<DirectReadBuffer> async = new PlainActionFuture<>();
+        object.startReadBytesAsync(0, REGION_SIZE, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, async);
+        fills.runAll();
+        assertEquals("the async read's request is in flight", 1, store.parked.size());
+
+        assertArrayEquals(content, readSpan(object, 0, REGION_SIZE, REGION_SIZE, 10_000, null));
+        assertFalse(async.isDone());
+        assertEquals("the stream's own request; the async read's is still parked", 1, store.fetches.get());
+        fills.runAll();
+        assertEquals((long) REGION_SIZE, cache.counters().fillBytes.sum());
+
+        store.parkAsync = false;
+        store.parked.remove(0).accept(null);
+        fills.runAll();
+        assertArrayEquals(content, bytes(async.actionGet(10, TimeUnit.SECONDS)));
+        assertEquals("the async read's write found the range cached", (long) REGION_SIZE, cache.counters().fillBytes.sum());
+        assertEquals(0L, cache.streamHeapInUse());
+        assertEquals(0L, cache.fillHeapInUse());
+    }
+
+    /** A store failure in the middle of a cold stream reaches the reader as it is, after the one request an uncached stream makes. */
+    public void testStoreFailureMidStreamReachesTheReader() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        store.put("s3://bucket/t14.csv", size, "v1");
+        StorageObject uncached = store.provider().newObject(StoragePath.of("s3://bucket/t14.csv"));
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/t14.csv"));
+        store.failAfterBytes = 100_000;
+        try {
+            IOException plain = expectThrows(IOException.class, () -> readSpan(uncached, 0, size, size, 10_000, null));
+            IOException cached = expectThrows(IOException.class, () -> readSpan(object, 0, size, size, 10_000, null));
+            assertEquals(plain.getMessage(), cached.getMessage());
+        } finally {
+            store.failAfterBytes = -1;
+        }
+        assertEquals("one request each", 2, store.fetches.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A file read as consecutive splits starting at record boundaries inside regions, cold in any order and then warm, makes no storage
+     * request at all the second time.
+     */
+    public void testSplitsReadOnOneNodeAreWarmEverywhere() throws Exception {
+        assertSplitsAreWarmEverywhere(REGION_SIZE, 10_000);
+    }
+
+    /** As above at the default region size, where a split's chunks end inside their regions and several chunks write one region. */
+    public void testSplitsReadOnOneNodeAreWarmEverywhereWithProductionRegions() throws Exception {
+        assertSplitsAreWarmEverywhere(PRODUCTION_REGION_SIZE, 70_000);
+    }
+
+    private void assertSplitsAreWarmEverywhere(int regionSize, int maxRead) throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills, Long.MAX_VALUE, Long.MAX_VALUE, regionSize);
+        FakeStore store = new FakeStore();
+        int size = 6 * regionSize + 123;
+        byte[] content = store.put("s3://bucket/splits.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/splits.csv"));
+        // Split boundaries a little past each stride offset, as the record-boundary probe finds them.
+        List<Long> boundaries = new ArrayList<>();
+        boundaries.add(0L);
+        for (long stride = 3L * regionSize / 2; stride < size - 1000; stride += 3L * regionSize / 2) {
+            boundaries.add(stride + between(1, 999));
+        }
+        boundaries.add((long) size);
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i + 1 < boundaries.size(); i++) {
+            order.add(i);
+        }
+        Collections.shuffle(order, random());
+        for (int i : order) {
+            long start = boundaries.get(i);
+            long length = boundaries.get(i + 1) - start;
+            assertArrayEquals(slice(content, start, (int) length), readSpan(object, start, length, length, maxRead, null));
+            if (randomBoolean()) {
+                fills.runAll();
+            }
+        }
+        assertEquals("one request per split", order.size(), store.fetches.get());
+        fills.runAll();
+
+        int coldRequests = store.fetches.get();
+        long coldBytes = store.bytesRead.get();
+        for (int i = 0; i + 1 < boundaries.size(); i++) {
+            long start = boundaries.get(i);
+            long length = boundaries.get(i + 1) - start;
+            assertArrayEquals(slice(content, start, (int) length), readSpan(object, start, length, length, maxRead, null));
+        }
+        assertEquals("the warm pass made no request", coldRequests, store.fetches.get());
+        assertEquals(coldBytes, store.bytesRead.get());
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A split that starts inside a region, read cold on its own with nothing ever reading the start of that region (the split before it
+     * ran on another node, say), is read warm from the cache with no storage request: the cache serves cached bytes wherever they sit
+     * in their region.
+     */
+    public void testSplitStartingMidRegionIsWarmWithoutTheSplitBeforeIt() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 4 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/alone.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/alone.csv"));
+        long start = REGION_SIZE + 10_000;
+        long length = 2L * REGION_SIZE;
+        assertArrayEquals(slice(content, start, (int) length), readSpan(object, start, length, length, 10_000, null));
+        assertEquals(List.of(new Request(REGION_SIZE + 8192, length + 1808 + 2288)), store.requests);
+        fills.runAll();
+
+        assertArrayEquals(slice(content, start, (int) length), readSpan(object, start, length, length, 10_000, null));
+        assertEquals("the warm split reached no store", 1, store.fetches.get());
+        assertEquals(0L, (long) cache.counters().snapshot().get("tee_bytes_already_cached"));
+    }
+
+    /**
+     * A query that stops early, as one with a {@code LIMIT} does, aborts the split before split k from another thread before that split
+     * reaches k's start, and split k is read whole. Run again, split k reaches no store although the start of the region it begins in
+     * was never cached, and the bytes the aborted split had read are cached too.
+     */
+    public void testSplitAfterASplitAbortedEarlyIsWarm() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 5 * REGION_SIZE;
+        byte[] content = store.put("s3://bucket/limit.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/limit.csv"));
+        long boundary = 2L * REGION_SIZE + 5_000;
+
+        InputStream before = object.newStream(0, boundary);
+        assertArrayEquals(slice(content, 0, 20_000), before.readNBytes(20_000));
+        abortOnAnotherThread(object, before);
+        // The reader's own close after the abort, as the parsing coordinator's is: it finds the stream closed.
+        before.close();
+        long length = size - boundary;
+        assertArrayEquals(slice(content, boundary, (int) length), readSpan(object, boundary, length, length, 10_000, null));
+        fills.runAll();
+        int requests = store.fetches.get();
+        assertEquals(2, requests);
+
+        assertArrayEquals(slice(content, boundary, (int) length), readSpan(object, boundary, length, length, 10_000, null));
+        assertEquals("the warm split reached no store", requests, store.fetches.get());
+        assertArrayEquals(slice(content, 0, 16_384), readSpan(object, 0, boundary, 16_384, 4096, null));
+        assertEquals("the whole pages the aborted split read were cached", requests, store.fetches.get());
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A stream closed from another thread, a cancelled query's say, caches what its reader read, whether the reader was between reads
+     * or blocked inside one: the whole pages read reach no store again. The partial page the reader stopped in is dropped, and counted.
+     */
+    public void testStreamClosedFromAnotherThreadCachesWhatItRead() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/cancel.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/cancel.csv"));
+
+        // Between reads: the closing thread writes the chunk.
+        InputStream idle = object.newStream(0, size);
+        assertArrayEquals(slice(content, 0, 100_000), idle.readNBytes(100_000));
+        abortOnAnotherThread(object, idle);
+        assertEquals(100_000L - 98_304L, (long) cache.counters().snapshot().get("tee_bytes_dropped_partial_page"));
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(slice(content, 0, 98_304), readSpan(object, 0, size, 98_304, 10_000, null));
+        assertEquals("the whole pages read were cached", 1, store.fetches.get());
+
+        // Blocked in a read: the reader writes the chunk as it leaves the read the close woke it from.
+        store.put("s3://bucket/cancel2.csv", size, "v1");
+        byte[] content2 = store.contents.get("s3://bucket/cancel2.csv");
+        StorageObject object2 = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/cancel2.csv"));
+        store.parkAfterBytes = 150_000;
+        InputStream blocked = object2.newStream(0, size);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicReference<byte[]> got = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try {
+                got.set(blocked.readNBytes(150_000));
+                blocked.read(new byte[10_000]);
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        });
+        reader.start();
+        assertTrue(store.streamParked.await(10, TimeUnit.SECONDS));
+        blocked.close();
+        reader.join(10_000);
+        assertFalse(reader.isAlive());
+        assertTrue(String.valueOf(failure.get()), failure.get() instanceof IOException);
+        assertArrayEquals(slice(content2, 0, 150_000), got.get());
+        store.parkAfterBytes = -1;
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(slice(content2, 0, 147_456), readSpan(object2, 0, size, 147_456, 10_000, null));
+        assertEquals("the whole pages read were cached", 2, store.fetches.get());
+    }
+
+    /**
+     * A stream whose request failed in the middle of a read does not read that request again for a page pad when its reader closes it:
+     * on a real connection that read could wait out another socket timeout. The whole pages read before the failure are still cached.
+     */
+    public void testFailedRequestIsNotReadAgainForAPagePad() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/fail.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/fail.csv"));
+        store.failAfterBytes = 10_000;
+        try (InputStream in = object.newStream(0, size)) {
+            assertArrayEquals(slice(content, 0, 10_000), in.readNBytes(10_000));
+            expectThrows(IOException.class, () -> in.read(new byte[100]));
+        } finally {
+            store.failAfterBytes = -1;
+        }
+        assertEquals("the failed request was not read again", 0, store.readsAfterFailure.get());
+        assertEquals(1, store.fetches.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(slice(content, 0, 8192), readSpan(object, 0, size, 8192, 4096, null));
+        assertEquals(1, store.fetches.get());
+    }
+
+    /** A stream whose request failed while reading the page before its first byte opens no second request when it is read again. */
+    public void testFailedHeadPadOpensNoSecondRequest() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        store.put("s3://bucket/head.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/head.csv"));
+        store.failAfterBytes = 500;
+        try (InputStream in = object.newStream(1000, size - 1000)) {
+            expectThrows(IOException.class, () -> in.read(new byte[100]));
+            expectThrows(IOException.class, () -> in.read(new byte[100]));
+        } finally {
+            store.failAfterBytes = -1;
+        }
+        assertEquals("one request", 1, store.fetches.get());
+        assertEquals(0L, (long) cache.counters().snapshot().get("streams_fully_cached"));
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * With the retry layer under the cache, as in production, a connection dropped in the middle of a cold stream is resumed by that
+     * layer as it is without the cache: the same requests, the same bytes save the page pads, and a copy written behind that is byte for
+     * byte the object's, so the warm read reaches no store.
+     */
+    public void testStreamResumedByTheRetryLayerIsCachedExactly() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        byte[] content = store.put("s3://bucket/retry.csv", size, "v1");
+        StoragePath path = StoragePath.of("s3://bucket/retry.csv");
+        StorageObject uncached = store.retryingProvider().newObject(path);
+        StorageObject cached = cache.wrap(store.retryingProvider()).newObject(path);
+        long start = 10_000;
+        long length = 300_000;
+        store.failAfterBytes = 100_001;
+        try {
+            store.faultsLeft.set(1);
+            assertArrayEquals(slice(content, start, (int) length), readSpan(uncached, start, length, length, 10_000, null));
+            int uncachedRequests = store.fetches.get();
+            long uncachedBytes = store.bytesRead.get();
+            assertEquals("the retry layer resumed once", 2, uncachedRequests);
+
+            store.faultsLeft.set(1);
+            assertArrayEquals(slice(content, start, (int) length), readSpan(cached, start, length, length, 10_000, null));
+            assertEquals("the same requests as without the cache", uncachedRequests, store.fetches.get() - uncachedRequests);
+            long cachedBytes = store.bytesRead.get() - uncachedBytes;
+            assertTrue(cachedBytes + " > " + uncachedBytes, cachedBytes <= uncachedBytes + MAX_PAD_BYTES);
+        } finally {
+            store.failAfterBytes = -1;
+        }
+        fills.runAll();
+        int requests = store.fetches.get();
+        assertArrayEquals(slice(content, start, (int) length), readSpan(cached, start, length, length, 10_000, null));
+        assertEquals("the warm read reached no store", requests, store.fetches.get());
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A gzip object read through the decompressing layer over the cache, as a compressed text file is: one request cold, the decoded
+     * bytes are the file's, and the warm read reaches no store.
+     */
+    public void testGzipObjectReadThroughTheCacheIsWarmTheSecondTime() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        byte[] plain = randomAlphaOfLength(400_000).getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+        try (GZIPOutputStream out = new GZIPOutputStream(compressed)) {
+            out.write(plain);
+        }
+        store.putBytes("s3://bucket/z.csv.gz", compressed.toByteArray(), "v1");
+        StorageObject raw = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/z.csv.gz"));
+        StorageObject object = new DecompressingStorageObject(raw, new GzipDecompressionCodec());
+
+        try (InputStream in = object.newStream()) {
+            assertArrayEquals(plain, in.readAllBytes());
+        }
+        assertEquals(1, store.fetches.get());
+        fills.runAll();
+        try (InputStream in = object.newStream()) {
+            assertArrayEquals(plain, in.readAllBytes());
+        }
+        assertEquals("the warm read reached no store", 1, store.fetches.get());
+        assertEquals(0L, cache.streamHeapInUse());
+    }
+
+    /**
+     * A reader moved to another thread between reads, as a drain parked on a full buffer is resumed on whichever pool thread is free,
+     * closes its stream there as it would on one thread: the rest of the page it stopped in is read and cached whole. An abort from
+     * another thread, or closing the object, is a cancel and reads nothing more.
+     */
+    public void testStreamClosedAfterAHandOffCachesItsLastPage() throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills);
+        FakeStore store = new FakeStore();
+        int size = 327_680;
+        int read = 100_000;
+        int pageEnd = 102_400;
+
+        byte[] content = store.put("s3://bucket/handoff.csv", size, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/handoff.csv"));
+        InputStream stream = object.newStream(0, size);
+        onAnotherThread(() -> assertArrayEquals(slice(content, 0, read), stream.readNBytes(read)));
+        onAnotherThread(stream::close);
+        Map<String, Long> counters = cache.counters().snapshot();
+        assertEquals("the page was read to its end", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals(0L, (long) counters.get("tee_bytes_dropped_partial_page"));
+        assertEquals(pageEnd, store.bytesRead.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertArrayEquals(slice(content, 0, pageEnd), readSpan(object, 0, size, pageEnd, 10_000, null));
+        assertEquals("the page the reader stopped in was cached whole", 1, store.fetches.get());
+
+        // Aborted from another thread: nothing more is read, and the partial page is dropped.
+        byte[] aborted = store.put("s3://bucket/aborted.csv", size, "v1");
+        StorageObject abortedObject = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/aborted.csv"));
+        InputStream abortedStream = abortedObject.newStream(0, size);
+        assertArrayEquals(slice(aborted, 0, read), abortedStream.readNBytes(read));
+        abortOnAnotherThread(abortedObject, abortedStream);
+        abortedStream.close();
+        counters = cache.counters().snapshot();
+        assertEquals("an abort reads no pad", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals((long) read - 98_304, (long) counters.get("tee_bytes_dropped_partial_page"));
+
+        // The object closed from another thread: a cancel too.
+        store.put("s3://bucket/closed.csv", size, "v1");
+        StorageObject closedObject = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/closed.csv"));
+        InputStream closedStream = closedObject.newStream(0, size);
+        closedStream.readNBytes(read);
+        onAnotherThread(closedObject::close);
+        expectThrows(IOException.class, () -> closedStream.read(new byte[10]));
+        closedStream.close();
+        counters = cache.counters().snapshot();
+        assertEquals("closing the object reads no pad", pageEnd - read, (long) counters.get("stream_pad_bytes"));
+        assertEquals(2L * (read - 98_304), (long) counters.get("tee_bytes_dropped_partial_page"));
+        assertEquals(pageEnd + 2L * read, store.bytesRead.get());
+        fills.runAll();
+        assertEquals(0L, cache.streamHeapInUse());
+        assertEquals(0, cache.streamChunksOut());
+    }
+
+    /**
+     * Races the close of cached streams against their reads, with a real fill pool of several threads writing behind them: reads in
+     * cache mode, in store mode and through the store bypass, against a close on the reading thread, a close or an abort from another
+     * thread, two closers at once, and closing the object, each landing at a random point of the read, a switch to store mode included.
+     * Every byte a reader gets is the object's; every byte read again afterwards, much of it from the cache, is the object's; the heap
+     * the streams reserved is returned; and the chunk pool's assertions see no chunk returned twice or used after it was returned.
+     * Every few handshakes a thread parks between writing its own flag and reading the other's, which a race lands in far more often
+     * than the few instructions it is without the pause: an edit that reads before it writes there leaks or reuses a chunk.
+     */
+    public void testStreamCloseRacesItsReadsWithAConcurrentFillPool() throws Exception {
+        ThreadPool pool = new TestThreadPool(getTestName());
+        try {
+            startCache(pool.executor(ThreadPool.Names.GENERIC));
+            AtomicInteger handshakes = new AtomicInteger();
+            cache.streamHandshakeHook(() -> {
+                if (handshakes.incrementAndGet() % 16 == 0) {
+                    LockSupport.parkNanos(20_000);
+                }
+            });
+            FakeStore store = new FakeStore();
+            store.yieldInReads = true;
+            int objects = 4;
+            List<String> paths = new ArrayList<>();
+            List<byte[]> contents = new ArrayList<>();
+            for (int i = 0; i < objects; i++) {
+                String path = "s3://bucket/race-" + i + ".csv";
+                paths.add(path);
+                contents.add(store.put(path, between(REGION_SIZE / 2, 3 * REGION_SIZE + 5_000), "v1"));
+            }
+            Queue<Throwable> failures = new ConcurrentLinkedQueue<>();
+            int rounds = between(10, 25);
+            for (int round = 0; round < rounds; round++) {
+                List<Thread> threads = new ArrayList<>();
+                int readers = between(2, 6);
+                for (int r = 0; r < readers; r++) {
+                    int which = between(0, objects - 1);
+                    threads.addAll(raceOneStream(store, paths.get(which), contents.get(which), failures));
+                }
+                for (Thread thread : threads) {
+                    thread.start();
+                }
+                for (Thread thread : threads) {
+                    thread.join(30_000);
+                    assertFalse("a reader or closer is stuck", thread.isAlive());
+                }
+                assertNull(String.valueOf(failures.peek()), failures.peek());
+                assertBusy(() -> {
+                    assertEquals(0L, cache.streamHeapInUse());
+                    assertEquals(0, cache.streamChunksOut());
+                });
+                for (int i = 0; i < objects; i++) {
+                    StorageObject fresh = cache.wrap(store.provider()).newObject(StoragePath.of(paths.get(i)));
+                    byte[] content = contents.get(i);
+                    assertArrayEquals(content, readSpan(fresh, 0, content.length, content.length, between(1, 70_000), null));
+                }
+            }
+            assertBusy(() -> {
+                assertEquals(0L, cache.streamHeapInUse());
+                assertEquals(0, cache.streamChunksOut());
+            });
+        } finally {
+            terminate(pool);
+        }
+    }
+
+    /** How a raced stream is closed. */
+    private enum Close {
+        /** By its reader, on its own thread, where it stops. */
+        OWN,
+        /** By another thread with a plain close, at a random point of the read. */
+        FOREIGN,
+        /** Aborted by another thread. */
+        ABORT,
+        /** By two other threads at once, a close and an abort. */
+        TWO_CLOSERS,
+        /** Its object closed by another thread. */
+        OBJECT
+    }
+
+    /**
+     * A reader of a random span of one object, and the threads that close its stream. The reader checks every byte it gets and closes
+     * its stream when it is done, as a parser does, which a close from another thread may already have done.
+     */
+    private List<Thread> raceOneStream(FakeStore store, String path, byte[] content, Queue<Throwable> failures) throws IOException {
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of(path));
+        int start = between(0, content.length - 1);
+        int length = between(1, content.length - start);
+        Close close = randomFrom(Close.values());
+        int stopAt = between(0, length);
+        int closeAt = between(0, length);
+        // Byte-at-a-time reads make the most handshakes; they are kept to short spans so a round stays short.
+        int maxRead = length <= 5_000 ? randomFrom(1, 100, 4096) : randomFrom(100, 4096, 10_000, 70_000);
+        int bypassAt = randomBoolean() ? between(0, length) : Integer.MAX_VALUE;
+        int yields = between(0, 50);
+        InputStream stream = object.newStream(start, length);
+        AtomicLong progress = new AtomicLong();
+        AtomicBoolean closing = new AtomicBoolean();
+        List<Thread> threads = new ArrayList<>();
+        threads.add(new Thread(() -> {
+            ByteArrayOutputStream got = new ByteArrayOutputStream();
+            try {
+                InputStream source = stream;
+                byte[] buffer = new byte[maxRead];
+                while (got.size() < length && (close != Close.OWN || got.size() < stopAt)) {
+                    if (source == stream && got.size() >= bypassAt) {
+                        source = ResumeBypassingStorageObject.withoutResume(object, stream);
+                    }
+                    int n = source.read(buffer, 0, Math.min(maxRead, length - got.size()));
+                    if (n < 0) {
+                        break;
+                    }
+                    got.write(buffer, 0, n);
+                    progress.set(got.size());
+                }
+            } catch (IOException e) {
+                if (closing.get() == false) {
+                    failures.add(e);
+                }
+            } catch (Throwable t) {
+                failures.add(t);
+            } finally {
+                progress.set(Long.MAX_VALUE);
+                try {
+                    stream.close();
+                } catch (Throwable t) {
+                    failures.add(t);
+                }
+            }
+            byte[] bytes = got.toByteArray();
+            if (Arrays.equals(slice(content, start, bytes.length), bytes) == false) {
+                failures.add(new AssertionError("wrong bytes from [" + path + "] at [" + start + "], " + bytes.length + " long"));
+            }
+        }));
+        int closers = switch (close) {
+            case OWN -> 0;
+            case FOREIGN, ABORT, OBJECT -> 1;
+            case TWO_CLOSERS -> 2;
+        };
+        for (int c = 0; c < closers; c++) {
+            boolean abort = close == Close.ABORT || (close == Close.TWO_CLOSERS && c == 1);
+            threads.add(new Thread(() -> {
+                while (progress.get() < closeAt) {
+                    Thread.onSpinWait();
+                }
+                for (int y = 0; y < yields; y++) {
+                    Thread.yield();
+                }
+                closing.set(true);
+                try {
+                    if (close == Close.OBJECT) {
+                        object.close();
+                    } else if (abort) {
+                        object.abortStream(stream);
+                    } else {
+                        stream.close();
+                    }
+                } catch (Throwable t) {
+                    failures.add(t);
+                }
+            }));
+        }
+        return threads;
+    }
+
+    /** Runs {@code action} on a new thread and waits for it, so the stream it touches is used by a thread other than the test's. */
+    private static void onAnotherThread(CheckedRunnable<Exception> action) throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread thread = new Thread(() -> {
+            try {
+                action.run();
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+        thread.start();
+        thread.join(10_000);
+        assertFalse(thread.isAlive());
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
+
+    /** Aborts {@code stream} from a thread other than its reader's, as a cancelled query does, and waits for the abort to return. */
+    private static void abortOnAnotherThread(StorageObject object, InputStream stream) throws Exception {
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        Thread closer = new Thread(() -> {
+            try {
+                object.abortStream(stream);
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        });
+        closer.start();
+        closer.join(10_000);
+        assertFalse(closer.isAlive());
+        assertNull(failure.get());
+    }
+
+    /**
+     * The differential test of the cache's acceptance bar for streams: for random spans, read sizes, early closes, ranges cached
+     * beforehand and an eviction in the middle of the read, the same reads are made on the bare store and through the cache, and the
+     * cached stream must return the same bytes, make no more requests, and transfer no more bytes than the uncached one save the page
+     * pads of the one request it opens; and once a span has been read whole, reading it again must reach no store at all. Every
+     * scenario is checked against every property and the violations are reported together, so a run says which properties hold.
+     */
+    public void testStreamsReadNoMoreThanUncachedAndWarmStreamsReadNothing() throws Exception {
+        assertStreamsMatchUncached(REGION_SIZE, between(20, 40), 1, 100, 4096, 10_000, 70_000, 300_000);
+    }
+
+    /**
+     * As above at the default region size: chunks end inside their regions, several chunks write one region, and a warm read is served
+     * a chunk at a time from within a region.
+     */
+    public void testStreamsReadNoMoreThanUncachedAndWarmStreamsReadNothingWithProductionRegions() throws Exception {
+        assertStreamsMatchUncached(PRODUCTION_REGION_SIZE, between(6, 10), 4096, 70_000, 300_000, 1_000_000);
+    }
+
+    private void assertStreamsMatchUncached(int regionSize, int scenarios, int... readSizes) throws Exception {
+        ManualExecutor fills = new ManualExecutor();
+        startCache(fills, Long.MAX_VALUE, Long.MAX_VALUE, regionSize);
+        FakeStore store = new FakeStore();
+        Map<String, String> violations = new TreeMap<>();
+        for (int i = 0; i < scenarios; i++) {
+            String path = "s3://bucket/diff-" + i + ".csv";
+            int maxSize = regionSize == REGION_SIZE ? 5 * regionSize : 2 * regionSize;
+            int size = between(1, maxSize + 3 * SharedBytes.PAGE_SIZE);
+            byte[] content = store.put(path, size, "v1");
+            StorageObject uncached = store.provider().newObject(StoragePath.of(path));
+            StorageObject cached = cache.wrap(store.provider()).newObject(StoragePath.of(path));
+            long start = randomLongBetween(0, size - 1);
+            long length = randomLongBetween(1, size - start);
+            long stopAfter = randomBoolean() ? length : randomLongBetween(0, length);
+            int maxRead = readSizes[between(0, readSizes.length - 1)];
+            boolean evict = rarely();
+            StringBuilder preCached = new StringBuilder();
+            for (int c = between(0, 2); c > 0; c--) {
+                long p = randomLongBetween(0, size - 1);
+                int l = (int) randomLongBetween(1, Math.min(size - p, 2L * regionSize));
+                readBlocking(cached, p, l);
+                preCached.append('[').append(p).append(", ").append(p + l).append(')');
+            }
+            fills.runAll();
+            String scenario = "size="
+                + size
+                + " span=["
+                + start
+                + ", "
+                + (start + length)
+                + ") stopAfter="
+                + stopAfter
+                + " maxRead="
+                + maxRead
+                + " evict="
+                + evict
+                + " preCached="
+                + preCached;
+
+            int requestsBefore = store.fetches.get();
+            long bytesBefore = store.bytesRead.get();
+            byte[] expected = slice(content, start, (int) stopAfter);
+            assertArrayEquals(scenario, expected, readSpan(uncached, start, length, stopAfter, maxRead, null));
+            int uncachedRequests = store.fetches.get() - requestsBefore;
+            long uncachedBytes = store.bytesRead.get() - bytesBefore;
+
+            long fallbacksBefore = cache.counters().fallbacks.sum();
+            requestsBefore = store.fetches.get();
+            bytesBefore = store.bytesRead.get();
+            byte[] got;
+            try {
+                got = readSpan(cached, start, length, stopAfter, maxRead, evict ? () -> service.forceEvict(k -> true) : null);
+            } catch (Exception e) {
+                violations.putIfAbsent("cached stream failed", scenario + ": " + e);
+                continue;
+            }
+            int cachedRequests = store.fetches.get() - requestsBefore;
+            long cachedBytes = store.bytesRead.get() - bytesBefore;
+            if (Arrays.equals(expected, got) == false) {
+                violations.putIfAbsent("content differs", scenario);
+            }
+            if (cachedRequests > uncachedRequests) {
+                violations.putIfAbsent("more requests than uncached", scenario + ": " + cachedRequests + " > " + uncachedRequests);
+            }
+            long allowedBytes = uncachedBytes + (long) MAX_PAD_BYTES * cachedRequests;
+            if (cachedBytes > allowedBytes) {
+                violations.putIfAbsent(
+                    "more bytes than uncached plus pads",
+                    scenario + ": " + cachedBytes + " > " + uncachedBytes + " + pads " + (allowedBytes - uncachedBytes)
+                );
+            }
+            if (cache.counters().fallbacks.sum() != fallbacksBefore) {
+                violations.putIfAbsent("a stream fell back to a second request", scenario);
+            }
+
+            // Read the span whole once, then again: the second read must reach no store, whatever was read of its first region before.
+            fills.runAll();
+            readSpan(cached, start, length, length, maxRead, null);
+            fills.runAll();
+            requestsBefore = store.fetches.get();
+            bytesBefore = store.bytesRead.get();
+            byte[] warm = readSpan(cached, start, length, length, maxRead, null);
+            if (Arrays.equals(slice(content, start, (int) length), warm) == false) {
+                violations.putIfAbsent("warm content differs", scenario);
+            }
+            if (store.fetches.get() != requestsBefore) {
+                violations.putIfAbsent("warm stream made a request", scenario + ": " + (store.fetches.get() - requestsBefore));
+            }
+            if (store.bytesRead.get() != bytesBefore) {
+                violations.putIfAbsent("warm stream read store bytes", scenario + ": " + (store.bytesRead.get() - bytesBefore));
+            }
+        }
+        fills.runAll();
+        if (cache.streamHeapInUse() != 0) {
+            violations.put("stream heap still reserved", Long.toString(cache.streamHeapInUse()));
+        }
+        assertTrue("violated: " + violations, violations.isEmpty());
+    }
+
+    /** The most bytes the page pads of one stream request may add: a partial page before the span and one after it. */
+    private static final int MAX_PAD_BYTES = 2 * (SharedBytes.PAGE_SIZE - 1);
+
+    /**
+     * Reads {@code [start, start + length)} through a stream in reads of at most {@code maxRead} bytes, stopping and closing the stream
+     * after {@code stopAfter} bytes, and runs {@code midway} once half of them are read.
+     */
+    private static byte[] readSpan(StorageObject object, long start, long length, long stopAfter, int maxRead, Runnable midway)
+        throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = object.newStream(start, length)) {
+            byte[] buffer = new byte[maxRead];
+            boolean ran = false;
+            while (out.size() < stopAfter) {
+                int n = in.read(buffer, 0, (int) Math.min(maxRead, stopAfter - out.size()));
+                if (n < 0) {
+                    break;
+                }
+                out.write(buffer, 0, n);
+                if (midway != null && ran == false && out.size() >= stopAfter / 2) {
+                    midway.run();
+                    ran = true;
+                }
+            }
+        }
+        return out.toByteArray();
+    }
+
+    /** A fill pool the test runs by hand, so it decides when the cache's background work happens, or that it never does. */
+    private static final class ManualExecutor implements Executor {
+        final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        void runAll() {
+            Runnable task;
+            while ((task = tasks.poll()) != null) {
+                task.run();
+            }
+        }
     }
 
     private static byte[] readAsync(StorageObject object, long position, int length) {

@@ -20,9 +20,12 @@ import java.util.List;
  * Extends {@link Shell} so that executed commands happen in the currently running Docker container.
  */
 public class DockerShell extends Shell {
+    private static final String NO_CONTAINER_MESSAGE = "no Docker container is running. In DockerTests, a test marked "
+        + "@StartsOwnContainer must start its own container before it runs commands in one";
+
     @Override
     protected String[] getScriptCommand(String script) {
-        assert Docker.containerId != null;
+        assert Docker.containerId != null : NO_CONTAINER_MESSAGE;
 
         List<String> cmd = new ArrayList<>();
         cmd.add("docker");
@@ -76,7 +79,7 @@ public class DockerShell extends Shell {
      * @return the result of executing the command
      */
     public static Shell.Result executeCommand(String... args) {
-        assert Docker.containerId != null;
+        assert Docker.containerId != null : NO_CONTAINER_MESSAGE;
 
         final String[] prefix = new String[] { "docker", "exec", "--tty", Docker.containerId };
         final String[] command = ArrayUtils.concat(prefix, args);

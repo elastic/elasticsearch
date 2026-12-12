@@ -7641,35 +7641,41 @@ public class FileSplitProviderTests extends ESTestCase {
      * Under {@code null_field} the footer reader reads it as nulls whole, so the stamp says zero values and every row
      * null. Under {@code fail_fast} (the default) and {@code skip_row} the read fails or drops the file's rows, so the
      * column's counts and extrema are withheld and only the row count is stamped. Undeclared, the column reads as nulls
-     * under every mode and is stamped all-null under every mode.
+     * under every mode and is stamped all-null under every mode. Without reconciled types the declared overlay does not
+     * poison the column first, so only the error-mode rule withholds it there.
      */
     public void testCachedSplitsFollowTheErrorModeOnlyForADeclaredUnconvertibleColumn() throws Exception {
         ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.BOOLEAN, false)));
         DeclaredReadSpec declared = DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("x"));
         for (String mode : new String[] { "null_field", null, "skip_row" }) {
             for (DeclaredReadSpec spec : List.of(declared, DeclaredReadSpec.NONE)) {
-                RangeAwareFormatReader mockReader = createCachedRangeReader(List.of(new SplitRange(0, 2000, harvestStats("x", -10L, 20L))));
-                FileSplitProvider splitter = rangeAwareProvider(mockReader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-                Map<String, Object> config = new HashMap<>();
-                config.put(FormatNameResolver.CONFIG_FORMAT, "parquet");
-                if (mode != null) {
-                    config.put(ErrorPolicy.CONFIG_ERROR_MODE, mode);
-                }
-                SplitDiscoveryContext ctx = singleFileStatsContext(
-                    "s3://b/part-b",
-                    "s3://b/part-b",
-                    new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("x", DataType.INTEGER)),
-                    unified,
-                    config,
-                    spec
-                );
+                for (ExternalSchema reconciled : Arrays.asList(unified, null)) {
+                    RangeAwareFormatReader mockReader = createCachedRangeReader(
+                        List.of(new SplitRange(0, 2000, harvestStats("x", -10L, 20L)))
+                    );
+                    FileSplitProvider splitter = rangeAwareProvider(mockReader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+                    Map<String, Object> config = new HashMap<>();
+                    config.put(FormatNameResolver.CONFIG_FORMAT, "parquet");
+                    if (mode != null) {
+                        config.put(ErrorPolicy.CONFIG_ERROR_MODE, mode);
+                    }
+                    SplitDiscoveryContext ctx = singleFileStatsContext(
+                        "s3://b/part-b",
+                        "s3://b/part-b",
+                        new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("x", DataType.INTEGER)),
+                        unified,
+                        reconciled,
+                        config,
+                        spec
+                    );
 
-                PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
-                splitter.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
-                assertUnconvertibleColumnStats(
-                    spec == DeclaredReadSpec.NONE || "null_field".equals(mode),
-                    future.actionGet(30, TimeUnit.SECONDS).splits()
-                );
+                    PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+                    splitter.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+                    assertUnconvertibleColumnStats(
+                        spec == DeclaredReadSpec.NONE || "null_field".equals(mode),
+                        future.actionGet(30, TimeUnit.SECONDS).splits()
+                    );
+                }
             }
         }
     }
@@ -7677,47 +7683,52 @@ public class FileSplitProviderTests extends ESTestCase {
     /**
      * The error mode reaches a declared column's split statistics on each discovery path, not only the cached one:
      * footer ranges discovered synchronously, a single-unit file answered from its harvest, and ranges discovered
-     * asynchronously.
+     * asynchronously. Each path runs with and without reconciled types; without them only the error-mode rule withholds
+     * the column.
      */
     public void testDeclaredUnconvertibleFooterColumnFollowsTheErrorModeOnEveryDiscoveryPath() throws Exception {
         ExternalSchema unified = new ExternalSchema(List.of(datasetColumn("x", DataType.BOOLEAN, false)));
         DeclaredReadSpec declared = DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("x"));
         Map<String, DataType> fileTypes = Map.of("x", DataType.INTEGER);
-        for (String mode : new String[] { "null_field", "fail_fast" }) {
-            Map<String, Object> config = Map.of(ErrorPolicy.CONFIG_ERROR_MODE, mode);
-            boolean allNull = "null_field".equals(mode);
+        for (ExternalSchema reconciled : Arrays.asList(unified, null)) {
+            for (String mode : new String[] { "null_field", "fail_fast" }) {
+                Map<String, Object> config = Map.of(ErrorPolicy.CONFIG_ERROR_MODE, mode);
+                boolean allNull = "null_field".equals(mode);
 
-            RangeAwareFormatReader discovering = createMockRangeReader(List.of(new SplitRange(100, 500, harvestStats("x", -10L, 20L))));
-            SplitDiscoveryContext discovered = singleFileStatsContext(
-                "s3://b/part-b.parquet",
-                "s3://b/*.parquet",
-                new SchemaReconciliation.FileSchemaInfo(unified, null, null, fileTypes),
-                unified,
-                config,
-                declared
-            );
-            assertUnconvertibleColumnStats(allNull, splitterFor(discovering).discoverSplits(discovered).splits());
+                RangeAwareFormatReader discovering = createMockRangeReader(List.of(new SplitRange(100, 500, harvestStats("x", -10L, 20L))));
+                SplitDiscoveryContext discovered = singleFileStatsContext(
+                    "s3://b/part-b.parquet",
+                    "s3://b/*.parquet",
+                    new SchemaReconciliation.FileSchemaInfo(unified, null, null, fileTypes),
+                    unified,
+                    reconciled,
+                    config,
+                    declared
+                );
+                assertUnconvertibleColumnStats(allNull, splitterFor(discovering).discoverSplits(discovered).splits());
 
-            RangeAwareFormatReader neverDiscovers = createMockRangeReader(List.of(), () -> fail("a single unit is not discovered"));
-            SourceStatistics harvested = statsWithColumns(2L, 1, Map.of("x", columnStats(-10L, 20L, 2L)));
-            SplitDiscoveryContext singleUnit = singleFileStatsContext(
-                "s3://b/part-b.parquet",
-                "s3://b/*.parquet",
-                new SchemaReconciliation.FileSchemaInfo(unified, null, harvested, fileTypes),
-                unified,
-                config,
-                declared
-            );
-            assertUnconvertibleColumnStats(allNull, splitterFor(neverDiscovers).discoverSplits(singleUnit).splits());
+                RangeAwareFormatReader neverDiscovers = createMockRangeReader(List.of(), () -> fail("a single unit is not discovered"));
+                SourceStatistics harvested = statsWithColumns(2L, 1, Map.of("x", columnStats(-10L, 20L, 2L)));
+                SplitDiscoveryContext singleUnit = singleFileStatsContext(
+                    "s3://b/part-b.parquet",
+                    "s3://b/*.parquet",
+                    new SchemaReconciliation.FileSchemaInfo(unified, null, harvested, fileTypes),
+                    unified,
+                    reconciled,
+                    config,
+                    declared
+                );
+                assertUnconvertibleColumnStats(allNull, splitterFor(neverDiscovers).discoverSplits(singleUnit).splits());
 
-            RangeAwareFormatReader deferred = createMockRangeReader(List.of(new SplitRange(100, 500, harvestStats("x", -10L, 20L))));
-            PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
-            rangeAwareProvider(deferred, EsExecutors.DIRECT_EXECUTOR_SERVICE).discoverSplitsAsync(
-                discovered,
-                EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                future
-            );
-            assertUnconvertibleColumnStats(allNull, future.actionGet(30, TimeUnit.SECONDS).splits());
+                RangeAwareFormatReader deferred = createMockRangeReader(List.of(new SplitRange(100, 500, harvestStats("x", -10L, 20L))));
+                PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+                rangeAwareProvider(deferred, EsExecutors.DIRECT_EXECUTOR_SERVICE).discoverSplitsAsync(
+                    discovered,
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                    future
+                );
+                assertUnconvertibleColumnStats(allNull, future.actionGet(30, TimeUnit.SECONDS).splits());
+            }
         }
     }
 
@@ -7773,6 +7784,19 @@ public class FileSplitProviderTests extends ESTestCase {
         Map<String, Object> config,
         DeclaredReadSpec declaredReadSpec
     ) {
+        return singleFileStatsContext(path, glob, info, unified, unified, config, declaredReadSpec);
+    }
+
+    /** {@code unifiedSchema} null leaves the split without reconciled types, as a query that reconciles none does. */
+    private static SplitDiscoveryContext singleFileStatsContext(
+        String path,
+        String glob,
+        SchemaReconciliation.FileSchemaInfo info,
+        ExternalSchema querySchema,
+        @Nullable ExternalSchema unifiedSchema,
+        Map<String, Object> config,
+        DeclaredReadSpec declaredReadSpec
+    ) {
         StorageEntry entry = new StorageEntry(StoragePath.of(path), 2000, Instant.EPOCH);
         return new SplitDiscoveryContext(
             null,
@@ -7781,8 +7805,8 @@ public class FileSplitProviderTests extends ESTestCase {
             config,
             PartitionMetadata.EMPTY,
             List.of(),
-            unified,
-            unified,
+            querySchema,
+            unifiedSchema,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             () -> false,
             declaredReadSpec

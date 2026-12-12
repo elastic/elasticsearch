@@ -6981,10 +6981,21 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
             );
             assertThat(failure.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
         }
+        Exception filtered = expectThrows(
+            Exception.class,
+            () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | WHERE x IS NOT NULL | STATS c = COUNT(*)"), TIMEOUT).close()
+        );
+        assertThat(filtered.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
 
         List<String> dropWarnings = collectWarningsContaining("FROM bool_declared_skip_row | STATS c = COUNT(x)", "the query");
         assertThat(dropWarnings, hasItem(containsString("part-b.parquet")));
         assertThat(dropWarnings, hasItem(containsString("skipping the file's rows")));
+        List<String> filteredDropWarnings = collectWarningsContaining(
+            "FROM bool_declared_skip_row | WHERE x IS NOT NULL | STATS c = COUNT(*)",
+            "the query"
+        );
+        assertThat(filteredDropWarnings, hasItem(containsString("skipping the file's rows")));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | WHERE x IS NOT NULL | STATS c = COUNT(*)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM bool_declared_skip_row | STATS mn = MIN(x), mx = MAX(x)"), equalTo(List.of(1, 2)));
         // The scan reads part-a's two rows; part-b's are dropped before they are counted.
@@ -7002,14 +7013,14 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
      */
     public void testFirstFileWinsUndeclaredDriftIsAnsweredFromStatisticsInEveryErrorMode() throws Exception {
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
-        Path widened = createTempDir();
-        writeParquet(widened.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
-        writeParquet(widened.resolve("part-b.parquet"), "message m { required int64 x; }", 2, 1024, (g, i) -> g.add("x", (long) i));
+        Path int64Later = createTempDir();
+        writeParquet(int64Later.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(int64Later.resolve("part-b.parquet"), "message m { required int64 x; }", 2, 1024, (g, i) -> g.add("x", (long) i));
         Path unconvertible = createTempDir();
         writeParquet(unconvertible.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
         writeParquet(unconvertible.resolve("part-b.parquet"), "message m { required boolean x; }", 2, 1024, (g, i) -> g.add("x", i == 0));
         for (String mode : List.of("fail_fast", "skip_row", "null_field")) {
-            for (Map.Entry<String, Path> fixture : Map.of("long", widened, "bool", unconvertible).entrySet()) {
+            for (Map.Entry<String, Path> fixture : Map.of("int64", int64Later, "bool", unconvertible).entrySet()) {
                 String dataset = "undeclared_" + fixture.getKey() + "_" + mode;
                 putFirstFileWinsGlob(dataset, fixture.getValue(), "parquet", Map.of("error_mode", mode));
                 assertThat(dataset, columnValues("FROM " + dataset + " | KEEP x"), containsInAnyOrder(1, 2, null, null));

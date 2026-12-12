@@ -3891,14 +3891,15 @@ public class ExternalSourceResolver {
         return SourceStatisticsSerializer.mergeStatistics(perFileFlatStats, implicitNullsForAbsentColumn);
     }
 
-    /** Production FIRST_FILE_WINS fold of {@code allMetadata}, with no declared column. */
+    /** {@link #aggregateFileStatistics(List, boolean, Set, boolean)} with no declared column. */
     @Nullable
     static Map<String, Object> aggregateFileStatistics(List<SourceMetadata> allMetadata, boolean implicitNullsForAbsentColumn) {
         return aggregateFileStatistics(allMetadata, implicitNullsForAbsentColumn, Set.of(), false);
     }
 
     /**
-     * Production FIRST_FILE_WINS fold. The listing-order oracle is {@link #batchAggregateFileStatistics}. See
+     * The FIRST_FILE_WINS {@link RunningFileStatsFold} that {@code completeFirstFileWins} builds, run over
+     * {@code allMetadata} in listing order. The listing-order oracle is {@link #batchAggregateFileStatistics}. See
      * {@link RunningFileStatsFold#firstFileWins} for {@code declaredUnconvertibleReadsNull}.
      */
     @Nullable
@@ -4144,22 +4145,23 @@ public class ExternalSourceResolver {
             DataType anchorType = anchorTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(anchorType, fileType)) {
+                boolean readsAsNull = implicitNullsForAbsentColumn
+                    && footerReadsAsNull(declaredColumns, entry.getKey(), declaredUnconvertibleReadsNull);
                 if (declaredCoercible(declaredColumns, entry.getKey(), fileType, anchorType)) {
                     // The scan still coerces this column per value, so its harvest describes neither an
                     // all-null read nor the coerced one: drop extrema and counts after the merge.
                     invalidCountColumns.add(entry.getKey());
-                } else if (implicitNullsForAbsentColumn
-                    && footerReadsAsNull(declaredColumns, entry.getKey(), declaredUnconvertibleReadsNull)) {
-                        // Footer readers null-fill the whole column, so the file's harvest becomes all-null.
-                        if (rewriteColumns == null) {
-                            rewriteColumns = new ArrayList<>();
-                        }
-                        rewriteColumns.add(entry.getKey());
-                    } else {
-                        // Text readers decide per value under the error policy. A footer read of a declared column
-                        // outside null_field fails or drops the file's rows. Either way the harvest is not all-null.
-                        invalidCountColumns.add(entry.getKey());
+                } else if (readsAsNull) {
+                    // Footer readers null-fill the whole column, so the file's harvest becomes all-null.
+                    if (rewriteColumns == null) {
+                        rewriteColumns = new ArrayList<>();
                     }
+                    rewriteColumns.add(entry.getKey());
+                } else {
+                    // Text readers decide per value under the error policy. A footer read of a declared column
+                    // outside null_field fails or drops the file's rows. Either way the harvest is not all-null.
+                    invalidCountColumns.add(entry.getKey());
+                }
             } else if (signedHarvestUnderUnsignedPlanner(anchorType, fileType)) {
                 if (implicitNullsForAbsentColumn) {
                     if (encodeColumns == null) {

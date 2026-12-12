@@ -39,6 +39,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
@@ -269,6 +270,7 @@ public final class DatasetByteCache implements Releasable {
     private final AtomicLong fillHeap = new AtomicLong();
     private final long maxStreamHeap;
     private final AtomicLong streamHeap = new AtomicLong();
+    private final AtomicInteger writes = new AtomicInteger();
     @Nullable
     private volatile Scheduler.Cancellable countersLog;
     private Map<String, Long> lastLoggedCounters = Map.of();
@@ -365,6 +367,42 @@ public final class DatasetByteCache implements Releasable {
     /** The heap the stream chunks waiting to be written hold now. */
     long streamHeapInUse() {
         return streamHeap.get();
+    }
+
+    /**
+     * Whether the fill pool is copying bytes it holds into the cache file now: a stream's chunk, or a range read's fetched bytes,
+     * between {@link #startWrite} and {@link #endWrite}. A fetch still waiting on storage and bytes queued for the pool are not
+     * counted.
+     */
+    boolean writesInFlight() {
+        return writes.get() > 0;
+    }
+
+    void startWrite() {
+        writes.incrementAndGet();
+    }
+
+    void endWrite() {
+        writes.decrementAndGet();
+    }
+
+    /**
+     * Run by the fill pool inside {@link #startWrite} / {@link #endWrite}, and only through an assertion, so a test can read the cache
+     * while a write is in progress; null, and never called with assertions off, in production.
+     */
+    private volatile Runnable cacheWriteHook;
+
+    void cacheWriteHook(Runnable hook) {
+        this.cacheWriteHook = hook;
+    }
+
+    /** Runs the test hook, if any; returns true so that it can be called from an assertion. */
+    boolean runCacheWriteHook() {
+        Runnable hook = cacheWriteHook;
+        if (hook != null) {
+            hook.run();
+        }
+        return true;
     }
 
     /** A chunk of {@link #STREAM_CHUNK_SIZE} bytes, pooled: a cold stream hands one to the fill pool every chunk it reads. */
@@ -474,6 +512,7 @@ public final class DatasetByteCache implements Releasable {
         final LongAdder streamPadBytes = new LongAdder();
         /** Streams that served a cached prefix of their span and then opened their request for the rest. */
         final LongAdder streamSwitchesToStore = new LongAdder();
+        final LongAdder streamPartialReadsSkipped = new LongAdder();
         /** Bytes streams read from storage and did not cache, by why. */
         final LongAdder teeDroppedForHeap = new LongAdder();
         final LongAdder teeDroppedRejected = new LongAdder();
@@ -504,6 +543,7 @@ public final class DatasetByteCache implements Releasable {
                 Map.entry("stream_bytes_from_store", streamBytesFromStore.sum()),
                 Map.entry("stream_pad_bytes", streamPadBytes.sum()),
                 Map.entry("stream_switches_to_store", streamSwitchesToStore.sum()),
+                Map.entry("stream_partial_reads_skipped", streamPartialReadsSkipped.sum()),
                 Map.entry("tee_bytes_dropped_heap", teeDroppedForHeap.sum()),
                 Map.entry("tee_bytes_dropped_rejected", teeDroppedRejected.sum()),
                 Map.entry("tee_bytes_dropped_write_failed", teeDroppedWriteFailed.sum()),

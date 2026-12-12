@@ -11,6 +11,7 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
@@ -646,7 +647,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
         List<String> schema = employeesSchema().stream().map(Attribute::name).toList();
         List<String> metadata = List.of(FileMetadataColumns.PATH, MetadataAttribute.INDEX, "_id");
-        assertThat(leafOutput.stream().map(Attribute::name).toList(), equalTo(concat(schema, metadata)));
+        assertThat(leafOutput.stream().map(Attribute::name).toList(), equalTo(CollectionUtils.concatLists(schema, metadata)));
         for (Attribute column : leafOutput) {
             assertThat(column.name(), column instanceof ExternalMetadataAttribute, equalTo(metadata.contains(column.name())));
         }
@@ -741,6 +742,7 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(first, instanceOf(ExternalMetadataAttribute.class));
         assertThat(second, instanceOf(ExternalMetadataAttribute.class));
         assertThat(first.name(), equalTo(FileMetadataColumns.PATH));
+        assertThat(second.name(), equalTo(FileMetadataColumns.PATH));
         assertNotEquals(first.id(), second.id());
     }
 
@@ -1441,12 +1443,6 @@ public class AnalyzerExternalTests extends ESTestCase {
     /** As {@link #external()}, keyed for the empty config a relation with no dataset behind it carries. */
     public static TestAnalyzer externalCommand() {
         return analyzer().externalSourceUnresolved(S3_PATH, employeesSchema());
-    }
-
-    private static List<String> concat(List<String> first, List<String> second) {
-        List<String> all = new ArrayList<>(first);
-        all.addAll(second);
-        return all;
     }
 
     private static TestAnalyzer externalCollision() {

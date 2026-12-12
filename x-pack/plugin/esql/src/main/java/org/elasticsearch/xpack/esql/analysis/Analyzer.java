@@ -1182,9 +1182,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
          * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
          * {@code _source} are among the standard names and bind to a column that is SQL NULL on every row, because a file
-         * holds no document identity, no document version and no stored source. Any other name is returned as the parser
-         * wrote it, for the verifier to report with the same {@code "Unresolved metadata pattern [...]"} error an index
-         * gives.
+         * holds no document identity, no document version and no stored source. Any other name is returned as written.
          */
         private static List<NamedExpression> resolveMetadata(Source source, List<NamedExpression> requested) {
             Set<String> bound = new HashSet<>();

@@ -13,9 +13,11 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -74,6 +76,7 @@ import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.search.aggregations.support.SamplingContext;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -89,7 +92,9 @@ import static org.elasticsearch.search.aggregations.bucket.terms.TermsAggregator
 import static org.elasticsearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 
 public class SignificantTermsAggregatorTests extends AggregatorTestCase {
 
@@ -715,6 +720,59 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
     }
 
     /**
+     * The background filter runs on a searcher that shares the request circuit breaker of the context's searcher. What the filter's
+     * scorer allocates on a segment is charged while its matches are copied into the bit set that is kept, and released once they are,
+     * so that only the bit set's charge is left.
+     */
+    public void testBackgroundFilterScorerIsChargedWhileBuildingBitSet() throws IOException {
+        KeywordFieldMapper.KeywordFieldType tagField = keywordField("tag");
+        // Points only, so that the background filter is a PointRangeQuery, whose scorer is charged.
+        NumberFieldType positionField = new NumberFieldType("position", NumberType.LONG, true, false);
+        // What is in use when the bit set is charged, before the bit set itself is.
+        List<Long> usedWhenBitSetCharged = new ArrayList<>();
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(10)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (SignificanceLookup.BREAKER_LABEL.equals(label)) {
+                    usedWhenBitSetCharged.add(getUsed());
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        int docs = 10_000;
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
+            for (int i = 0; i < docs; i++) {
+                Document doc = new Document();
+                doc.add(new StringField("tag", i % 2 == 0 ? "even" : "odd", Field.Store.NO));
+                doc.add(new LongPoint("position", i));
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                try (AggregationContext context = newAggregationContext(reader, requestBreakerService(breaker), tagField, positionField)) {
+                    ((ContextIndexSearcher) context.searcher()).setCircuitBreaker(breaker);
+                    // Three quarters of the documents, so that the range's scorer keeps a doc id set and the bit set is dense.
+                    SignificanceLookup lookup = new SignificanceLookup(
+                        context,
+                        SamplingContext.NONE,
+                        tagField,
+                        DocValueFormat.RAW,
+                        QueryBuilders.rangeQuery("position").gte(docs / 4)
+                    );
+                    long before = breaker.getUsed();
+                    try (BackgroundFrequencyForBytes frequencies = lookup.bytesLookup(context.bigArrays(), CardinalityUpperBound.ONE)) {
+                        assertThat(frequencies.freq(new BytesRef("even")), equalTo(docs * 3L / 8));
+                        assertThat(usedWhenBitSetCharged, hasSize(1));
+                        assertThat("the scorer is charged while the bit set is built", usedWhenBitSetCharged.get(0), greaterThan(before));
+                        assertThat("only the bit set is left", breaker.getUsed() - before, equalTo(FixedBitSetCost.bytes(reader.maxDoc())));
+                    }
+                    assertThat(breaker.getUsed(), equalTo(before));
+                }
+            }
+        }
+    }
+
+    /**
      * The aggregator releases the background filter's matches once it has looked up the frequencies of its buckets, so that their charge
      * is gone as soon as it is built, ahead of its release.
      */
@@ -732,12 +790,7 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
             }
         };
-        CircuitBreakerService breakerService = new NoneCircuitBreakerService() {
-            @Override
-            public CircuitBreaker getBreaker(String name) {
-                return CircuitBreaker.REQUEST.equals(name) ? breaker : super.getBreaker(name);
-            }
-        };
+        CircuitBreakerService breakerService = requestBreakerService(breaker);
         SignificantTermsAggregationBuilder agg = significantTerms("sig_text").field("text")
             .executionHint(randomExecutionHint())
             .backgroundFilter(QueryBuilders.termQuery("text", "odd"));
@@ -765,7 +818,7 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
     }
 
     /** A context that charges the request breaker of {@code breakerService} directly, with nothing preallocated. */
-    private AggregationContext newAggregationContext(DirectoryReader reader, CircuitBreakerService breakerService, MappedFieldType type)
+    private AggregationContext newAggregationContext(DirectoryReader reader, CircuitBreakerService breakerService, MappedFieldType... types)
         throws IOException {
         return createAggregationContext(
             reader,
@@ -776,8 +829,18 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
             DEFAULT_MAX_BUCKETS,
             false,
             false,
-            type
+            types
         );
+    }
+
+    /** A service whose request breaker is {@code breaker}, for a test that watches what is charged to it. */
+    private static CircuitBreakerService requestBreakerService(CircuitBreaker breaker) {
+        return new NoneCircuitBreakerService() {
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return CircuitBreaker.REQUEST.equals(name) ? breaker : super.getBreaker(name);
+            }
+        };
     }
 
     private static HierarchyCircuitBreakerService requestBreakerService(String requestLimit) {

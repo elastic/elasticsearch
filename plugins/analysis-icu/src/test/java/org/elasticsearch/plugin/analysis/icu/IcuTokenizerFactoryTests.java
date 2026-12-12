@@ -10,22 +10,28 @@
 package org.elasticsearch.plugin.analysis.icu;
 
 import org.apache.lucene.analysis.icu.segmentation.ICUTokenizer;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
+import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.TokenizerFactory;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.IndexSettingsModule;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.apache.lucene.tests.analysis.BaseTokenStreamTestCase.assertTokenStreamContents;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class IcuTokenizerFactoryTests extends ESTestCase {
 
@@ -83,6 +89,39 @@ public class IcuTokenizerFactoryTests extends ESTestCase {
             tokenizer,
             new String[] { "Some", "English", "Немного русский.  ", "ข้อความภาษาไทยเล็ก ๆ น้อย ๆ  ", "More", "English" }
         );
+    }
+
+    public void testRuleFileRejectsPemBlock() throws IOException {
+        Path home = createTempDir();
+        Path pem = home.resolve("config").resolve("node.pem");
+        Files.createDirectories(pem.getParent());
+        Files.write(
+            pem,
+            List.of(
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+                "-----END RSA PRIVATE KEY-----"
+            ),
+            StandardCharsets.UTF_8
+        );
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), home).build();
+        Settings indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
+        ElasticsearchException ex = expectThrows(
+            ElasticsearchException.class,
+            () -> new IcuTokenizerFactory(
+                IndexSettingsModule.newIndexSettings("test", indexSettings),
+                TestEnvironment.newEnvironment(nodeSettings),
+                "icu",
+                Settings.builder().putList("rule_files", "Latn:node.pem").build()
+            )
+        );
+        assertEquals("failed to load ICU rule files", ex.getMessage());
+        assertThat(ex.getCause(), instanceOf(IllegalArgumentException.class));
+        assertEquals(
+            "Refusing to read file rule_files: " + pem + " because it is not a valid analysis resource",
+            ex.getCause().getMessage()
+        );
+        assertNull(ex.getCause().getCause());
     }
 
     private static TestAnalysis createTestAnalysis() throws IOException {

@@ -76,6 +76,7 @@ final class CsvParser {
 
         // we've reached end of string, we need to handle last field
         switch (state) {
+            // A single unquoted character at the end never enters processUnquoted().
             case UNQUOTED -> setField(length);
             case QUOTED_END -> setField(length - 1);
             case QUOTED -> throw new IllegalArgumentException("Unmatched quote");
@@ -128,7 +129,8 @@ final class CsvParser {
                 spaceCount = 0;
             }
         }
-        return false;
+        setField(length - spaceCount);
+        return true;
     }
 
     private void processQuoted() {

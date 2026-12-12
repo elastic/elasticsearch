@@ -243,6 +243,19 @@ public class CsvProcessorTests extends ESTestCase {
         assertEquals("  ooo  ", document.getFieldValue("d", String.class));
     }
 
+    /** The last field has no following separator to trigger trimming. */
+    public void testTrailingWhitespaceInLastField() {
+        String[] headers = { "a", "b" };
+        String value = "  def ghi" + (separator == '\t' ? "  " : " \t");
+        String csv = "abc" + separator + quote + value + quote;
+
+        IngestDocument trimmed = processDocument(headers, csv, true);
+        assertEquals(quote.isEmpty() ? "def ghi" : value, trimmed.getFieldValue("b", String.class));
+
+        IngestDocument untrimmed = processDocument(headers, csv, false);
+        assertEquals(value, untrimmed.getFieldValue("b", String.class));
+    }
+
     public void testUntrimmed() {
         assumeFalse("quote needed", quote.isEmpty());
         IngestDocument document = processDocument(

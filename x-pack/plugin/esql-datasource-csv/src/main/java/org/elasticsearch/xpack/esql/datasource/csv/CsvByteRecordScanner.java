@@ -20,6 +20,11 @@ import java.util.Arrays;
  * or {@code \r\n} ends the record. Every special byte is ASCII and no UTF-8 multi-byte sequence contains an ASCII
  * byte, so scanning bytes finds the same boundaries as scanning decoded chars, and the byte accounting is exact.
  *
+ * <p>A read that presumes one record per line ({@code failOnLineSpan}) fails on a line break inside a quoted region or
+ * after an escape, and settles an oversized record, exactly as {@link CsvLogicalRecordReader#failOnLineSpan} does. Those
+ * records are rare and that reader's rules for them depend on where in the record the cap was crossed, so the scan only
+ * notices them and {@link #replayUnderLineSpan} walks the record again byte by byte, as that reader would.
+ *
  * <p>Each field is classified as {@link #SIMPLE} when nothing about it can make the tokenizer do more than read its
  * value: unquoted with no quote or escape byte, or quoted from its first byte to its last with no escape inside.
  * Everything else is {@link #COMPLEX}, and a caller that skips fields must hand complex ones to the tokenizer
@@ -45,6 +50,7 @@ final class CsvByteRecordScanner {
     private final byte esc;
     private final boolean quoteAware;
     private final boolean escapeAware;
+    private final boolean failOnLineSpan;
     private final int maxRecordBytes;
     /** Bytes that stop the unquoted run scan: delimiter, quote, escape, CR, LF. */
     private final boolean[] unquotedStop = new boolean[256];
@@ -78,9 +84,11 @@ final class CsvByteRecordScanner {
         char escapeChar,
         boolean quoteAware,
         boolean escapeAware,
+        boolean failOnLineSpan,
         int maxRecordBytes,
         long initialBytesRead,
-        int initialBufferSize
+        int initialBufferSize,
+        byte[] buffered
     ) {
         if (supports(quoteChar, delimiter, escapeChar, quoteAware, escapeAware) == false) {
             throw new IllegalArgumentException("byte scanning needs single-byte specials with one role each");
@@ -91,9 +99,12 @@ final class CsvByteRecordScanner {
         this.esc = (byte) escapeChar;
         this.quoteAware = quoteAware;
         this.escapeAware = escapeAware;
+        this.failOnLineSpan = failOnLineSpan;
         this.maxRecordBytes = maxRecordBytes;
         this.bytesRead = initialBytesRead;
-        this.buf = new byte[initialBufferSize];
+        // Bytes an earlier reader took off the stream and did not consume come first.
+        this.buf = Arrays.copyOf(buffered, Math.max(initialBufferSize, buffered.length));
+        this.limit = buffered.length;
         unquotedStop[delimiter] = true;
         unquotedStop['\n'] = true;
         unquotedStop['\r'] = true;
@@ -135,8 +146,14 @@ final class CsvByteRecordScanner {
                 case SCAN_TOO_LARGE_CONSUMED:
                     throw new CsvRecordTooLargeException(maxRecordBytes);
                 case SCAN_TOO_LARGE:
+                    if (failOnLineSpan) {
+                        replayUnderLineSpan();
+                    }
                     drainOversized();
                     throw new CsvRecordTooLargeException(maxRecordBytes);
+                case SCAN_REPLAY:
+                    replayUnderLineSpan();
+                    break;
                 case SCAN_MORE:
                     // The record runs past the buffered bytes; make room and rescan it from its start.
                     if (fill() == false) {
@@ -154,8 +171,12 @@ final class CsvByteRecordScanner {
     private static final int SCAN_EOF = 2;
     private static final int SCAN_TOO_LARGE = 3;
     private static final int SCAN_TOO_LARGE_CONSUMED = 4;
+    private static final int SCAN_REPLAY = 5;
 
-    /** Scans one record from {@link #pos}. On {@link #SCAN_MORE} and {@link #SCAN_TOO_LARGE} nothing is consumed. */
+    /**
+     * Scans one record from {@link #pos}. On {@link #SCAN_MORE}, {@link #SCAN_TOO_LARGE} and {@link #SCAN_REPLAY} nothing
+     * is consumed.
+     */
     private int scan() {
         final byte[] b = buf;
         final int lim = limit;
@@ -221,6 +242,9 @@ final class CsvByteRecordScanner {
                     i = lim;
                     continue;
                 }
+                if (failOnLineSpan && isLineBreak(b[j + 1])) {
+                    return SCAN_REPLAY;
+                }
                 i = j + 2;
                 continue;
             }
@@ -235,7 +259,10 @@ final class CsvByteRecordScanner {
             }
             int k = j + 1;
             while (true) {
-                while (k < lim && b[k] != quote && (escapeAware == false || b[k] != esc)) {
+                while (k < lim
+                    && b[k] != quote
+                    && (escapeAware == false || b[k] != esc)
+                    && (failOnLineSpan == false || isLineBreak(b[k]) == false)) {
                     k++;
                 }
                 if (k >= lim) {
@@ -244,6 +271,9 @@ final class CsvByteRecordScanner {
                     }
                     addField(fc, fs, lim, COMPLEX); // unterminated quoted field: the tokenizer reports it
                     return finish(start, lim, lim);
+                }
+                if (failOnLineSpan && isLineBreak(b[k])) {
+                    return SCAN_REPLAY;
                 }
                 if (b[k] == quote) {
                     if (k + 1 >= lim && eof == false) {
@@ -263,6 +293,9 @@ final class CsvByteRecordScanner {
                     }
                     k = lim;
                     continue;
+                }
+                if (failOnLineSpan && isLineBreak(b[k + 1])) {
+                    return SCAN_REPLAY;
                 }
                 k += 2;
             }
@@ -307,6 +340,11 @@ final class CsvByteRecordScanner {
 
     private int finish(int start, int contentEnd, int next) {
         int recordBytes = next - start;
+        if (failOnLineSpan && recordBytes > maxRecordBytes) {
+            // Not settled here even though the record was found whole: where the cap was crossed decides how
+            // CsvLogicalRecordReader reads the rest, and it can read it differently from the scan.
+            return SCAN_REPLAY;
+        }
         pos = next;
         bytesRead += recordBytes;
         lastRecordBytes = recordBytes;
@@ -370,6 +408,155 @@ final class CsvByteRecordScanner {
         }
         bytesRead += counted;
         lastRecordBytes = (int) Math.min(Integer.MAX_VALUE, counted);
+    }
+
+    private static boolean isLineBreak(int c) {
+        return c == '\n' || c == '\r';
+    }
+
+    /**
+     * Walks the record at {@link #pos} byte by byte under the line-span rules of {@link CsvLogicalRecordReader}, for a
+     * record the scan found to break them or to be oversized. Bytes count toward the cap one at a time, and the first
+     * byte over it decides how the rest is read: from inside a quoted region, a line break before the quote closes
+     * still fails the read; from outside, the record ends at the next line break whatever quotes follow. Always throws,
+     * having consumed an oversized record.
+     */
+    private void replayUnderLineSpan() throws IOException {
+        boolean inQuotes = false;
+        boolean nonWs = false;
+        long counted = 0;
+        while (true) {
+            int c = nextDrainByte();
+            if (c < 0) {
+                break;
+            }
+            counted++;
+            if (inQuotes && isLineBreak(c)) {
+                throw CsvLogicalRecordReader.lineSpanningRecord();
+            }
+            if (counted > maxRecordBytes) {
+                throw tooLarge(inQuotes ? drainOpenQuote(counted, c) : drainPhysicalLine(counted, c));
+            }
+            if (escapeAware && c == esc) {
+                int n = nextDrainByte();
+                if (n >= 0) {
+                    if (isLineBreak(n)) {
+                        throw CsvLogicalRecordReader.lineSpanningRecord();
+                    }
+                    counted++;
+                    if (counted > maxRecordBytes) {
+                        throw tooLarge(inQuotes ? drainOpenQuote(counted, n) : drainPhysicalLine(counted, n));
+                    }
+                }
+                if (inQuotes == false) {
+                    nonWs = true;
+                }
+                continue;
+            }
+            if (inQuotes) {
+                if (c == quote) {
+                    if (peekDrainByte() == quote) {
+                        pos++;
+                        counted++;
+                        if (counted > maxRecordBytes) {
+                            throw tooLarge(drainOpenQuote(counted, quote));
+                        }
+                    } else {
+                        inQuotes = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '\n') {
+                break;
+            }
+            if (c == '\r') {
+                if (peekDrainByte() == '\n') {
+                    pos++;
+                    counted++;
+                    if (counted > maxRecordBytes) {
+                        throw tooLarge(counted);
+                    }
+                }
+                break;
+            }
+            if (c == delim) {
+                nonWs = false;
+            } else if (quoteAware && c == quote && nonWs == false) {
+                inQuotes = true;
+            } else if (c != ' ' && c != '\t' && c != '\f') {
+                nonWs = true;
+            }
+        }
+        throw new AssertionError("the scan sends only records that break the line-span rules or the cap to be replayed");
+    }
+
+    private CsvRecordTooLargeException tooLarge(long counted) {
+        bytesRead += counted;
+        lastRecordBytes = (int) Math.min(Integer.MAX_VALUE, counted);
+        return new CsvRecordTooLargeException(maxRecordBytes);
+    }
+
+    /** {@link CsvLogicalRecordReader}'s drain from inside an open quoted region; {@code c} is counted and not yet applied. */
+    private long drainOpenQuote(long counted, int c) throws IOException {
+        boolean pendingEscape = false;
+        while (true) {
+            if (pendingEscape) {
+                pendingEscape = false;
+                if (isLineBreak(c)) {
+                    throw CsvLogicalRecordReader.lineSpanningRecord();
+                }
+            } else if (escapeAware && c == esc) {
+                pendingEscape = true;
+            } else if (c == quote) {
+                int n = nextDrainByte();
+                if (n < 0) {
+                    return counted;
+                }
+                counted++;
+                if (n != quote) {
+                    return drainPhysicalLine(counted, n);
+                }
+            } else if (isLineBreak(c)) {
+                throw CsvLogicalRecordReader.lineSpanningRecord();
+            }
+            c = nextDrainByte();
+            if (c < 0) {
+                return counted;
+            }
+            counted++;
+        }
+    }
+
+    /**
+     * {@link CsvLogicalRecordReader}'s drain to the next line break, blind to quotes; an escaped line break fails the
+     * read. {@code c} is counted and not yet applied.
+     */
+    private long drainPhysicalLine(long counted, int c) throws IOException {
+        boolean pendingEscape = false;
+        while (true) {
+            if (pendingEscape) {
+                pendingEscape = false;
+                if (isLineBreak(c)) {
+                    throw CsvLogicalRecordReader.lineSpanningRecord();
+                }
+            } else if (escapeAware && c == esc) {
+                pendingEscape = true;
+            } else if (c == '\n') {
+                return counted;
+            } else if (c == '\r') {
+                if (peekDrainByte() == '\n') {
+                    pos++;
+                    counted++;
+                }
+                return counted;
+            }
+            c = nextDrainByte();
+            if (c < 0) {
+                return counted;
+            }
+            counted++;
+        }
     }
 
     private int nextDrainByte() throws IOException {

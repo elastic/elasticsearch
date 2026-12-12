@@ -95,7 +95,7 @@ public class CsvDataSourcePlugin extends Plugin implements DataSourcePlugin {
 
     /**
      * Node-level toggle for finding CSV/TSV records on the raw bytes. When enabled (default), a direct-to-block read
-     * that starts on a record decodes only the fields the query keeps. Disabling it puts every such read back on the
+     * decodes only the fields the query keeps. Disabling it puts every such read back on the
      * decoding record reader, which returns the same rows: a safety valve if the byte scan is ever suspected of a
      * parity regression, short of giving up the direct-to-block path with {@link #CSV_DIRECT_BLOCK_ENABLED}.
      */

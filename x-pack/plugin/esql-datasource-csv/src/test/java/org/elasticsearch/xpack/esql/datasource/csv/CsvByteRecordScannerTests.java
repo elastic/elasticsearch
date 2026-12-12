@@ -30,70 +30,116 @@ public class CsvByteRecordScannerTests extends ESTestCase {
             String input = CsvLogicalRecordReaderTests.randomRecords();
             boolean quoteAware = randomBoolean();
             boolean escapeAware = randomBoolean();
+            // One record per line: a line break inside quotes or after an escape fails the read.
+            boolean failOnLineSpan = randomBoolean();
             int cap = randomBoolean() ? between(5, 60) : MAX_BYTES;
             int bytesPerRead = randomBoolean() ? between(1, 9) : Integer.MAX_VALUE;
             int bufferSize = randomBoolean() ? between(1, 16) : CsvByteRecordScanner.DEFAULT_BUFFER_SIZE;
-            List<String> expected = new ArrayList<>();
-            CsvLogicalRecordReader reader = CsvLogicalRecordReaderTests.newReader(
-                input,
-                '"',
-                StandardCharsets.UTF_8,
-                quoteAware,
-                escapeAware,
-                false,
-                cap,
-                Integer.MAX_VALUE
-            );
-            while (true) {
-                try {
-                    String record = reader.readRecord(false);
-                    if (record == null) {
-                        expected.add("end, bytesRead=" + reader.bytesRead());
-                        break;
-                    }
-                    expected.add(record + " bytesRead=" + reader.bytesRead() + " lastRecordBytes=" + reader.lastRecordBytes());
-                } catch (CsvRecordTooLargeException e) {
-                    expected.add("too large, bytesRead=" + reader.bytesRead());
-                }
-            }
-            InputStream bytes = new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)) {
-                @Override
-                public int read(byte[] b, int off, int len) {
-                    return super.read(b, off, Math.min(len, bytesPerRead));
-                }
-            };
-            CsvByteRecordScanner scanner = new CsvByteRecordScanner(bytes, '"', ',', '\\', quoteAware, escapeAware, cap, 0, bufferSize);
-            List<String> actual = new ArrayList<>();
-            while (true) {
-                try {
-                    if (scanner.nextRecord() == false) {
-                        actual.add("end, bytesRead=" + scanner.bytesRead());
-                        break;
-                    }
-                    actual.add(
-                        scanner.recordText() + " bytesRead=" + scanner.bytesRead() + " lastRecordBytes=" + scanner.lastRecordBytes()
-                    );
-                } catch (CsvRecordTooLargeException e) {
-                    actual.add("too large, bytesRead=" + scanner.bytesRead());
-                }
-            }
-            assertEquals(
-                "input=["
-                    + input.replace("\r", "\\r").replace("\n", "\\n")
-                    + "] quoteAware="
-                    + quoteAware
-                    + " escapeAware="
-                    + escapeAware
-                    + " cap="
-                    + cap
-                    + " bytesPerRead="
-                    + bytesPerRead
-                    + " bufferSize="
-                    + bufferSize,
-                expected,
-                actual
-            );
+            assertMatchesTheRecordReader(input, quoteAware, escapeAware, failOnLineSpan, cap, bytesPerRead, bufferSize, between(0, 20));
         }
+    }
+
+    /**
+     * An oversized record is settled from the byte that crossed the cap. Here that byte is an escaped backslash inside
+     * quotes; the record reader takes it up again as an escape, so the closing quote stays open and the line break
+     * after it fails the read, though the record read whole ends cleanly on that line.
+     */
+    public void testOversizedRecordIsSettledFromTheByteThatCrossedTheCap() throws IOException {
+        String input = "HrZ,DLj,\"c\\\\\",\r\nx\n";
+        assertMatchesTheRecordReader(input, true, true, true, 11, Integer.MAX_VALUE, CsvByteRecordScanner.DEFAULT_BUFFER_SIZE, 0);
+        assertMatchesTheRecordReader(input, true, true, false, 11, Integer.MAX_VALUE, CsvByteRecordScanner.DEFAULT_BUFFER_SIZE, 0);
+    }
+
+    private static void assertMatchesTheRecordReader(
+        String input,
+        boolean quoteAware,
+        boolean escapeAware,
+        boolean failOnLineSpan,
+        int cap,
+        int bytesPerRead,
+        int bufferSize,
+        int alreadyRead
+    ) throws IOException {
+        List<String> expected = new ArrayList<>();
+        CsvLogicalRecordReader reader = CsvLogicalRecordReaderTests.newReader(
+            input,
+            '"',
+            StandardCharsets.UTF_8,
+            quoteAware,
+            escapeAware,
+            failOnLineSpan,
+            cap,
+            Integer.MAX_VALUE
+        );
+        while (true) {
+            try {
+                String record = reader.readRecord(false);
+                if (record == null) {
+                    expected.add("end, bytesRead=" + reader.bytesRead());
+                    break;
+                }
+                expected.add(record + " bytesRead=" + reader.bytesRead() + " lastRecordBytes=" + reader.lastRecordBytes());
+            } catch (CsvRecordTooLargeException e) {
+                expected.add("too large, bytesRead=" + reader.bytesRead());
+            } catch (RuntimeException e) {
+                expected.add("error " + e.getMessage());
+                break;
+            }
+        }
+        InputStream bytes = new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(len, bytesPerRead));
+            }
+        };
+        // Some of the input may already be off the stream when the scanner starts.
+        byte[] buffered = bytes.readNBytes(alreadyRead);
+        CsvByteRecordScanner scanner = new CsvByteRecordScanner(
+            bytes,
+            '"',
+            ',',
+            '\\',
+            quoteAware,
+            escapeAware,
+            failOnLineSpan,
+            cap,
+            0,
+            bufferSize,
+            buffered
+        );
+        List<String> actual = new ArrayList<>();
+        while (true) {
+            try {
+                if (scanner.nextRecord() == false) {
+                    actual.add("end, bytesRead=" + scanner.bytesRead());
+                    break;
+                }
+                actual.add(scanner.recordText() + " bytesRead=" + scanner.bytesRead() + " lastRecordBytes=" + scanner.lastRecordBytes());
+            } catch (CsvRecordTooLargeException e) {
+                actual.add("too large, bytesRead=" + scanner.bytesRead());
+            } catch (RuntimeException e) {
+                actual.add("error " + e.getMessage());
+                break;
+            }
+        }
+        assertEquals(
+            "input=["
+                + input.replace("\r", "\\r").replace("\n", "\\n")
+                + "] quoteAware="
+                + quoteAware
+                + " escapeAware="
+                + escapeAware
+                + " failOnLineSpan="
+                + failOnLineSpan
+                + " cap="
+                + cap
+                + " bytesPerRead="
+                + bytesPerRead
+                + " bufferSize="
+                + bufferSize,
+            expected,
+            actual
+        );
     }
 
     /** A field the scanner calls simple is one a caller may drop without the tokenizer noticing; anything else is not. */
@@ -163,7 +209,19 @@ public class CsvByteRecordScannerTests extends ESTestCase {
     }
 
     private static CsvByteRecordScanner scanner(InputStream in) {
-        return new CsvByteRecordScanner(in, '"', ',', '\\', true, true, MAX_BYTES, 0, CsvByteRecordScanner.DEFAULT_BUFFER_SIZE);
+        return new CsvByteRecordScanner(
+            in,
+            '"',
+            ',',
+            '\\',
+            true,
+            true,
+            false,
+            MAX_BYTES,
+            0,
+            CsvByteRecordScanner.DEFAULT_BUFFER_SIZE,
+            new byte[0]
+        );
     }
 
     private static void assertFields(String input, boolean complex, String... fields) throws IOException {
@@ -175,9 +233,11 @@ public class CsvByteRecordScannerTests extends ESTestCase {
             '\\',
             true,
             true,
+            false,
             MAX_BYTES,
             0,
-            CsvByteRecordScanner.DEFAULT_BUFFER_SIZE
+            CsvByteRecordScanner.DEFAULT_BUFFER_SIZE,
+            new byte[0]
         );
         assertTrue(scanner.nextRecord());
         List<String> actual = new ArrayList<>();

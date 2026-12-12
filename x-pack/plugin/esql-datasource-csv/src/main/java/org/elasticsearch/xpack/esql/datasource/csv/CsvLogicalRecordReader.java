@@ -219,8 +219,13 @@ final class CsvLogicalRecordReader {
 
     private void failIfLineBreak(int ch) {
         if (failOnLineSpan && (ch == '\n' || ch == '\r')) {
-            throw ExternalFailures.rowError(new LineSpanningRecordException(), LINE_SPANNING_RECORD_MESSAGE);
+            throw lineSpanningRecord();
         }
+    }
+
+    /** The failure of a read that presumes one record per line and finds a record that spans several. */
+    static RuntimeException lineSpanningRecord() {
+        return ExternalFailures.rowError(new LineSpanningRecordException(), LINE_SPANNING_RECORD_MESSAGE);
     }
 
     String readRecord(boolean bracketAware) throws IOException {

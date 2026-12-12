@@ -24,6 +24,8 @@ final class CsvRecordSplitter implements RecordSplitter {
 
     private final CsvFormatOptions options;
     private final int maxRecordBytes;
+    /** Bytes that end a stretch of unquoted content: delimiter, CR, LF, and the quote and escape when they are active. */
+    private final boolean[] unquotedStop = new boolean[256];
 
     CsvRecordSplitter(CsvFormatOptions options, int maxRecordBytes) {
         this.options = Objects.requireNonNull(options);
@@ -31,6 +33,16 @@ final class CsvRecordSplitter implements RecordSplitter {
             throw new IllegalArgumentException("maxRecordBytes must be positive, got: " + maxRecordBytes);
         }
         this.maxRecordBytes = maxRecordBytes;
+        // CsvFormatOptions guarantees ASCII specials, so each indexes this table.
+        unquotedStop[options.delimiter()] = true;
+        unquotedStop['\n'] = true;
+        unquotedStop['\r'] = true;
+        if (options.quoting()) {
+            unquotedStop[options.quoteChar()] = true;
+        }
+        if (options.escaping()) {
+            unquotedStop[options.escapeChar()] = true;
+        }
     }
 
     @Override
@@ -495,43 +507,39 @@ final class CsvRecordSplitter implements RecordSplitter {
      * Best-effort/open-tail contract: the scan assumes the buffer begins at a record boundary and advances
      * {@code lastBoundary} only on a true unquoted, unescaped record terminator. So a chunk the segmentator cut
      * mid-record yields no boundary inside that leading partial, and a genuinely unterminated quoted field keeps
-     * {@code inQuotes == true} so its trailing {@code \n}s are skipped - the rule the grow loop requires.
+     * the scan inside it so its trailing {@code \n}s are skipped - the rule the grow loop requires.
+     * <p>
+     * Most bytes cannot change the state: unquoted content up to the next special byte, and quoted content up to the
+     * next quote or escape. Each such stretch is skipped in one tight loop, and whether the field already holds
+     * non-whitespace is worked out only when a quote asks.
      */
     private int findLastRecordBoundaryQuotedFieldsOnly(byte[] buf, int offset, int length) {
         if (length <= 0) {
             return -1;
         }
-        int end = offset + length;
+        final int end = offset + length;
+        final boolean escapeAware = options.escaping();
+        final byte quote = (byte) options.quoteChar();
+        final byte esc = (byte) options.escapeChar();
+        final byte delim = (byte) options.delimiter();
+        final boolean[] stop = unquotedStop;
         int lastBoundary = -1;
         int recordStart = offset;
-        boolean inQuotes = false;
-        boolean fieldHasNonWhitespace = false;
-        boolean quoteAware = options.quoting();
-        boolean escapeAware = options.escaping();
-        byte quoteAsByte = (byte) options.quoteChar();
-        byte escAsByte = (byte) options.escapeChar();
-        byte delimAsByte = (byte) options.delimiter();
-        for (int i = offset; i < end; i++) {
-            byte b = buf[i];
-            if (escapeAware && b == escAsByte) {
-                // The escape and the byte it escapes (a raw terminator, a quote, or the escape itself) are
-                // in-field content, so skip the escaped byte; it can never be a record boundary. A lone
-                // trailing escape at the buffer end simply consumes itself.
+        // "field has non-whitespace": forced by an escape, else any non-whitespace byte from nwFrom on.
+        int nwFrom = offset;
+        boolean nwForced = false;
+        int i = offset;
+        while (i < end) {
+            while (i < end && stop[buf[i] & 0xff] == false) {
                 i++;
-                if (inQuotes == false) {
-                    fieldHasNonWhitespace = true;
-                }
-                continue;
             }
-            if (inQuotes) {
-                if (b == quoteAsByte) {
-                    if (i + 1 < end && buf[i + 1] == quoteAsByte) {
-                        // Doubled quote inside a quoted field - RFC 4180 literal, stay in quotes.
-                        i++;
-                    } else {
-                        inQuotes = false;
-                    }
-                }
+            if (i >= end) {
+                break;
+            }
+            byte b = buf[i];
+            if (escapeAware && b == esc) {
+                i += 2;
+                nwForced = true;
                 continue;
             }
             if (b == '\n') {
@@ -539,9 +547,12 @@ final class CsvRecordSplitter implements RecordSplitter {
                     return lastBoundary >= 0 ? lastBoundary : (int) RECORD_TOO_LARGE;
                 }
                 lastBoundary = i;
-                recordStart = i + 1;
-                fieldHasNonWhitespace = false;
-            } else if (b == '\r') {
+                recordStart = ++i;
+                nwFrom = i;
+                nwForced = false;
+                continue;
+            }
+            if (b == '\r') {
                 int boundary = i;
                 if (i + 1 < end && buf[i + 1] == '\n') {
                     boundary = ++i;
@@ -550,17 +561,56 @@ final class CsvRecordSplitter implements RecordSplitter {
                     return lastBoundary >= 0 ? lastBoundary : (int) RECORD_TOO_LARGE;
                 }
                 lastBoundary = boundary;
-                recordStart = boundary + 1;
-                fieldHasNonWhitespace = false;
-            } else if (b == delimAsByte) {
-                fieldHasNonWhitespace = false;
-            } else if (quoteAware && b == quoteAsByte && fieldHasNonWhitespace == false) {
-                inQuotes = true;
-            } else if (CsvFormatReader.isAsciiCsvFieldLeadingWhitespace(b & 0xff) == false) {
-                fieldHasNonWhitespace = true;
+                recordStart = ++i;
+                nwFrom = i;
+                nwForced = false;
+                continue;
             }
+            if (b == delim) {
+                nwFrom = ++i;
+                nwForced = false;
+                continue;
+            }
+            // b is the quote, which stops the scan only when quoting is on: it opens a quoted region only while the field
+            // has no non-whitespace yet.
+            if (nwForced || hasNonWhitespace(buf, nwFrom, i)) {
+                i++;
+                nwFrom = i;
+                nwForced = true;
+                continue;
+            }
+            i++;
+            while (true) {
+                while (i < end && buf[i] != quote && (escapeAware == false || buf[i] != esc)) {
+                    i++;
+                }
+                if (i >= end) {
+                    // An open quoted field runs to the end of the buffer: no boundary past lastBoundary.
+                    return end - recordStart > maxRecordBytes && lastBoundary < 0 ? (int) RECORD_TOO_LARGE : lastBoundary;
+                }
+                if (buf[i] == quote) {
+                    if (i + 1 < end && buf[i + 1] == quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    break;
+                }
+                i += 2; // escape inside quotes
+            }
+            // Closed: the flag is still false (a quote opens only then), so only bytes after the close can set it.
+            nwFrom = i;
         }
         return end - recordStart > maxRecordBytes && lastBoundary < 0 ? (int) RECORD_TOO_LARGE : lastBoundary;
+    }
+
+    private static boolean hasNonWhitespace(byte[] buf, int from, int to) {
+        for (int k = from; k < to; k++) {
+            if (CsvFormatReader.isAsciiCsvFieldLeadingWhitespace(buf[k] & 0xff) == false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean recordExceedsLimit(int recordStart, int boundary) {

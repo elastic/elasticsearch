@@ -40,18 +40,21 @@ import org.openjdk.jmh.annotations.Warmup;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Three measurements of "find the last record terminator in a 2.5 MiB TSV buffer":
+ * Measurements of "find the last record terminator in a buffer". Three on a TSV buffer:
  * <ul>
  *   <li>{@link #originalBefore} — original CSV reader, before Layer 2 was applied.</li>
  *   <li>{@link #originalAfter} — original CSV reader (no Layer 1 override), after Layer 2.</li>
  *   <li>{@link #tsvAfter} — current TSV reader, both fixes applied.</li>
  * </ul>
+ * And one on a CSV buffer where a third of the rows carry a quoted field, read with {@code multiline_fields: true},
+ * which is the scan that has to follow the quote state: {@link #csvQuoted}.
  */
 @Fork(1)
 @Warmup(iterations = 3)
@@ -70,8 +73,10 @@ public class CsvBoundaryScanBenchmark {
     private CsvFormatReader tsvReader;
     private SegmentableFormatReader originalReaderAfter;
     private SegmentableFormatReader originalReaderBefore;
+    private SegmentableFormatReader csvQuotedReader;
     private byte[] buf;
     private int length;
+    private byte[] csvBuf;
 
     @Setup(Level.Trial)
     public void setup() {
@@ -91,8 +96,13 @@ public class CsvBoundaryScanBenchmark {
         // scanner is the pre-Layer-2 byte[8192] version.
         originalReaderBefore = new CsvReaderInheritingDefault(new CsvReaderWithOriginalScanner(bf, CsvFormatOptions.TSV, "csv", exts));
 
+        csvQuotedReader = (SegmentableFormatReader) new CsvFormatReader(bf, CsvFormatOptions.DEFAULT, "csv", exts).withConfig(
+            Map.of("header_row", false, "multiline_fields", true)
+        );
+
         buf = generateTsv(bufferBytes, approxRowBytes);
         length = buf.length;
+        csvBuf = generateQuotedCsv(bufferBytes, approxRowBytes);
     }
 
     /** Original CSV reader before either fix. */
@@ -111,6 +121,12 @@ public class CsvBoundaryScanBenchmark {
     @Benchmark
     public int tsvAfter() throws IOException {
         return tsvReader.recordSplitter().findLastRecordBoundary(buf, length);
+    }
+
+    /** CSV reader that allows a quoted field to hold a line break, so the scan follows the quote state. */
+    @Benchmark
+    public int csvQuoted() throws IOException {
+        return csvQuotedReader.recordSplitter().findLastRecordBoundary(csvBuf, csvBuf.length);
     }
 
     /**
@@ -298,6 +314,34 @@ public class CsvBoundaryScanBenchmark {
             }
             data[end] = '\n';
             p = end + 1;
+        }
+        for (int i = p; i < bufferBytes; i++) {
+            data[i] = 'x';
+        }
+        return data;
+    }
+
+    /** Comma-separated rows of lowercase text; one row in three ends with a quoted field holding a comma and a doubled quote. */
+    private static byte[] generateQuotedCsv(int bufferBytes, int approxRowBytes) {
+        Random rng = new Random(0xC0DECAFEL);
+        byte[] quoted = "\"a, \"\"b\"\" c\"".getBytes(StandardCharsets.US_ASCII);
+        byte[] data = new byte[bufferBytes];
+        int p = 0;
+        int row = 0;
+        while (p + approxRowBytes < bufferBytes) {
+            int end = Math.min(p + approxRowBytes - 1, bufferBytes - 2);
+            int textEnd = row % 3 == 0 ? end - quoted.length - 1 : end;
+            for (int i = p; i < textEnd; i++) {
+                int r = rng.nextInt(63);
+                data[i] = (byte) (r == 0 ? ',' : ('a' + (r % 26)));
+            }
+            if (textEnd < end) {
+                data[textEnd] = ',';
+                System.arraycopy(quoted, 0, data, textEnd + 1, quoted.length);
+            }
+            data[end] = '\n';
+            p = end + 1;
+            row++;
         }
         for (int i = p; i < bufferBytes; i++) {
             data[i] = 'x';

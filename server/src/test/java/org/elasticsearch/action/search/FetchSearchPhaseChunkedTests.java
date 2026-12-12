@@ -76,7 +76,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.LongConsumer;
-import java.util.function.Supplier;
 
 import static org.elasticsearch.action.search.FetchSearchPhaseTests.addProfiling;
 import static org.elasticsearch.action.search.FetchSearchPhaseTests.fetchProfile;
@@ -809,8 +808,8 @@ public class FetchSearchPhaseChunkedTests extends ESTestCase {
         CircuitBreaker breaker = requestBreaker("1gb");
         MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(2, breaker) {
             @Override
-            public void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
-                onPhaseFailure(currentPhase, "simulated partial failure", new RuntimeException("simulated partial failure"));
+            public void executeNextPhase(SearchPhase currentPhase) {
+                onPhaseFailure(currentPhase.getName(), "simulated partial failure", new RuntimeException("simulated partial failure"));
             }
         };
         ThreadPool threadPool = new TestThreadPool("test");

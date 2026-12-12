@@ -44,7 +44,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
 
 import static org.mockito.Mockito.mock;
 
@@ -155,8 +154,8 @@ public final class MockSearchDfsQueryThenFetchAsyncAction extends SearchDfsQuery
     }
 
     @Override
-    public void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
-        var nextPhase = nextPhaseSupplier.get();
+    public void executeNextPhase(SearchPhase currentPhase) {
+        var nextPhase = currentPhase.getNextPhase();
         try {
             nextPhase.run();
         } catch (Exception e) {

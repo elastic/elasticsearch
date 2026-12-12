@@ -4435,6 +4435,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL comparisons below the top level and between two vectors, and a filter comparison against a scalar on either
+         * side, such as {@code 100 < x} or {@code x > scalar(sum(y))}, which keeps the vector's value.
+         */
+        PROMQL_COMPARISONS_ANYWHERE(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
          * PromQL arithmetic and comparison operators over operands that cannot share one aggregate, such as different
          * {@code offset}s, different windows in an instant query, an aggregate beside a raw vector or {@code count_values},
          * {@code topk}, {@code bottomk}, {@code limitk}, {@code limit_ratio}, and {@code scalar()} beside a labeled vector.

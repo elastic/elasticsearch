@@ -12671,6 +12671,42 @@ public class ParquetFormatReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * A name ending in dots splits into fewer segments than it has dots, so the top-level field it matches can consume
+     * every segment; the path is then that field alone.
+     */
+    public void testResolveFieldPathWithTrailingDots() {
+        Type aDot = Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("a.");
+        Type bDots = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("b..");
+        Type literal = Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named("event.action");
+        Type user = Types.optionalGroup()
+            .optionalGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("city")
+            .named("addr")
+            .named("user");
+        MessageType schema = new MessageType("m", aDot, bDots, literal, user);
+
+        assertResolvedPath(schema, "a..", aDot, "a.");
+        assertResolvedPath(schema, "b...", bDots, "b..");
+        assertResolvedPath(schema, "event.action", literal, "event.action");
+        assertResolvedPath(
+            schema,
+            "user.addr.city",
+            user.asGroupType().getType("addr").asGroupType().getType("city"),
+            "user",
+            "addr",
+            "city"
+        );
+        assertNull(ParquetFormatReader.resolveFieldPath(schema, "user.addr.zip"));
+    }
+
+    private static void assertResolvedPath(MessageType schema, String name, Type expectedType, String... expectedPath) {
+        String[] path = ParquetFormatReader.resolveFieldPath(schema, name);
+        assertArrayEquals(name, expectedPath, path);
+        assertSame(name, expectedType, schema.getType(path));
+    }
+
     public void testLiteralDottedNameFilterKeepsMatchingRows() throws Exception {
         // Flat leaf named source.ip. WHERE source.ip == "188.166.20.77" (quotes not required;
         // `source.ip` parses to the same name) must keep the two matching rows. Splitting the

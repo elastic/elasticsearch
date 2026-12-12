@@ -45,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -73,38 +75,76 @@ public class ElementLeavesTests extends ESTestCase {
         optional group %s (MAP) { repeated group key_value { required binary key (STRING); optional int32 value; } }""";
 
     /**
-     * {@code elementFields} is a second walk of an element beside inference's, so their names and types must agree for
-     * every shape inference describes. Generated names never flatten to one another; that case is pinned separately.
+     * {@code elementFields} is a second walk of an element beside inference's, so their names and types must agree. The
+     * schemas cover every list encoding {@link #collection} writes, optional and required elements and struct ancestors,
+     * and element fields drawn from {@link #randomElementFields}. Generated names never flatten to one another; that case
+     * is pinned separately.
      */
     public void testChildNamesMatchDescribedChildren() throws IOException {
         List<String> schemas = new ArrayList<>();
-        // Every field kind and every list encoding at least once, then random mixes.
+        // Every field kind randomElementFields draws and every list encoding at least once, then random mixes.
         String everyKind = "optional int32 a; required group b { optional int64 c0; } "
-            + withName(TAGS, "t")
+            + TAGS.replace("%s", "t")
             + " "
-            + withName(MAP, "m")
+            + MAP.replace("%s", "m")
             + " repeated int32 r; repeated group g { optional int32 c0; }";
-        for (String encoding : new String[] { "standard", "wrapper", "array", "tuple" }) {
+        for (String encoding : ENCODINGS) {
             schemas.add(collection(encoding, everyKind, false));
         }
         for (int i = 0; i < 24; i++) {
-            schemas.add(collection(randomFrom("standard", "wrapper", "array", "tuple"), randomElementFields(), randomBoolean()));
+            String encoding = randomFrom(ENCODINGS);
+            // A two-level group with one field is not an element: the reader takes that field as the element instead.
+            String fields = encoding.equals("two-level") ? "optional int32 extra; " + randomElementFields() : randomElementFields();
+            schemas.add(collection(encoding, fields, randomFrom(Ancestor.values())));
         }
         for (String text : schemas) {
             MessageType schema = MessageTypeParser.parseMessageType(text);
             String column = schema.containsField("s") ? "s.items" : "items";
-            String[] colPath = ParquetFormatReader.resolveFieldPath(schema, column);
-            GroupType element = ParquetFormatReader.structListElement(schema.getType(colPath).asGroupType());
-            Map<String, DatasetField> expected = new LinkedHashMap<>();
-            if (element != null) {
-                for (Map.Entry<String, Terminal> e : ElementLeaves.elementFields(element, colPath.length).entrySet()) {
-                    Terminal t = e.getValue();
-                    DataType type = t.typed() ? ParquetFormatReader.convertParquetTypeToEsql(t.type()) : DataType.UNSUPPORTED;
-                    expected.put(e.getKey(), DatasetField.value(e.getKey(), type, true));
-                }
-            }
-            assertEquals(text, expected, describedChildren(schema, column));
+            assertEquals(text, elementFieldsAsDescribed(schema, column), describedChildren(schema, column));
         }
+    }
+
+    /**
+     * Element fields at and past {@link ParquetFormatReader#MAX_STRUCT_FLATTENING_DEPTH}: a chain of structs under the
+     * element of a top-level list, whose leaf is typed at the cap, untyped one level past it, and whose deepest struct
+     * is itself the untyped field one level further.
+     */
+    public void testDepthCapMatchesDescribedChildren() throws IOException {
+        int cap = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH;
+        // The list is at depth 1 and the element's own fields at depth 2, so a chain of n structs puts the leaf at n + 2.
+        for (int structs = cap - 2; structs <= cap; structs++) {
+            Type chain = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("x");
+            for (int i = structs - 1; i >= 0; i--) {
+                chain = Types.optionalGroup().addField(chain).named("g" + i);
+            }
+            MessageType schema = new MessageType("m", Types.optionalList().optionalGroupElement().addField(chain).named("items"));
+            Map<String, DatasetField> expected = elementFieldsAsDescribed(schema, "items");
+            assertEquals(1, expected.size());
+            DatasetField only = expected.values().iterator().next();
+            String chainName = String.join(".", IntStream.range(0, structs).mapToObj(i -> "g" + i).toList());
+            if (structs == cap - 2) {
+                assertEquals(DatasetField.value(chainName + ".x", DataType.LONG, true), only);
+            } else if (structs == cap - 1) {
+                assertEquals(DatasetField.value(chainName + ".x", DataType.UNSUPPORTED, true), only);
+            } else {
+                assertEquals(DatasetField.value(chainName, DataType.UNSUPPORTED, true), only);
+            }
+            assertEquals("structs=" + structs, expected, describedChildren(schema, "items"));
+        }
+    }
+
+    /** {@code elementFields} for {@code column}'s element, in the form inference describes its children. */
+    private static Map<String, DatasetField> elementFieldsAsDescribed(MessageType schema, String column) {
+        String[] colPath = ParquetFormatReader.resolveFieldPath(schema, column);
+        GroupType element = ParquetFormatReader.structListElement(schema.getType(colPath).asGroupType());
+        assertNotNull(schema.toString(), element);
+        Map<String, DatasetField> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Terminal> e : ElementLeaves.elementFields(element, colPath.length).entrySet()) {
+            Terminal t = e.getValue();
+            DataType type = t.typed() ? ParquetFormatReader.convertParquetTypeToEsql(t.type()) : DataType.UNSUPPORTED;
+            out.put(e.getKey(), DatasetField.value(e.getKey(), type, true));
+        }
+        return out;
     }
 
     public void testLevelsForEachEncoding() {
@@ -159,7 +199,7 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testStructIsRefused() {
         assertShapeRefused("message m { optional group items { optional int32 x; } }", "[an object]");
-        assertShapeRefused("message m { " + withName(MAP, "items") + " }", "[a map]");
+        assertShapeRefused("message m { " + MAP.replace("%s", "items") + " }", "[a map]");
     }
 
     public void testScalarIsRefused() {
@@ -168,7 +208,7 @@ public class ElementLeavesTests extends ESTestCase {
 
     public void testListOfListsIsRefused() {
         assertShapeRefused(
-            "message m { optional group items (LIST) { repeated group list { " + withName(TAGS, "element") + " } } }",
+            "message m { optional group items (LIST) { repeated group list { " + TAGS.replace("%s", "element") + " } } }",
             "[a list whose elements are not objects]"
         );
     }
@@ -216,7 +256,7 @@ public class ElementLeavesTests extends ESTestCase {
     public void testTypeMismatchIsRefused() {
         String text = collection(
             "standard",
-            "optional int64 qty; optional int32 n; optional int32 d (DATE); " + withName(TAGS, "tags"),
+            "optional int64 qty; optional int32 n; optional int32 d (DATE); " + TAGS.replace("%s", "tags"),
             false
         );
         assertMismatch(text, value("qty", DataType.INTEGER), "[items.qty] in [" + FILE + "] as [integer]: the file holds it as [long]");
@@ -235,7 +275,10 @@ public class ElementLeavesTests extends ESTestCase {
         assertNoInternalNames(message);
     }
 
-    /** Another file holding the field as int64 types the request LONG; an int32 leaf is read as long rather than refused. */
+    /**
+     * Another file holding the field as int64 types the request LONG; an int32 leaf is read as long rather than refused.
+     * Its own type stays the file's, as the top-level read records it. A {@code UINT_32} leaf is already LONG in the file.
+     */
     public void testInt32IsReadAsLongWhenRequestedAsLong() {
         Plan plan = resolve(
             collection("standard", "optional int32 n; optional int32 u (UINT_32);", false),
@@ -247,8 +290,9 @@ public class ElementLeavesTests extends ESTestCase {
             assertEquals(FieldKind.VALUES, field.kind());
             assertEquals(PrimitiveType.PrimitiveTypeName.INT32, field.info().parquetType());
             assertEquals(DataType.LONG, field.info().esqlType());
-            assertEquals(DataType.LONG, field.info().fileEsqlType());
         }
+        assertEquals(DataType.INTEGER, plan.fields().get(0).info().fileEsqlType());
+        assertEquals(DataType.LONG, plan.fields().get(1).info().fileEsqlType());
     }
 
     public void testStringTypesAreInterchangeable() {
@@ -261,7 +305,7 @@ public class ElementLeavesTests extends ESTestCase {
         assertCountLeaf(text, "items.list.element.qty", 1, value("payload", DataType.UNSUPPORTED));
         assertCountLeaf(text, "items.list.element.qty", 1);
         // An element of lists only: a leaf under the inner list still carries one entry per element.
-        assertCountLeaf(collection("standard", withName(TAGS, "tags"), false), "items.list.element.tags.list.element", 2);
+        assertCountLeaf(collection("standard", TAGS.replace("%s", "tags"), false), "items.list.element.tags.list.element", 2);
         // Fewer entries per element beats a narrower value.
         String mixed = collection(
             "standard",
@@ -315,9 +359,10 @@ public class ElementLeavesTests extends ESTestCase {
         );
     }
 
-    public void testDuplicateFieldNameIsRefused() {
+    /** No schema yields one name twice, so a duplicate is the caller's bug rather than something the file cannot answer. */
+    public void testDuplicateFieldNameIsACallerBug() {
         String message = expectThrows(
-            IllegalArgumentException.class,
+            IllegalStateException.class,
             () -> resolve(
                 collection("standard", "optional int64 qty;", false),
                 "items",
@@ -349,37 +394,68 @@ public class ElementLeavesTests extends ESTestCase {
         assertEquals("Cannot read the elements of [items] in [" + FILE + "]: two of its element fields flatten to the same name", message);
     }
 
+    /**
+     * The message speaks of ES|QL types and the user's column, never of block element types or the list encoding's
+     * wrapper names. An element type that shares its name with an ES|QL type ({@code long}) is the user's word too.
+     */
     private static void assertNoInternalNames(String message) {
-        assertThat(message, not(containsString("list.element")));
-        for (ElementType type : ElementType.values()) {
-            assertThat(message, not(containsString(type.name())));
+        for (String fragment : new String[] { "list.element", "array_element", "_tuple" }) {
+            assertThat(message, not(containsString(fragment)));
         }
+        assertFalse(message, wholeWord("bag").matcher(message).find());
+        for (ElementType type : ElementType.values()) {
+            if (DataType.fromTypeName(type.name()) == null) {
+                assertFalse(message, wholeWord(type.name()).matcher(message).find());
+            }
+        }
+    }
+
+    private static Pattern wholeWord(String word) {
+        return Pattern.compile("\\b" + Pattern.quote(word) + "\\b", Pattern.CASE_INSENSITIVE);
     }
 
     private static Plan resolve(String text, String column, DatasetField... fields) {
         return ElementLeaves.resolve(MessageTypeParser.parseMessageType(text), new ElementRead(column, List.of(fields)), FILE);
     }
 
-    /** {@code template} with its {@code %s} replaced by {@code name}. */
-    private static String withName(String template, String name) {
-        return template.replace("%s", name);
-    }
-
     private static DatasetField value(String name, DataType type) {
         return DatasetField.value(name, type, true);
     }
 
-    /** A message with one list column {@code items}, at top level or inside an optional struct {@code s}. */
+    private static final String[] ENCODINGS = { "standard", "required-element", "wrapper", "array", "tuple", "two-level" };
+
+    /** Where {@link #collection} puts the list column. */
+    private enum Ancestor {
+        NONE,
+        OPTIONAL_STRUCT,
+        REQUIRED_STRUCT
+    }
+
     private static String collection(String encoding, String elementFields, boolean underStruct) {
+        return collection(encoding, elementFields, underStruct ? Ancestor.OPTIONAL_STRUCT : Ancestor.NONE);
+    }
+
+    /**
+     * A message with one list column {@code items}, at top level or inside a struct {@code s}. {@code two-level} names its
+     * repeated group neither {@code array} nor {@code items_tuple}, so it is the element only with more than one field.
+     */
+    private static String collection(String encoding, String elementFields, Ancestor ancestor) {
         String list = switch (encoding) {
             case "standard" -> "repeated group list { optional group element { " + elementFields + " } }";
+            case "required-element" -> "repeated group list { required group element { " + elementFields + " } }";
             case "wrapper" -> "repeated group bag { optional group array_element { " + elementFields + " } }";
             case "array" -> "repeated group array { " + elementFields + " }";
             case "tuple" -> "repeated group items_tuple { " + elementFields + " }";
+            case "two-level" -> "repeated group entry { " + elementFields + " }";
             default -> throw new AssertionError(encoding);
         };
         String items = "optional group items (LIST) { " + list + " }";
-        return "message m { optional int32 id; " + (underStruct ? "optional group s { " + items + " }" : items) + " }";
+        String placed = switch (ancestor) {
+            case NONE -> items;
+            case OPTIONAL_STRUCT -> "optional group s { " + items + " }";
+            case REQUIRED_STRUCT -> "required group s { " + items + " }";
+        };
+        return "message m { optional int32 id; " + placed + " }";
     }
 
     /** Field names are {@code f<i>} and struct children {@code c<j>}, so no two of them flatten to one name. */
@@ -390,18 +466,18 @@ public class ElementLeavesTests extends ESTestCase {
             String name = "f" + i;
             String repetition = randomFrom("optional", "required");
             out.append(switch (between(0, 5)) {
-                case 0 -> repetition + " " + withName(randomFrom(PRIMITIVES), name) + ";";
+                case 0 -> repetition + " " + randomFrom(PRIMITIVES).replace("%s", name) + ";";
                 case 1 -> repetition
                     + " group "
                     + name
                     + " { optional "
-                    + withName(randomFrom(PRIMITIVES), "c0")
+                    + randomFrom(PRIMITIVES).replace("%s", "c0")
                     + "; "
                     + (randomBoolean() ? "required group c1 { optional int64 d0; }" : "required boolean c1;")
                     + " }";
-                case 2 -> withName(TAGS, name);
-                case 3 -> withName(MAP, name);
-                case 4 -> "repeated " + withName(randomFrom(PRIMITIVES), name) + ";";
+                case 2 -> TAGS.replace("%s", name);
+                case 3 -> MAP.replace("%s", name);
+                case 4 -> "repeated " + randomFrom(PRIMITIVES).replace("%s", name) + ";";
                 default -> "repeated group " + name + " { optional int32 c0; }";
             }).append(' ');
         }

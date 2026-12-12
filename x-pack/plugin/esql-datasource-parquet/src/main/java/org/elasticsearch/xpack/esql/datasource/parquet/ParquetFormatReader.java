@@ -4778,8 +4778,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         while (dotIdx >= 0) {
             String topLevel = name.substring(0, dotIdx);
             if (fullSchema.containsField(topLevel)) {
-                String[] path = new String[1 + segments.length - prefixLen];
-                path[0] = topLevel;
+                // Sized by the segments walked: split drops trailing empty segments, so a top-level name ending in a
+                // dot can leave none to walk.
+                List<String> path = new ArrayList<>();
+                path.add(topLevel);
                 Type field = fullSchema.getType(topLevel);
                 for (int i = prefixLen; i < segments.length; i++) {
                     if (field.isPrimitive()) {
@@ -4790,9 +4792,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         return null;
                     }
                     field = group.getType(segments[i]);
-                    path[1 + i - prefixLen] = segments[i];
+                    path.add(segments[i]);
                 }
-                return path;
+                return path.toArray(String[]::new);
             }
             dotIdx = name.indexOf('.', dotIdx + 1);
             prefixLen++;

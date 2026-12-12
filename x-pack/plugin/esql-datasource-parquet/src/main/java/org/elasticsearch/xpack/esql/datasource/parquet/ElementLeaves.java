@@ -30,8 +30,11 @@ import java.util.Set;
 
 /**
  * Resolves an {@link ElementRead} against one file's schema: which Parquet leaf holds each requested element field, at
- * which levels an element starts, and which leaf supplies the element counts when no field is read. Everything a file
- * cannot answer as asked is refused here, before any I/O, with a message naming the file and the user's column.
+ * which levels an element starts, and which leaf supplies the element counts when no field is read. A requested field
+ * the file's element does not hold under that dotted name is absent, null in every element, including when the file
+ * holds a prefix of the name with another shape (requested {@code addr.city}, the element holds {@code addr} as a
+ * primitive). Every other request a file cannot answer as asked is refused here, before any I/O, with a message naming
+ * the file and the user's column.
  */
 final class ElementLeaves {
 
@@ -92,7 +95,9 @@ final class ElementLeaves {
      * @return {@code null} when the file does not have the column, so no row has elements
      * @throws IllegalArgumentException when the file has the column but cannot answer the request: it is not a list of
      *                                  objects, it sits inside another repeated field, two of its element fields flatten
-     *                                  to one name, a requested field has another type, or a field is requested twice
+     *                                  to one name, a requested field has another type, or no field is read and its
+     *                                  element has no fields
+     * @throws IllegalStateException    when a field is requested twice, which no schema produces
      */
     @Nullable
     static Plan resolve(MessageType fileSchema, ElementRead read, String fileLocation) {
@@ -126,7 +131,7 @@ final class ElementLeaves {
         for (DatasetField requested : read.fields()) {
             String name = requested.name();
             if (seen.add(name) == false) {
-                throw new IllegalArgumentException(
+                throw new IllegalStateException(
                     "Cannot read element field [" + column + "." + name + "] in [" + fileLocation + "]: it is requested twice"
                 );
             }
@@ -251,17 +256,22 @@ final class ElementLeaves {
         };
     }
 
-    private static ColumnInfo leafInfo(ColumnDescriptor desc, DataType esqlType) {
+    /**
+     * The leaf read as {@code readAs}, with the file's own type of the leaf as {@link ColumnInfo#fileEsqlType}, as the
+     * top-level read builds it ({@code ParquetFormatReader.buildColumnInfos}); an INT32 read as LONG is a pair the decode
+     * paths widen in the decode loop rather than cast afterwards.
+     */
+    private static ColumnInfo leafInfo(ColumnDescriptor desc, DataType readAs) {
         PrimitiveType primitive = desc.getPrimitiveType();
         return new ColumnInfo(
             desc,
             primitive.getPrimitiveTypeName(),
-            esqlType,
+            readAs,
             desc.getMaxDefinitionLevel(),
             desc.getMaxRepetitionLevel(),
             primitive.getLogicalTypeAnnotation(),
             null,
-            esqlType
+            ParquetFormatReader.convertParquetTypeToEsql(primitive)
         );
     }
 

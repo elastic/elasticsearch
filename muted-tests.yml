@@ -176,11 +176,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUploadedCommitPrefetchNeverHitsIndexingNode
   issue: https://github.com/elastic/elasticsearch/issues/157813
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testMixedOperationsDuringSplit
-  issue: https://github.com/elastic/elasticsearch/issues/157847
 - class: org.elasticsearch.xpack.inference.integration.AuthorizationTaskExecutorIT
   tasks:
   - :x-pack:plugin:inference:internalClusterTest

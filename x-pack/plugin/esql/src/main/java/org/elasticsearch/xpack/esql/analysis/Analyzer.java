@@ -1226,9 +1226,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Set<String> bound = new HashSet<>();
             List<NamedExpression> metadata = new ArrayList<>(requested.size());
             for (NamedExpression item : requested) {
-                // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
-                // (whose name() throws); the parser's injected _file.* names are plain UnresolvedAttribute.
-                // Resolve the textual name from either shape without invoking the throwing accessor.
+                // FROM's parser threads every name through UnresolvedMetadataAttributeExpression (whose name()
+                // throws); the parser's injected _file.* names are plain UnresolvedAttribute, and an injected _doc
+                // is typed. Resolve the textual name from any shape without invoking the throwing accessor.
                 String name = MetadataAttribute.metadataName(item);
                 DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
                 if (type == null) {

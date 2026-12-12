@@ -12,6 +12,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.RelationClass;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -410,7 +411,7 @@ public class LetResolverTests extends ESTestCase {
         assertThat(((Limit) body).child(), instanceOf(UnresolvedMetadata.class));
         UnresolvedMetadata metadata = (UnresolvedMetadata) ((Limit) body).child();
         assertThat(metadata.metadataFields(), hasSize(1));
-        assertThat(metadata.metadataFields().get(0).name(), is("_index"));
+        assertThat(MetadataAttribute.metadataName(metadata.metadataFields().get(0)), is("_index"));
         assertUnresolvedRelation(metadata.child(), "employees,languages*,-languages_lookup");
     }
 

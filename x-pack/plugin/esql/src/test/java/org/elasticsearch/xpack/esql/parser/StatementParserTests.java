@@ -1922,6 +1922,19 @@ public class StatementParserTests extends AbstractStatementParserTests {
         }
     }
 
+    /**
+     * The parser leaves every {@code METADATA} name unresolved, a known one, an unknown one and a pattern alike, in the order written.
+     */
+    public void testMetadataNamesParseUnresolved() {
+        List<UnresolvedRelation> relations = query("FROM x METADATA _index, _bogus, _ind*").collect(UnresolvedRelation.class);
+        assertThat(relations, hasSize(1));
+        List<String> patterns = new ArrayList<>();
+        for (NamedExpression field : relations.get(0).metadataFields()) {
+            patterns.add(as(field, UnresolvedMetadataAttributeExpression.class).pattern());
+        }
+        assertThat(patterns, contains("_index", "_bogus", "_ind*"));
+    }
+
     public void testMetadataFieldMultipleDeclarations() {
         expectError("from test metadata _index, _version, _index", "1:38: metadata field [_index] already declared [@1:20]");
     }

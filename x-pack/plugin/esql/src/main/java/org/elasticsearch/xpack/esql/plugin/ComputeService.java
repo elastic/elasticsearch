@@ -164,6 +164,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
@@ -224,9 +225,10 @@ public class ComputeService {
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
-     * Inner load of an external data compute (on a data node or coordinator), keyed by project
-     * and dataset like shards are keyed by shard. Charge is a no-op until datasets have their own
-     * stats; time still reaches the query report through {@link QueryLoad.Charging}.
+     * Inner load of a data-node external compute, or the producer and file-read I/O of a
+     * coordinator scan, keyed by project and dataset like shards are keyed by shard. Charge is a
+     * no-op until datasets have their own stats; time still reaches the query report through
+     * {@link QueryLoad.Charging}.
      */
     record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
         DatasetLoad {
@@ -235,6 +237,80 @@ public class ComputeService {
 
         @Override
         public void charge(long nanos, long cpuNanos, long finishNanos) {}
+    }
+
+    /**
+     * Deliberate no-op target whose job is to be non-null for coordinator drivers and parallel
+     * workers on a coordinator {@code "single"} compute that reads an external dataset. Wrapped in
+     * {@link Driver#loadTarget} and {@link QueryLoad#charging} so {@link Driver#searchLoad()} and
+     * query totals keep counting driver time without charging any {@link DatasetLoad}; do not
+     * replace with {@code null}.
+     */
+    record CoordinatorLoad() implements TaskLoadAttribution.Target {
+        static final CoordinatorLoad INSTANCE = new CoordinatorLoad();
+
+        @Override
+        public void charge(long nanos, long cpuNanos, long finishNanos) {}
+    }
+
+    /**
+     * Resolved load targets for a single compute execution.
+     *
+     * @param driverTarget inner target passed to {@link Driver#loadTarget}, charged by compute drivers
+     * @param parallelWorkerTarget target wrapping the parallel-worker executor, charged by parallel operator workers
+     * @param waitingLoad query load charged while compute tasks wait in the scheduler
+     * @param externalCompute context routing external source producer and file-read I/O charges
+     */
+    record ComputeLoadTargets(
+        @Nullable TaskLoadAttribution.Target driverTarget,
+        @Nullable TaskLoadAttribution.Target parallelWorkerTarget,
+        @Nullable QueryLoad waitingLoad,
+        LocalExecutionPlanner.ExternalComputeContext externalCompute
+    ) {}
+
+    static ComputeLoadTargets computeLoadTargets(
+        String description,
+        @Nullable TaskId queryId,
+        @Nullable TaskLoadAttribution.Target computeLoad,
+        QueryLoad queryLoad
+    ) {
+        return computeLoadTargets(description, queryId, computeLoad, queryLoad, DatasetLoad::new);
+    }
+
+    /** Test seam allowing tests to supply a recording target factory per dataset. */
+    static ComputeLoadTargets computeLoadTargets(
+        String description,
+        @Nullable TaskId queryId,
+        @Nullable TaskLoadAttribution.Target computeLoad,
+        QueryLoad queryLoad,
+        BiFunction<ProjectId, Set<String>, TaskLoadAttribution.Target> datasetTargetFactory
+    ) {
+        if (computeLoad == null) {
+            return new ComputeLoadTargets(null, null, null, new LocalExecutionPlanner.ExternalComputeContext(queryId, null, null));
+        }
+        if (DATA_DESCRIPTION.equals(description) == false && computeLoad instanceof DatasetLoad datasetLoad) {
+            TaskLoadAttribution.Target coordinatorWorkerTarget = queryLoad.charging(CoordinatorLoad.INSTANCE);
+            TaskLoadAttribution.Target fallback = queryLoad.charging(
+                datasetTargetFactory.apply(datasetLoad.projectId(), datasetLoad.datasets())
+            );
+            Map<String, TaskLoadAttribution.Target> perDataset = HashMap.newHashMap(datasetLoad.datasets().size());
+            for (String dataset : datasetLoad.datasets()) {
+                perDataset.put(dataset, queryLoad.charging(datasetTargetFactory.apply(datasetLoad.projectId(), Set.of(dataset))));
+            }
+            return new ComputeLoadTargets(
+                CoordinatorLoad.INSTANCE,
+                coordinatorWorkerTarget,
+                queryLoad,
+                LocalExecutionPlanner.ExternalComputeContext.perDataset(queryId, perDataset, fallback)
+            );
+        }
+        TaskLoadAttribution.Target outsideDrivers = queryLoad.charging(computeLoad);
+        return new ComputeLoadTargets(
+            computeLoad,
+            outsideDrivers,
+            queryLoad,
+            new LocalExecutionPlanner.ExternalComputeContext(queryId, outsideDrivers, outsideDrivers)
+        );
     }
 
     /**
@@ -259,8 +335,8 @@ public class ComputeService {
      * Returns the {@link DatasetLoad} for a coordinator-only ({@code "single"}) compute when
      * {@code coordinatorPlan} holds an external scan, or {@code null} for index-free plans and
      * source-level stats-pushdown plans ({@link #canSkipSplitDiscovery}) where metadata answers
-     * the query without scanning splits. Per-split stats folds after split discovery still
-     * receive a {@code DatasetLoad}, as the coordinator listed and read dataset metadata.
+     * the query without scanning splits. Split discovery and metadata reads run before the compute
+     * and are charged to neither {@link DatasetLoad} nor {@link CoordinatorLoad}.
      */
     static @Nullable DatasetLoad coordinatorSingleLoad(
         ProjectId projectId,
@@ -2601,11 +2677,13 @@ public class ComputeService {
         }
         assert context.description().equals(REDUCE_DESCRIPTION) == false || computeLoad != null : "node reduce without a load target";
         QueryLoad queryLoad = context.queryLoad();
-        // the tasks of the compute outside its drivers, which report what they charged through the query's load
-        TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
+        // Coordinator "single" external computes charge drivers and parallel workers to CoordinatorLoad
+        // (so totals still reach QueryLoad/Driver.searchLoad without attributing reduce work to datasets),
+        // and route producer/I/O per dataset through ExternalComputeContext.
+        ComputeLoadTargets loadTargets = computeLoadTargets(context.description(), context.queryId(), computeLoad, queryLoad);
         // a compute that charges no load, such as the coordinator's final or index-free compute,
         // takes none of the query's waiting either
-        QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
+        QueryLoad waitingLoad = loadTargets.waitingLoad();
         Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
         QueryScheduler.QueryPart computePart = searchService.queryScheduler().part(context.queryId(), task.getId());
@@ -2621,9 +2699,6 @@ public class ComputeService {
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
-            // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
-            // would charge the shard/no-shard inner target and omit the time from the query report.
-            var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2645,12 +2720,16 @@ public class ComputeService {
                 operatorFactoryRegistry,
                 context.fetchOperators(),
                 // the workers of parallel operators are tasks of the query, with no shard of their own
-                outsideDrivers == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, outsideDrivers),
+                loadTargets.parallelWorkerTarget() == null
+                    ? parallelWorkers
+                    : TaskLoadAttribution.charging(parallelWorkers, loadTargets.parallelWorkerTarget()),
                 esqlWorkerPoolSize,
                 grokMatcherWatchdog.get(),
                 clusterService.state().getMinTransportVersion(),
                 taskClient,
-                externalCompute,
+                // DF producer/I/O reach QueryLoad only through these targets; passing raw computeLoad
+                // would charge the shard/no-shard inner target and omit the time from the query report.
+                loadTargets.externalCompute(),
                 escfBulkService,
                 () -> ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
                 context.executionInfo()
@@ -2746,7 +2825,8 @@ public class ComputeService {
                 throw new IllegalStateException("no drivers created");
             }
             for (Driver driver : drivers) {
-                driver.loadTarget(computeLoad);
+                // CoordinatorLoad is non-null on purpose so Driver.searchLoad() keeps counting driver time.
+                driver.loadTarget(loadTargets.driverTarget());
             }
             LOGGER.debug("using {} drivers", drivers.size());
             // Bridge per-driver stop hooks to the async task's execution info. Source operators register

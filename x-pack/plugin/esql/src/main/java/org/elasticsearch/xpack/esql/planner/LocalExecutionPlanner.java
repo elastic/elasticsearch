@@ -407,17 +407,66 @@ public class LocalExecutionPlanner {
     /**
      * Per-compute identity and load targets for federated (external) source operators.
      *
-     * @param queryId  coordinator task of the query, or {@code null} when the caller did not supply one
-     * @param load     target that wraps the producer executor; {@code null} leaves it unwrapped
-     * @param ioTarget target that wraps the file-read executor; {@code null} leaves it unwrapped
+     * @param queryId        coordinator task of the query, or {@code null} when the caller did not supply one
+     * @param load           fallback target that wraps the producer executor when no per-dataset entry matches;
+     *                       {@code null} leaves it unwrapped
+     * @param ioTarget       fallback target that wraps the file-read executor when no per-dataset entry matches;
+     *                       {@code null} leaves it unwrapped
+     * @param datasetTargets per-dataset targets keyed by {@link ExternalSourceExec#datasetName()}
      */
     public record ExternalComputeContext(
         @Nullable TaskId queryId,
         @Nullable TaskLoadAttribution.Target load,
-        @Nullable TaskLoadAttribution.Target ioTarget
+        @Nullable TaskLoadAttribution.Target ioTarget,
+        Map<String, TaskLoadAttribution.Target> datasetTargets
     ) {
+        public ExternalComputeContext {
+            datasetTargets = Map.copyOf(datasetTargets);
+        }
+
+        public ExternalComputeContext(
+            @Nullable TaskId queryId,
+            @Nullable TaskLoadAttribution.Target load,
+            @Nullable TaskLoadAttribution.Target ioTarget
+        ) {
+            this(queryId, load, ioTarget, Map.of());
+        }
+
         /** Identity: no query id, registry executors unwrapped. */
         public static final ExternalComputeContext NONE = new ExternalComputeContext(null, null, null);
+
+        /**
+         * Resolves producer and file-read executors per dataset name, falling back to {@code fallback} for
+         * unnamed or unlisted sources.
+         */
+        public static ExternalComputeContext perDataset(
+            @Nullable TaskId queryId,
+            Map<String, TaskLoadAttribution.Target> datasetTargets,
+            @Nullable TaskLoadAttribution.Target fallback
+        ) {
+            return new ExternalComputeContext(queryId, fallback, fallback, datasetTargets);
+        }
+
+        @Nullable
+        public TaskLoadAttribution.Target loadFor(@Nullable String datasetName) {
+            return resolveTarget(datasetName, load);
+        }
+
+        @Nullable
+        public TaskLoadAttribution.Target ioTargetFor(@Nullable String datasetName) {
+            return resolveTarget(datasetName, ioTarget);
+        }
+
+        @Nullable
+        private TaskLoadAttribution.Target resolveTarget(@Nullable String datasetName, @Nullable TaskLoadAttribution.Target fallback) {
+            if (datasetName != null) {
+                TaskLoadAttribution.Target target = datasetTargets.get(datasetName);
+                if (target != null) {
+                    return target;
+                }
+            }
+            return fallback;
+        }
     }
 
     public LocalExecutionPlanner(
@@ -1088,9 +1137,11 @@ public class LocalExecutionPlanner {
         // projection is. Physicalize through the same PhysicalNames chokepoint the source reader used; without this a
         // deferred renamed column (not in the eager projection) fails at extract time with "column [x] is missing".
         Map<String, String> deferredRenames = Map.of();
+        String datasetName = null;
         for (PhysicalPlan p = exec.child(); p != null; p = (p instanceof UnaryExec u) ? u.child() : null) {
             if (p instanceof ExternalSourceExec ese) {
                 deferredRenames = ese.declaredReadSpec().renames();
+                datasetName = ese.datasetName();
                 break;
             }
         }
@@ -1111,7 +1162,7 @@ public class LocalExecutionPlanner {
             deferredColumnTypes,
             capable::sourceExtractorsFor,
             capable.datasetLabel(),
-            attributedFileReadExecutor()
+            attributedFileReadExecutor(datasetName)
         );
         return source.with(factory, newLayout);
     }
@@ -2792,8 +2843,8 @@ public class LocalExecutionPlanner {
             .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null, instanceCount))
             .maxBufferSize(effectiveBufferSize)
             .rowLimit(pushedLimit)
-            .executor(attributedExecutor())
-            .fileReadExecutor(attributedFileReadExecutor())
+            .executor(attributedExecutor(externalSource.datasetName()))
+            .fileReadExecutor(attributedFileReadExecutor(externalSource.datasetName()))
             .queryId(externalCompute.queryId())
             .config(externalSource.config())
             .declaredReadSpec(externalSource.declaredReadSpec())
@@ -2819,12 +2870,12 @@ public class LocalExecutionPlanner {
         return PhysicalOperation.fromSource(factory, layout.build());
     }
 
-    private Executor attributedExecutor() {
-        return chargedOrSelf(operatorFactoryRegistry.executor(), externalCompute.load());
+    private Executor attributedExecutor(@Nullable String datasetName) {
+        return chargedOrSelf(operatorFactoryRegistry.executor(), externalCompute.loadFor(datasetName));
     }
 
-    private Executor attributedFileReadExecutor() {
-        return chargedOrSelf(operatorFactoryRegistry.fileReadExecutor(), externalCompute.ioTarget());
+    private Executor attributedFileReadExecutor(@Nullable String datasetName) {
+        return chargedOrSelf(operatorFactoryRegistry.fileReadExecutor(), externalCompute.ioTargetFor(datasetName));
     }
 
     private static Executor chargedOrSelf(Executor executor, @Nullable TaskLoadAttribution.Target target) {

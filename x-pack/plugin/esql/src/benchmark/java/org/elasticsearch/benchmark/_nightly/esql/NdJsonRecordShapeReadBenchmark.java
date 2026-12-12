@@ -53,6 +53,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@code manyNames}: forty members per record drawn from thousands of distinct names, as a file keyed by
  *       tenant or event id has.</li>
  * </ul>
+ * The four {@code wideFlat} shapes hold the same members and differ only in the order they arrive in, so a difference
+ * between them is the cost of whatever in the decoder depends on that order.
  */
 @Fork(1)
 @Warmup(iterations = 3, time = 5, timeUnit = TimeUnit.SECONDS)
@@ -68,7 +70,7 @@ public class NdJsonRecordShapeReadBenchmark {
         }
     }
 
-    private static final int ROW_COUNT = 100_000;
+    private static final int ROW_COUNT = 20_000;
     private static final int WIDE_MEMBERS = 100;
     private static final int DISTINCT_NAMES = 4000;
 
@@ -146,7 +148,7 @@ public class NdJsonRecordShapeReadBenchmark {
         for (int m = 0; m < WIDE_MEMBERS; m++) {
             order.add(m);
         }
-        StringBuilder sb = new StringBuilder(rowCount * 256);
+        StringBuilder sb = new StringBuilder();
         for (int row = 0; row < rowCount; row++) {
             switch (shape) {
                 case "wideFlat" -> appendWide(sb, row, order, random, false);

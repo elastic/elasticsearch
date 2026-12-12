@@ -14,6 +14,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
@@ -32,13 +33,18 @@ import java.util.Locale;
 
 /**
  * The decoder rejects a repeated field name itself, reading through {@link NdJsonUtils#DECODE_JSON_FACTORY}, where it
- * used to leave that to Jackson. This holds the two to the same answer: the same random records are decoded once
- * through each factory, under the same projection and error mode, and everything a caller can observe must agree.
- * Handing the decoder {@link NdJsonUtils#JSON_FACTORY} makes Jackson's detector the one that fires, which is the old
- * behaviour exactly.
+ * used to leave that to Jackson. Two checks hold it to the old answer, and each sees what the other cannot.
  * <p>
- * The records go through one decoder per arm, so whatever the decoder carries from one record to the next is
- * exercised: names it has seen, the scopes it reuses for skipped values, names past the per-node cap.
+ * The first decodes the same random records once through each factory. Handing the decoder
+ * {@link NdJsonUtils#JSON_FACTORY} makes Jackson's detector fire as well, so a repeat the decoder misses shows up as
+ * a difference. Both arms still run the decoder's own check, so a record it rejects wrongly is rejected in both and
+ * this comparison cannot see it.
+ * <p>
+ * The second needs no decoder to know the answer: the generator knows which records it gave a repeat, the values are
+ * ones no column can fail to read, and exactly the other records must come back.
+ * <p>
+ * The records go through one decoder, so whatever it carries from one record to the next is exercised: names it
+ * has seen, the scopes it reuses for skipped values, names past the per-node cap.
  */
 public class NdJsonDuplicateFieldParityTests extends ESTestCase {
 
@@ -63,19 +69,58 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
         }
     }
 
-    public void testDecoderRejectsExactlyWhatJacksonRejects() throws IOException {
+    public void testDecoderRejectsEveryRepeatJacksonRejects() throws IOException {
         int rounds = scaledRandomIntBetween(40, 200);
         for (int round = 0; round < rounds; round++) {
-            assertSameOutcome(between(20, 400), randomFrom(0.0, 0.05, 0.5), between(0, 3));
+            ErrorPolicy policy = randomFrom(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE);
+            assertSameOutcome(between(20, 400), randomFrom(0.0, 0.05, 0.5), between(0, 12), policy);
         }
     }
 
+    /** Enough records through one decoder that state it keeps for a long file is in play. */
+    public void testDecoderRejectsEveryRepeatJacksonRejectsOverALongFile() throws IOException {
+        assertSameOutcome(between(15_000, 25_000), 0.001, 1, randomFrom(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE));
+    }
+
     /**
-     * Enough records through one decoder that state it keeps for a long file is in play, with repeats rare enough
-     * that the lenient modes keep nearly all of them.
+     * Every value is a whole number, an object or an array of those, and every column is a {@code long} or untyped,
+     * so no value can fail to be read and a record can only drop for repeating a name. Each record carries its own
+     * number, so the records that come back can be named and compared with the ones written without a repeat.
      */
-    public void testDecoderRejectsExactlyWhatJacksonRejectsOverALongFile() throws IOException {
-        assertSameOutcome(between(15_000, 25_000), 0.001, 1);
+    public void testExactlyTheRecordsThatRepeatANameAreDropped() throws IOException {
+        int rounds = scaledRandomIntBetween(20, 100);
+        for (int round = 0; round < rounds; round++) {
+            List<DatasetField> projection = new ArrayList<>();
+            projection.add(NdJsonSchemaInferrer.attribute(RecordWriter.NUMBER, DataType.LONG, true));
+            for (String name : randomSubsetOf(between(0, 6), COLUMNS)) {
+                projection.add(NdJsonSchemaInferrer.attribute(name, randomFrom(DataType.LONG, DataType.NULL), true));
+            }
+            RecordWriter writer = new RecordWriter(randomFrom(0.05, 0.3), between(0, 12), true);
+            List<Long> clean = new ArrayList<>();
+            int records = between(50, 1000);
+            for (long r = 0; r < records; r++) {
+                if (writer.appendRecord(r) == false) {
+                    clean.add(r);
+                }
+            }
+            ErrorPolicy policy = randomFrom(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE);
+            Outcome outcome = decode(writer.bytes(), projection, policy, between(1, 64), NdJsonUtils.DECODE_JSON_FACTORY);
+            try {
+                String context = policy + " " + writer.excerpt();
+                assertNull(context, outcome.failure);
+                List<Long> read = new ArrayList<>();
+                for (Page page : outcome.pages) {
+                    LongBlock number = page.getBlock(0);
+                    for (int position = 0; position < page.getPositionCount(); position++) {
+                        assertEquals(context, 1, number.getValueCount(position));
+                        read.add(number.getLong(number.getFirstValueIndex(position)));
+                    }
+                }
+                assertEquals(context, clean, read);
+            } finally {
+                Releasables.close(Releasables.wrap(outcome.pages));
+            }
+        }
     }
 
     /**
@@ -97,26 +142,22 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
         }
     }
 
-    private void assertSameOutcome(int records, double repeatShare, int maxDepth) throws IOException {
+    private void assertSameOutcome(int records, double repeatShare, int maxDepth, ErrorPolicy policy) throws IOException {
         List<DatasetField> projection = randomProjection();
-        ErrorPolicy policy = rarely() ? ErrorPolicy.STRICT : randomFrom(ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE);
         int batchSize = between(1, 64);
-        StringBuilder file = new StringBuilder();
-        for (int r = 0; r < records; r++) {
-            appendRecord(file, repeatShare, maxDepth);
-            file.append('\n');
+        RecordWriter writer = new RecordWriter(repeatShare, maxDepth, false);
+        for (long r = 0; r < records; r++) {
+            writer.appendRecord(r);
         }
-        byte[] bytes = file.toString().getBytes(StandardCharsets.UTF_8);
         String context = String.format(
             Locale.ROOT,
             "projection %s, policy %s, batch %d, file:%n%s",
             projection.stream().map(f -> f.name() + ":" + f.dataType().typeName()).toList(),
             policy,
             batchSize,
-            file.length() > 20_000 ? file.substring(0, 20_000) + "..." : file
+            writer.excerpt()
         );
-
-        assertSameOutcome(bytes, projection, policy, batchSize, context);
+        assertSameOutcome(writer.bytes(), projection, policy, batchSize, context);
     }
 
     private void assertSameOutcome(byte[] bytes, List<DatasetField> projection, ErrorPolicy policy, int batchSize, String context)
@@ -198,72 +239,134 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
         return projection;
     }
 
-    private static void appendRecord(StringBuilder out, double repeatShare, int maxDepth) {
-        // Which of the record's objects, counted as they open, gets a repeated name. A record with fewer objects
-        // than that gets none.
-        int[] repeatIn = { randomDouble() < repeatShare ? between(0, 5) : -1 };
-        appendObject(out, maxDepth, repeatIn, rarely());
-    }
+    /** Writes random records, some of them with one name repeated in one of their objects. */
+    private static final class RecordWriter {
+        /** A member every record opens with, holding the record's own number. No other member takes this name. */
+        static final String NUMBER = "rid";
 
-    private static void appendObject(StringBuilder out, int depthLeft, int[] repeatIn, boolean wide) {
-        boolean repeatHere = repeatIn[0]-- == 0;
-        List<String> names = new ArrayList<>();
-        if (wide) {
-            // More distinct names than a node keeps slots for, so the tail is checked by the fallback.
-            int count = between(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 1, NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 3);
-            int offset = between(0, 2000);
-            for (int i = 0; i < count; i++) {
-                names.add("k" + (offset + i));
+        private final StringBuilder out = new StringBuilder();
+        private final double repeatShare;
+        private final int maxDepth;
+        /** Whether scalars are whole numbers only, which every {@code long} column reads. */
+        private final boolean longsOnly;
+        /** Objects still to open in the current record before the one that gets a repeated name; negative for none. */
+        private int repeatIn;
+        private boolean repeated;
+        /** Values the current record may still spend on objects and arrays, which is what keeps a record finite. */
+        private int nestingBudget;
+
+        RecordWriter(double repeatShare, int maxDepth, boolean longsOnly) {
+            this.repeatShare = repeatShare;
+            this.maxDepth = maxDepth;
+            this.longsOnly = longsOnly;
+        }
+
+        byte[] bytes() {
+            return out.toString().getBytes(StandardCharsets.UTF_8);
+        }
+
+        String excerpt() {
+            return out.length() > 20_000 ? out.substring(0, 20_000) + "..." : out.toString();
+        }
+
+        /** Appends one record on its own line and says whether it repeats a name. */
+        boolean appendRecord(long number) {
+            // A record with fewer objects than this gets no repeat.
+            repeatIn = randomDouble() < repeatShare ? between(0, 5) : -1;
+            repeated = false;
+            nestingBudget = between(10, 300);
+            appendObject(maxDepth, number);
+            out.append('\n');
+            return repeated;
+        }
+
+        private void appendObject(int depthLeft, long number) {
+            boolean repeatHere = repeatIn-- == 0;
+            List<String> names = new ArrayList<>();
+            if (number >= 0) {
+                names.add(NUMBER);
             }
-        }
-        names.addAll(randomSubsetOf(between(0, 6), NAMES));
-        if (repeatHere && names.isEmpty() == false) {
-            names.add(between(1, names.size()), randomFrom(names));
-        }
-        out.append('{');
-        for (int i = 0; i < names.size(); i++) {
-            if (i > 0) {
-                out.append(',');
-            }
-            appendName(out, names.get(i));
-            out.append(':');
-            appendValue(out, depthLeft, repeatIn);
-        }
-        out.append('}');
-    }
-
-    /** A name, now and then with its first character escaped, which is the same name spelled differently. */
-    private static void appendName(StringBuilder out, String name) {
-        out.append('"');
-        if (name.isEmpty() == false && rarely()) {
-            out.append(String.format(Locale.ROOT, "\\u%04x", (int) name.charAt(0))).append(name, 1, name.length());
-        } else {
-            out.append(name);
-        }
-        out.append('"');
-    }
-
-    private static void appendValue(StringBuilder out, int depthLeft, int[] repeatIn) {
-        int kind = between(0, depthLeft > 0 ? 9 : 6);
-        switch (kind) {
-            case 0, 1, 2 -> out.append(randomLongBetween(-1000, 1000));
-            case 3 -> out.append('"').append(randomAlphaOfLengthBetween(0, 8)).append('"');
-            case 4 -> out.append("null");
-            case 5 -> out.append(randomBoolean());
-            case 6 -> out.append(randomIntBetween(-100, 100)).append(".5");
-            case 7, 8 -> appendObject(out, depthLeft - 1, repeatIn, false);
-            case 9 -> {
-                out.append('[');
-                int elements = between(0, 4);
-                for (int i = 0; i < elements; i++) {
-                    if (i > 0) {
-                        out.append(',');
-                    }
-                    appendValue(out, depthLeft - 1, repeatIn);
+            if (rarely()) {
+                // More distinct names than a node keeps slots for, or a skipped object's scope keeps a set for.
+                int count = between(NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 1, NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP * 3);
+                int offset = between(0, 2000);
+                for (int i = 0; i < count; i++) {
+                    names.add("k" + (offset + i));
                 }
-                out.append(']');
             }
-            default -> throw new AssertionError("unexpected value kind [" + kind + "]");
+            names.addAll(randomSubsetOf(between(0, 6), NAMES));
+            if (repeatHere && names.isEmpty() == false) {
+                names.add(between(1, names.size()), randomFrom(names));
+                repeated = true;
+            }
+            out.append('{');
+            for (int i = 0; i < names.size(); i++) {
+                if (i > 0) {
+                    out.append(',');
+                }
+                appendName(names.get(i));
+                out.append(':');
+                if (i == 0 && number >= 0) {
+                    out.append(number);
+                } else {
+                    appendValue(depthLeft);
+                }
+            }
+            out.append('}');
+        }
+
+        /** A name, now and then with its first character escaped, which is the same name spelled differently. */
+        private void appendName(String name) {
+            out.append('"');
+            if (name.isEmpty() == false && rarely()) {
+                out.append(String.format(Locale.ROOT, "\\u%04x", (int) name.charAt(0))).append(name, 1, name.length());
+            } else {
+                out.append(name);
+            }
+            out.append('"');
+        }
+
+        private void appendValue(int depthLeft) {
+            boolean mayNest = depthLeft > 0 && nestingBudget-- > 0;
+            int kind = between(longsOnly ? 4 : 0, mayNest ? 10 : 6);
+            switch (kind) {
+                case 0 -> out.append('"').append(randomAlphaOfLengthBetween(0, 8)).append('"');
+                case 1 -> out.append("null");
+                case 2 -> out.append(randomBoolean());
+                case 3 -> out.append(randomIntBetween(-100, 100)).append(".5");
+                case 4, 5, 6 -> out.append(randomLongBetween(-1000, 1000));
+                case 7, 8 -> appendObject(depthLeft - 1, -1);
+                case 9 -> {
+                    out.append('[');
+                    int elements = between(0, 4);
+                    for (int i = 0; i < elements; i++) {
+                        if (i > 0) {
+                            out.append(',');
+                        }
+                        appendValue(depthLeft - 1);
+                    }
+                    out.append(']');
+                }
+                case 10 -> appendChain(depthLeft - 1);
+                default -> throw new AssertionError("unexpected value kind [" + kind + "]");
+            }
+        }
+
+        /** An object at the bottom of a run of arrays and one-member objects, far deeper than the values around it. */
+        private void appendChain(int depthLeft) {
+            int links = between(1, 40);
+            StringBuilder closers = new StringBuilder();
+            for (int i = 0; i < links; i++) {
+                if (randomBoolean()) {
+                    out.append('[');
+                    closers.append(']');
+                } else {
+                    out.append("{\"c\":");
+                    closers.append('}');
+                }
+            }
+            appendObject(depthLeft, -1);
+            out.append(closers.reverse());
         }
     }
 }

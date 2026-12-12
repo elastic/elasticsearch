@@ -75,6 +75,26 @@ public class NdJsonUtilsTests extends ESTestCase {
         );
     }
 
+    /**
+     * The decoder checks repeats itself, so the factory it reads through must leave Jackson's detector off, and must
+     * differ from the shared one in nothing else.
+     */
+    public void testDecodeFactoryDiffersOnlyInDuplicateDetection() {
+        assertFalse(NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(StreamReadFeature.STRICT_DUPLICATE_DETECTION));
+        for (StreamReadFeature feature : StreamReadFeature.values()) {
+            if (feature != StreamReadFeature.STRICT_DUPLICATE_DETECTION) {
+                assertEquals(
+                    feature.name(),
+                    NdJsonUtils.JSON_FACTORY.isEnabled(feature),
+                    NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(feature)
+                );
+            }
+        }
+        for (JsonFactory.Feature feature : JsonFactory.Feature.values()) {
+            assertEquals(feature.name(), NdJsonUtils.JSON_FACTORY.isEnabled(feature), NdJsonUtils.DECODE_JSON_FACTORY.isEnabled(feature));
+        }
+    }
+
     public void testFactoryEnablesStrictDuplicateDetection() {
         assertTrue(
             "STRICT_DUPLICATE_DETECTION must be on so a record naming one field twice is rejected rather than merged",

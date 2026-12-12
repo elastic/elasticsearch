@@ -1017,10 +1017,10 @@ public class NdJsonPageDecoder implements Closeable {
      * Whole-line JSON failures always drop the line. {@link ErrorPolicy.Mode#NULL_FIELD} is treated
      * like {@link ErrorPolicy.Mode#SKIP_ROW} here; per-field null-fill would require partial decode support.
      * <p>
-     * Three Jackson failures belong to this class, which is why the parameter is their common supertype rather
+     * Three failures belong to this class, which is why the parameter is their common supertype rather
      * than {@link JsonParseException}: malformed JSON, a {@link StreamConstraintsException} from a token
      * that trips one of {@code StreamReadConstraints}' limits, and a record that names one field twice within
-     * an object (see {@code NdJsonUtils#JSON_FACTORY}).
+     * an object, which the decoder raises itself (see {@link BlockDecoder#rejectRepeat}).
      * <p>
      * The duplicate-field member is the one that is well-formed and complete, and it is here rather than at the
      * per-cell sink because there is no single cell to attribute: the two values are each fine, and it is the
@@ -1683,7 +1683,7 @@ public class NdJsonPageDecoder implements Closeable {
      * Total number of field names, across the decoder tree and this decoder's lifetime, that missed the
      * identity cache and were resolved by a hash lookup instead. Each {@link BlockDecoder#decodeObject} field
      * probes the per-node identity cache first; the miss path runs the first time a given canonicalised
-     * {@code String} instance is seen by that node, and for every name once the cache is full. Once a name is
+     * {@code String} instance is seen by that node, and for every name the cache does not hold once it is full. Once a name is
      * cached, repeat occurrences across pages cost a single identity compare. Package-private for tests that
      * assert the cache is effective.
      */
@@ -1769,9 +1769,7 @@ public class NdJsonPageDecoder implements Closeable {
          */
         @Nullable
         HashMap<String, FieldNameSlot> slotsByName;
-        /** Per slot, the {@link #objectStamp} of the object that last named it; equal to the current stamp = repeat. */
-        int[] seenInObject = new int[0];
-        /** Incremented for every object this node decodes, so {@link #seenInObject} needs no clearing. */
+        /** Incremented for every object this node decodes, so the slots' {@code seenStamp} needs no clearing. */
         int objectStamp;
         /** Names without a slot (past the cap) read in the object stamped {@link #overflowStamp}. */
         @Nullable
@@ -1905,7 +1903,7 @@ public class NdJsonPageDecoder implements Closeable {
          * occurrence.
          * <p>
          * There is no shortcut for a node without children. Nothing under it is projected, but its names still
-         * have to be checked for repeats, and the slots are what makes that check one array read.
+         * have to be checked for repeats, and the slots are what makes that check one field read.
          */
         @Nullable
         private FieldNameSlot lookupSlot(String fieldName) {
@@ -1926,11 +1924,8 @@ public class NdJsonPageDecoder implements Closeable {
                 if (slotsByName.size() >= maxEntries) {
                     return null;
                 }
-                slot = new FieldNameSlot(fieldName, slotsByName.size(), resolveChild(fieldName));
+                slot = new FieldNameSlot(fieldName, resolveChild(fieldName));
                 slotsByName.put(fieldName, slot);
-                if (seenInObject.length <= slot.id) {
-                    seenInObject = Arrays.copyOf(seenInObject, Math.max(16, seenInObject.length * 2));
-                }
             }
             if (identityCache.size() < maxEntries) {
                 identityCache.put(fieldName, slot);
@@ -1940,7 +1935,8 @@ public class NdJsonPageDecoder implements Closeable {
 
         /**
          * Resolve {@code fieldName} to a projected child {@link BlockDecoder} or the {@link #unprojected} sentinel: a
-         * direct child, else, for a dotted name, the node its path lands on.
+         * direct child, else, for a dotted name, the node its path lands on. A slot keeps the answer, so the flat
+         * spelling of a dotted column costs one walk of its segments the first time this node sees the name.
          */
         private BlockDecoder resolveChild(String fieldName) {
             if (children == null) {
@@ -1962,7 +1958,11 @@ public class NdJsonPageDecoder implements Closeable {
             if (stamp == 0) {
                 // The counter wrapped. Forget every stamp handed out so far, or an object from 2^32 objects ago
                 // could pass for this one.
-                Arrays.fill(seenInObject, 0);
+                if (slotsByName != null) {
+                    for (FieldNameSlot slot : slotsByName.values()) {
+                        slot.seenStamp = 0;
+                    }
+                }
                 overflowStamp = 0;
                 stamp = objectStamp = 1;
             }
@@ -1977,10 +1977,10 @@ public class NdJsonPageDecoder implements Closeable {
          */
         private void rejectRepeat(JsonParser parser, @Nullable FieldNameSlot slot, String fieldName, int stamp) throws JsonParseException {
             if (slot != null) {
-                if (seenInObject[slot.id] == stamp) {
+                if (slot.seenStamp == stamp) {
                     throw duplicateField(parser, fieldName);
                 }
-                seenInObject[slot.id] = stamp;
+                slot.seenStamp = stamp;
                 return;
             }
             if (overflowNames == null) {
@@ -2870,29 +2870,16 @@ public class NdJsonPageDecoder implements Closeable {
         }
     }
 
-    /**
-     * Thrown by {@link BlockDecoder#coercionFailure} when a value inside a JSON array fails coercion in a record
-     * {@code skip_row} drops, or a scalar further spelling of an already-filled cell fails, to signal that the entire array
-     * position must be nulled. Caught by {@link BlockDecoder#appendFurtherOccurrence} or the array decode loop in
-     * {@link BlockDecoder#decodeValue}, which drains remaining elements and calls
-     * {@link BlockDecoder#cancelAndNullPositionEntry}. Propagates through
-     * {@link BlockDecoder#decodeObject} (which drains remaining fields and re-throws) so that a
-     * failure inside a nested object also cancels the enclosing array position.
-     * <p>
-     * Uses a static singleton with a suppressed stack trace to keep the throw/catch overhead minimal
-     * on the failure path, since no stack context is needed — the error details are recorded by
-     * {@link BlockDecoder#coercionFailure} before throwing.
-     */
     /** One literal field name read directly inside objects decoded by one {@link BlockDecoder}. */
     private static final class FieldNameSlot {
         final String name;
-        final int id;
         /** The projected child the name resolves to, or {@link #unprojected}. */
         final BlockDecoder target;
+        /** The {@code objectStamp} of the object that last named this; equal to the current object's, it is a repeat. */
+        int seenStamp;
 
-        FieldNameSlot(String name, int id, BlockDecoder target) {
+        FieldNameSlot(String name, BlockDecoder target) {
             this.name = name;
-            this.id = id;
             this.target = target;
         }
     }
@@ -2910,6 +2897,9 @@ public class NdJsonPageDecoder implements Closeable {
      * The names of each open object are held in {@link #skipScopes}, one {@link NameScope} per nesting depth, reused
      * for every skipped value this decoder reads. A scope is reset when an object opens at its depth, not when one
      * closes, so a walk abandoned by an exception leaves nothing for the next one to trip over.
+     * <p>
+     * Every skip in this class goes through here, including the ones that today are only ever handed a scalar, so no
+     * call site has to prove what it can be given.
      */
     private void skipValue(JsonParser parser) throws IOException {
         JsonToken token = parser.currentToken();
@@ -2949,8 +2939,9 @@ public class NdJsonPageDecoder implements Closeable {
 
     /** Readies the scope at {@code depth} for an object that has just opened there. */
     private void openSkipScope(int depth) {
-        if (depth == skipScopes.length) {
-            skipScopes = Arrays.copyOf(skipScopes, depth * 2);
+        if (depth >= skipScopes.length) {
+            // Arrays take a depth without opening a scope, so an object can open any distance past the end.
+            skipScopes = Arrays.copyOf(skipScopes, Math.max(depth + 1, skipScopes.length * 2));
         }
         NameScope scope = skipScopes[depth];
         if (scope == null) {
@@ -2970,7 +2961,7 @@ public class NdJsonPageDecoder implements Closeable {
          * A set that held more names than this is dropped on reset rather than cleared: clearing walks the whole
          * table, so one very wide object would otherwise tax every later object checked here, and pin its names.
          */
-        static final int MAX_RETAINED_NAMES = 1024;
+        static final int MAX_RETAINED_NAMES = 64;
 
         @Nullable
         private String first;
@@ -3017,6 +3008,19 @@ public class NdJsonPageDecoder implements Closeable {
         }
     }
 
+    /**
+     * Thrown by {@link BlockDecoder#coercionFailure} when a value inside a JSON array fails coercion in a record
+     * {@code skip_row} drops, or a scalar further spelling of an already-filled cell fails, to signal that the entire array
+     * position must be nulled. Caught by {@link BlockDecoder#appendFurtherOccurrence} or the array decode loop in
+     * {@link BlockDecoder#decodeValue}, which drains remaining elements and calls
+     * {@link BlockDecoder#cancelAndNullPositionEntry}. Propagates through
+     * {@link BlockDecoder#decodeObject} (which drains remaining fields and re-throws) so that a
+     * failure inside a nested object also cancels the enclosing array position.
+     * <p>
+     * Uses a static singleton with a suppressed stack trace to keep the throw/catch overhead minimal
+     * on the failure path, since no stack context is needed — the error details are recorded by
+     * {@link BlockDecoder#coercionFailure} before throwing.
+     */
     private static final class PoisonedPositionException extends RuntimeException {
         static final PoisonedPositionException INSTANCE = new PoisonedPositionException();
 

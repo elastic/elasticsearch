@@ -1,0 +1,116 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasources;
+
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class DatasetFieldSerializerTests extends ESTestCase {
+
+    public void testNoChildren() throws IOException {
+        assertRoundTrip(DatasetField.value("id", DataType.LONG, false));
+    }
+
+    public void testOneLevel() throws IOException {
+        DatasetField items = new DatasetField(
+            "items",
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, false))
+        );
+        assertRoundTrip(items);
+    }
+
+    public void testTwoLevels() throws IOException {
+        DatasetField dims = new DatasetField(
+            "dims",
+            DataType.UNSUPPORTED,
+            true,
+            Map.of("w", DatasetField.value("w", DataType.DOUBLE, true), "h", DatasetField.value("h", DataType.DOUBLE, false))
+        );
+        DatasetField items = new DatasetField(
+            "items",
+            DataType.UNSUPPORTED,
+            false,
+            Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "dims", dims)
+        );
+        assertRoundTrip(items);
+    }
+
+    /** A field read back carries exactly the written children, and the stream is consumed to its end. */
+    private static void assertRoundTrip(DatasetField field) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        DatasetFieldSerializer.writeChildren(out, field);
+        StreamInput in = out.bytes().streamInput();
+        Map<String, DatasetField> children = DatasetFieldSerializer.readChildren(in);
+        assertEquals(field.children(), children);
+        assertEquals(-1, in.read());
+    }
+
+    /** A field with children reads back whole when they are carried, and without them, from the same prefix, when not. */
+    public void testFieldWithAndWithoutChildren() throws IOException {
+        DatasetField field = randomWithChildren(DatasetField.value("f", DataType.KEYWORD, randomBoolean()));
+
+        BytesStreamOutput with = new BytesStreamOutput();
+        DatasetFieldSerializer.writeField(with, field, true);
+        StreamInput withIn = with.bytes().streamInput();
+        assertEquals(field, DatasetFieldSerializer.readField(withIn, true));
+        assertEquals(-1, withIn.read());
+
+        BytesStreamOutput without = new BytesStreamOutput();
+        DatasetFieldSerializer.writeField(without, field, false);
+        StreamInput withoutIn = without.bytes().streamInput();
+        assertEquals(DatasetField.value("f", DataType.KEYWORD, field.nullable()), DatasetFieldSerializer.readField(withoutIn, false));
+        assertEquals(-1, withoutIn.read());
+    }
+
+    /**
+     * {@code field} with random children, two levels deep at most, so a test drawing several of these
+     * covers recursion as well as a single level.
+     */
+    public static DatasetField randomWithChildren(DatasetField field) {
+        return new DatasetField(field.name(), field.dataType(), field.nullable(), randomChildren(2));
+    }
+
+    /** Fields of {@code fields}, some given random children. */
+    public static List<DatasetField> randomlyWithChildren(List<DatasetField> fields) {
+        List<DatasetField> result = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            result.add(randomBoolean() ? randomWithChildren(field) : field);
+        }
+        return result;
+    }
+
+    /** Fields of {@code fields} with their children dropped: what a node predating children reads. */
+    public static List<DatasetField> withoutChildren(List<DatasetField> fields) {
+        return fields.stream().map(f -> DatasetField.value(f.name(), f.dataType(), f.nullable())).toList();
+    }
+
+    private static Map<String, DatasetField> randomChildren(int depth) {
+        int count = between(1, 3);
+        Map<String, DatasetField> children = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            String name = "c" + i + randomAlphaOfLength(3);
+            if (depth > 1 && randomBoolean()) {
+                children.put(name, new DatasetField(name, DataType.UNSUPPORTED, randomBoolean(), randomChildren(depth - 1)));
+            } else {
+                children.put(name, DatasetField.value(name, randomFrom(DataType.KEYWORD, DataType.LONG, DataType.DOUBLE), randomBoolean()));
+            }
+        }
+        return children;
+    }
+}

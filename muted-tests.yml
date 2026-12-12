@@ -117,6 +117,11 @@ tests:
   - :x-pack:plugin:searchable-snapshots:qa:s3:javaRestTest
   method: testReloadCredentialsFromMetadata
   issue: https://github.com/elastic/elasticsearch/issues/168940
+- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
+  tasks:
+  - :test:test-clusters:test
+  method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
+  issue: https://github.com/elastic/elasticsearch/issues/169917
 
 # Examples:
 #

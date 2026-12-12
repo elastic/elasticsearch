@@ -1495,6 +1495,71 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         }
     }
 
+    /**
+     * The gain family runs from the projection gain through the stored norm to the unbiased gain, and the gain in use lies
+     * between the stored norm and the unbiased gain where the cosine exceeds {@code λ / (1 - λ)}.
+     */
+    public void testGainFamily() {
+        double cosine = randomDoubleBetween(0.1, 1, false);
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, 1), closeTo(cosine, 1e-12));
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, cosine / (1 + cosine)), closeTo(1, 1e-12));
+        assertThat(AsymmetricHashingQuantizer.gain(cosine, 0), closeTo(1 / cosine, 1e-12));
+
+        double weight = AsymmetricHashingQuantizer.GAIN_WEIGHT;
+        double above = randomDoubleBetween(weight / (1 - weight) + 1e-3, 1 - 1e-3, true);
+        assertThat(AsymmetricHashingQuantizer.gain(above, weight), greaterThan(1.0));
+        assertThat(AsymmetricHashingQuantizer.gain(above, weight), lessThan(1 / above));
+    }
+
+    /** The scale applies the gain to the cosine between the projected vector and its code. */
+    public void testScaleAppliesTheGain() throws IOException {
+        int dim = randomIntBetween(64, 256);
+        int bitsPerDim = randomFrom(1, 2, 3, 4);
+        int nVectors = 50;
+
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            randomFrom(0.5f, 1.0f),
+            Integer.MAX_VALUE,
+            bitsPerDim,
+            AsymmetricHashingQuantizer.Method.RANDOM,
+            0,
+            1,
+            42L,
+            executor()
+        );
+        var w = train(quantizer, new float[][] { new float[dim] }, i -> new float[dim]);
+        int nDims = quantizer.nDims(dim);
+        float[] centroid = VectorTestUtils.randomFloatVector(random(), dim);
+        var precomputed = AsymmetricHashingQuantizer.precomputeCentroid(centroid, w.wT());
+
+        float[][] vectors = new float[nVectors][];
+        // production uses the int8 encoder, whose projection is approximate, hence its looser tolerance
+        boolean int8 = randomBoolean();
+        try (var encoder = quantizer.newBlockEncoder(w.w(), dim, nVectors, int8)) {
+            for (int i = 0; i < nVectors; i++) {
+                vectors[i] = VectorTestUtils.randomFloatVector(random(), dim);
+                encoder.add(vectors[i], centroid);
+            }
+            encoder.encode(precomputed);
+
+            for (int i = 0; i < nVectors; i++) {
+                float[] centered = new float[dim];
+                ESVectorUtil.subtract(vectors[i], centroid, centered);
+                float[] latent = ESVectorUtil.matrixVectorMultiply(w.wT(), nDims, dim, centered);
+                float[] code = encoder.code(i);
+                double latentNorm = Math.sqrt(ESVectorUtil.dotProduct(latent, latent));
+                double codeNorm = Math.sqrt(ESVectorUtil.dotProduct(code, code));
+                double codeDotLatent = ESVectorUtil.dotProduct(code, latent);
+                double cosine = codeDotLatent / (latentNorm * codeNorm);
+                // the reconstruction's component along the projected vector, relative to the vector's norm, is γ C
+                double centeredNorm = Math.sqrt(ESVectorUtil.squareDistance(vectors[i], centroid));
+                double along = encoder.scale(i) * codeDotLatent / latentNorm / centeredNorm;
+                double expected = AsymmetricHashingQuantizer.gain(cosine, AsymmetricHashingQuantizer.GAIN_WEIGHT) * cosine;
+                assertThat(along, closeTo(expected, int8 ? 3e-3 : 1e-5));
+            }
+        }
+    }
+
     public void testInt8BlockEncoderMatchesFloatBlockEncoder() throws IOException {
         int dim = randomIntBetween(128, 512);
         int bitsPerDim = randomIntBetween(1, 4);

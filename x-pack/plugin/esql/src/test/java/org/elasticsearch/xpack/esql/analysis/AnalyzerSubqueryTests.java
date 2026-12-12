@@ -1852,6 +1852,34 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
     }
 
     /**
+     * A known outer {@code METADATA} name next to an unknown one is neither listed as unresolved nor reported on a line of its own.
+     */
+    public void testUnknownOuterMetadataNextToKnownNameOnSubquery() {
+        analyzer().addDefaultIndex()
+            .error(
+                "FROM (FROM test) METADATA _index, _bogus",
+                equalTo(
+                    "Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]"
+                )
+            );
+    }
+
+    /**
+     * A pattern outer {@code METADATA} name next to an unknown one: the wrapper's message lists both, and each is reported on a line
+     * of its own.
+     */
+    public void testUnknownOuterMetadataNextToPatternOnSubquery() {
+        analyzer().addDefaultIndex()
+            .error(
+                "FROM (FROM test) METADATA _ind*, _bogus",
+                equalTo(
+                    "Found 3 problems\nline 1:6: unresolved metadata fields: [?_ind*, ?_bogus]"
+                        + "\nline 1:27: Unresolved metadata pattern [_ind*]\nline 1:34: Unresolved metadata pattern [_bogus]"
+                )
+            );
+    }
+
+    /**
      * Regression test for the interplay between the outer {@code METADATA} wrapper and union-type handling.
      * {@code client_ip} is {@code ip} in one branch and {@code keyword} in another, so {@code client_ip::ip} is pushed
      * into the branches and the multi-typed union column is null-filled. If the wrapper delays the resolution of the

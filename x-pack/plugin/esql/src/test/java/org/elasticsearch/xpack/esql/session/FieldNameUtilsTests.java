@@ -2234,6 +2234,14 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    /**
+     * A FORK branch whose only reference is its own {@code METADATA} name still counts as referencing something, so the query does
+     * not ask for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadata() {
+        assertFieldNames("FROM employees METADATA _index | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", INDEX_METADATA_FIELD);
+    }
+
     public void testForkFieldsWithKeepAfterFork() {
         assertFieldNames("""
             FROM test

@@ -744,9 +744,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * {@code metadata} resolved against an index: a name or pattern that is still unresolved is matched against the names of
-         * {@link MetadataAttribute#ATTRIBUTES_MAP} and the project's tags. The rules that resolve a {@code METADATA} clause against an
-         * index first resolve its exact names with {@link MetadataResolution#INDEX_NAMES}, so that their error exits carry a known name
-         * typed and report only the names that are not.
+         * {@link MetadataAttribute#ATTRIBUTES_MAP} and the project's tags. Its exact names are expected to be resolved already with
+         * {@link MetadataResolution#INDEX_NAMES}, so that an error exit carries a known name typed and reports only the names that are
+         * not: {@link ResolveTable} and {@link ResolveSubqueryRelationColumns} run that pass themselves, and
+         * {@link InjectOuterMetadataForSubqueries} relies on {@link ResolveSubqueryRelationColumns} having typed the wrapper in the
+         * {@code Initialize} batch.
          */
         private static List<NamedExpression> resolveMetadata(List<NamedExpression> metadata, AnalyzerContext context) {
             if (metadata.stream().allMatch(Expression::resolved)) {
@@ -1137,9 +1139,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             List<Attribute> metadata = new ArrayList<>();
             List<NamedExpression> unresolvedMetadata = new ArrayList<>();
-            for (NamedExpression item : MetadataResolution.resolve(plan.metadataFields(), MetadataResolution.dataset(plan.source()))) {
+            MetadataResolution.Vocabulary dataset = MetadataResolution.dataset(plan.source());
+            for (NamedExpression item : MetadataResolution.resolve(plan.metadataFields(), dataset)) {
                 if (item instanceof ExternalMetadataAttribute resolved) {
                     metadata.add(resolved);
+                } else if (item.resolved() && dataset.answer(item.source(), item.name()).isEmpty() == false) {
+                    // The resolved item expected here is an injected _doc, which a dataset does not answer. A resolved name the
+                    // dataset does answer would otherwise be dropped from the output without a word.
+                    throw new IllegalStateException(
+                        "Unexpected resolved metadata [" + item.name() + "] on a dataset: " + item.getClass().getName()
+                    );
                 } else {
                     unresolvedMetadata.add(item);
                 }

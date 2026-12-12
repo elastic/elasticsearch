@@ -81,10 +81,10 @@ public class MetadataResolutionTests extends ESTestCase {
         );
 
         assertThat(names(resolved), contains("_id", MetadataAttribute.INDEX, tag));
-        MetadataAttribute tier = as(resolved.get(2), MetadataAttribute.class);
-        assertThat(tier.dataType(), equalTo(DataType.KEYWORD));
-        assertFalse(tier.searchable());
-        assertThat(tier.source(), equalTo(pattern.source()));
+        MetadataAttribute tagAttribute = as(resolved.get(2), MetadataAttribute.class);
+        assertThat(tagAttribute.dataType(), equalTo(DataType.KEYWORD));
+        assertFalse(tagAttribute.searchable());
+        assertThat(tagAttribute.source(), equalTo(pattern.source()));
     }
 
     /**

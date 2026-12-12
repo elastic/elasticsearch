@@ -335,6 +335,19 @@ public class SearchExecutionContextTests extends ESTestCase {
         return MappingLookup.fromMappers(mapping, mappers, Collections.emptyList(), IndexMode.STANDARD);
     }
 
+    public void testIsRuntimeField() {
+        SearchExecutionContext context = createSearchExecutionContext(
+            "uuid",
+            null,
+            createMappingLookup(List.of(new MockFieldMapper.FakeFieldType("pig")), List.of(new TestRuntimeField("runtime", "long"))),
+            Map.of("request", Map.of("type", "long"), "pig", Map.of("type", "keyword"))
+        );
+        assertTrue(context.isRuntimeField("runtime"));
+        assertTrue(context.isRuntimeField("request"));
+        assertTrue(context.isRuntimeField("pig"));
+        assertFalse(context.isRuntimeField("unmapped"));
+    }
+
     public void testSearchRequestRuntimeFields() {
         /*
          * Making these immutable here test that we don't modify them.

@@ -440,6 +440,13 @@ public class QueryRewriteContext {
         return failIfFieldMappingNotFound(name, fieldType(name));
     }
 
+    /**
+     * Returns true if the field is a runtime field, either defined in the index mappings or in the search request's runtime mappings.
+     */
+    public boolean isRuntimeField(String name) {
+        return runtimeMappings.containsKey(name) || mappingLookup.isRuntimeField(name);
+    }
+
     protected MappedFieldType fieldType(String name) {
         // If the field is not allowed, behave as if it is not mapped
         if (allowedFields != null && false == allowedFields.test(name)) {

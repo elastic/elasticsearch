@@ -667,3 +667,8 @@ tests:
   - :x-pack:plugin:esql:qa:testFixtures:test
   method: testCsvTestsDataLoaderExecution
   issue: https://github.com/elastic/elasticsearch/issues/169903
+- class: org.elasticsearch.xpack.ilm.CCRIndexLifecycleIT
+  tasks:
+  - :x-pack:plugin:ilm:javaRestTest
+  method: testTsdbLeaderIndexRolloverAndSyncAfterWaitUntilEndTime {targetCluster=FOLLOWER}
+  issue: https://github.com/elastic/elasticsearch/issues/169915

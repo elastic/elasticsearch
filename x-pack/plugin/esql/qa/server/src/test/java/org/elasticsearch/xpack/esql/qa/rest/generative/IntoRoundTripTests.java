@@ -1,0 +1,153 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.qa.rest.generative;
+
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.hamcrest.Matchers.equalTo;
+
+public class IntoRoundTripTests extends ESTestCase {
+
+    private static final String PARSE_FAILURE = "failed to parse field [languages] of type [long]";
+
+    private static Column column(String name, String type) {
+        return new Column(name, type, List.of());
+    }
+
+    private static List<Object> row(Object... values) {
+        List<Object> row = new ArrayList<>();
+        for (Object value : values) {
+            row.add(value);
+        }
+        return row;
+    }
+
+    private static IntoRoundTrip.Attempt attempt(List<Column> schema, List<List<Object>> rows, IndexMode mode) {
+        return new IntoRoundTrip.Attempt(new QueryExecuted("FROM employees", 0, schema, rows, null), schema, mode);
+    }
+
+    private static QueryExecuted result(int rows) {
+        List<List<Object>> result = new ArrayList<>();
+        for (int i = 0; i < rows; i++) {
+            result.add(row(i));
+        }
+        return new QueryExecuted("FROM employees", 0, List.of(column("a", "integer")), result, null);
+    }
+
+    private static CommandGenerator.CommandDescription limit(int n) {
+        return new CommandGenerator.CommandDescription("limit", LimitGenerator.INSTANCE, " | LIMIT " + n, Map.of());
+    }
+
+    public void testParseFailureIsExplainedByADottedColumn() {
+        List<Column> schema = List.of(column("languages", "long"), column("languages.byte", "long"));
+        IntoRoundTrip.Attempt attempt = attempt(schema, List.of(row(1L, 2L)), IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained(PARSE_FAILURE, attempt), equalTo(true));
+    }
+
+    public void testParseFailureIsNotExplainedWithoutADottedColumn() {
+        List<Column> schema = List.of(column("languages", "long"), column("languages_byte", "long"));
+        IntoRoundTrip.Attempt attempt = attempt(schema, List.of(row(1L, 2L)), IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained(PARSE_FAILURE, attempt), equalTo(false));
+    }
+
+    public void testParseFailureIsExplainedByAnUnsignedLongColumn() {
+        String error = "failed to parse field [bytes_in] of type [long] in document with id 'x'. Preview of field's value: "
+            + "'11054572642507476486'";
+        List<Column> unsigned = List.of(column("bytes_in", "unsigned_long"));
+        List<Column> signed = List.of(column("bytes_in", "long"));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(unsigned, List.of(row(1L)), IndexMode.STANDARD)), equalTo(true));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(signed, List.of(row(1L)), IndexMode.STANDARD)), equalTo(false));
+    }
+
+    public void testDuplicateIdsExplainAVersionConflict() {
+        List<Column> schema = List.of(column("_id", "keyword"), column("a", "integer"));
+        List<List<Object>> rows = List.of(row("1", 1), row("1", 2));
+        IntoRoundTrip.Attempt attempt = attempt(schema, rows, IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained("version conflict, document already exists", attempt), equalTo(true));
+    }
+
+    public void testDistinctIdsDoNotExplainAVersionConflict() {
+        List<Column> schema = List.of(column("_id", "keyword"), column("a", "integer"));
+        List<List<Object>> rows = List.of(row("1", 1), row("2", 2), row(null, 3), row(null, 4));
+        IntoRoundTrip.Attempt attempt = attempt(schema, rows, IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained("version conflict, document already exists", attempt), equalTo(false));
+    }
+
+    public void testNullTimestampExplainsAMissingTimestampOnlyInALogsdbTarget() {
+        List<Column> schema = List.of(column("@timestamp", "date"), column("a", "integer"));
+        List<List<Object>> rows = List.of(row("2020-01-01T00:00:00.000Z", 1), row(null, 2));
+        String error = "timestamp field [@timestamp] is missing";
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.LOGSDB)), equalTo(true));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.STANDARD)), equalTo(false));
+    }
+
+    public void testAllTimestampsPresentDoNotExplainAMissingTimestamp() {
+        List<Column> schema = List.of(column("@timestamp", "date"), column("a", "integer"));
+        List<List<Object>> rows = List.of(row("2020-01-01T00:00:00.000Z", 1));
+        String error = "timestamp field [@timestamp] is missing";
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(schema, rows, IndexMode.LOGSDB)), equalTo(false));
+    }
+
+    public void testAnIdThatIsNotAStringExplainsTheTypeRefusal() {
+        String error = "INTO column [_id] must be of type [keyword]";
+        List<Column> longId = List.of(column("_id", "long"));
+        List<Column> keywordId = List.of(column("_id", "keyword"));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(longId, List.of(row(1L)), IndexMode.STANDARD)), equalTo(true));
+        assertThat(IntoRoundTrip.refusalIsExplained(error, attempt(keywordId, List.of(row("1")), IndexMode.STANDARD)), equalTo(false));
+    }
+
+    public void testAnUnknownErrorIsNeverExplained() {
+        List<Column> schema = List.of(column("languages", "long"), column("languages.byte", "long"));
+        IntoRoundTrip.Attempt attempt = attempt(schema, List.of(row(1L, 2L)), IndexMode.STANDARD);
+        assertThat(IntoRoundTrip.refusalIsExplained("circuit_breaking_exception", attempt), equalTo(false));
+    }
+
+    public void testSourcesMatchTheTarget() {
+        String target = "into_target_3";
+        assertThat(IntoRoundTrip.sourcesMatch("FROM *", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("SET unmapped_fields=\"load\";from employees,into_t* METADATA _id", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("FROM employees | FORK (FROM into_target_3) (WHERE a > 1)", target), equalTo(true));
+        assertThat(IntoRoundTrip.sourcesMatch("TS k8s* | STATS x = 1", target), equalTo(false));
+        assertThat(IntoRoundTrip.sourcesMatch("FROM employees,books", target), equalTo(false));
+    }
+
+    public void testBoundOnRefusals() {
+        IntoRoundTrip.assertBounded(19, 19);
+        IntoRoundTrip.assertBounded(10, 20);
+        AssertionError failure = expectThrows(AssertionError.class, () -> IntoRoundTrip.assertBounded(11, 20));
+        assertThat(
+            failure.getMessage(),
+            equalTo("the destination refused [11] of [20] INTO writes, more than [50] percent, so the run checks too little")
+        );
+    }
+
+    public void testALimitThatKeepsEveryRowKeepsTheGateOpen() {
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, limit(500), result(30), result(30)), equalTo(true));
+    }
+
+    public void testALimitThatCutsRowsClosesTheGate() {
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, limit(10), result(10), result(30)), equalTo(false));
+    }
+
+    public void testALimitAfterAResultThatTheImplicitLimitMayHaveCutClosesTheGate() {
+        assertThat(IntoRoundTrip.updateDeterminismGate(true, limit(1774), result(1774), result(1000)), equalTo(false));
+    }
+
+    public void testAClosedGateStaysClosed() {
+        assertThat(IntoRoundTrip.updateDeterminismGate(false, limit(500), result(30), result(30)), equalTo(false));
+    }
+}

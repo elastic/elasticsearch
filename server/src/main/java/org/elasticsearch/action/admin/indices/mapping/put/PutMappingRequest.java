@@ -295,7 +295,7 @@ public class PutMappingRequest extends AcknowledgedRequest<PutMappingRequest> im
             builder.map(mappingSource);
             return source(BytesReference.bytes(builder), XContentType.JSON);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + mappingSource + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the mapping", e);
         }
     }
 

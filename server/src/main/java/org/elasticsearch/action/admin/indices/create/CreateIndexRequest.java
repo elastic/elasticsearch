@@ -279,7 +279,7 @@ public class CreateIndexRequest extends AcknowledgedRequest<CreateIndexRequest> 
             builder.map(source);
             return innerMapping(Strings.toString(builder));
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the mapping", e);
         }
     }
 
@@ -305,7 +305,7 @@ public class CreateIndexRequest extends AcknowledgedRequest<CreateIndexRequest> 
             builder.map(source);
             return aliases(BytesReference.bytes(builder));
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the aliases", e);
         }
     }
 

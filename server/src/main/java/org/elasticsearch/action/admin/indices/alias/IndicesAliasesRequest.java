@@ -427,7 +427,7 @@ public class IndicesAliasesRequest extends AcknowledgedRequest<IndicesAliasesReq
                 this.filter = Strings.toString(builder);
                 return this;
             } catch (IOException e) {
-                throw new ElasticsearchGenerationException("Failed to generate [" + filter + "]", e);
+                throw new ElasticsearchGenerationException("Failed to generate the alias filter", e);
             }
         }
 

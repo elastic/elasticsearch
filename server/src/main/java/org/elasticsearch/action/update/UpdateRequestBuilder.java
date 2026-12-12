@@ -266,7 +266,7 @@ public class UpdateRequestBuilder extends ActionRequestLazyBuilder<UpdateRequest
             builder.map(source);
             return setDoc(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the partial update document", e);
         }
     }
 
@@ -345,7 +345,7 @@ public class UpdateRequestBuilder extends ActionRequestLazyBuilder<UpdateRequest
             builder.map(source);
             return setUpsert(builder);
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the upsert document", e);
         }
     }
 

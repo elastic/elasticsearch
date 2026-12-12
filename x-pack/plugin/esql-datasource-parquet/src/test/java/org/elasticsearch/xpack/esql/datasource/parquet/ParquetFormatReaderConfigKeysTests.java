@@ -83,7 +83,7 @@ public class ParquetFormatReaderConfigKeysTests extends ESTestCase {
 
     /** Declaring the dataset's columns does not lift the cap for Parquet, so the refusal at the ceiling does not suggest it. */
     public void testSchemaWidthMessageAtTheCeilingDoesNotSuggestDeclaring() {
-        String message = ParquetFormatReader.schemaWidthMessage(ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS);
+        String message = ParquetFormatReader.schemaWidthMessage(ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS, false);
         assertThat(message, not(containsString("dynamic: false")));
         assertThat(message, containsString("wider than any Parquet schema"));
     }

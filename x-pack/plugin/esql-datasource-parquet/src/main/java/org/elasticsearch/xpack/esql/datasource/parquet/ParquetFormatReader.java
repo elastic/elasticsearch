@@ -1559,18 +1559,26 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * raising it is rejected too. Declaring the dataset's columns does not help either: the planner still reads a declared
      * dataset's footer to check the declared types, at this ceiling. So say the file is wider than any Parquet schema the
      * reader supports instead.
+     *
+     * @param countsElementFields whether the fields of list elements counted toward the cap, so a file with fewer columns
+     *                            than the cap is refused; the message then says so
      */
-    static String schemaWidthMessage(int maxFields) {
+    static String schemaWidthMessage(int maxFields, boolean countsElementFields) {
+        String counted = countsElementFields ? ", counting the fields of list elements" : "";
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
             return "Parquet schema has more than ["
                 + maxFields
-                + "] columns, the most ["
+                + "] columns"
+                + counted
+                + ", the most ["
                 + CONFIG_SCHEMA_MAX_FIELDS
                 + "] allows; the file is wider than any Parquet schema that can be read, even when the dataset declares its columns";
         }
         return "Parquet schema has more than ["
             + maxFields
-            + "] columns; raise [esql.external.schema_max_fields] or the dataset's ["
+            + "] columns"
+            + counted
+            + "; raise [esql.external.schema_max_fields] or the dataset's ["
             + CONFIG_SCHEMA_MAX_FIELDS
             + "] to read a wider schema";
     }
@@ -1620,7 +1628,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ParquetMetadata footer = parsed.metadata();
         MessageType parquetSchema = footer.getFileMetaData().getSchema();
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
-        List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
+        List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema, true);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
         return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
     }
@@ -2796,14 +2804,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * This file's column types, flattened exactly as {@link #metadata} infers them from the same footer, so split
      * discovery can interpret the footer statistics of a file whose types resolution never captured. {@code null}
-     * when the footer is wider than the schema cap: inference would reject that file too, and without types its
-     * statistics are simply left untrusted.
+     * when the footer has more columns than the schema cap, and without types its statistics are simply left untrusted.
+     * The fields of list elements do not count here, so this can type a file that inference refuses for them.
      */
     @Nullable
     private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
         List<DatasetField> attributes;
         try {
-            attributes = convertParquetSchemaToAttributes(parquetSchema);
+            attributes = convertParquetSchemaToAttributes(parquetSchema, false);
         } catch (ExternalClientException e) {
             logger.debug("Parquet footer not flattened for split column types: [{}]", e.getMessage());
             return null;
@@ -3316,7 +3324,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Reuse them to avoid redundant schema conversion work per split. We still read Parquet metadata to drive row groups.
             List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
-                : convertParquetSchemaToAttributes(parquetSchema);
+                : convertParquetSchemaToAttributes(parquetSchema, false);
 
             // Count-only fast path: when the planner asks for zero data columns (e.g. a query
             // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
@@ -4605,7 +4613,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
-     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path.
+     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. With {@code describeElements}, a
+     * {@code LIST<STRUCT>} attribute carries the element's fields as its children.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not
@@ -4630,24 +4639,41 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * planner rules
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
+     *
+     * @param describeElements whether a {@code LIST<STRUCT>} attribute carries its element's fields as children, which
+     *                         then count toward the width cap. Only schema inference needs them; split typing and the
+     *                         read path use the top-level names and types alone.
      */
-    private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
+    private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema, boolean describeElements) {
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
         // does not bound, still trips the breaker part-way through a footer with millions of leaves.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
-            List<DatasetField> attributes = new ArrayList<>();
+            FlattenedSchema flattened = new FlattenedSchema();
             for (Type field : schema.getFields()) {
-                collectAttributes(field, field.getName(), 1, field.isRepetition(Type.Repetition.REQUIRED), attributes, budget);
+                boolean required = field.isRepetition(Type.Repetition.REQUIRED);
+                collectAttributes(field, field.getName(), 1, required, describeElements, flattened, budget);
             }
-            return attributes;
+            return flattened.columns;
+        }
+    }
+
+    /** The columns a footer flattens into, and how many of them the width cap counts. */
+    private static final class FlattenedSchema {
+        private final List<DatasetField> columns = new ArrayList<>();
+        /** Element fields described under list columns so far; they count toward the width cap with the columns. */
+        private int elementFields;
+
+        int width() {
+            return columns.size() + elementFields;
         }
     }
 
     /**
      * Charges the circuit breaker for the attributes a footer is flattened into, in batches, so a very wide schema trips
      * the breaker while it is built rather than after. Each field visited is charged {@link HeapEstimates#columnBytes} of
-     * its dotted path: the attribute for a leaf, the path string the children are built from for a group. Closing
-     * releases everything charged. An allowance, not a measured size.
+     * its dotted path: the attribute for a leaf, the path string the children are built from for a group. Inside a list's
+     * element only the fields described are charged, not the groups they flatten through. Closing releases everything
+     * charged. An allowance, not a measured size.
      */
     static final class SchemaBudget implements Releasable {
         static final String LABEL = "parquet_schema_columns";
@@ -4686,13 +4712,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         String dottedPath,
         int depth,
         boolean pathAllRequired,
-        List<DatasetField> out,
+        boolean describeElements,
+        FlattenedSchema out,
         SchemaBudget budget
     ) {
         // Stop at the cap rather than finish the list: a schema is flattened to one attribute per leaf, so a narrow
         // footer of deeply nested groups can still describe far more columns than it has fields.
-        if (out.size() >= schemaMaxFields) {
-            throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields));
+        if (out.width() >= schemaMaxFields) {
+            throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields, out.elementFields > 0));
         }
         budget.add(dottedPath);
         if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
@@ -4701,26 +4728,135 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dottedPath,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
-            out.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
+            out.columns.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
             return;
         }
         boolean leafNullable = pathAllRequired == false;
         if (field.isPrimitive()) {
-            out.add(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable));
+            out.columns.add(DatasetField.value(dottedPath, convertParquetTypeToEsql(field), leafNullable));
             return;
         }
         GroupType group = field.asGroupType();
-        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
-        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
-            || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
-            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
-            out.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
+        if (isListMapOrVariant(group)) {
+            GroupType element = describeElements ? structListElement(group) : null;
+            Map<String, DatasetField> children = Map.of();
+            if (element != null) {
+                // The columns the cap leaves for this element's fields once the list column itself is counted.
+                int allowance = schemaMaxFields - out.width() - 1;
+                children = describeElement(element, dottedPath, depth, allowance, budget);
+            }
+            if (children.isEmpty()) {
+                out.columns.add(DatasetField.value(dottedPath, convertGroupTypeToEsql(group), leafNullable));
+                return;
+            }
+            out.elementFields += children.size();
+            out.columns.add(new DatasetField(dottedPath, convertGroupTypeToEsql(group), leafNullable, children));
             return;
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
-            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, out, budget);
+            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeElements, out, budget);
         }
+    }
+
+    private static boolean isListMapOrVariant(GroupType group) {
+        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        return logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
+    }
+
+    /**
+     * The element of a LIST group, resolved under Parquet's backward-compatibility rules, or {@code null} when the group
+     * is not a LIST with a single repeated field.
+     */
+    @Nullable
+    private static Type listElement(GroupType group) {
+        if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
+            || group.getFieldCount() != 1) {
+            return null;
+        }
+        Type repeatedType = group.getType(0);
+        if (repeatedType.isRepetition(Type.Repetition.REPEATED) == false) {
+            return null;
+        }
+        return isListElementType(repeatedType, group.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
+    }
+
+    /** The element of a LIST group when that element is a plain struct, otherwise {@code null}. */
+    @Nullable
+    private static GroupType structListElement(GroupType group) {
+        Type element = listElement(group);
+        if (element == null || element.isPrimitive() || isListMapOrVariant(element.asGroupType())) {
+            return null;
+        }
+        return element.asGroupType();
+    }
+
+    /**
+     * The fields of a list's struct element, keyed by their dotted name relative to the element ({@code addr.city}).
+     * Nested structs flatten as at top level; a list, map or variant inside the element, a repeated field, or a struct
+     * past {@link #MAX_STRUCT_FLATTENING_DEPTH}, is one {@link DataType#UNSUPPORTED} field without children. Every field
+     * is nullable. Empty when two fields would share a name, so the list column then describes no element. Refuses the
+     * schema as too wide at the first field past {@code allowance}, so a wide element is not walked to its end; a name
+     * collision found after that point is never reached.
+     */
+    private Map<String, DatasetField> describeElement(
+        GroupType element,
+        String listPath,
+        int listDepth,
+        int allowance,
+        SchemaBudget budget
+    ) {
+        ElementWalk walk = new ElementWalk(allowance, schemaMaxFields);
+        for (Type field : element.getFields()) {
+            if (collectElementFields(field, field.getName(), listDepth + 1, listPath, walk, budget) == false) {
+                return Map.of();
+            }
+        }
+        return walk.fields;
+    }
+
+    /** One list element's fields as they are described, up to the columns the width cap leaves for them. */
+    private static final class ElementWalk {
+        private final int allowance;
+        private final int schemaMaxFields;
+        private final Map<String, DatasetField> fields = new HashMap<>();
+
+        ElementWalk(int allowance, int schemaMaxFields) {
+            this.allowance = allowance;
+            this.schemaMaxFields = schemaMaxFields;
+        }
+
+        /** {@code false} when {@code name} is already taken; refuses the schema as too wide past the allowance. */
+        boolean add(String name, DataType type) {
+            if (fields.containsKey(name)) {
+                return false;
+            }
+            if (fields.size() >= allowance) {
+                throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields, true));
+            }
+            fields.put(name, DatasetField.value(name, type, true));
+            return true;
+        }
+    }
+
+    /** Adds {@code field} and anything it flattens into to {@code out}; {@code false} on a name collision. */
+    private static boolean collectElementFields(Type field, String name, int depth, String listPath, ElementWalk out, SchemaBudget budget) {
+        boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
+        // An element field holds one value per element, so a repeated one is neither typed nor flattened through.
+        boolean single = field.isRepetition(Type.Repetition.REPEATED) == false;
+        if (withinDepth && single && field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false) {
+            for (Type child : field.asGroupType().getFields()) {
+                if (collectElementFields(child, name + "." + child.getName(), depth + 1, listPath, out, budget) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        budget.add(listPath + "." + name);
+        DataType type = withinDepth && single && field.isPrimitive() ? convertParquetTypeToEsql(field) : DataType.UNSUPPORTED;
+        return out.add(name, type);
     }
 
     private static DataType convertParquetTypeToEsql(Type parquetType) {
@@ -4809,18 +4945,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * everything else (MAP, VARIANT, LIST&lt;STRUCT&gt;, UNION) is UNSUPPORTED.
      */
     private static DataType convertGroupTypeToEsql(GroupType groupType) {
-        LogicalTypeAnnotation logical = groupType.getLogicalTypeAnnotation();
-        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
-            Type repeatedType = groupType.getType(0);
-            if (repeatedType.isRepetition(Type.Repetition.REPEATED) == false) {
-                return DataType.UNSUPPORTED;
-            }
-            Type elementType = isListElementType(repeatedType, groupType.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
-            if (elementType.isPrimitive()) {
-                return convertParquetTypeToEsql(elementType);
-            }
-        }
-        return DataType.UNSUPPORTED;
+        Type element = listElement(groupType);
+        return element != null && element.isPrimitive() ? convertParquetTypeToEsql(element) : DataType.UNSUPPORTED;
     }
 
     /**

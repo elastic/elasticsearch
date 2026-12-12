@@ -15760,4 +15760,134 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals("eager vs deferred for an inferred date over a bare INT64 file", eager, deferred);
     }
 
+    /**
+     * A column declared {@code long} over an {@code unsigned_long} file column reads a value above {@code 2^63} as null
+     * under {@code null_field}, so {@code IS NULL} matches a row whose stored value is present. The row group's stored
+     * null count is 0, and pushing {@code IS NULL} to its statistics pruned the group and lost the row. Also through
+     * {@code NOT(IS NOT NULL)}, which parquet-mr rewrites to the same predicate.
+     */
+    public void testIsNullDoesNotPruneWhenTheReadCanNullAStoredValue() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.intType(64, false))
+            .named("x")
+            .named("test_schema");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group big = factory.newGroup();
+            big.add("x", -1L); // raw bits of 2^64 - 1: no long holds it
+            Group small = factory.newGroup();
+            small.add("x", 7L);
+            return List.of(big, small);
+        });
+        ReferenceAttribute asLong = new ReferenceAttribute(Source.EMPTY, "x", DataType.LONG);
+        assertEquals(1, countNullCellsUnder(parquetData, new IsNull(Source.EMPTY, asLong)));
+        assertEquals(1, countNullCellsUnder(parquetData, new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, asLong))));
+        drainWarnings();
+    }
+
+    /** Null cells a {@code null_field} read of {@code x}, declared {@code long}, returns with {@code filter} pushed. */
+    private int countNullCellsUnder(byte[] parquetData, Expression filter) throws IOException {
+        ParquetFormatReader reader = declaredReader("x").withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        List<DatasetField> plannerTypes = List.of(datasetColumn("x", DataType.LONG, true));
+        int nulls = 0;
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(parquetData),
+                new RangeReadContext(List.of("x"), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.PERMISSIVE)
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    Block block = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        if (block.isNull(p)) {
+                            nulls++;
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return nulls;
+    }
+
+    /**
+     * A read that needs no data column but carries a pushed filter (a {@code COUNT(*)} under a pushed {@code WHERE})
+     * reads only the filter's column. Read as "every column" it also decoded {@code z}, which the query never reads and
+     * which this file cannot supply as its declared {@code boolean}, so {@code fail_fast} failed the query. Both read
+     * paths, optimized and baseline, and both entry points.
+     */
+    public void testEmptyProjectionUnderPushedFilterReadsOnlyThePredicateColumn() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("z")
+            .named("test_schema");
+        long[] keeps = { 1L, 0L, 1L, 1L };
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < keeps.length; i++) {
+                Group g = factory.newGroup();
+                g.add("keep", keeps[i]);
+                g.add("z", (long) i);
+                groups.add(g);
+            }
+            return groups;
+        });
+        ReferenceAttribute keep = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        Expression keepEqualsOne = new Equals(Source.EMPTY, keep, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        List<DatasetField> plannerTypes = List.of(datasetColumn("keep", DataType.LONG, false), datasetColumn("z", DataType.BOOLEAN, false));
+        for (boolean optimized : new boolean[] { true, false }) {
+            ParquetFormatReader reader = ((ParquetFormatReader) new ParquetFormatReader(blockFactory, optimized).withDeclaredTypeColumns(
+                Set.of("z")
+            )).withPushedFilter(new ParquetPushedExpressions(List.of(keepEqualsOne)));
+            int rows = 0;
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    createStorageObject(parquetData),
+                    new RangeReadContext(List.of(), 10, 0, parquetData.length, plannerTypes, ErrorPolicy.STRICT)
+                )
+            ) {
+                rows = countRowsReadingAtMostOneBlock(it);
+            }
+            assertRowsUnderKeepEqualsOne(optimized, rows);
+
+            FormatReadContext ctx = FormatReadContext.builder()
+                .readSchema(plannerTypes)
+                .projectedColumns(List.of())
+                .batchSize(10)
+                .errorPolicy(ErrorPolicy.STRICT)
+                .build();
+            try (CloseableIterator<Page> it = reader.read(createStorageObject(parquetData), ctx)) {
+                rows = countRowsReadingAtMostOneBlock(it);
+            }
+            assertRowsUnderKeepEqualsOne(optimized, rows);
+        }
+        assertThat(drainWarnings(), empty());
+    }
+
+    private static int countRowsReadingAtMostOneBlock(CloseableIterator<Page> it) {
+        int rows = 0;
+        while (it.hasNext()) {
+            Page page = it.next();
+            try {
+                assertThat("only the predicate column is read", page.getBlockCount(), lessThanOrEqualTo(1));
+                rows += page.getPositionCount();
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * The optimized reader evaluates the pushed {@code keep == 1} on every row; the baseline reader only prunes with it
+     * and leaves the rows to the filter above the source, which keeps it.
+     */
+    private static void assertRowsUnderKeepEqualsOne(boolean optimized, int rows) {
+        assertEquals(optimized ? 3 : 4, rows);
+    }
 }

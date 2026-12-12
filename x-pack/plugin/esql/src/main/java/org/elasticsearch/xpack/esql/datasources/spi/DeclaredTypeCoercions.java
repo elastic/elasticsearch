@@ -244,6 +244,33 @@ public final class DeclaredTypeCoercions {
         };
     }
 
+    /**
+     * Whether every value of {@code from} reads as {@code to} without the read being able to fail, so no per-value
+     * conversion can produce a null or an error. "Lossless" is about failure, not precision: a {@code long} read as a
+     * {@code double} cannot fail and answers yes.
+     * <p>
+     * {@link EsqlDataTypeConverter#commonType} naming {@code to} as the supertype is necessary but not sufficient:
+     * {@code unsigned_long} is the common type of itself and any signed whole number, yet a negative value cannot be
+     * read as one. In the other direction a string target is total for every source a reader renders, though
+     * {@code commonType} names no string type the supertype of a number, boolean or ip.
+     */
+    public static boolean readsLossless(@Nullable DataType from, @Nullable DataType to) {
+        if (from == null || to == null) {
+            return false;
+        }
+        if (from == to) {
+            return true;
+        }
+        if (to == DataType.UNSIGNED_LONG) {
+            return false;
+        }
+        if (to == DataType.KEYWORD || to == DataType.TEXT) {
+            return supports(from, to);
+        }
+        DataType unified = EsqlDataTypeConverter.commonType(to, from);
+        return unified != null && unified.equals(to);
+    }
+
     private static boolean isDecodable(DataType type) {
         return type != DataType.NULL && type != DataType.UNSUPPORTED;
     }

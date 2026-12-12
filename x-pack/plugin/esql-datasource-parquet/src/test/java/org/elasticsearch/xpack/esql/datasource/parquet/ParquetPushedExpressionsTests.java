@@ -2096,15 +2096,18 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         assertThat(fp.toString(), containsString("123"));
     }
 
-    // Nullability is orthogonal to scale: IS NULL/IS NOT NULL over a LONG DECIMAL(scale>0)
-    // column must still push, unlike the value comparisons above.
+    // A LONG read of a DECIMAL(scale>0) column converts each value, and one that is not whole (12.34) cannot be read as
+    // a long and reads null under null_field. The row group's null count never saw it, so IS NULL must not push.
+    // IS NOT NULL still does: a conversion only adds nulls.
 
-    public void testLongIsNullAgainstDecimalInt64IsPushed() {
+    public void testLongIsNullAgainstDecimalInt64IsNotPushed() {
         MessageType schema = Types.buildMessage().required(INT64).as(decimalType(2, 18)).named("price").named("test");
-        Expression expr = new IsNull(Source.EMPTY, attr("price", DataType.LONG));
+        Expression isNull = new IsNull(Source.EMPTY, attr("price", DataType.LONG));
+        assertNull(new ParquetPushedExpressions(List.of(isNull)).toFilterPredicate(schema));
 
-        FilterPredicate fp = new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema);
-        assertNotNull("IS NULL over LONG against INT64+DECIMAL(scale>0) must still push", fp);
+        Expression isNotNull = new IsNotNull(Source.EMPTY, attr("price", DataType.LONG));
+        FilterPredicate fp = new ParquetPushedExpressions(List.of(isNotNull)).toFilterPredicate(schema);
+        assertNotNull("IS NOT NULL over LONG against INT64+DECIMAL(scale>0) still pushes", fp);
         assertThat(fp.toString(), containsString("price"));
     }
 

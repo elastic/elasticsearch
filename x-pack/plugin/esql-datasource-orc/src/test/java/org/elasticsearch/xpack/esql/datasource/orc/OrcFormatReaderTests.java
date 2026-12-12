@@ -3823,4 +3823,62 @@ public class OrcFormatReaderTests extends ESTestCase {
             }
         };
     }
+
+    /**
+     * A read that needs no data column (a bare {@code COUNT(*)}) reads no data column: an empty projection is not a
+     * missing one. Read as "every column" it decoded {@code flag}, which no query asked for and which this file cannot
+     * supply as its declared {@code boolean}, so {@code fail_fast} failed a query that reads nothing from the file. Both
+     * entry points.
+     */
+    public void testEmptyProjectionReadsNoDataColumn() throws Exception {
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("flag", TypeDescription.createInt())
+            .addField("id", TypeDescription.createInt());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 3;
+            LongColumnVector flag = (LongColumnVector) batch.cols[0];
+            LongColumnVector id = (LongColumnVector) batch.cols[1];
+            for (int i = 0; i < 3; i++) {
+                flag.vector[i] = i;
+                id.vector[i] = i;
+            }
+        });
+        OrcFormatReader reader = declaredReader("flag");
+        List<DatasetField> plannerSchema = List.of(
+            datasetColumn("flag", DataType.BOOLEAN, false),
+            datasetColumn("id", DataType.INTEGER, false)
+        );
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                createStorageObject(orcData),
+                new RangeReadContext(List.of(), 10, 0, orcData.length, plannerSchema, ErrorPolicy.STRICT)
+            )
+        ) {
+            assertEquals(3, countRowsReadingNoBlock(it));
+        }
+
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(plannerSchema)
+            .projectedColumns(List.of())
+            .batchSize(10)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(orcData), ctx)) {
+            assertEquals(3, countRowsReadingNoBlock(it));
+        }
+    }
+
+    private static int countRowsReadingNoBlock(CloseableIterator<Page> it) {
+        int rows = 0;
+        while (it.hasNext()) {
+            Page page = it.next();
+            try {
+                assertEquals("no data column is materialised", 0, page.getBlockCount());
+                rows += page.getPositionCount();
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        return rows;
+    }
 }

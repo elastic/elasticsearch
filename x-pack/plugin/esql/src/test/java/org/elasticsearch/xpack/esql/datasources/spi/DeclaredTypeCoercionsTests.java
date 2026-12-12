@@ -2519,4 +2519,23 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
         assertNull("scale-up non-multiple matches everything -> decline", DeclaredTypeCoercions.rawBoundFor(up, 5001L, NE));
         assertNull("scale-down != is a band complement -> decline", DeclaredTypeCoercions.rawBoundFor(down, 5L, NE));
     }
+
+    /**
+     * A read that cannot fail on any value: the identity, a widening, and any source rendered as text. A narrowing can
+     * fail, and so can every read as {@code unsigned_long} from another type, though {@code commonType} names it.
+     */
+    public void testReadsLossless() {
+        assertTrue(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.LONG));
+        assertTrue(DeclaredTypeCoercions.readsLossless(DataType.INTEGER, DataType.LONG));
+        assertTrue(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.DOUBLE));
+        assertTrue(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.KEYWORD));
+        assertTrue(DeclaredTypeCoercions.readsLossless(DataType.BOOLEAN, DataType.KEYWORD));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.INTEGER));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.DOUBLE, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.UNSIGNED_LONG, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.UNSIGNED_LONG));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.KEYWORD, DataType.LONG));
+        assertFalse(DeclaredTypeCoercions.readsLossless(DataType.LONG, DataType.BOOLEAN));
+        assertFalse(DeclaredTypeCoercions.readsLossless(null, DataType.LONG));
+    }
 }

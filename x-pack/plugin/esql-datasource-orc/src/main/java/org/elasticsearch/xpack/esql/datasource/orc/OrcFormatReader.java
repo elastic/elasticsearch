@@ -912,9 +912,18 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return n;
     }
 
+    /**
+     * The attributes a read materialises. {@code null} means the caller asked for no projection, so every column is
+     * read; an empty list means the read needs no data column at all (a bare {@code COUNT(*)}), so none is. Reading
+     * every column for the second decoded columns nobody asked for, and a column the file cannot supply as the query's
+     * type then failed the read under {@code fail_fast}.
+     */
     private static List<DatasetField> resolveProjection(List<DatasetField> attributes, List<String> projectedColumns) {
-        if (projectedColumns == null || projectedColumns.isEmpty()) {
+        if (projectedColumns == null) {
             return attributes;
+        }
+        if (projectedColumns.isEmpty()) {
+            return List.of();
         }
         List<DatasetField> projected = new ArrayList<>();
         Map<String, DatasetField> attributeMap = new HashMap<>();
@@ -947,7 +956,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * nested leaf to be read; this method propagates the include flag up the ancestor chain.
      */
     private static boolean[] buildIncludeMask(TypeDescription schema, List<String> projectedColumns) {
-        if (projectedColumns == null || projectedColumns.isEmpty()) {
+        // null includes every column; an empty projection falls through and includes only the root struct, so the row
+        // counts are read and no column is.
+        if (projectedColumns == null) {
             return null;
         }
         Map<String, Integer> topLevelToIndex = new HashMap<>();
@@ -1963,7 +1974,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             if (rowDropHelper != null && rowDropHelper.hasFailures()) {
                 blocks = rowDropHelper.filterBlocks(blocks, blockFactory);
             }
-            return new Page(blocks);
+            // A read projecting no data column (an empty projection) still has to report its rows.
+            return blocks.length == 0 ? new Page(rowCount) : new Page(blocks);
         }
 
         /**

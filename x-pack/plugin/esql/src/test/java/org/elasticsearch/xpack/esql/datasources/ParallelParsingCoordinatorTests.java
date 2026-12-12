@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
@@ -83,6 +84,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
@@ -1802,6 +1804,74 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * An unpinned file-leading split under an empty projection resolves the file's schema through a reader carrying no
+     * schema, so {@code schema_max_fields} bounds it. The reader a read is configured with carries the query's
+     * projection, which {@link CsvFormatReader} would take for a settled schema and bound only by the ceiling. The file
+     * is large enough to be split into segments: the single-threaded read resolves the header itself at the cap, so a
+     * file read whole would be refused whichever reader the resolve went through.
+     */
+    public void testParallelReadEmptyProjectionUnpinnedResolveIsHeldToTheColumnCap() throws Exception {
+        String header = "a,b,c\n";
+        String row = "1,2,3\n";
+        StringBuilder sb = new StringBuilder(header);
+        while (sb.length() < 3 * 1024 * 1024) {
+            sb.append(row);
+        }
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        StorageObject obj = new InMemoryStorageObject(bytes);
+        // Plain mode, so the read reaches the segmented path, whose segments take the resolved schema as given and
+        // never check its width themselves.
+        SegmentableFormatReader capped = ((CsvFormatReader) new CsvFormatReader(blockFactory()).withConfig(Map.of("mode", "plain")))
+            .withSchemaMaxFields(2)
+            .withSchema(List.of(datasetColumn("a", DataType.INTEGER, true)));
+        assertTrue("payload must exceed 2*minimumSegmentSize to reach the segmented path", bytes.length > 2L * capped.minimumSegmentSize());
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> {
+                try (CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(capped, obj, List.of(), 500, 2, exec)) {
+                    while (iter.hasNext()) {
+                        iter.next().releaseBlocks();
+                    }
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("more than [2] columns"));
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    /**
+     * The copy minted only to resolve an unpinned file-leading split's schema is closed once the resolve is done, and the
+     * caller's reader is not.
+     */
+    public void testParallelReadEmptyProjectionUnpinnedResolveClosesItsCopy() throws Exception {
+        byte[] bytes = "a\nb\nc\n".getBytes(StandardCharsets.UTF_8);
+        CloseCountingLineReader reader = new CloseCountingLineReader(blockFactory());
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try (
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(
+                reader,
+                new InMemoryStorageObject(bytes),
+                List.of(),
+                500,
+                2,
+                exec
+            )
+        ) {
+            while (iter.hasNext()) {
+                iter.next().releaseBlocks();
+            }
+        } finally {
+            exec.shutdown();
+        }
+        CloseCountingLineReader resolving = reader.metadataReader.get();
+        assertNotNull("the split resolves its schema", resolving);
+        assertNotSame("the resolve runs on a minted copy", reader, resolving);
+        assertEquals("the resolve copy is closed once", 1, resolving.closes.get());
+        assertEquals("the caller's reader is not closed", 0, reader.closes.get());
+    }
+
+    /**
      * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
      * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
      * wrap the reader to observe {@code withSchema} separately.
@@ -2953,6 +3023,40 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
             reads.incrementAndGet();
             return super.read(object, context);
+        }
+    }
+
+    /** Mints a distinct copy per {@code withSchema} and counts each instance's closes. */
+    private static class CloseCountingLineReader extends LineFormatReader {
+        final AtomicInteger closes = new AtomicInteger();
+        /** The instance {@code metadata()} last ran on, shared with every {@code withSchema} copy. */
+        final AtomicReference<CloseCountingLineReader> metadataReader;
+        private final BlockFactory blockFactory;
+
+        CloseCountingLineReader(BlockFactory blockFactory) {
+            this(blockFactory, new AtomicReference<>());
+        }
+
+        private CloseCountingLineReader(BlockFactory blockFactory, AtomicReference<CloseCountingLineReader> metadataReader) {
+            super(blockFactory);
+            this.blockFactory = blockFactory;
+            this.metadataReader = metadataReader;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            metadataReader.set(this);
+            return null;
+        }
+
+        @Override
+        public FormatReader withSchema(List<DatasetField> schema) {
+            return new CloseCountingLineReader(blockFactory, metadataReader);
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
         }
     }
 

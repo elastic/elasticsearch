@@ -104,6 +104,13 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     static final String CONFIG_DATETIME_FORMAT = "datetime_format";
     static final String CONFIG_SCHEMA_MAX_FIELDS = "schema_max_fields";
 
+    /**
+     * The most fields a sample is read for when the read's schema is already settled, so the sample is not resolving
+     * the read's schema. The ceiling {@code schema_max_fields} itself accepts, since no schema wider than that can be
+     * read.
+     */
+    static final int MAX_SETTLED_SCHEMA_FIELDS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
+
     /** Keys recognised by {@link #withConfigTrackingConsumedKeys(Map)}. */
     static final Set<String> RECOGNIZED_KEYS = Set.of(
         CONFIG_SCHEMA_SAMPLE_SIZE,
@@ -134,7 +141,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
      */
     private final Map<String, String> declaredDateFormats;
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config, per
+     * Node-stable identity of the row-interpretation-affecting format config, per
      * {@link Configured#identityOf} — the external-stats cache fingerprint. Derived from
      * the canonical config rather than the projected/resolved schema so a data node's shipped-back
      * contribution matches the coordinator's cache entry across JVMs. Empty until {@link #withConfig}.
@@ -203,31 +210,6 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             schemaSampleSize,
             schemaSampleBytes,
             schemaMaxFields,
-            segmentSizeBytes,
-            datetimeFormatter,
-            canonicalConfig,
-            declaredDateFormats,
-            readConfig
-        );
-    }
-
-    /**
-     * A declared schema names the columns it reads, so the file's own width is not the field cap's concern: the cap
-     * bounds what inference materialises when nothing declares the schema. Inference over a declared dataset (the
-     * COUNT(*) and chunk-0 binds) is bounded by the circuit breaker the inferrer charges field by field instead.
-     */
-    @Override
-    public NdJsonFormatReader withDeclaredProvenanceBinding(boolean declaredProvenanceBinding) {
-        if (declaredProvenanceBinding == false || schemaMaxFields == Integer.MAX_VALUE) {
-            return this;
-        }
-        return new NdJsonFormatReader(
-            settings,
-            blockFactory,
-            resolvedSchema,
-            schemaSampleSize,
-            schemaSampleBytes,
-            Integer.MAX_VALUE,
             segmentSizeBytes,
             datetimeFormatter,
             canonicalConfig,
@@ -621,6 +603,21 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     }
 
     /**
+     * The width a schema sample in this reader is held to. Without a settled schema the sample resolves the read's
+     * schema, so {@code schema_max_fields} bounds it. Under a pin, chunk 0's schema is still inferred whole but is not
+     * the read's schema, so it is held to {@link #MAX_SETTLED_SCHEMA_FIELDS}. A declared schema and an anchor file's
+     * inferred one arrive through the same field and are bounded alike.
+     */
+    private int widthBound() {
+        return schemaSettled() ? MAX_SETTLED_SCHEMA_FIELDS : schemaMaxFields;
+    }
+
+    /** Whether this reader carries a pinned schema, declared or inferred from an anchor file; see {@link #widthBound}. */
+    private boolean schemaSettled() {
+        return resolvedSchema != null && resolvedSchema.isEmpty() == false;
+    }
+
+    /**
      * A prefix that hits the decoded-byte sample cap without a complete record cannot infer a schema:
      * the first line is wider than the budget. Declaring the schema is the way out — retrying the
      * same request cannot succeed.
@@ -648,10 +645,12 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
             NdJsonSchemaInferrer.SampledSchema sampled = NdJsonSchemaInferrer.inferSampledSchema(
                 limited,
                 schemaSampleSize,
-                schemaMaxFields,
+                widthBound(),
+                schemaSettled(),
                 datetimeFormatter,
                 blockFactory.breaker(),
-                widenings
+                widenings,
+                DEFAULT_MAX_RECORD_BYTES
             );
             refuseEmptySampleAtByteBudget(sampled.sampleRows(), counted.count());
             List<DatasetField> schema = sampled.schema();
@@ -742,7 +741,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * Node-stable identity of the row-interpretation-affecting {@code WITH} config — the same
+     * Node-stable identity of the row-interpretation-affecting format config — the same
      * canonical string this reader derives from its own recognised keys, so a data
      * node's contribution and the coordinator's entry compare equal across JVMs. Derived from the
      * canonical config rather than the resolved schema (which is projection-dependent and would

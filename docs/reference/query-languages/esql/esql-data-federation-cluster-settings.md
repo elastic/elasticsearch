@@ -158,12 +158,10 @@ $$$esql-external-max-decompression-ratio-zstd$$$
 $$$esql-external-schema-max-fields$$$
 
 `esql.external.schema_max_fields` {applies_to}`stack: preview 9.6+`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Default maximum number of fields or columns a file's schema can have. For NDJSON, it counts objects as well as leaf fields. For CSV, TSV, and Parquet, it counts columns. If a file's schema exceeds this limit, the query fails with an HTTP 400 error. A dataset overrides it with its `schema_max_fields` setting.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Default maximum number of fields or columns a file's schema can have. For NDJSON, it counts objects as well as leaf fields. For CSV, TSV, and Parquet, it counts columns. A dataset overrides it with its `schema_max_fields` setting. For how the limit applies to each schema resolution strategy, declared mappings, and very wide files, refer to [Schema width limits](esql-data-federation-schema.md#schema-width-limits).
 
     - **Default:** `1000`
     - **Valid values:** `1` to `100000`
-
-    The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. Parquet files wider than 100,000 columns can still be refused, because the planner reads a footer at that limit to check the declared types. With `dynamic: true`, each file's inferred schema is held to the limit as well.
 
 ## Authentication
 

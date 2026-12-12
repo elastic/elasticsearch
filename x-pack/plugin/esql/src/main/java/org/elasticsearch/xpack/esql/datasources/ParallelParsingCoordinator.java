@@ -22,9 +22,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
@@ -551,7 +553,14 @@ public final class ParallelParsingCoordinator {
             if (readSchema != null && readSchema.isEmpty() == false) {
                 parallelReader = (SegmentableFormatReader) parallelReader.withSchema(readSchema);
             } else {
-                var meta = parallelReader.metadata(storageObject);
+                // Resolve without the query's projection; see FormatReader#withSchema.
+                FormatReader resolving = parallelReader.withSchema(null);
+                SourceMetadata meta;
+                try {
+                    meta = resolving.metadata(storageObject);
+                } finally {
+                    FormatReaders.closeDistinctFrom(resolving, parallelReader);
+                }
                 if (meta != null && meta.schema() != null && meta.schema().isEmpty() == false) {
                     parallelReader = (SegmentableFormatReader) parallelReader.withSchema(meta.schema());
                 }

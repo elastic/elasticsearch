@@ -273,7 +273,7 @@ public interface FormatReader extends Closeable {
      * re-reading/inferring the schema from the file header on every read — especially important for
      * split-based reads where the split may start mid-file (no header available).
      * <p>
-     * <b>This carries no authority.</b> Callers use it for two different things: the planning-phase
+     * <b>This carries no type authority.</b> Callers use it for two different things: the planning-phase
      * schema, constant for the query ({@code FileSourceFactory}), and a schema just inferred from one
      * file or even one chunk ({@code AsyncExternalSourceOperatorFactory},
      * {@code ParallelParsingCoordinator}, {@code StreamingParallelParsingCoordinator}). A reader cannot
@@ -281,6 +281,12 @@ public interface FormatReader extends Closeable {
      * {@link FormatReadContext#readSchema()} — the planner's per-file read contract — <b>that is the
      * authority and must win on type</b>; whatever arrives here may be a guess. Letting the guess win
      * is what produced the compressed-read type-cast crashes.
+     * <p>
+     * It does carry the width bound. A text reader carrying a non-empty schema treats it as settled: its
+     * {@link #metadata(StorageObject)} still resolves the file's whole schema, but bounded by the ceiling
+     * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS} rather than {@code schema_max_fields}, since that schema is not
+     * the read's. A caller resolving a schema therefore calls {@code metadata} on {@code withSchema(null)} or on a reader
+     * carrying the planner's pin, never on one carrying the query's projection.
      * <p>
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.
@@ -345,9 +351,9 @@ public interface FormatReader extends Closeable {
      * schema is inferred; it does not leak into how columns bind.
      * <p>
      * Only the text readers need it to bind. Parquet/ORC bind by footer name and NDJSON by object key under either
-     * provenance. NDJSON and Parquet still override it, to lift the file-width cap ({@code schema_max_fields}) on a
-     * declared read, since only the declared columns are read; the text readers lift it the same way. ORC does not
-     * enforce the cap yet, pending a follow-up, and keeps the no-op default.
+     * provenance, so they keep the no-op default. It does not touch the file-width cap
+     * ({@code schema_max_fields}): no reader lifts that cap for a declared read. The strict declared path's
+     * coercibility probe raises it at resolution time, which is a separate decision about what the cap is for.
      *
      * @param declaredProvenanceBinding true when the pinned schema is a DECLARED claim (provenance DECLARED)
      * @return a new reader honoring the binding mode, or {@code this} when it does not apply

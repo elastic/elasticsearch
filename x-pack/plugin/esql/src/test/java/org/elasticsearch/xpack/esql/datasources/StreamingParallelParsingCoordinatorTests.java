@@ -5033,8 +5033,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * A planner-bound read keeps the header names and the schema chunk 0 infers for the rest of the read, and a declared
-     * read is not capped by the file's width, so both stay charged to the breaker until the read closes.
+     * A planner-bound read keeps the header names and the schema chunk 0 infers for the rest of the read, and a read
+     * whose schema the planner settled is bounded by the ceiling rather than by {@code schema_max_fields}, so both
+     * stay charged to the breaker until the read closes.
      */
     public void testPlannerBoundReadChargesTheSchemaChunkZeroKeepsUntilClose() throws Exception {
         int columns = 2_000;
@@ -5046,6 +5047,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             CloseableIterator<Page> it = parallelReadBoundWithBreaker(
                 new WideHeaderLineFormatReader(64, columns),
                 bytes,
+                List.of(pinColumn("line")),
                 breaker,
                 executor
             );
@@ -5080,6 +5082,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             CloseableIterator<Page> it = parallelReadBoundWithBreaker(
                 new WideHeaderLineFormatReader(64, columns),
                 bytes,
+                List.of(pinColumn("line")),
                 breaker,
                 executor
             );
@@ -5093,9 +5096,56 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * A header wider than can be read is the user's to fix, so capturing it under a settled schema fails the read with
+     * that 400 and warns the operator about nothing. Logging it would put a file only the user can change in the
+     * operator's log.
+     */
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinator:WARN",
+        reason = "asserts the too-wide header is not logged as a header-read warning"
+    )
+    public void testAPinnedReadOfAHeaderTooWideToReadFailsWithoutAWarning() throws Exception {
+        int width = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + 1;
+        StringBuilder csv = new StringBuilder();
+        for (int i = 0; i < width; i++) {
+            csv.append(i == 0 ? "" : ",").append('c').append(i);
+        }
+        csv.append("\n1\n2\n");
+        byte[] bytes = csv.toString().getBytes(StandardCharsets.UTF_8);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(256));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        SegmentableFormatReader reader = (SegmentableFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of());
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (MockLog mockLog = MockLog.capture(StreamingParallelParsingCoordinator.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no warning from the coordinator",
+                    StreamingParallelParsingCoordinator.class.getCanonicalName(),
+                    Level.WARN,
+                    "*"
+                )
+            );
+            CloseableIterator<Page> it = parallelReadBoundWithBreaker(reader, bytes, List.of(pinColumn("c0")), breaker, executor);
+            try (it) {
+                ExternalClientException e = expectThrows(ExternalClientException.class, () -> collectLines(it));
+                assertEquals(RestStatus.BAD_REQUEST, e.status());
+                assertThat(
+                    e.getMessage(),
+                    Matchers.containsString("the file has more than [" + ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + "] columns")
+                );
+            }
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            executor.shutdownNow();
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
     private static CloseableIterator<Page> parallelReadBoundWithBreaker(
         SegmentableFormatReader reader,
         byte[] bytes,
+        @Nullable List<DatasetField> readSchema,
         CircuitBreaker breaker,
         Executor executor
     ) throws IOException {
@@ -5108,7 +5158,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(datasetColumn("line", DataType.KEYWORD, true)),
+            readSchema,
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -5380,6 +5430,75 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    /**
+     * Which schema the coordinator resolves a first chunk through, in each of the three states the planner's pin can
+     * arrive in. The reader carries the query's projection, which must never reach the resolve: a settled pin must,
+     * and with no pin (null or empty) the resolve must carry nothing, so {@code schema_max_fields} bounds it. Passing an
+     * empty pin straight through is width-equivalent, so the unsettled arms do not assert which form the absence took.
+     */
+    public void testTheFirstChunkResolveSeesThePinAndNotTheProjection() throws Exception {
+        List<DatasetField> projection = List.of(pinColumn("line"));
+        List<DatasetField> settled = List.of(pinColumn("line"), pinColumn("unprojected"));
+        byte[] bytes = "a\nb\n".getBytes(StandardCharsets.UTF_8);
+        for (List<DatasetField> readSchema : Arrays.<List<DatasetField>>asList(settled, List.of(), null)) {
+            String arm = "readSchema=" + readSchema;
+            LineFormatReader reader = (LineFormatReader) new LineFormatReader(64).withSchema(projection);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try (CloseableIterator<Page> it = parallelReadBoundWithBreaker(reader, bytes, readSchema, breaker, executor)) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            } finally {
+                executor.shutdownNow();
+            }
+            assertEquals(arm + ": the first chunk is resolved once per file", 1, reader.metadataCalls.get());
+            if (readSchema == settled) {
+                assertEquals(arm + ": a settled schema is what the resolve is bounded by", settled, reader.metadataSchema.get());
+            } else {
+                // Both readers' widthBound() treat null and an empty list alike, so what this has to pin is that
+                // the resolve did not receive the projection - not which of the two forms the absence took, which
+                // would go red on a refactor that changes no width.
+                List<DatasetField> resolved = reader.metadataSchema.get();
+                assertFalse(
+                    arm + ": with nothing settled the resolve runs on the cap, not on the projection, but got " + resolved,
+                    resolved != null && resolved.isEmpty() == false
+                );
+            }
+            assertEquals(arm + ": nothing stays charged", 0L, breaker.getUsed());
+        }
+    }
+
+    /**
+     * The copy minted only to resolve the first chunk's schema is closed once the resolve is done, and the caller's
+     * reader is not.
+     */
+    public void testTheFirstChunkResolveClosesItsCopy() throws Exception {
+        LineFormatReader reader = new LineFormatReader(64);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (
+            CloseableIterator<Page> it = parallelReadBoundWithBreaker(
+                reader,
+                "a\nb\n".getBytes(StandardCharsets.UTF_8),
+                null,
+                breaker,
+                executor
+            )
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        LineFormatReader resolving = reader.metadataReader.get();
+        assertNotNull("the first chunk is resolved", resolving);
+        assertNotSame("the resolve runs on a minted copy", reader, resolving);
+        assertEquals("the resolve copy is closed once", 1, resolving.closes.get());
+        assertEquals("the caller's reader is not closed", 0, reader.closes.get());
     }
 
     private static CloseableIterator<Page> parallelReadWithBreaker(
@@ -6119,6 +6238,11 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         private final long minSegment;
         private final List<DatasetField> resolvedSchema;
         final AtomicInteger metadataCalls;
+        /** The schema this reader carried at its last {@link #metadata} call, shared with every {@code withSchema} copy. */
+        final AtomicReference<List<DatasetField>> metadataSchema;
+        /** The instance {@link #metadata} last ran on, shared with every {@code withSchema} copy. */
+        final AtomicReference<LineFormatReader> metadataReader;
+        final AtomicInteger closes = new AtomicInteger();
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
         final List<FormatReadContext> seenContexts;
@@ -6132,6 +6256,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 minSegment,
                 null,
                 new AtomicInteger(),
+                new AtomicReference<>(),
+                new AtomicReference<>(),
                 new AtomicInteger(),
                 new AtomicInteger(),
                 Collections.synchronizedList(new ArrayList<>())
@@ -6142,6 +6268,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             long minSegment,
             List<DatasetField> resolvedSchema,
             AtomicInteger metadataCalls,
+            AtomicReference<List<DatasetField>> metadataSchema,
+            AtomicReference<LineFormatReader> metadataReader,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
             List<FormatReadContext> seenContexts
@@ -6149,6 +6277,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             this.minSegment = minSegment;
             this.resolvedSchema = resolvedSchema;
             this.metadataCalls = metadataCalls;
+            this.metadataSchema = metadataSchema;
+            this.metadataReader = metadataReader;
             this.boundReadCalls = boundReadCalls;
             this.unboundReadCalls = unboundReadCalls;
             this.seenContexts = seenContexts;
@@ -6167,6 +6297,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
+            metadataSchema.set(resolvedSchema);
+            metadataReader.set(this);
             List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
@@ -6177,6 +6309,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 minSegment,
                 schema,
                 metadataCalls,
+                metadataSchema,
+                metadataReader,
                 boundReadCalls,
                 unboundReadCalls,
                 seenContexts
@@ -6274,7 +6408,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            closes.incrementAndGet();
+        }
     }
 
     /**
@@ -6369,6 +6505,11 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /** One attribute of a pinned schema, shaped like the ones a planner-settled schema carries. */
+    private static DatasetField pinColumn(String name) {
+        return datasetColumn(name, DataType.KEYWORD, true);
+    }
+
     /**
      * Like {@link GatedLineFormatReader} but every chunk's parse waits on {@code gate}, so a test can
      * pin all pool buffers in flight and park the segmentator in {@code waitForRecycledBuffer}.
@@ -6442,8 +6583,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * {@link LineFormatReader} whose inferred schema is {@code columns} wide and which binds a declared schema by name,
-     * the shape of a declared read over a wide headered file: chunk 0 captures the header names and binds the schema.
+     * {@link LineFormatReader} whose inferred schema is {@code columns} wide and which binds a settled schema by name,
+     * the shape of a read over a wide headered file: chunk 0 captures the header names and binds the schema.
      */
     private static final class WideHeaderLineFormatReader implements SegmentableFormatReader, NoConfigFormatReader {
         private final LineFormatReader delegate;

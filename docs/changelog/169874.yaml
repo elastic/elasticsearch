@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 165244
+pr: 169874
+summary: Honor `ST_DISJOINT` for `geo_point` doc values against a grid cell
+type: bug

@@ -83,7 +83,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
-import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Unit tests for analysis of external datasets reached via {@code FROM <dataset>}. All such analyzer tests belong
@@ -597,7 +596,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /**
      * {@code _file.*} names continue to bind when requested via METADATA — the registry fallback
-     * in {@code ResolveExternalMetadata} looks up {@link FileMetadataColumns#COLUMNS} after the
+     * in {@code ResolveExternalRelations} looks up {@link FileMetadataColumns#COLUMNS} after the
      * standard-metadata map miss. Regression test for opt-in semantics.
      */
     public void testFileMetadataStillBindsViaMetadataClause() {
@@ -630,55 +629,6 @@ public class AnalyzerExternalTests extends ESTestCase {
             "FROM " + DATASET_NAME + " METADATA _bogus",
             containsString("Unresolved metadata pattern [_bogus]")
         );
-    }
-
-    /**
-     * {@code ResolveExternalMetadata} leaves the resolved {@code METADATA} columns on the relation, one per name a dataset
-     * answers, and forwards any other name as written.
-     */
-    public void testResolveExternalMetadataLeavesResolvedMetadataOnTheRelation() {
-        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
-        NamedExpression bogus = MetadataAttribute.create(Source.EMPTY, "_bogus");
-        LogicalPlan read = datasetRead(
-            sources,
-            "sales",
-            List.of(datasetColumn("id", LONG, false)),
-            List.of(
-                MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX),
-                MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH),
-                bogus,
-                MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH)
-            )
-        );
-        AnalyzerContext context = analyzer().externalSourceResolution(new ExternalSourceResolution(sources)).buildContext();
-
-        var relation = as(new Analyzer.ResolveExternalMetadata().apply(read, context), UnresolvedExternalRelation.class);
-
-        List<NamedExpression> metadata = relation.metadataFields();
-        assertThat(metadata, hasSize(3));
-        var index = as(metadata.get(0), ExternalMetadataAttribute.class);
-        assertThat(index.name(), equalTo(MetadataAttribute.INDEX));
-        assertThat(index.dataType(), equalTo(KEYWORD));
-        var path = as(metadata.get(1), ExternalMetadataAttribute.class);
-        assertThat(path.name(), equalTo(FileMetadataColumns.PATH));
-        assertThat(path.dataType(), equalTo(KEYWORD));
-        assertThat(metadata.get(2), sameInstance(bogus));
-    }
-
-    /**
-     * A relation whose source did not resolve keeps its {@code METADATA} names as written, so the verifier reports them
-     * as the user wrote them.
-     */
-    public void testResolveExternalMetadataLeavesAnUnresolvedSourceAsWritten() {
-        LogicalPlan read = datasetRead(
-            new HashMap<>(),
-            "sales",
-            List.of(datasetColumn("id", LONG, false)),
-            List.of(MetadataAttribute.create(Source.EMPTY, FileMetadataColumns.PATH))
-        );
-        AnalyzerContext context = analyzer().externalSourceResolution(new ExternalSourceResolution(Map.of())).buildContext();
-
-        assertThat(new Analyzer.ResolveExternalMetadata().apply(read, context), sameInstance(read));
     }
 
     public void testMetadataIdWinsOverPhysicalColumn() {

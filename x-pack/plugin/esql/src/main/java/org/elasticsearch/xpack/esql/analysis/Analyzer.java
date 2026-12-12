@@ -336,7 +336,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveSubqueryRelationColumns(),
                 new ViewCompactionPostIndexResolution(),
                 new UnwrapNamedSubqueries(),
-                new ResolveExternalMetadata(),
                 new ResolveExternalRelations(),
                 new ResolveEqlRelation(),
                 new PruneEmptyUnionAllBranch(),
@@ -1118,71 +1117,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Resolves the user's {@code METADATA ...} clause of an {@link UnresolvedExternalRelation} against the names a dataset
-     * answers, and leaves the result on the relation for {@link ResolveExternalRelations} to append to the schema. Every
-     * name in {@link ExternalMetadataColumns#STANDARD_NAMES} ({@code _index}, {@code _score}, {@code _ignored}, ...) and
-     * every name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
-     * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
-     * {@code _source} are among the standard names and bind to a column that is SQL NULL on every row, because a file holds
-     * no document identity, no document version and no stored source. Any other name is left as the parser wrote it, for
-     * the verifier to report through {@link ExternalRelation#metadataFields()} with the same
-     * {@code "Unresolved metadata pattern [...]"} error an index gives.
-     * <p>
-     * A relation whose source did not resolve keeps its names as written: it stays unresolved, and the verifier reports
-     * its names as they were.
-     */
-    // visible for testing
-    static class ResolveExternalMetadata extends ParameterizedAnalyzerRule<UnresolvedExternalRelation, AnalyzerContext> {
-
-        @Override
-        protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
-            if (plan.metadataFields().isEmpty() || resolvedExternalSource(plan, context) == null) {
-                return plan;
-            }
-            return new UnresolvedExternalRelation(
-                plan.source(),
-                plan.tablePath(),
-                plan.config(),
-                resolveMetadata(plan.source(), plan.metadataFields()),
-                plan.datasetName(),
-                plan.mapping()
-            );
-        }
-
-        private static List<NamedExpression> resolveMetadata(Source source, List<NamedExpression> requested) {
-            Set<String> bound = new HashSet<>();
-            List<NamedExpression> metadata = new ArrayList<>(requested.size());
-            for (NamedExpression item : requested) {
-                // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
-                // (whose name() throws); the parser's injected _file.* names are plain UnresolvedAttribute.
-                // Resolve the textual name from either shape without invoking the throwing accessor.
-                String name = MetadataAttribute.metadataName(item);
-                DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
-                if (type == null) {
-                    type = FileMetadataColumns.COLUMNS.get(name);
-                }
-                if (type == null) {
-                    // A name a dataset does not answer. Forwarded as-is: it already carries the message the
-                    // verifier reports, and forwarding keeps _doc (injected by TS_INFO / METRICS_INFO, never
-                    // typed by the user) on its pass-through path.
-                    metadata.add(item);
-                } else if (bound.add(name)) {
-                    metadata.add(new ExternalMetadataAttribute(source, name, type));
-                }
-            }
-            return metadata;
-        }
-    }
-
-    /**
      * Resolves UnresolvedExternalRelation nodes using pre-resolved metadata from ExternalSourceResolver.
      * This rule mirrors the ResolveTable pattern but uses ExternalSourceResolution instead of IndexResolution.
      * <p>
      * This rule creates {@link ExternalRelation} nodes from any SourceMetadata,
      * avoiding the need for source-specific logical plan nodes in core ESQL code.
      * <p>
-     * The relation's columns are the source's schema followed by the {@code METADATA} columns
-     * {@link ResolveExternalMetadata} resolved. A schema column of the same name as one of those is dropped
+     * The relation's columns are the source's schema followed by the resolved {@code METADATA} columns, as
+     * {@link ResolveTable} builds an index's. A schema column of the same name as one of those is dropped
      * and a warning is deferred; the engine-generated value is used. The names that did not resolve are
      * carried on {@link ExternalRelation#metadataFields()} for the verifier.
      */
@@ -1198,7 +1140,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             List<Attribute> metadata = new ArrayList<>();
             List<NamedExpression> unresolvedMetadata = new ArrayList<>();
-            for (NamedExpression item : plan.metadataFields()) {
+            for (NamedExpression item : resolveMetadata(plan.source(), plan.metadataFields())) {
                 if (item instanceof ExternalMetadataAttribute resolved) {
                     metadata.add(resolved);
                 } else {
@@ -1223,6 +1165,41 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 resolvedSource.declaredReadSpec()
             );
             return relation;
+        }
+
+        /**
+         * Resolves the user's {@code METADATA ...} clause against the names a dataset answers, as
+         * {@link ResolveTable}'s {@code resolveMetadata} does for an index. Every name in
+         * {@link ExternalMetadataColumns#STANDARD_NAMES} ({@code _index}, {@code _score}, {@code _ignored}, ...) and every
+         * name in {@link FileMetadataColumns#COLUMNS} ({@code _file.path}, {@code _file.name}, ...) becomes an
+         * {@link ExternalMetadataAttribute} of the registered type, once per name. {@code _id}, {@code _version} and
+         * {@code _source} are among the standard names and bind to a column that is SQL NULL on every row, because a file
+         * holds no document identity, no document version and no stored source. Any other name is returned as the parser
+         * wrote it, for the verifier to report with the same {@code "Unresolved metadata pattern [...]"} error an index
+         * gives.
+         */
+        private static List<NamedExpression> resolveMetadata(Source source, List<NamedExpression> requested) {
+            Set<String> bound = new HashSet<>();
+            List<NamedExpression> metadata = new ArrayList<>(requested.size());
+            for (NamedExpression item : requested) {
+                // FROM's parser threads non-standard names through UnresolvedMetadataAttributeExpression
+                // (whose name() throws); the parser's injected _file.* names are plain UnresolvedAttribute.
+                // Resolve the textual name from either shape without invoking the throwing accessor.
+                String name = MetadataAttribute.metadataName(item);
+                DataType type = ExternalMetadataColumns.STANDARD_NAMES.contains(name) ? MetadataAttribute.dataType(name) : null;
+                if (type == null) {
+                    type = FileMetadataColumns.COLUMNS.get(name);
+                }
+                if (type == null) {
+                    // A name a dataset does not answer. Forwarded as-is: it already carries the message the
+                    // verifier reports, and forwarding keeps _doc (injected by TS_INFO / METRICS_INFO, never
+                    // typed by the user) on its pass-through path.
+                    metadata.add(item);
+                } else if (bound.add(name)) {
+                    metadata.add(new ExternalMetadataAttribute(source, name, type));
+                }
+            }
+            return metadata;
         }
 
         /**

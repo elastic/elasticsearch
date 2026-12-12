@@ -672,20 +672,34 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         private LogicalPlan resolveIndex(UnresolvedRelation plan, IndexResolution indexResolution, AnalyzerContext context) {
-            List<NamedExpression> metadata = resolveMetadata(plan.metadataFields(), context);
+            List<NamedExpression> requested = typeKnownMetadataNames(plan.metadataFields());
+            List<NamedExpression> metadata = resolveMetadata(requested, context);
             if (indexResolution == null || indexResolution.isValid() == false) {
                 String indexResolutionMessage = indexResolution == null ? "[none specified]" : indexResolution.toString();
-                return plan.unresolvedMessage().equals(indexResolutionMessage)
-                    ? plan
-                    : new UnresolvedRelation(
-                        plan.source(),
-                        plan.indexPattern(),
-                        plan.frozen(),
-                        metadata,
-                        plan.indexMode(),
-                        indexResolutionMessage,
-                        plan.telemetryLabel()
-                    );
+                if (plan.unresolvedMessage().equals(indexResolutionMessage)) {
+                    // The relation's own message already reports the index; carry the known names typed, so that only the
+                    // others are reported next to it.
+                    return requested.equals(plan.metadataFields())
+                        ? plan
+                        : new UnresolvedRelation(
+                            plan.source(),
+                            plan.indexPattern(),
+                            plan.frozen(),
+                            requested,
+                            plan.indexMode(),
+                            indexResolutionMessage,
+                            plan.telemetryLabel()
+                        );
+                }
+                return new UnresolvedRelation(
+                    plan.source(),
+                    plan.indexPattern(),
+                    plan.frozen(),
+                    metadata,
+                    plan.indexMode(),
+                    indexResolutionMessage,
+                    plan.telemetryLabel()
+                );
             }
             // assert indexResolution.matches(plan.indexPattern().indexPattern()) : "Expected index resolution to match the index pattern";
             IndexPattern table = plan.indexPattern();
@@ -728,6 +742,25 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 esIndex.indexProperties(),
                 attributes.isEmpty() ? NO_FIELDS : attributes
             );
+        }
+
+        /**
+         * {@code metadata} with each name of {@link MetadataAttribute#ATTRIBUTES_MAP} typed as its {@link MetadataAttribute}, at the
+         * name's own source, and every other item as it is. Returns {@code metadata} itself when there is nothing to type. The rules
+         * that resolve a {@code METADATA} clause against an index call it first, so that their error exits carry a known name typed
+         * and report only the names that are not.
+         */
+        private static List<NamedExpression> typeKnownMetadataNames(List<NamedExpression> metadata) {
+            List<NamedExpression> typed = null;
+            for (int i = 0; i < metadata.size(); i++) {
+                if (metadata.get(i) instanceof UnresolvedMetadataAttributeExpression um && MetadataAttribute.isSupported(um.pattern())) {
+                    if (typed == null) {
+                        typed = new ArrayList<>(metadata);
+                    }
+                    typed.set(i, MetadataAttribute.create(um.source(), um.pattern()));
+                }
+            }
+            return typed == null ? metadata : List.copyOf(typed);
         }
 
         private static List<NamedExpression> resolveMetadata(List<NamedExpression> metadata, AnalyzerContext context) {
@@ -937,9 +970,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return unresolvedMetadata;
             }
 
-            List<NamedExpression> metadataFields = ResolveTable.resolveMetadata(unresolvedMetadata.metadataFields(), context);
+            List<NamedExpression> requested = ResolveTable.typeKnownMetadataNames(unresolvedMetadata.metadataFields());
+            // Every wrapper passes here once, before the Resolution batch: from here on it carries its known names typed.
+            UnresolvedMetadata typed = requested.equals(unresolvedMetadata.metadataFields())
+                ? unresolvedMetadata
+                : new UnresolvedMetadata(unresolvedMetadata.source(), child, requested);
+            List<NamedExpression> metadataFields = ResolveTable.resolveMetadata(requested, context);
             if (metadataFields.stream().anyMatch(f -> f.resolved() == false)) {
-                return unresolvedMetadata; // unknown name or pattern (e.g. METADATA _bogus): left for the Verifier
+                return typed; // unknown name or pattern (e.g. METADATA _bogus): left for the Verifier
             }
             List<NamedExpression> relationColumns = metadataFields.stream()
                 .filter(f -> MetadataAttribute.isRelationColumn(f.name()))
@@ -952,7 +990,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             } else {
                 answered = answerLone(child, relationColumns, src);
             }
-            return answered.equals(child) ? unresolvedMetadata : new UnresolvedMetadata(src, answered, metadataFields);
+            return answered.equals(child) ? typed : new UnresolvedMetadata(src, answered, metadataFields);
         }
 
         /**
@@ -1266,18 +1304,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         @Override
         protected LogicalPlan rule(UnresolvedEqlRelation plan, AnalyzerContext context) {
+            List<NamedExpression> requested = ResolveTable.typeKnownMetadataNames(plan.metadataFields());
             IndexResolution resolution = context.indexResolution().get(plan.indexPattern());
             if (resolution == null || resolution.isValid() == false) {
                 // Mirror ResolveTable's invalid branch, including the equal-message short-circuit that avoids a rule loop.
                 String message = resolution == null ? "[none specified]" : resolution.toString();
-                return unresolvedWith(plan, message);
+                return unresolvedWith(plan, requested, message);
             }
 
             // Validate METADATA against the fields the EQL response envelope can populate. "Unknown index" above keeps
             // precedence; metadata errors fail the query through the verifier, like FROM's unresolved-metadata path.
-            String metadataError = validateEqlMetadata(plan.metadataFields());
+            String metadataError = validateEqlMetadata(requested);
             if (metadataError != null) {
-                return unresolvedWith(plan, metadataError);
+                return unresolvedWith(plan, requested, metadataError);
             }
 
             List<Attribute> mapped = mappingAsAttributes(plan.source(), resolution.get().mapping());
@@ -1286,10 +1325,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Attribute synthetic : synthetics) {
                 reserved.add(synthetic.name());
             }
-            for (NamedExpression metadata : plan.metadataFields()) {
+            for (NamedExpression metadata : requested) {
                 reserved.add(metadata.name());
             }
-            List<Attribute> output = new ArrayList<>(mapped.size() + synthetics.size() + plan.metadataFields().size());
+            List<Attribute> output = new ArrayList<>(mapped.size() + synthetics.size() + requested.size());
             output.addAll(synthetics);
             for (Attribute attr : mapped) {
                 if (reserved.contains(attr.name())) {
@@ -1300,7 +1339,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             // Metadata columns come last (matching FROM) and must NOT pass through gateUnconvertibleType — _source is
             // DataType.SOURCE, which is not convertible, so gating would wrongly turn it into an unsupported column.
-            for (NamedExpression metadata : plan.metadataFields()) {
+            for (NamedExpression metadata : requested) {
                 output.add(metadata.toAttribute());
             }
             // Only now, after metadata is appended, fall back to NO_FIELDS: an empty mapping with a METADATA clause
@@ -1322,9 +1361,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             );
         }
 
-        /** Rebuilds the unresolved node with a message, short-circuiting to avoid a rule loop (mirrors ResolveTable). */
-        private static LogicalPlan unresolvedWith(UnresolvedEqlRelation plan, String message) {
-            return plan.unresolvedMessage().equals(message)
+        /**
+         * Rebuilds the unresolved node with {@code metadata} and a message, short-circuiting when neither changes to avoid a rule loop
+         * (mirrors ResolveTable).
+         */
+        private static LogicalPlan unresolvedWith(UnresolvedEqlRelation plan, List<NamedExpression> metadata, String message) {
+            return plan.unresolvedMessage().equals(message) && metadata.equals(plan.metadataFields())
                 ? plan
                 : new UnresolvedEqlRelation(
                     plan.source(),
@@ -1333,7 +1375,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     plan.options(),
                     plan.mode(),
                     plan.hasExplicitLimit(),
-                    plan.metadataFields(),
+                    metadata,
                     message
                 );
         }

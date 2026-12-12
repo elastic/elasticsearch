@@ -66,7 +66,8 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
-import org.elasticsearch.xpack.stateless.commits.CommitBCCResolver;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalCommitsTracker;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
@@ -352,19 +353,19 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         StatelessCommitService commitService = mockCommitService(Settings.EMPTY);
         Set<PrimaryTermAndGeneration> openReaderGenerations = new HashSet<>();
         Set<Long> closedReaderGenerations = new HashSet<>();
-        when(commitService.getCommitBCCResolverForShard(any())).thenReturn(commitGeneration -> {
+        when(commitService.getCommitBlobsDependenciesResolverForShard(any())).thenReturn(commitGeneration -> {
             var commitPrimaryTermAndGeneration = new PrimaryTermAndGeneration(1, commitGeneration);
             openReaderGenerations.add(commitPrimaryTermAndGeneration);
-            return Set.of(commitPrimaryTermAndGeneration);
+            return Set.of(new BccBlob(commitPrimaryTermAndGeneration));
         });
         when(commitService.getShardLocalCommitsTracker(any())).thenReturn(
             new ShardLocalCommitsTracker(new ShardLocalReadersTracker((bccHoldingClosedCommit, openBCCs) -> {
                 for (PrimaryTermAndGeneration primaryTermAndGeneration : openReaderGenerations) {
-                    if (openBCCs.contains(primaryTermAndGeneration) == false) {
+                    if (openBCCs.contains(new BccBlob(primaryTermAndGeneration)) == false) {
                         closedReaderGenerations.add(primaryTermAndGeneration.generation());
                     }
                 }
-                openReaderGenerations.removeIf(gen -> openBCCs.contains(gen) == false);
+                openReaderGenerations.removeIf(gen -> openBCCs.contains(new BccBlob(gen)) == false);
             }), null)
         );
         Settings nodeSettings = Settings.builder().put(StatelessPlugin.STATELESS_ENABLED.getKey(), true).build();
@@ -954,7 +955,7 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 mock(SharedBlobCacheWarmingService.class),
                 new RefreshManagerService.Noop(),
                 mock(ReshardIndexService.class),
-                commitService.getCommitBCCResolverForShard(indexConfig.getShardId()),
+                commitService.getCommitBlobsDependenciesResolverForShard(indexConfig.getShardId()),
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(indexConfig.getIndexSettings().getNodeSettings()),
@@ -1186,10 +1187,10 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 throw new IllegalStateException("simulated failure to create the refresh manager");
             }
         } : new RefreshManagerService.Noop();
-        final CommitBCCResolver commitBCCResolver = failEarly
-            ? commitService.getCommitBCCResolverForShard(config.getShardId())
+        final CommitBlobsDependenciesResolver commitBlobsDependenciesResolver = failEarly
+            ? commitService.getCommitBlobsDependenciesResolverForShard(config.getShardId())
             : generation -> {
-                throw new IllegalStateException("simulated failure to resolve BCCs for generation [" + generation + "]");
+                throw new IllegalStateException("simulated failure to resolve referenced blobs for generation [" + generation + "]");
             };
         final IllegalStateException e = expectThrows(
             IllegalStateException.class,
@@ -1202,14 +1203,17 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 mock(SharedBlobCacheWarmingService.class),
                 refreshManagerService,
                 mockReshardIndexService(),
-                commitBCCResolver,
+                commitBlobsDependenciesResolver,
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(config.getIndexSettings().getNodeSettings()),
                 commitService.getShardLocalCommitsTracker(config.getShardId()).shardLocalReadersTracker()
             )
         );
-        assertThat(e.getMessage(), containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve BCCs"));
+        assertThat(
+            e.getMessage(),
+            containsString(failEarly ? "simulated failure to create" : "simulated failure to resolve referenced blobs")
+        );
         assertThat("store reference leaked by the failed engine", store.refCount(), equalTo(1));
 
         // the index writer lock must have been released as well, so that a new engine can be opened on the same store

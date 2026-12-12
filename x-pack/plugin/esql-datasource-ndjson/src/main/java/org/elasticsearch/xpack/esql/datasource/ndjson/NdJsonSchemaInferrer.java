@@ -18,12 +18,9 @@ import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
@@ -133,7 +130,7 @@ public class NdJsonSchemaInferrer {
      * counted as a line is parsed, so the line that crosses the cap is read to its end first, and if it turns out to be
      * malformed it is skipped like any other and its fields are discarded.
      */
-    public static List<Attribute> inferSchema(
+    public static List<DatasetField> inferSchema(
         InputStream inputStream,
         int maxLines,
         int maxFields,
@@ -144,7 +141,7 @@ public class NdJsonSchemaInferrer {
     }
 
     /** As above, reporting every within-sample widen worth surfacing to the user into {@code widenings}. */
-    public static List<Attribute> inferSchema(
+    public static List<DatasetField> inferSchema(
         InputStream inputStream,
         int maxLines,
         int maxFields,
@@ -156,7 +153,7 @@ public class NdJsonSchemaInferrer {
     }
 
     /** Schema plus how many records the sample actually consumed. */
-    public record SampledSchema(List<Attribute> schema, int sampleRows) {}
+    public record SampledSchema(List<DatasetField> schema, int sampleRows) {}
 
     public static SampledSchema inferSampledSchema(
         InputStream inputStream,
@@ -207,7 +204,7 @@ public class NdJsonSchemaInferrer {
     ) throws IOException {
         NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker, maxRecordBytes);
         try {
-            List<Attribute> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
+            List<DatasetField> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
             return new SampledSchema(schema, inferrer.lineCount);
         } finally {
             inferrer.breaker.addWithoutBreaking(-inferrer.reservedBytes);
@@ -219,7 +216,7 @@ public class NdJsonSchemaInferrer {
         reservedBytes += bytes;
     }
 
-    private List<Attribute> doInferSchema(InputStream inputStream, int maxLines, List<Widening> widenings) throws IOException {
+    private List<DatasetField> doInferSchema(InputStream inputStream, int maxLines, List<Widening> widenings) throws IOException {
         this.widenings = widenings;
         FieldInfo root = new FieldInfo(null, null);
         LineReader lines = new LineReader(inputStream);
@@ -296,8 +293,8 @@ public class NdJsonSchemaInferrer {
             fieldsSeen.clear();
         }
 
-        // Convert FieldInfo map to Attribute list
-        List<Attribute> attributes = new ArrayList<>();
+        // Convert FieldInfo map to a field list
+        List<DatasetField> attributes = new ArrayList<>();
         buildSchema(root, attributes);
         return attributes;
     }
@@ -610,13 +607,13 @@ public class NdJsonSchemaInferrer {
     }
 
     /**
-     * Build the list of Attribute by walking the FieldInfo tree depth first. A dotted key is split into one node per
+     * Build the list of fields by walking the FieldInfo tree depth first. A dotted key is split into one node per
      * segment, which the parser's nesting cap does not bound, so the walk keeps its own stack rather than recursing and
      * spells the dotted path in one shared buffer rather than building a string per ancestor. Only a column's own name
      * is materialized, and it is charged from its length before it is built, so a refusal never follows the allocation
      * it was meant to prevent. Each stack frame is covered by its node's {@link #FIELD_INFO_BYTES}.
      */
-    private void buildSchema(FieldInfo root, List<Attribute> attributes) {
+    private void buildSchema(FieldInfo root, List<DatasetField> attributes) {
         if (root.children == null) {
             // No children were ever observed. Happens when every sampled line was malformed (so
             // {@link FieldInfo#getChild} was never called). Nothing to contribute to the schema.
@@ -669,8 +666,8 @@ public class NdJsonSchemaInferrer {
     /** One level of {@link #buildSchema}'s walk: the children still to visit and the length of their parent's path. */
     private record SchemaFrame(Iterator<Map.Entry<String, FieldInfo>> children, int pathLength) {}
 
-    public static Attribute attribute(String name, DataType type, boolean nullable) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullable ? Nullability.TRUE : Nullability.FALSE, null, false);
+    public static DatasetField attribute(String name, DataType type, boolean nullable) {
+        return DatasetField.value(name, type, nullable);
     }
 
     /**

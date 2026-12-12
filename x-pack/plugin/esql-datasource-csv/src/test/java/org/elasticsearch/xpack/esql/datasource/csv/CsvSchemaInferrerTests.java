@@ -9,9 +9,8 @@ package org.elasticsearch.xpack.esql.datasource.csv;
 
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
@@ -24,7 +23,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testAllKeyword() {
         String[] cols = { "name", "city" };
         List<String[]> rows = List.of(new String[] { "Alice", "London" }, new String[] { "Bob", "Paris" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(2, schema.size());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
@@ -34,7 +33,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testIntegerDetection() {
         String[] cols = { "id", "age" };
         List<String[]> rows = List.of(new String[] { "1", "30" }, new String[] { "2", "25" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
         assertEquals(DataType.INTEGER, schema.get(1).dataType());
@@ -43,7 +42,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testLongDetection() {
         String[] cols = { "big" };
         List<String[]> rows = List.of(new String[] { "9999999999" }, new String[] { "42" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.LONG, schema.get(0).dataType());
     }
@@ -51,7 +50,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testDoubleDetection() {
         String[] cols = { "score" };
         List<String[]> rows = List.of(new String[] { "95.5" }, new String[] { "87.3" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
@@ -59,7 +58,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testBooleanDetection() {
         String[] cols = { "active" };
         List<String[]> rows = List.of(new String[] { "true" }, new String[] { "false" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.BOOLEAN, schema.get(0).dataType());
     }
@@ -67,7 +66,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testBooleanCaseInsensitive() {
         String[] cols = { "flag" };
         List<String[]> rows = List.of(new String[] { "True" }, new String[] { "FALSE" }, new String[] { "true" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.BOOLEAN, schema.get(0).dataType());
     }
@@ -75,7 +74,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testDatetimeDetection() {
         String[] cols = { "ts" };
         List<String[]> rows = List.of(new String[] { "2021-01-01T00:00:00Z" }, new String[] { "2022-06-15T12:00:00Z" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DATETIME, schema.get(0).dataType());
     }
@@ -83,7 +82,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testDateOnlyDetection() {
         String[] cols = { "date" };
         List<String[]> rows = List.of(new String[] { "2021-01-01" }, new String[] { "2022-06-15" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DATETIME, schema.get(0).dataType());
     }
@@ -91,7 +90,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testZonelessTimestampDetection() {
         String[] cols = { "ts" };
         List<String[]> rows = List.<String[]>of(new String[] { "2021-01-01T10:30:00" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DATETIME, schema.get(0).dataType());
     }
@@ -99,7 +98,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testMixedTypesWiden() {
         String[] cols = { "value" };
         List<String[]> rows = List.of(new String[] { "42" }, new String[] { "9999999999" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.LONG, schema.get(0).dataType());
     }
@@ -107,7 +106,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testIntToDoubleWidening() {
         String[] cols = { "value" };
         List<String[]> rows = List.of(new String[] { "42" }, new String[] { "3.14" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
@@ -115,7 +114,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testBooleanMismatchSkipsToKeyword() {
         String[] cols = { "flag" };
         List<String[]> rows = List.of(new String[] { "true" }, new String[] { "maybe" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
@@ -123,7 +122,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testDatetimeMismatchSkipsToKeyword() {
         String[] cols = { "ts" };
         List<String[]> rows = List.of(new String[] { "2021-01-01T00:00:00Z" }, new String[] { "not_a_date" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
@@ -154,7 +153,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testNullValuesPreserveCandidate() {
         String[] cols = { "value" };
         List<String[]> rows = List.of(new String[] { "42" }, new String[] { null }, new String[] { "" }, new String[] { "7" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
     }
@@ -162,7 +161,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testAllNullsDefaultToKeyword() {
         String[] cols = { "empty" };
         List<String[]> rows = List.of(new String[] { null }, new String[] { "" }, new String[] { "null" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
@@ -170,7 +169,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testEmptyRowsDefaultToKeyword() {
         String[] cols = { "col" };
         List<String[]> rows = List.of();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
@@ -181,7 +180,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
             new String[] { "Alice", "30", "95.5", "true", "2021-01-01T00:00:00Z" },
             new String[] { "Bob", "25", "87.3", "false", "2022-06-15T12:00:00Z" }
         );
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(5, schema.size());
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
@@ -194,7 +193,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testFewerValuesThanColumns() {
         String[] cols = { "a", "b", "c" };
         List<String[]> rows = List.<String[]>of(new String[] { "1", "hello" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(3, schema.size());
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
@@ -205,7 +204,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testNegativeNumbers() {
         String[] cols = { "value" };
         List<String[]> rows = List.of(new String[] { "-42" }, new String[] { "-7" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.INTEGER, schema.get(0).dataType());
     }
@@ -213,7 +212,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testNegativeDouble() {
         String[] cols = { "value" };
         List<String[]> rows = List.<String[]>of(new String[] { "-3.14" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
     }
@@ -221,7 +220,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testColumnNames() {
         String[] cols = { " name ", " age " };
         List<String[]> rows = List.<String[]>of(new String[] { "Alice", "30" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
         assertEquals("name", schema.get(0).name());
         assertEquals("age", schema.get(1).name());
@@ -230,10 +229,10 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testInferredAttributesAreNullable() {
         String[] cols = { "name", "age" };
         List<String[]> rows = List.of(new String[] { "Alice", "30" }, new String[] { "Bob", "25" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
 
-        for (Attribute attr : schema) {
-            assertEquals(Nullability.TRUE, attr.nullable());
+        for (DatasetField attr : schema) {
+            assertTrue(attr.nullable());
         }
     }
 
@@ -243,7 +242,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testWideningFromKeywordConflict() {
         String[] cols = { "id" };
         List<String[]> rows = List.of(new String[] { "1" }, new String[] { "2" }, new String[] { "3" }, new String[] { "hello" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -251,7 +250,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         String[] cols = { "value" };
         // A value that fits LONG but not INTEGER should widen to LONG, not skip straight to KEYWORD.
         List<String[]> rows = List.of(new String[] { "42" }, new String[] { "100" }, new String[] { "9999999999" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
         assertEquals(DataType.LONG, schema.get(0).dataType());
     }
 
@@ -259,7 +258,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         String[] cols = { "flag" };
         // Confirmed BOOLEAN hit with a non-boolean value skips directly to KEYWORD.
         List<String[]> rows = List.of(new String[] { "true" }, new String[] { "false" }, new String[] { "42" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -267,7 +266,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         // Only the conflicting column widens; the non-conflicting one stays DOUBLE.
         String[] cols = { "id", "score" };
         List<String[]> rows = List.of(new String[] { "1", "9.5" }, new String[] { "2", "8.0" }, new String[] { "hello", "7.2" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
         assertEquals(DataType.DOUBLE, schema.get(1).dataType());
     }
@@ -278,7 +277,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         String[] cols = { "id", "name" };
         List<String[]> rows = List.of(new String[] { "1", "alice" }, new String[] { "2", "bob" }, new String[] { "oops", "carol" });
         List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
 
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
         assertEquals(1, widenings.size());
@@ -296,7 +295,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         String[] cols = { "id" };
         List<String[]> rows = List.of(new String[] { "1" }, new String[] { "9999999999" });
         List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
 
         assertEquals(DataType.LONG, schema.get(0).dataType());
         assertEquals(List.of(), widenings);
@@ -307,7 +306,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         // 9007199254740993 is 2^53 + 1, the smallest long a double cannot represent exactly.
         List<String[]> rows = List.of(new String[] { "9007199254740993" }, new String[] { "1.5" });
         List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
         assertEquals(1, widenings.size());
@@ -324,7 +323,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         String[] cols = { "value" };
         List<String[]> rows = List.of(new String[] { "9.99" }, new String[] { "10" }, new String[] { "12.5" });
         List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
         assertEquals(List.of(), widenings);
@@ -346,7 +345,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         // 9007199254740993 is 2^53 + 1, the smallest long a double cannot represent exactly.
         List<String[]> rows = List.of(new String[] { "1.5" }, new String[] { "9007199254740993" });
         List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null, new boolean[cols.length], widenings);
 
         assertEquals(DataType.DOUBLE, schema.get(0).dataType());
         assertEquals(1, widenings.size());
@@ -382,7 +381,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
             new String[] { "3", "42" },
             new String[] { "4", "43" }
         );
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(cols, rows, null);
         assertEquals(
             "a column empty in the early rows must still be typed from the row where it first appears",
             DataType.INTEGER,
@@ -458,7 +457,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testCustomDatetimeFormatNeverInfersDateNanos() {
         DateFormatter custom = DateFormatter.forPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSXX");
         List<String[]> rows = List.<String[]>of(new String[] { "2023-10-23T12:15:03.360103847Z" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(new String[] { "ts" }, rows, custom);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(new String[] { "ts" }, rows, custom);
         assertEquals(DataType.DATETIME, schema.get(0).dataType());
     }
 
@@ -467,7 +466,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
      * promote the column, not collapse it to KEYWORD.
      */
     public void testNanosLaterInSamplePromotesFromDatetime() {
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
             new String[] { "ts" },
             List.of(new String[] { "2023-10-23T12:15:03.360Z" }, new String[] { "2023-10-23T12:15:03.360103847Z" }),
             null
@@ -476,7 +475,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     }
 
     public void testOutOfWindowNanosStaysDatetime() {
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
             new String[] { "ts" },
             List.of(new String[] { "2023-10-23T12:15:03.360Z" }, new String[] { "2263-01-01T00:00:00.123456789Z" }),
             null
@@ -488,7 +487,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         // The custom-format arm has to be able to say "not a timestamp" too, not only "millis".
         DateFormatter custom = DateFormatter.forPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSXX");
         List<String[]> rows = List.<String[]>of(new String[] { "not a date at all" });
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(new String[] { "ts" }, rows, custom);
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(new String[] { "ts" }, rows, custom);
         assertEquals(DataType.KEYWORD, schema.get(0).dataType());
     }
 
@@ -497,7 +496,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
         // ragged file would widen columns to KEYWORD on absence alone. Both columns stay numeric on
         // purpose: a column already resolved to KEYWORD is skipped before its cell is read, so it would
         // never exercise the missing-cell path.
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
             new String[] { "id", "score" },
             List.of(
                 new String[] { "1", "10" },
@@ -668,7 +667,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
     public void testShortRowsInTheSampleCarryNoEvidence() {
         // The second column stays numeric on purpose: a column already resolved to KEYWORD is skipped
         // before its cell is even read, so it would never exercise the missing-cell path.
-        List<Attribute> schema = CsvSchemaInferrer.inferSchema(
+        List<DatasetField> schema = CsvSchemaInferrer.inferSchema(
             new String[] { "id", "score" },
             List.of(new String[] { "1", "10" }, new String[] { "2" }, new String[] { "3", "30" }),
             null
@@ -732,7 +731,7 @@ public class CsvSchemaInferrerTests extends ESTestCase {
      */
     public void testRaggedHeaderlessSampleWithAShortFirstRow() {
         List<String[]> rows = List.of(new String[] { "a" }, new String[] { "b", "c" });
-        List<Attribute> schema = CsvFormatReader.inferSyntheticSchema(
+        List<DatasetField> schema = CsvFormatReader.inferSyntheticSchema(
             rows,
             "col",
             null,

@@ -150,7 +150,7 @@ final class SubPlansExecutor {
             // For a plan with merge branches this must run only after the root merge has combined every branch's shard accounting, not at
             // the end of each branch (executePlan), which shares the same EsqlExecutionInfo, and would otherwise treat the first all-failed
             // leaf as "all query targets failed". Streaming roots never fill collectedPages; skip the check if rows already went out.
-            ComputeService.failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+            ComputeService.failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, info);
             ComputeService.settleRunningClustersAfterMerge(execInfo);
             execInfo.markEndQuery();
             listener.onResponse(new Result(rootPlan.plan().output(), collectedPages, null, configuration, info, execInfo, null));

@@ -34,4 +34,14 @@ public record DatasetField(String name, DataType dataType, boolean nullable, Map
     public static DatasetField value(String name, DataType dataType, boolean nullable) {
         return new DatasetField(name, dataType, nullable, Map.of());
     }
+
+    /** This field under another name, with the same type, nullability and children. */
+    public DatasetField withName(String newName) {
+        return new DatasetField(newName, dataType, nullable, children);
+    }
+
+    /** This field with the given nullability, and the same name, type and children. */
+    public DatasetField withNullability(boolean newNullable) {
+        return new DatasetField(name, dataType, newNullable, children);
+    }
 }

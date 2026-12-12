@@ -68,6 +68,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -119,6 +120,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
@@ -337,8 +339,8 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
         String glob = "s3://bucket/data/*.parquet";
         String file1 = "s3://bucket/data/f1.parquet";
         String file2 = "s3://bucket/data/f2.parquet";
-        List<Attribute> schema = List.of(referenceAttribute("id", DataType.INTEGER));
-        Map<String, List<Attribute>> schemas = Map.of(file1, schema, file2, schema);
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.INTEGER, false));
+        Map<String, List<DatasetField>> schemas = Map.of(file1, schema, file2, schema);
         Map<String, List<StorageEntry>> listings = Map.of(
             "s3://bucket/data/",
             List.of(
@@ -713,10 +715,11 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
 
     private static ExternalRelation relation(FileList files, Map<String, Object> stats) {
         List<Attribute> attrs = List.of(referenceAttribute("x", DataType.INTEGER));
+        List<DatasetField> columns = ExternalSchema.fieldsOf(attrs);
         SourceMetadata metadata = new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
-                return attrs;
+            public List<DatasetField> schema() {
+                return columns;
             }
 
             @Override
@@ -899,7 +902,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
     }
 
     private static ExternalSourceResolver listingResolver(
-        Map<String, List<Attribute>> schemasByPath,
+        Map<String, List<DatasetField>> schemasByPath,
         Map<String, List<StorageEntry>> listingsByPrefix,
         CircuitBreaker breaker
     ) {
@@ -1007,9 +1010,9 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
     }
 
     private static final class ListingReader implements NoConfigFormatReader {
-        private final Map<String, List<Attribute>> schemasByPath;
+        private final Map<String, List<DatasetField>> schemasByPath;
 
-        ListingReader(Map<String, List<Attribute>> schemasByPath) {
+        ListingReader(Map<String, List<DatasetField>> schemasByPath) {
             this.schemasByPath = schemasByPath;
         }
 
@@ -1020,7 +1023,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = schemasByPath.get(object.path().toString());
+            List<DatasetField> schema = schemasByPath.get(object.path().toString());
             if (schema == null) {
                 throw new IllegalArgumentException("No schema configured for path: " + object.path());
             }

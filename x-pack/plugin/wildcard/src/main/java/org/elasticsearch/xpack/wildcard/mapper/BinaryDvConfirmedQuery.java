@@ -37,7 +37,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortingArrayOrderBinaryDocValues;
-import org.elasticsearch.lucene.queries.BinaryDocValuesDecodeCharge;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
@@ -241,7 +241,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
                             : MultiValuedSortableBinaryDocValues.fromMultiValued(context.reader(), field);
                         // The reader allocates its decode buffer on the first decode, so reserve it now, once per surviving clause/segment
                         // pair.
-                        BinaryDocValuesDecodeCharge.charge(charger, context, values.maxDecodeBytes());
+                        charger.charge(context, values, TrackingBinaryDocValues.DECODE_BREAKER_LABEL);
                         final Scorer approxScorer = approxScorerSupplier.get(leadCost);
                         final DocIdSetIterator approxDisi = approxScorer.iterator();
                         final TwoPhaseIterator twoPhase = new TwoPhaseIterator(approxDisi) {

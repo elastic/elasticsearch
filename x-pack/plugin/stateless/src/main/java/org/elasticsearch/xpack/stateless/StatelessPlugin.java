@@ -50,6 +50,7 @@ import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancerSettings;
 import org.elasticsearch.cluster.routing.allocation.allocator.BalancingWeightsFactory;
+import org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceComputer;
 import org.elasticsearch.cluster.routing.allocation.allocator.ShardRelocationOrder;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -1461,6 +1462,7 @@ public class StatelessPlugin extends Plugin
             MetadataMappingService.PUT_MAPPING_MAX_TIMEOUT_SETTING,
             ShardStartedTaskExecutor.SHARD_STARTED_REROUTE_SOME_UNASSIGNED_PRIORITY,
             ShardStartedTaskExecutor.SHARD_STARTED_REROUTE_ALL_ASSIGNED_PRIORITY,
+            DesiredBalanceComputer.START_SHARDS_INLINE_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_SIZE_THRESHOLD_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_DURATION_THRESHOLD_SETTING,
             ScalingExecutorBuilder.HOT_THREADS_ON_LARGE_QUEUE_INTERVAL_SETTING,
@@ -1675,7 +1677,7 @@ public class StatelessPlugin extends Plugin
             sharedBlobCacheWarmingService,
             refreshManagerService,
             reshardIndexService,
-            statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+            statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
             documentParsingProvider,
             engineMetrics,
             indexEngineDynamicSettings,

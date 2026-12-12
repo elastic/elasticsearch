@@ -97,7 +97,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
             "value",
             new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        ExternalSchema fileSchema = new ExternalSchema(List.of(value));
+        ExternalSchema fileSchema = new ExternalSchema(ExternalSchema.fieldsOf(List.of(value)));
         for (boolean metadata : List.of(false, true)) {
             Attribute index = metadata
                 ? new ExternalMetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD)

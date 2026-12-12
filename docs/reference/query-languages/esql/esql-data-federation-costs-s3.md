@@ -87,7 +87,11 @@ Profile output is intended for human debugging, and its format can change at any
 
     1. Bytes read while running the query. This value doesn't include the object storage reads {{es}} made while planning the query.
     2. Bytes read while planning the query, such as file footers. Add this value to `bytes_read`. The response omits this field when it's zero, for example when a repeated query reuses cached metadata. If `external_resolution_bytes_read` and `external_resolution_requests` are present, they're a breakdown of `planning_bytes_read` and `planning_requests`, not values to add on top.
+
+       {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` This value also includes metadata read while the query lists files in pages. `LIST` responses don't add bytes.
     3. Requests sent while planning the query, such as listing files and reading file metadata. Like `planning_bytes_read`, it's omitted when it's zero.
+
+       {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When the query lists files in pages, this value includes the requests for pages fetched while the query runs.
     4. Requests sent by this operator while reading data. To get the total, add the `request_count` of every `ExternalDataSourceOperator` across all drivers to `planning_requests`.
 
 4. Calculate the cost:
@@ -112,6 +116,7 @@ The request and byte counts can differ from what AWS bills:
 
 - `request_count` doesn't include retries made inside the AWS SDK, so the actual request count can be higher.
 - `planning_requests` counts `LIST`, `HEAD`, and `GET` requests together, although AWS bills `LIST` requests at the higher `PUT` rate.
+- {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` When a query stops early, for example because of `LIMIT` or an async `STOP`, `planning_requests` and `planning_bytes_read` include the requests and bytes recorded until the query completes. That includes listing pages that {{es}} prefetched but the query didn't scan. Requests still in flight when the query stops can be missing.
 - `bytes_read` includes bytes read from indices when the query also reads indices. {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where `indices.store.metrics.enabled` is `true`.
 - For Parquet files, a `SORT ... | LIMIT` query can defer some columns until after sorting. Materializing those columns can fetch whole column chunks from the row groups that contain the surviving rows. Neither `bytes_read` nor `request_count` includes these reads, so the actual values can be higher.
 - {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To see only the bytes read from external sources while the query ran, read `bytes_scanned` in `profile`. Like `bytes_read`, it doesn't include the columns read after sorting. It reflects skipped row groups, unread columns, and a `LIMIT` that stops early. The response omits `bytes_scanned` when the metered total is zero; don't substitute `bytes_planned`, which is the size of the file ranges the query planned to read. In 9.6, `bytes_scanned` is that planned size.

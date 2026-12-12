@@ -37,11 +37,9 @@ import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.compute.operator.topn.TopNEncoder;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -63,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.ObjIntConsumer;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -714,7 +713,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
     }
 
     private List<Long> readDeclaredUnsignedLongIdsWithThreshold(byte[] data, DynamicThreshold threshold) throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.UNSIGNED_LONG));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.UNSIGNED_LONG, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)
@@ -950,7 +949,7 @@ public class OptimizedParquetDynamicThresholdTests extends ESTestCase {
 
     private List<Integer> readDeclaredIntegerIdsWithThreshold(byte[] data, DynamicThreshold threshold, ErrorPolicy errorPolicy)
         throws IOException {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER));
+        List<DatasetField> readSchema = List.of(datasetColumn("id", DataType.INTEGER, false));
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id"))
             .batchSize(128)

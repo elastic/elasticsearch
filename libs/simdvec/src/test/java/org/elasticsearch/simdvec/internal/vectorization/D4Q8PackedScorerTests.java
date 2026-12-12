@@ -32,8 +32,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * Tests that the scalar and native {@link D4Q8PackedScorer}s give, for rows packed by {@link AshD4Q8}, in bulk and masked,
- * exactly the raw scores a scalar reference computes from the levels.
+ * Tests that the scalar and native {@link D4Q8PackedScorer}s score rows packed by {@link AshD4Q8} exactly as a scalar
+ * reference does, in bulk and masked.
  */
 public class D4Q8PackedScorerTests extends BaseVectorizationTests {
 

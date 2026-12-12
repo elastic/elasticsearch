@@ -12,7 +12,6 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -146,7 +145,7 @@ public interface FormatReader extends Closeable {
         });
     }
 
-    default List<Attribute> schema(StorageObject object) throws IOException {
+    default List<DatasetField> schema(StorageObject object) throws IOException {
         return metadata(object).schema();
     }
 
@@ -270,7 +269,7 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a format reader configured with the schema attributes, letting the reader skip
+     * Returns a format reader configured with the schema fields, letting the reader skip
      * re-reading/inferring the schema from the file header on every read — especially important for
      * split-based reads where the split may start mid-file (no header available).
      * <p>
@@ -286,10 +285,10 @@ public interface FormatReader extends Closeable {
      * Formats with embedded schemas (Parquet, ORC) may ignore this since they always read
      * the schema from the file metadata.
      *
-     * @param schema the schema attributes, or null to clear. NOT necessarily planning-phase — see above.
+     * @param schema the schema fields, or null to clear. NOT necessarily planning-phase — see above.
      * @return a new reader with the schema set, or {@code this} if the schema is not needed
      */
-    default FormatReader withSchema(List<Attribute> schema) {
+    default FormatReader withSchema(List<DatasetField> schema) {
         return this;
     }
 

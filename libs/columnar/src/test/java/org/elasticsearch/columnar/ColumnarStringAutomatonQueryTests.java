@@ -39,6 +39,7 @@ import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.indexOneSe
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.oneSlotEach;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.elasticsearch.columnar.ColumnarTestUtils.formatFor;
 import static org.elasticsearch.columnar.ColumnarTestUtils.stringPayload;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -217,7 +218,7 @@ public class ColumnarStringAutomatonQueryTests extends ESTestCase {
             { new BytesRef("miss"), null, new BytesRef("alpha") },
             {} };
         try (Directory dir = newDirectory()) {
-            indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, docs);
+            indexOneSegment(dir, columnarCodec(formatFor(field -> ColumnarFieldType.STRING, true)), FIELD, docs);
             try (DirectoryReader reader = DirectoryReader.open(dir); DirectoryReader hidden = ColumnarTestUtils.hideTheColumn(reader)) {
                 assertThat(hidden.leaves().get(0).reader().getBinaryDocValues(FIELD), not(instanceOf(StringColumnSource.class)));
                 final IndexSearcher searcher = new IndexSearcher(hidden);

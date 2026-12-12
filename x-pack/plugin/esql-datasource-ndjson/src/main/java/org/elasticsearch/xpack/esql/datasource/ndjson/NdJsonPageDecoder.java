@@ -42,13 +42,13 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -190,7 +190,7 @@ public class NdJsonPageDecoder implements Closeable {
     private final int batchSize;
     private final BlockFactory blockFactory;
     private JsonParser parser;
-    private final List<Attribute> projectedAttributes;
+    private final List<DatasetField> projectedAttributes;
     /**
      * Index of the synthetic {@code _rowPosition} attribute in {@link #projectedAttributes}, or
      * {@code -1} when not projected. When non-negative, each decoded record's file-global start
@@ -262,7 +262,7 @@ public class NdJsonPageDecoder implements Closeable {
     private boolean projectionDependentDrop = false;
 
     /** Page block layout: index {@code i} corresponds to {@code projectedAttributes().get(i)}. */
-    List<Attribute> projectedAttributes() {
+    List<DatasetField> projectedAttributes() {
         return projectedAttributes;
     }
 
@@ -390,7 +390,7 @@ public class NdJsonPageDecoder implements Closeable {
     NdJsonPageDecoder(
         InputStream input,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -417,7 +417,7 @@ public class NdJsonPageDecoder implements Closeable {
     NdJsonPageDecoder(
         InputStream input,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -445,7 +445,7 @@ public class NdJsonPageDecoder implements Closeable {
     NdJsonPageDecoder(
         InputStream input,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -472,7 +472,7 @@ public class NdJsonPageDecoder implements Closeable {
     NdJsonPageDecoder(
         InputStream input,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -507,7 +507,7 @@ public class NdJsonPageDecoder implements Closeable {
         int offset,
         int length,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -544,7 +544,7 @@ public class NdJsonPageDecoder implements Closeable {
         int offset,
         int length,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -576,7 +576,7 @@ public class NdJsonPageDecoder implements Closeable {
         int offset,
         int length,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -607,7 +607,7 @@ public class NdJsonPageDecoder implements Closeable {
         int offset,
         int length,
         DateFormatter datetimeFormatter,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -643,7 +643,7 @@ public class NdJsonPageDecoder implements Closeable {
      */
     NdJsonPageDecoder(
         InputStream input,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -657,7 +657,7 @@ public class NdJsonPageDecoder implements Closeable {
     /** Test-only: like the above, but also allows asserting on the {@link SkipWarnings} sink. */
     NdJsonPageDecoder(
         InputStream input,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -690,7 +690,7 @@ public class NdJsonPageDecoder implements Closeable {
         byte[] sourceBytes,
         int sourceOffset,
         int sourceLength,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         List<String> projectedColumns,
         int batchSize,
         BlockFactory blockFactory,
@@ -742,7 +742,7 @@ public class NdJsonPageDecoder implements Closeable {
         // - null : caller has no projection info (e.g. metadata path); materialize every attribute.
         // - empty : optimizer pruned every column (COUNT(*) and similar); produce row-count-only Pages.
         // - other : project the listed columns in the requested order, with NULL for missing names.
-        List<Attribute> projectedAttributes;
+        List<DatasetField> projectedAttributes;
         if (projectedColumns == null) {
             projectedAttributes = attributes;
         } else if (projectedColumns.isEmpty()) {
@@ -754,11 +754,11 @@ public class NdJsonPageDecoder implements Closeable {
             // duplicated names (rare, but legal) keeps the same attribute the optimizer would have
             // picked. We never iterate the map, so HashMap suffices (no LinkedHashMap overhead).
             // Capacity 2*N keeps us safely above the 0.75 load factor for at most N entries.
-            Map<String, Attribute> byName = new HashMap<>(attributes.size() * 2);
-            for (Attribute a : attributes) {
+            Map<String, DatasetField> byName = new HashMap<>(attributes.size() * 2);
+            for (DatasetField a : attributes) {
                 byName.putIfAbsent(a.name(), a);
             }
-            var resolved = new ArrayList<Attribute>(projectedColumns.size());
+            var resolved = new ArrayList<DatasetField>(projectedColumns.size());
             for (String col : projectedColumns) {
                 if (ColumnExtractor.ROW_POSITION_COLUMN.equals(col)) {
                     // Synthetic file-global record offset, not a JSON field. Typed LONG (not NULL) so
@@ -767,7 +767,7 @@ public class NdJsonPageDecoder implements Closeable {
                     resolved.add(NdJsonSchemaInferrer.attribute(col, DataType.LONG, false));
                     continue;
                 }
-                Attribute match = byName.get(col);
+                DatasetField match = byName.get(col);
                 resolved.add(match != null ? match : NdJsonSchemaInferrer.attribute(col, DataType.NULL, false));
             }
             projectedAttributes = resolved;
@@ -1585,7 +1585,7 @@ public class NdJsonPageDecoder implements Closeable {
      * a value is spelled flat or nested; only what a shape mismatch means at read time does (see
      * {@link BlockDecoder#decodeValue}).
      */
-    private BlockDecoder prepareSchema(List<Attribute> projected) {
+    private BlockDecoder prepareSchema(List<DatasetField> projected) {
         BlockDecoder root = new BlockDecoder();
         int idx = 0;
         for (var attribute : projected) {
@@ -1654,7 +1654,7 @@ public class NdJsonPageDecoder implements Closeable {
         if (reportAbsentDeclaredColumns && absentColumnWarningSink != null && committedRowCount > 0) {
             for (int i = 0; i < projectedAttributes.size(); i++) {
                 if (columnEverPresent.get(i) == false) {
-                    Attribute attr = projectedAttributes.get(i);
+                    DatasetField attr = projectedAttributes.get(i);
                     if (attr.dataType() != DataType.NULL && attr.dataType() != DataType.UNSUPPORTED) {
                         absentColumnWarningSink.accept(SkipWarnings.absentColumnMessage(attr.name()));
                     }
@@ -1784,7 +1784,7 @@ public class NdJsonPageDecoder implements Closeable {
             return children.computeIfAbsent(segment, k -> new BlockDecoder());
         }
 
-        void setAttribute(Attribute attribute, int blockIdx) {
+        void setAttribute(DatasetField attribute, int blockIdx) {
             this.dataType = attribute.dataType();
             this.name = attribute.name();
             this.blockIdx = blockIdx;

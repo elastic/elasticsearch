@@ -217,8 +217,26 @@ public final class SchemaReconciliation {
     private static boolean sameContract(FileSchemaInfo a, FileSchemaInfo b) {
         // The rails that build one contract put the same two instances in every entry, so identity answers first
         // and the equality walk is the fallback rather than the cost of each comparison.
-        return (a.fileSchema() == b.fileSchema() || a.fileSchema().equals(b.fileSchema()))
+        return (a.fileSchema() == b.fileSchema() || sameColumns(a.fileSchema(), b.fileSchema()))
             && (a.mapping() == b.mapping() || Objects.equals(a.mapping(), b.mapping()));
+    }
+
+    /**
+     * Compares columns on name, type and nullability only. A column's children (the element fields of a list of
+     * structs) do not change how the top-level column is read, so they are not part of the read contract.
+     */
+    private static boolean sameColumns(ExternalSchema a, ExternalSchema b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.size(); i++) {
+            DatasetField x = a.get(i);
+            DatasetField y = b.get(i);
+            if (x.name().equals(y.name()) == false || x.dataType() != y.dataType() || x.nullable() != y.nullable()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

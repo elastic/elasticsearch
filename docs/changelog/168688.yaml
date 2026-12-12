@@ -1,0 +1,6 @@
+area: Ingest Node
+issues:
+ - 168687
+pr: 168688
+summary: Add an ingest processor for the Log Event Extended Format (LEEF)
+type: feature

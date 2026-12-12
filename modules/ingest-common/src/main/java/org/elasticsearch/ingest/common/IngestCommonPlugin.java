@@ -57,6 +57,7 @@ public class IngestCommonPlugin extends Plugin implements ActionPlugin, IngestPl
             entry(JoinProcessor.TYPE, new JoinProcessor.Factory()),
             entry(JsonProcessor.TYPE, new JsonProcessor.Factory()),
             entry(KeyValueProcessor.TYPE, new KeyValueProcessor.Factory(parameters.scriptService)),
+            entry(LeefProcessor.TYPE, new LeefProcessor.Factory(parameters.scriptService)),
             entry(LowercaseProcessor.TYPE, new LowercaseProcessor.Factory()),
             entry(NetworkDirectionProcessor.TYPE, new NetworkDirectionProcessor.Factory(parameters.scriptService)),
             entry(PipelineProcessor.TYPE, new PipelineProcessor.Factory(parameters.ingestService)),

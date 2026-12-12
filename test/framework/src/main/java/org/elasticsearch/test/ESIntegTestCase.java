@@ -2762,6 +2762,8 @@ public abstract class ESIntegTestCase extends ESTestCase {
         } else {
             initialNodeSettings.put(SearchService.QUERY_PHASE_PARALLEL_COLLECTION_ENABLED.getKey(), false);
         }
+        // DiskBBQ's parallel scan: test segments are rarely big enough to be split, so this mostly runs the search that doesn't split
+        initialNodeSettings.put(SearchService.IVF_PARALLEL_SCAN_ENABLED.getKey(), randomBoolean());
         return new NodeConfigurationSource() {
             @Override
             public Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {

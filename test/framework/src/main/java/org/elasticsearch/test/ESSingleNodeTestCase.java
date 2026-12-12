@@ -289,6 +289,8 @@ public abstract class ESSingleNodeTestCase extends ESTestCase {
         } else {
             settingBuilder.put(SearchService.QUERY_PHASE_PARALLEL_COLLECTION_ENABLED.getKey(), false);
         }
+        // DiskBBQ's parallel scan: test segments are rarely big enough to be split, so this mostly runs the search that doesn't split
+        settingBuilder.put(SearchService.IVF_PARALLEL_SCAN_ENABLED.getKey(), randomBoolean());
         Settings settings = settingBuilder.build();
 
         Collection<Class<? extends Plugin>> plugins = new ArrayList<>(getPlugins());

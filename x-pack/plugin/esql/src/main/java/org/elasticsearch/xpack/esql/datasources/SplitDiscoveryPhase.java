@@ -752,20 +752,19 @@ public final class SplitDiscoveryPhase {
         Executor executor,
         ActionListener<Void> listener
     ) {
-        try (RefCountingListener listeners = new RefCountingListener(listener.delegateResponse((l, e) -> {
+        RefCountingListener listeners = new RefCountingListener(listener.delegateResponse((l, e) -> {
             resolved.forEach(SplitDiscoveryPhase::closeContinuations);
             l.onFailure(e);
-        }))) {
-            ThrottledIterator.run(
-                Iterators.failFast(pending.iterator(), listeners::isFailing),
-                (release, source) -> ActionListener.run(
-                    ActionListener.releaseAfter(listeners.<PhysicalPlan>acquire(resolved::add), release),
-                    l -> resolveExternalSourceAsync(source.exec(), source.ancestorFilters(), source.rowLimit(), traversal, executor, l)
-                ),
-                1,
-                () -> {}
-            );
-        }
+        }));
+        ThrottledIterator.run(
+            Iterators.failFast(pending.iterator(), listeners::isFailing),
+            (release, source) -> ActionListener.run(
+                ActionListener.releaseAfter(listeners.<PhysicalPlan>acquire(resolved::add), release),
+                l -> resolveExternalSourceAsync(source.exec(), source.ancestorFilters(), source.rowLimit(), traversal, executor, l)
+            ),
+            1,
+            listeners::close
+        );
     }
 
     /**

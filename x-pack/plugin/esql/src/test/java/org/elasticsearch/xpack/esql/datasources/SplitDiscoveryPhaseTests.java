@@ -1237,6 +1237,36 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(1, calls.get());
     }
 
+    /** Async discovery resolves every source when each one completes on another thread. */
+    public void testAsyncDiscoveryResolvesEverySourceOnForkingExecutor() {
+        int width = between(2, 10);
+        AtomicLong calls = new AtomicLong();
+        SplitDiscoveryResult fixed = new SplitDiscoveryResult(List.of(), 0, true, 0L);
+        SplitProvider counting = context -> {
+            calls.incrementAndGet();
+            return fixed;
+        };
+        ExecutorService executor = Executors.newFixedThreadPool(1);
+        try {
+            PlainActionFuture<SplitDiscoveryPhase.Result> future = new PlainActionFuture<>();
+            SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
+                widePlan(width),
+                Map.of("parquet", testFactory(counting)),
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                List.of(),
+                executor,
+                future
+            );
+            PhysicalPlan resolved = future.actionGet(30, TimeUnit.SECONDS).plan();
+            assertEquals(width, calls.get());
+            assertThat(resolved.children(), hasSize(width));
+            resolved.forEachDown(ExternalSourceExec.class, exec -> assertEquals(FileList.EMPTY, exec.fileList()));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     /**
      * A node whose children only partly change keeps every child, in order: the resolved source and the untouched
      * sibling alike.

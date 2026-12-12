@@ -12,6 +12,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
@@ -99,10 +100,15 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     private List<List<Object>> rows(List<Page> results) {
+        return rows(results, 1);
+    }
+
+    /** The rows of {@code results}, whose prices are in channel {@code pricesChannel} and notes in the channel after it. */
+    private List<List<Object>> rows(List<Page> results, int pricesChannel) {
         List<List<Object>> actual = new ArrayList<>();
         for (Page page : results) {
-            LongBlock prices = page.getBlock(1);
-            BytesRefBlock notes = page.getBlock(2);
+            LongBlock prices = page.getBlock(pricesChannel);
+            BytesRefBlock notes = page.getBlock(pricesChannel + 1);
             for (int p = 0; p < page.getPositionCount(); p++) {
                 actual.add(
                     Arrays.asList(
@@ -262,6 +268,50 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             releaseAll(results);
             assertThat(context.breaker().getUsed(), equalTo(0L));
         }
+    }
+
+    /**
+     * The children of the index, packed into a dataset column as a reader packs a list of objects, expand to the same rows in the
+     * same order. Page boundaries may differ, because the index reader can split a load by bytes.
+     */
+    public void testDatasetElementsGiveTheSameRowsAsTheIndex() {
+        int[] parents = new int[between(1, 100)];
+        for (int i = 0; i < parents.length; i++) {
+            parents[i] = between(0, PARENTS - 1);
+        }
+        PlannerSettings settings = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(between(1, 400)));
+        int size = between(1, 64);
+        var context = driverContext();
+        List<Page> fromIndex = new TestDriverRunner().builder(context)
+            .input(List.of(parentsAt(context.blockFactory(), parents)))
+            .run(factory(size, settings).get(context));
+        List<List<Object>> indexRows = rows(fromIndex);
+        releaseAll(fromIndex);
+
+        List<List<Object[]>> elements = new ArrayList<>();
+        for (int parent : parents) {
+            List<Object[]> children = new ArrayList<>();
+            for (int j = 0; j < parent % 4; j++) {
+                children.add(new Object[] { score(parent, j), "n" + j, price(parent, j) });
+            }
+            elements.add(children);
+        }
+        ElementType[] packed = { ElementType.LONG, ElementType.BYTES_REF, ElementType.LONG };
+        Page input = parentsAt(context.blockFactory(), parents).appendBlock(
+            DatasetNestedChildrenTests.pack(context.blockFactory(), packed, elements)
+        );
+        int[] slots = { 2, 1 };
+        ElementType[] types = { ElementType.LONG, ElementType.BYTES_REF };
+        List<Page> fromDataset = new TestDriverRunner().builder(context)
+            .input(List.of(input))
+            .run(new NestedExpandOperator.DatasetFactory(1, "items", slots, types, size).get(context));
+        for (Page page : fromDataset) {
+            assertThat(page.getPositionCount(), lessThanOrEqualTo(size));
+        }
+        assertThat(rows(fromDataset, 2), equalTo(indexRows));
+        assertThat(indexRows, equalTo(expectedRows(Arrays.stream(parents).boxed().toList())));
+        releaseAll(fromDataset);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     public void testBuffersAreReservedOncePerOperatorAndCapAtPageSize() {

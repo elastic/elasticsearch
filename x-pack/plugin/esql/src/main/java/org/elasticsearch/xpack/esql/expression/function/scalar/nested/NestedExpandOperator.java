@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -13,6 +14,7 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 
 /**
  * Emits one row per object of a mapped nested field. Parent blocks are repeated once per object; one block per child
@@ -30,6 +32,36 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
         @Override
         public Operator get(DriverContext context) {
             return new NestedExpandOperator(describe(), children.get(context).at(docChannel), pageSize);
+        }
+
+        @Override
+        public String describe() {
+            return "NestedExpandOperator[path=" + path + "]";
+        }
+    }
+
+    /**
+     * Expands the elements a dataset reader packed into the column at {@code collectionChannel}, named {@code path}
+     * ({@link NestedElements}). Requested field {@code i} is packed field {@code fieldSlots[i]}, of element type {@code types[i]}.
+     * The column stays in the output as nulls.
+     */
+    public record DatasetFactory(int collectionChannel, String path, int[] fieldSlots, ElementType[] types, int pageSize)
+        implements
+            Operator.OperatorFactory {
+        public DatasetFactory {
+            if (pageSize < 1) {
+                throw new IllegalArgumentException("pageSize must be positive but was [" + pageSize + "]");
+            }
+            DatasetNestedChildren.checkFields(path, fieldSlots, types);
+        }
+
+        @Override
+        public Operator get(DriverContext context) {
+            return new NestedExpandOperator(
+                describe(),
+                new DatasetNestedChildren(context, collectionChannel, path, fieldSlots, types),
+                pageSize
+            );
         }
 
         @Override

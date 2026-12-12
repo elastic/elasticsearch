@@ -1,0 +1,6 @@
+area: EQL
+issues:
+ - 168183
+pr: 169790
+summary: Propagate the timed-out flag from event search results
+type: bug

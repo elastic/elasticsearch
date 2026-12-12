@@ -29,6 +29,7 @@ public class FailedComputeUsageHeaderTests extends ESTestCase {
             base + 1,
             base + 2,
             base + 3,
+            0,
             base + 4,
             base + 5,
             base + 6,
@@ -126,6 +127,7 @@ public class FailedComputeUsageHeaderTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             new SearchLoadMetrics(0, 0, 7),
             List.of(),
             List.of(),
@@ -153,10 +155,14 @@ public class FailedComputeUsageHeaderTests extends ESTestCase {
 
     /**
      * The header carries the numeric counters of {@link DriverCompletionInfo} one by one. A counter added to it has to be
-     * added to the header too, or the usage of a failed compute silently misses it.
+     * added to the header too, or the usage of a failed compute silently misses it. {@code externalBytesRead} is left out
+     * on purpose: it is a part of {@code bytesRead}, which is carried, and only feeds the profile, which a failed query does
+     * not render.
      */
     public void testHeaderCarriesAllTheCountersOfTheCompletionInfo() {
-        long counters = Arrays.stream(DriverCompletionInfo.class.getRecordComponents()).filter(c -> c.getType() == long.class).count();
+        long counters = Arrays.stream(DriverCompletionInfo.class.getRecordComponents())
+            .filter(c -> c.getType() == long.class && c.getName().equals("externalBytesRead") == false)
+            .count();
         assertThat(counters, equalTo((long) FailedComputeUsageHeader.FIELDS));
         long searchLoadCounters = Arrays.stream(SearchLoadMetrics.class.getRecordComponents())
             .filter(c -> c.getType() == long.class)

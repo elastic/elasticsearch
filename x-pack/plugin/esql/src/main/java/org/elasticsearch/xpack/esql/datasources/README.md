@@ -190,7 +190,7 @@ Unified metadata output from any schema discovery mechanism:
 
 ```java
 public interface SourceMetadata {
-    List<Attribute> schema();
+    List<DatasetField> schema();
     String sourceType();
     String location();
     Optional<SourceStatistics> statistics();
@@ -395,7 +395,8 @@ masked as a partial-stats result". Users who want to keep their buffered rows mu
    its next iteration of the drain loop. This is the path for distributed plans and CCS — its Javadoc
    pins the contract: "unlike cancel, this does not discard the results".
 2. **Per-task stop hooks.** `AsyncExternalSourceOperatorFactory` registers a hook on its driver's
-   `DriverContext` that calls `AsyncExternalSourceBuffer.finish(false)`. `TransportEsqlAsyncStopAction`
+   `DriverContext` that calls `AsyncExternalSourceBuffer.stop()`, which is `finish(false)` that also records
+   the cut. `TransportEsqlAsyncStopAction`
    fans those hooks out via `EsqlExecutionInfo#runStopHooks`. The hook flips `noMoreInputs` on the
    buffer — pages already accepted into the queue stay reachable to the driver loop and flow through
    the pipeline normally, while producer threads exit instead of accepting more. This covers
@@ -408,6 +409,10 @@ paths reports it actually transitioned a still-running unit of work — `finishS
 would be a lie about a possibly complete result (for example, when the task is in the async-store
 persistence window between final compute and `onResponse`). Stop hooks that fire on already-finished
 buffers report `false` and never mark a complete response partial.
+
+The hook also records the cut on the buffer, in the same transition that lets the query complete. The
+driver's final status carries it into the result, so `is_partial` is set even when the query stores its
+async response before `TransportEsqlAsyncStopAction` gets to `markPartial`.
 
 ### A note on the opt-in "always return partial on first cancel"
 

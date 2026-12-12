@@ -683,25 +683,26 @@ public class ValidateBuildGradleScriptsTaskTests {
     }
 
     @Test
-    public void testLegacyRestIntegTestTaskBaselineFailsOnNewUsageInBaselinedFile() throws Exception {
-        Project project = createProject();
-        File scriptFile = writeFile(
-            project,
-            "qa/example/build.gradle",
-            List.of(
-                "import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask",
-                "tasks.register('a', StandaloneRestIntegTestTask) {}",
-                "tasks.register('b', StandaloneRestIntegTestTask) {}"
-            )
-        );
-        ValidateBuildGradleScriptsTask task = createTask(project, scriptFile);
-        task.getIgnore().set(java.util.Map.of("legacy-rest-integ-test-task", List.of("qa/example/build.gradle::2")));
+    public void testLegacyRestIntegTestTaskRuleCannotBeIgnored() throws Exception {
+        for (String ignoreEntry : List.of("qa/example/build.gradle", "qa/example/build.gradle::2")) {
+            Project project = createProject();
+            File scriptFile = writeFile(
+                project,
+                "qa/example/build.gradle",
+                List.of(
+                    "import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask",
+                    "tasks.register('a', StandaloneRestIntegTestTask) {}"
+                )
+            );
+            ValidateBuildGradleScriptsTask task = createTask(project, scriptFile);
+            task.getIgnore().set(java.util.Map.of("legacy-rest-integ-test-task", List.of(ignoreEntry)));
 
-        try {
-            task.validateScripts();
-            fail("GradleException was expected");
-        } catch (GradleException e) {
-            assertTrue(e.getMessage().contains("[legacy-rest-integ-test-task] qa/example/build.gradle:3"));
+            try {
+                task.validateScripts();
+                fail("GradleException was expected");
+            } catch (GradleException e) {
+                assertTrue(e.getMessage(), e.getMessage().contains("[legacy-rest-integ-test-task] does not accept ignore entries"));
+            }
         }
     }
 

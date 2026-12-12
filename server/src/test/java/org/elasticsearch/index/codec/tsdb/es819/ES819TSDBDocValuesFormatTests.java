@@ -647,12 +647,12 @@ public class ES819TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTe
         }
     }
 
-    public void testMaxDecodeBytesHint() throws Exception {
+    public void testBytesToChargeHint() throws Exception {
         final String timestampField = TIMESTAMP_FIELD;
         final String binaryField = "binary_field";
         long currentTimestamp = BASE_TIMESTAMP;
 
-        // maxDecodeBytes() is only meaningful for the compressed (chunked) binary doc values path.
+        // bytesToCharge() is only meaningful for the compressed (chunked) binary doc values path.
         var dvFormat = new ES819Version3TSDBDocValuesFormat(
             ESTestCase.randomIntBetween(2, 4096),
             ESTestCase.randomIntBetween(1, 512),
@@ -689,11 +689,11 @@ public class ES819TSDBDocValuesFormatTests extends AbstractTSDBDocValuesFormatTe
                 var leafReader = reader.leaves().getFirst().reader();
                 var binaryDV = getTSDBBinaryValues(leafReader, binaryField);
 
-                long maxDecodeBytes = binaryDV.maxDecodeBytes();
+                long bytesToCharge = binaryDV.bytesToCharge();
                 long upperBound = ES819Version3TSDBDocValuesFormat.BINARY_DV_BLOCK_BYTES_THRESHOLD_DEFAULT + (long) Integer.BYTES
                     * (ES819Version3TSDBDocValuesFormat.BINARY_DV_BLOCK_COUNT_THRESHOLD_DEFAULT + 1);
-                assertTrue("a compressed binary field must report a positive decode-bytes hint", maxDecodeBytes > 0);
-                assertTrue("the real hint must never exceed the format's configured worst case", maxDecodeBytes <= upperBound);
+                assertTrue("a compressed binary field must report a positive decode-bytes hint", bytesToCharge > 0);
+                assertTrue("the real hint must never exceed the format's configured worst case", bytesToCharge <= upperBound);
             }
         }
     }

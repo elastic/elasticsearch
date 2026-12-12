@@ -265,9 +265,13 @@ public final class VersionsAndSeqNoResolver {
         long prevMaxTimestamp = Long.MAX_VALUE;
         for (int s = 0; s < leaves.size() && remaining > 0; s++) {
             final LeafReaderContext leaf = leaves.get(s);
-            assert prevMaxTimestamp >= lookups[leaf.ord].maxTimestamp;
-            prevMaxTimestamp = lookups[leaf.ord].maxTimestamp;
-            remaining -= lookups[leaf.ord].timeSeriesBatchLookupVersion(leaf, sortedUids, sortedTimestamps, sortedLoadSeqNo, sortedResults);
+            final PerThreadIDVersionAndSeqNoLookup lookup = lookups[leaf.ord];
+            if (lookup.hasTimestampRange() == false) {
+                continue;
+            }
+            assert prevMaxTimestamp >= lookup.maxTimestamp;
+            prevMaxTimestamp = lookup.maxTimestamp;
+            remaining -= lookup.timeSeriesBatchLookupVersion(leaf, sortedUids, sortedTimestamps, sortedLoadSeqNo, sortedResults);
         }
 
         // Map sorted results back to the caller's original index order, replacing the
@@ -317,7 +321,7 @@ public final class VersionsAndSeqNoResolver {
         for (final LeafReaderContext leaf : leaves) {
             PerThreadIDVersionAndSeqNoLookup lookup = lookups[leaf.ord];
             assert lookup.loadedTimestampRange;
-            assert prevMaxTimestamp >= lookup.maxTimestamp;
+            assert lookup.hasTimestampRange() == false || prevMaxTimestamp >= lookup.maxTimestamp;
             if (timestamp < lookup.minTimestamp) {
                 continue;
             }

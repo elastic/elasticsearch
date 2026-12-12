@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.sql.cli.Cli;
 import org.elasticsearch.xpack.sql.cli.CliTerminal;
 import org.elasticsearch.xpack.sql.cli.JLineTerminal;
 import org.jline.terminal.impl.ExternalTerminal;
+import org.jline.utils.InfoCmp;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -55,6 +56,19 @@ import static org.junit.Assert.fail;
 public class EmbeddedCli implements Closeable {
     private static final Logger logger = LogManager.getLogger(EmbeddedCli.class);
 
+    /**
+     * What jLine writes when it stops editing a line, so the first line of a command's output starts with it.
+     * The esc characters are left out like {@link #readLine()} does.
+     */
+    public static final String LINE_EDIT_END = "[?1l>[?1000l[?1002l[?1003l[?1005l[?1006l[?1015l[?1016l[?2004l";
+
+    private static final String TERMINAL_TYPE = "xterm-256color";
+
+    static {
+        // jLine would otherwise ask the host's infocmp, and the expected escape sequences would depend on the host
+        InfoCmp.setLoadedInfoCmp(TERMINAL_TYPE, InfoCmp.getDefaultInfoCmp(TERMINAL_TYPE));
+    }
+
     private final Thread exec;
     private final Cli cli;
     private final AtomicInteger returnCode = new AtomicInteger(Integer.MIN_VALUE);
@@ -91,7 +105,7 @@ public class EmbeddedCli implements Closeable {
         PipedInputStream incoming = new PipedInputStream();
         PipedOutputStream cliOut = new PipedOutputStream(incoming);
         CliTerminal cliTerminal = new JLineTerminal(
-            new ExternalTerminal("test", "xterm-256color", cliIn, cliOut, StandardCharsets.UTF_8),
+            new ExternalTerminal("test", TERMINAL_TYPE, cliIn, cliOut, StandardCharsets.UTF_8),
             false
         );
         cli = new Cli(cliTerminal) {};
@@ -180,7 +194,7 @@ public class EmbeddedCli implements Closeable {
                      * emit some state reset escape sequences before the
                      * prompt for the password.
                      */
-                    passwordPrompt = "[?1l>[?1000l[?2004l[?1h=[?2004hpassword: ";
+                    passwordPrompt = LINE_EDIT_END + "[?1h=[?2004hpassword: ";
                 }
                 assertEquals(passwordPrompt, readUntil(s -> s.endsWith(": ")));
                 out.write(security.password + "\n");
@@ -322,7 +336,7 @@ public class EmbeddedCli implements Closeable {
         // Every line gets an extra new line because, I dunno, but it looks right in the CLI
         result.add("");
         for (int i = 1; i < commandLines.size(); i++) {
-            result.add("[?1l>[?1000l[?2004l[?1h=[?2004h[33m   | [0m" + commandLines.get(i));
+            result.add(LINE_EDIT_END + "[?1h=[?2004h[33m   | [0m" + commandLines.get(i));
             // Every line gets an extra new line because, I dunno, but it looks right in the CLI
             result.add("");
         }

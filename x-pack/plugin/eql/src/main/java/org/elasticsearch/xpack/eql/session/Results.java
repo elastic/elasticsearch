@@ -12,11 +12,13 @@ import org.apache.lucene.search.TotalHits.Relation;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence;
 import org.elasticsearch.xpack.eql.session.Payload.Type;
 
 import java.util.List;
+import java.util.Map;
 
 public class Results {
 
@@ -26,13 +28,19 @@ public class Results {
     private final TimeValue tookTime;
     private final Type type;
     private final List<ShardSearchFailure> shardFailures;
+    private final List<EqlClusterShards> clusterShards;
     private final DirectoryMetrics directoryMetrics;
+    private final Map<String, List<ShardSearchFailure>> skippedClusters;
 
     public static Results fromPayload(Payload payload) {
-        return fromPayload(payload, DirectoryMetrics.EMPTY);
+        return fromPayload(payload, DirectoryMetrics.EMPTY, Map.of());
     }
 
-    public static Results fromPayload(Payload payload, DirectoryMetrics directoryMetrics) {
+    public static Results fromPayload(
+        Payload payload,
+        DirectoryMetrics directoryMetrics,
+        Map<String, List<ShardSearchFailure>> skippedClusters
+    ) {
         List<?> values = payload.values();
         return new Results(
             new TotalHits(values.size(), Relation.EQUAL_TO),
@@ -41,7 +49,9 @@ public class Results {
             values,
             payload.resultType(),
             payload.shardFailures(),
-            directoryMetrics
+            payload.clusterShards(),
+            directoryMetrics,
+            skippedClusters
         );
     }
 
@@ -52,7 +62,9 @@ public class Results {
         List<?> results,
         Type type,
         List<ShardSearchFailure> shardFailures,
-        DirectoryMetrics directoryMetrics
+        List<EqlClusterShards> clusterShards,
+        DirectoryMetrics directoryMetrics,
+        Map<String, List<ShardSearchFailure>> skippedClusters
     ) {
         this.totalHits = totalHits;
         this.tookTime = tookTime;
@@ -60,7 +72,9 @@ public class Results {
         this.results = results;
         this.type = type;
         this.shardFailures = shardFailures;
+        this.clusterShards = List.copyOf(clusterShards);
         this.directoryMetrics = directoryMetrics;
+        this.skippedClusters = skippedClusters;
     }
 
     public TotalHits totalHits() {
@@ -81,8 +95,16 @@ public class Results {
         return shardFailures;
     }
 
+    public List<EqlClusterShards> clusterShards() {
+        return clusterShards;
+    }
+
     public DirectoryMetrics directoryMetrics() {
         return directoryMetrics;
+    }
+
+    public Map<String, List<ShardSearchFailure>> skippedClusters() {
+        return skippedClusters;
     }
 
     public TimeValue tookTime() {

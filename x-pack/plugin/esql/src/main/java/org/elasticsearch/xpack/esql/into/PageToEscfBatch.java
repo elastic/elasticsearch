@@ -112,7 +112,14 @@ final class PageToEscfBatch {
             case DOUBLE -> row.doubleField(name, ((DoubleBlock) block).getDouble(index));
             case DENSE_VECTOR -> row.doubleField(name, Double.parseDouble(Float.toString(((FloatBlock) block).getFloat(index))));
             case BOOLEAN -> row.booleanField(name, ((BooleanBlock) block).getBoolean(index));
-            case UNSIGNED_LONG -> row.longField(name, unsignedLong(block, index));
+            case UNSIGNED_LONG -> {
+                long encoded = ((LongBlock) block).getLong(index);
+                if (fitsInLong(encoded)) {
+                    row.longField(name, NumericUtils.unsignedLongAsLongExact(encoded));
+                } else {
+                    row.stringField(name, unsignedLongText(encoded));
+                }
+            }
             case KEYWORD -> row.stringField(name, copyUtf8(((BytesRefBlock) block).getBytesRef(index, scratch)));
             case SOURCE -> {
                 byte[] packed = keyValue(((BytesRefBlock) block).getBytesRef(index, scratch));
@@ -168,10 +175,20 @@ final class PageToEscfBatch {
             }
             case UNSIGNED_LONG -> {
                 LongBlock longs = (LongBlock) block;
+                byte[] types = new byte[count];
                 for (int i = 0; i < count; i++) {
-                    numeric[i] = unsignedLong(longs, start + i);
+                    long encoded = longs.getLong(start + i);
+                    if (fitsInLong(encoded)) {
+                        types[i] = SourceValueType.LONG;
+                        numeric[i] = NumericUtils.unsignedLongAsLongExact(encoded);
+                    } else {
+                        types[i] = SourceValueType.STRING;
+                        vars[i] = unsignedLongText(encoded);
+                    }
                 }
-                yield SourceValueType.LONG;
+                var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, numeric, vars, count, false);
+                row.arrayField(name, packed.arrayType(), packed.packed());
+                yield null;
             }
             case DENSE_VECTOR -> {
                 FloatBlock floats = (FloatBlock) block;
@@ -237,16 +254,19 @@ final class PageToEscfBatch {
         return new XContentString.UTF8Bytes(copy);
     }
 
-    private static long unsignedLong(Block block, int index) {
-        return unsignedLong((LongBlock) block, index);
+    /**
+     * Whether an {@code unsigned_long} is at most {@link Long#MAX_VALUE}, so that it fits in a long. ES|QL keeps it as a long with its
+     * sign bit flipped (see {@link NumericUtils#TWOS_COMPLEMENT_BITMASK}), so the values that fit are the negative ones.
+     */
+    private static boolean fitsInLong(long encodedUnsignedLong) {
+        return encodedUnsignedLong < 0;
     }
 
-    private static long unsignedLong(LongBlock block, int index) {
-        long encoded = block.getLong(index);
-        if (encoded >= 0) {
-            throw new EsqlIllegalArgumentException("INTO cannot write unsigned_long values above Long.MAX_VALUE");
-        }
-        return NumericUtils.unsignedLongAsLongExact(encoded);
+    // A value above Long.MAX_VALUE has no long, so it goes as its decimal string, which an unsigned_long field parses exactly. A field
+    // that is not mapped explicitly takes its type from the first value it sees, so it becomes a text field when that is such a value.
+    private static XContentString.UTF8Bytes unsignedLongText(long encodedUnsignedLong) {
+        String text = NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString();
+        return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
     }
 
     @Nullable

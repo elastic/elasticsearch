@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -38,8 +39,11 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.compute.operator.AbstractPageMappingOperator;
+import org.elasticsearch.compute.operator.CapturingExternalSourceStatus;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.DriverSleeps;
+import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -139,7 +143,7 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
 
     @Override
     protected NamedWriteableRegistry getNamedWriteableRegistry() {
-        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY));
+        return new NamedWriteableRegistry(List.of(AbstractPageMappingOperator.Status.ENTRY, ExternalStatus.ENTRY));
     }
 
     @Override
@@ -824,6 +828,54 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
             try (EsqlQueryResponse copy = copyInstance(response, beforeDriverNanos)) {
                 assertThat(copy.cpuNanos(), equalTo(8888L));
                 assertThat(copy.driverNanos(), equalTo(0L));
+            }
+        }
+    }
+
+    public void testBytesScannedRecoveredWhenAsyncResponseUsesOldVersion() throws IOException {
+        DriverProfile driver = new DriverProfile(
+            "test",
+            "cluster",
+            "node",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            List.of(new OperatorStatus("external", new ExternalStatus(30))),
+            DriverSleeps.empty()
+        );
+        EsqlExecutionInfo executionInfo = createExecutionInfo();
+        executionInfo.queryProfile().bytesScanned(60);
+        try (
+            EsqlQueryResponse response = new EsqlQueryResponse(
+                List.of(new ColumnInfoImpl("foo", "integer", null)),
+                List.of(new Page(blockFactory.newIntArrayVector(new int[] { 40 }, 1).asBlock())),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                new EsqlQueryResponse.Profile(List.of(driver, driver), List.of(), null),
+                false,
+                "async-id",
+                false,
+                true,
+                ZoneOffset.UTC,
+                0,
+                0,
+                executionInfo,
+                null
+            )
+        ) {
+            TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+            try (EsqlQueryResponse copy = copyInstance(response, before)) {
+                assertThat(copy.getExecutionInfo().queryProfile().bytesScanned(), equalTo(60L));
             }
         }
     }
@@ -1713,6 +1765,39 @@ public class EsqlQueryResponseTests extends AbstractChunkedSerializingTestCase<E
                     "minimumTransportVersion" : {}
                   }
                 }""", minimumVersion == null ? "null" : minimumVersion.id())));
+        }
+    }
+
+    private record ExternalStatus(long bytesRead) implements Operator.Status, CapturingExternalSourceStatus {
+        private static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+            Operator.Status.class,
+            "test_external",
+            in -> new ExternalStatus(in.readVLong())
+        );
+
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
+        @Override
+        public String getWriteableName() {
+            return ENTRY.name;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.minimumCompatible();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVLong(bytesRead);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
         }
     }
 

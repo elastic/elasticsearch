@@ -34,6 +34,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -120,6 +121,11 @@ public class BlobUploadTests extends ESTestCase {
         public InputStream openRangedStream(long offset, long length) {
             throw new UnsupportedOperationException("ranged streams are not supported");
         }
+
+        @Override
+        public void getBytesByRange(long offset, long length, OutputStream output) throws IOException {
+            output.write(bytes, Math.toIntExact(offset), Math.toIntExact(length));
+        }
     }
 
     private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
@@ -182,6 +188,32 @@ public class BlobUploadTests extends ESTestCase {
             assertThat(blob.wholeStreamsOpened.get(), equalTo(1));
             assertThat(blob.refCount(), equalTo(1));
             assertBusy(() -> assertUploadDurationRecorded(false));
+        }
+    }
+
+    public void testMergeBlobIsUploadedAndRecordedWithTheMergeKind() throws Exception {
+        final long primaryTerm = randomLongBetween(1, 42);
+        try (var node = node(primaryTerm)) {
+            final var blob = new TestBlob(node.shardId, primaryTerm, randomBytes());
+            final var listener = new SubscribableListener<UploadTiming>();
+
+            node.objectStoreService.uploadMergeBlob(container(node, primaryTerm), blob, listener);
+            safeAwait(listener);
+
+            assertArrayEquals(blob.bytes, readBlob(container(node, primaryTerm), blob.blob().blobName()));
+            final var uploadDurations = measurements(UPLOAD_DURATION);
+            assertThat(uploadDurations, hasSize(1));
+            assertThat(
+                uploadDurations.getFirst().attributes(),
+                equalTo(
+                    Map.of(
+                        ObjectStoreService.UPLOAD_KIND_ATTRIBUTE_KEY,
+                        ObjectStoreService.MERGE_UPLOAD_KIND,
+                        ObjectStoreService.UPLOAD_SUCCESS_ATTRIBUTE_KEY,
+                        true
+                    )
+                )
+            );
         }
     }
 

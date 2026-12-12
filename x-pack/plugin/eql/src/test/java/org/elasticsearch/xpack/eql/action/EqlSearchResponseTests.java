@@ -26,6 +26,7 @@ import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.RandomObjects;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
@@ -45,12 +46,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.common.xcontent.XContentHelper.toXContent;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -295,7 +299,13 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
                     if (fetchFields.isEmpty() && randomBoolean()) {
                         fetchFields = null;
                     }
-                    hits.add(new Event(String.valueOf(i), randomAlphaOfLength(10), bytes, fetchFields, false));
+                    EventDocReference docReference = randomBoolean()
+                        ? new EventDocReference(
+                            new ShardId(randomAlphaOfLength(5), IndexMetadata.INDEX_UUID_NA_VALUE, randomIntBetween(0, 5)),
+                            randomNonNegativeInt()
+                        )
+                        : null;
+                    hits.add(new Event(String.valueOf(i), randomAlphaOfLength(10), bytes, fetchFields, false, docReference));
                 }
             }
         }
@@ -354,6 +364,35 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
         return EqlSearchResponse::new;
     }
 
+    public void testClusterShardsRoundTrip() throws IOException {
+        List<EqlClusterShards> shards = List.of(new EqlClusterShards("", 3, 2, 1, 0), new EqlClusterShards("remote", 4, 4, 0, 0));
+        EqlSearchResponse response = new EqlSearchResponse(EqlSearchResponse.Hits.EMPTY, 5, false, List.of(), shards);
+        try {
+            EqlSearchResponse deserialized = copyWriteable(
+                response,
+                new NamedWriteableRegistry(List.of()),
+                EqlSearchResponse::new,
+                TransportVersion.current()
+            );
+            try {
+                assertThat(deserialized.clusterShards(), equalTo(shards));
+                assertThat(deserialized.took(), equalTo(5L));
+            } finally {
+                deserialized.decRef();
+            }
+            TransportVersion before = TransportVersionUtils.getPreviousVersion(EqlSearchResponse.EQL_RESPONSE_CLUSTER_SHARDS);
+            EqlSearchResponse old = copyWriteable(response, new NamedWriteableRegistry(List.of()), EqlSearchResponse::new, before);
+            try {
+                assertThat(old.clusterShards(), empty());
+                assertThat(old.took(), equalTo(5L));
+            } finally {
+                old.decRef();
+            }
+        } finally {
+            response.decRef();
+        }
+    }
+
     public void testDirectoryMetricsSerializationRoundTrip() throws IOException {
         long bytesRead = randomNonNegativeLong();
         EqlSearchResponse response = createTestInstance();
@@ -367,6 +406,37 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
                 assertEquals(bytesRead, deserialized.directoryMetrics().metrics(StoreMetrics.NAME).cast(StoreMetrics.class).getBytesRead());
             } finally {
                 deserialized.decRef();
+            }
+        } finally {
+            response.decRef();
+        }
+    }
+
+    public void testSkippedClustersSerialization() throws IOException {
+        Map<String, List<ShardSearchFailure>> skipped = Map.of(
+            "remote1",
+            List.of(new ShardSearchFailure(new IllegalStateException("remote1 lost"))),
+            "remote2",
+            List.of()
+        );
+        EqlSearchResponse response = createTestInstance();
+        response.setSkippedClusters(skipped);
+        try {
+            EqlSearchResponse current = copyWriteable(response, getNamedWriteableRegistry(), EqlSearchResponse::new);
+            try {
+                assertEquals(Set.of("remote1", "remote2"), current.skippedClusters().keySet());
+                assertEquals(1, current.skippedClusters().get("remote1").size());
+                assertThat(current.skippedClusters().get("remote1").get(0).reason(), containsString("remote1 lost"));
+                assertEquals(List.of(), current.skippedClusters().get("remote2"));
+            } finally {
+                current.decRef();
+            }
+            TransportVersion before = TransportVersionUtils.getPreviousVersion(EqlSearchResponse.EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS);
+            EqlSearchResponse older = copyWriteable(response, getNamedWriteableRegistry(), EqlSearchResponse::new, before);
+            try {
+                assertEquals(Map.of(), older.skippedClusters());
+            } finally {
+                older.decRef();
             }
         } finally {
             response.decRef();
@@ -393,7 +463,7 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
             hits = new EqlSearchResponse.Hits(randomEvents(xType), null, totalHits);
         }
         if (randomBoolean()) {
-            return new EqlSearchResponse(hits, randomIntBetween(0, 1001), randomBoolean(), List.of());
+            return new EqlSearchResponse(hits, randomIntBetween(0, 1001), randomBoolean(), List.of(), randomClusterShards());
         } else {
             return new EqlSearchResponse(
                 hits,
@@ -402,7 +472,8 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
                 randomAlphaOfLength(10),
                 randomBoolean(),
                 randomBoolean(),
-                List.of()
+                List.of(),
+                randomClusterShards()
             );
         }
     }
@@ -426,7 +497,7 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
             hits = new EqlSearchResponse.Hits(null, seq, totalHits);
         }
         if (randomBoolean()) {
-            return new EqlSearchResponse(hits, randomIntBetween(0, 1001), randomBoolean(), List.of());
+            return new EqlSearchResponse(hits, randomIntBetween(0, 1001), randomBoolean(), List.of(), randomClusterShards());
         } else {
             return new EqlSearchResponse(
                 hits,
@@ -435,9 +506,21 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
                 randomAlphaOfLength(10),
                 randomBoolean(),
                 randomBoolean(),
-                List.of()
+                List.of(),
+                randomClusterShards()
             );
         }
+    }
+
+    private static List<EqlClusterShards> randomClusterShards() {
+        if (randomBoolean()) {
+            return List.of();
+        }
+        return randomList(
+            1,
+            3,
+            () -> new EqlClusterShards(randomAlphaOfLengthBetween(1, 8), randomInt(8), randomInt(8), randomInt(8), randomInt(8))
+        );
     }
 
     private static List<Supplier<Object[]>> getKeysGenerators() {
@@ -472,6 +555,9 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
             }
         }
 
+        List<EqlClusterShards> clusterShards = version.supports(EqlSearchResponse.EQL_RESPONSE_CLUSTER_SHARDS)
+            ? instance.clusterShards()
+            : List.of();
         return new EqlSearchResponse(
             new EqlSearchResponse.Hits(mutatedEvents, mutatedSequences, instance.hits().totalHits()),
             instance.took(),
@@ -479,7 +565,8 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
             instance.id(),
             instance.isRunning(),
             instance.isPartial(),
-            List.of()
+            List.of(),
+            clusterShards
         );
     }
 
@@ -487,9 +574,11 @@ public class EqlSearchResponseTests extends AbstractBWCWireSerializingTestCase<E
         if (original == null || original.isEmpty()) {
             return original;
         }
+        boolean keepDocReferences = version.supports(EqlSearchResponse.EQL_EXTERNAL_POINT_IN_TIME);
         List<Event> mutatedEvents = new ArrayList<>(original.size());
         for (Event e : original) {
-            mutatedEvents.add(new Event(e.index(), e.id(), e.source(), e.fetchFields(), e.missing()));
+            EventDocReference docReference = keepDocReferences ? e.docReference() : null;
+            mutatedEvents.add(new Event(e.index(), e.id(), e.source(), e.fetchFields(), e.missing(), docReference));
         }
         return mutatedEvents;
     }

@@ -18,7 +18,6 @@ import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.http.HttpServerTransport;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.rest.RestUtils;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
@@ -64,7 +63,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceValidationAndRequirement() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-index-it");
         create.setJsonEntity("""
             {
@@ -107,7 +105,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceRejectedWhenSettingDisabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-index-disabled");
         create.setJsonEntity("""
             {
@@ -128,7 +125,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testRoutingRejectedWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-index-routing-rejected");
         create.setJsonEntity("""
             {
@@ -150,20 +146,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(response, containsString("use [_slice] instead"));
     }
 
-    public void testSliceParamRejectedWhenFeatureFlagDisabled() throws Exception {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        Request request = new Request("POST", "/test_index/s1/_doc/1");
-        request.setJsonEntity("""
-            {
-              "field": "value"
-            }""");
-        ResponseException exception = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
-        String response = Streams.copyToString(new InputStreamReader(exception.getResponse().getEntity().getContent(), UTF_8));
-        assertThat(response, containsString("request does not support [_slice]"));
-    }
-
     public void testSliceFieldAliasWorksForQueries() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-query-filter-it");
         create.setJsonEntity("""
             {
@@ -197,6 +180,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         getRestClient().performRequest(new Request("POST", "/slice-query-filter-it/_refresh"));
 
         Request filterBySlice = new Request("GET", "/slice-query-filter-it/_search");
+        filterBySlice.addParameter("_slice", "s1,s2");
         filterBySlice.setJsonEntity("""
             {
               "size": 0,
@@ -211,6 +195,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(filterResponsePath.evaluate("hits.total.value"), equalTo(2));
 
         Request prefixBySlice = new Request("GET", "/slice-query-filter-it/_search");
+        prefixBySlice.addParameter("_slice", "s1,s2");
         prefixBySlice.setJsonEntity("""
             {
               "size": 0,
@@ -226,7 +211,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceQueryBehavesAsUnmappedWhenSliceDisabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-query-disabled-it");
         create.setJsonEntity("""
             {
@@ -275,7 +259,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceQueryThrowsWhenUnmappedFieldsDisallowed() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-query-disabled-strict-unmapped-it");
         create.setJsonEntity("""
             {
@@ -310,8 +293,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(termResponse, containsString("No field mapping can be found for the field with name [_slice]"));
     }
 
-    public void testSearchUrlWithoutSliceDefaultsToAllWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testSearchUrlRequiresSliceWhenSliceEnabled() throws Exception {
         Request create = new Request("PUT", "/slice-search-url-required-it");
         create.setJsonEntity("""
             {
@@ -337,12 +319,10 @@ public class RestIndexActionIT extends ESIntegTestCase {
                 "match_all": {}
               }
             }""");
-        Response response = getRestClient().performRequest(searchMissingSlice);
-        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+        assertSliceRequired(searchMissingSlice);
     }
 
     public void testSearchUrlRoutingRejectedWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-search-url-routing-rejected-it");
         create.setJsonEntity("""
             {
@@ -375,8 +355,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(response, containsString("use [_slice] instead"));
     }
 
-    public void testCountUrlWithoutSliceDefaultsToAllWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testCountUrlRequiresSliceWhenSliceEnabled() throws Exception {
         Request create = new Request("PUT", "/slice-count-url-required-it");
         create.setJsonEntity("""
             {
@@ -402,12 +381,10 @@ public class RestIndexActionIT extends ESIntegTestCase {
                 "match_all": {}
               }
             }""");
-        Response countResponse = getRestClient().performRequest(countMissingSlice);
-        assertThat(countResponse.getStatusLine().getStatusCode(), equalTo(200));
+        assertSliceRequired(countMissingSlice);
     }
 
     public void testCountUrlRoutingRejectedWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-count-url-routing-rejected-it");
         create.setJsonEntity("""
             {
@@ -441,7 +418,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testCountUrlSliceFilterIsAdditiveToQueryFilter() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-count-url-additive-filter-it");
         create.setJsonEntity("""
             {
@@ -490,8 +466,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(objectPath.evaluate("count"), equalTo(1));
     }
 
-    public void testSearchPitWithoutSliceSucceedsWhenSliceEnabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testOpenPitRequiresSliceWhenSliceEnabled() throws Exception {
         Request create = new Request("PUT", "/slice-search-pit-it");
         create.setJsonEntity("""
             {
@@ -512,17 +487,10 @@ public class RestIndexActionIT extends ESIntegTestCase {
 
         Request openPit = new Request("POST", "/slice-search-pit-it/_pit");
         openPit.addParameter("keep_alive", "1m");
-        Response pitResponse = getRestClient().performRequest(openPit);
-        assertThat(pitResponse.getStatusLine().getStatusCode(), equalTo(200));
-
-        String pitId = ObjectPath.createFromResponse(pitResponse).evaluate("id");
-        Request closePit = new Request("DELETE", "/_pit");
-        closePit.setJsonEntity("{\"id\":\"" + pitId + "\"}");
-        getRestClient().performRequest(closePit);
+        assertSliceRequired(openPit);
     }
 
     public void testSearchUrlSliceReturnsNoHitsWhenNoSliceEnabledIndices() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-search-url-disabled-it");
         create.setJsonEntity("""
             {
@@ -558,7 +526,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSearchUrlSliceAcceptedForMixedIndicesAndAppliesGlobalFilter() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request createEnabled = new Request("PUT", "/slice-search-url-mixed-enabled-it");
         createEnabled.setJsonEntity("""
             {
@@ -617,7 +584,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSearchUrlSliceFilterIsAdditiveToQueryFilter() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-search-url-additive-filter-it");
         create.setJsonEntity("""
             {
@@ -666,7 +632,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSearchUrlSliceSupportsMultipleValues() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-search-url-multiple-values-it");
         create.setJsonEntity("""
             {
@@ -723,67 +688,7 @@ public class RestIndexActionIT extends ESIntegTestCase {
         assertThat(objectPath.evaluate("hits.hits.1._id"), equalTo("2"));
     }
 
-    public void testSearchUrlSliceAllReturnsAllDocumentsAcrossSlices() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        Request create = new Request("PUT", "/slice-search-url-all-slices-it");
-        create.setJsonEntity("""
-            {
-              "settings": {
-                "index.slice.enabled": true,
-                "number_of_shards": 1
-              }
-            }""");
-        getRestClient().performRequest(create);
-
-        Request indexS1 = new Request("POST", "/slice-search-url-all-slices-it/s1/_doc/1");
-        indexS1.setJsonEntity("""
-            {
-              "field": "a",
-              "seq": 1
-            }""");
-        getRestClient().performRequest(indexS1);
-
-        Request indexS2 = new Request("POST", "/slice-search-url-all-slices-it/s2/_doc/2");
-        indexS2.setJsonEntity("""
-            {
-              "field": "b",
-              "seq": 2
-            }""");
-        getRestClient().performRequest(indexS2);
-
-        Request indexS3 = new Request("POST", "/slice-search-url-all-slices-it/s3/_doc/3");
-        indexS3.setJsonEntity("""
-            {
-              "field": "c",
-              "seq": 3
-            }""");
-        getRestClient().performRequest(indexS3);
-        getRestClient().performRequest(new Request("POST", "/slice-search-url-all-slices-it/_refresh"));
-
-        Request searchAllSlices = new Request("GET", "/slice-search-url-all-slices-it/_search");
-        searchAllSlices.setJsonEntity("""
-            {
-              "query": {
-                "match_all": {}
-              },
-              "sort": [
-                {
-                  "seq": {
-                    "order": "asc"
-                  }
-                }
-              ]
-            }""");
-        Response response = getRestClient().performRequest(searchAllSlices);
-        ObjectPath objectPath = ObjectPath.createFromResponse(response);
-        assertThat(objectPath.evaluate("hits.total.value"), equalTo(3));
-        assertThat(objectPath.evaluate("hits.hits.0._id"), equalTo("1"));
-        assertThat(objectPath.evaluate("hits.hits.1._id"), equalTo("2"));
-        assertThat(objectPath.evaluate("hits.hits.2._id"), equalTo("3"));
-    }
-
     public void testSliceRequirementAndValidationForGetAndDelete() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-get-delete-enabled");
         create.setJsonEntity("""
             {
@@ -832,7 +737,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceRequirementAndValidationForExplain() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request createEnabled = new Request("PUT", "/slice-explain-enabled");
         createEnabled.setJsonEntity("""
             {
@@ -948,7 +852,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceRejectedForGetAndDeleteWhenSettingDisabled() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Request create = new Request("PUT", "/slice-get-delete-disabled");
         create.setJsonEntity("""
             {
@@ -977,8 +880,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceBehaviorRespectsIndexTemplateSetting() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-
         final String disabledTemplateName = "slice-template-disabled-" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
         final String disabledPattern = "slice-template-disabled-" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT) + "-*";
         final String disabledIndex = disabledPattern.replace("*", "000001");
@@ -1034,7 +935,6 @@ public class RestIndexActionIT extends ESIntegTestCase {
     }
 
     public void testSliceProvenanceValidationViaCoordinatingOnlyNode() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         final String coordinatorNode = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
         final RestClient restClient = getRestClient();
         final List<Node> originalNodes = restClient.getNodes();
@@ -1106,5 +1006,12 @@ public class RestIndexActionIT extends ESIntegTestCase {
         } finally {
             restClient.setNodes(originalNodes);
         }
+    }
+
+    private static void assertSliceRequired(Request request) throws Exception {
+        ResponseException exception = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
+        assertThat(exception.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        String response = Streams.copyToString(new InputStreamReader(exception.getResponse().getEntity().getContent(), UTF_8));
+        assertThat(response, containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 }

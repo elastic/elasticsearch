@@ -503,8 +503,8 @@ final class PrefetchedRowGroupBuilder {
         }
 
         ByteBuffer slice(long fileOffset, int length, String columnPath, int pageIndex) {
-            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = chunks.floorEntry(fileOffset);
-            if (entry == null || entry.getValue().covers(fileOffset, length) == false) {
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = ColumnChunkPrefetcher.findCoveringChunk(chunks, fileOffset, length);
+            if (chunk == null) {
                 throw new IllegalStateException(
                     "prefetched data does not cover offset="
                         + fileOffset
@@ -518,12 +518,7 @@ final class PrefetchedRowGroupBuilder {
                         + rowGroupOrdinal
                 );
             }
-            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
-            int offsetInChunk = (int) (fileOffset - chunk.offset());
-            ByteBuffer src = chunk.data().duplicate();
-            src.position(offsetInChunk);
-            src.limit(offsetInChunk + length);
-            return src.slice();
+            return chunk.slice(fileOffset, length);
         }
 
         ByteBufferPageHeaderStream openStream(long fileOffset, long totalLength, String columnPath) {

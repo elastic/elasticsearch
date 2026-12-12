@@ -24,9 +24,6 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.brotli.BrotliDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DecompressionCodec;
@@ -37,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasource.snappy.SnappyDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.zstd.ZstdDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -67,6 +65,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -134,10 +133,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.ndjson.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(
             new NdJsonFormatReader(Settings.EMPTY, blockFactory, schema),
             new GzipDecompressionCodec()
@@ -179,10 +175,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             new DrainSimulatingStorageObject.Tracking(),
             StoragePath.of("s3://bucket/data.csv.gz")
         );
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.KEYWORD, false), datasetColumn("b", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec())
             .withHeaderBindingByProvenance(true);
         assertThat(reader, Matchers.instanceOf(CompressionDelegatingFormatReader.class));
@@ -213,10 +206,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.csv.gz"));
 
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
         FormatReader reader = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(List.of("id", "name"))
@@ -306,11 +296,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         );
     }
 
-    private static List<Attribute> idNameSchema() {
-        return List.of(
-            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD)
-        );
+    private static List<DatasetField> idNameSchema() {
+        return List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("name", DataType.KEYWORD, false));
     }
 
     private static byte[] largeCsvOrTsv(char delimiter) {
@@ -722,34 +709,43 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Schema inference counts decoded bytes. A small decoded cap on a large .csv.gz must abort the
-     * compressed GET rather than inflate the whole object onto the coordinator.
+     * Schema inference counts decoded bytes. A small decoded cap on a large .csv.gz ranges the
+     * compressed GET and drains that prefix. It does not inflate the rest of the object.
      */
     public void testGzipCsvMetadataStopsAtDecodedByteCap() throws IOException {
         StringBuilder csv = new StringBuilder("id,name,value\n");
         for (int i = 0; i < 200_000; i++) {
             csv.append(i).append(",n_").append(i).append(',').append(i * 1.5).append('\n');
         }
-        byte[] compressed = gzip(csv.toString().getBytes(StandardCharsets.UTF_8));
+        byte[] plain = csv.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] compressed = gzip(plain);
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.csv.gz"));
         FormatReader reader = new CompressionDelegatingFormatReader(
-            new CsvFormatReader(blockFactory).withSchemaSampleBytes(4096),
+            new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024),
             new GzipDecompressionCodec()
         );
 
-        reader.metadata(object);
-        assertTrue("decoded-byte cap must abort the gzip GET", tracking.aborted.get());
+        List<DatasetField> compressedSchema = reader.metadata(object).schema();
+        List<DatasetField> plainSchema = new CsvFormatReader(blockFactory).withSchemaSampleBytes(96 * 1024)
+            .metadata(new ByteArrayStorageObject(StoragePath.of("memory://data.csv"), plain, 0, plain.length))
+            .schema();
+        assertEquals(plainSchema.size(), compressedSchema.size());
+        for (int i = 0; i < plainSchema.size(); i++) {
+            assertEquals(plainSchema.get(i).name(), compressedSchema.get(i).name());
+            assertEquals(plainSchema.get(i).dataType(), compressedSchema.get(i).dataType());
+        }
+        assertEquals("a finished gzip sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue(tracking.endOfBodyRead.get());
         assertThat(
-            "decoded-byte cap must not drain the gzip GET; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
+            "decoded-byte cap must not read the rest of the gzip; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
             tracking.bytesConsumed.get(),
             Matchers.lessThan((long) compressed.length / 2)
         );
     }
 
     /**
-     * Same decoded-byte bound through gzip NDJSON: the inner reader wraps the inflated stream, so
-     * the compressed GET stops once ~4 KiB have been decoded.
+     * Same decoded-byte bound through gzip NDJSON: the compressed GET is a prefix, drained on close.
      */
     public void testGzipNdjsonMetadataStopsAtDecodedByteCap() throws IOException {
         StringBuilder ndjson = new StringBuilder();
@@ -760,14 +756,15 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(compressed, tracking, StoragePath.of("s3://bucket/data.ndjson.gz"));
         FormatReader reader = new CompressionDelegatingFormatReader(
-            new NdJsonFormatReader(null, blockFactory, null).withSchemaSampleBytes(4096),
+            new NdJsonFormatReader(null, blockFactory, null).withSchemaSampleBytes(96 * 1024),
             new GzipDecompressionCodec()
         );
 
         reader.metadata(object);
-        assertTrue("decoded-byte cap must abort the gzip GET", tracking.aborted.get());
+        assertEquals("a finished gzip sample drains, it does not abort", 0, tracking.abortCalls.get());
+        assertTrue(tracking.endOfBodyRead.get());
         assertThat(
-            "decoded-byte cap must not drain the gzip GET; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
+            "decoded-byte cap must not read the rest of the gzip; consumed " + tracking.bytesConsumed.get() + " of " + compressed.length,
             tracking.bytesConsumed.get(),
             Matchers.lessThan((long) compressed.length / 2)
         );

@@ -10,6 +10,7 @@ import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.blobcache.shared.SharedBytes;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.routing.allocation.SnapshotRestoreAllocationSettings;
@@ -45,6 +46,7 @@ import org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryReloc
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
@@ -302,4 +304,40 @@ public class StatelessPluginTests extends ESTestCase {
         };
     }
 
+    public void testHasTimestampFieldInMapping() {
+        final String dateType = randomFrom("date", "date_nanos");
+        assertTrue(StatelessPlugin.hasTimestampFieldInMapping(mapping(Map.of("@timestamp", Map.of("type", dateType)))));
+        assertTrue(
+            StatelessPlugin.hasTimestampFieldInMapping(
+                mapping(Map.of("@timestamp", Map.of("type", dateType), "field", Map.of("type", "keyword")))
+            )
+        );
+        // index and doc_values are not consulted. A non-date @timestamp counts too: a closed data stream cannot have
+        // one, and a regular closed index is backfilled to the minimal timestamp instead of unknown.
+        assertTrue(
+            StatelessPlugin.hasTimestampFieldInMapping(
+                mapping(Map.of("@timestamp", Map.of("type", dateType, "index", false, "doc_values", false)))
+            )
+        );
+        assertTrue(StatelessPlugin.hasTimestampFieldInMapping(mapping(Map.of("@timestamp", Map.of("type", "keyword")))));
+        assertTrue(StatelessPlugin.hasTimestampFieldInMapping(mapping(Map.of("@timestamp", Map.of("type", "long")))));
+        assertTrue(
+            StatelessPlugin.hasTimestampFieldInMapping(
+                mapping(Map.of("@timestamp", Map.of("type", "alias", "path", "ts"), "ts", Map.of("type", dateType)))
+            )
+        );
+        assertTrue(
+            StatelessPlugin.hasTimestampFieldInMapping(
+                mapping(Map.of("@timestamp", Map.of("properties", Map.of("value", Map.of("type", dateType)))))
+            )
+        );
+
+        assertFalse(StatelessPlugin.hasTimestampFieldInMapping(null));
+        assertFalse(StatelessPlugin.hasTimestampFieldInMapping(mapping(Map.of())));
+        assertFalse(StatelessPlugin.hasTimestampFieldInMapping(mapping(Map.of("field", Map.of("type", "keyword")))));
+    }
+
+    private static MappingMetadata mapping(Map<String, Object> properties) {
+        return properties.isEmpty() ? new MappingMetadata("_doc", Map.of()) : new MappingMetadata("_doc", Map.of("properties", properties));
+    }
 }

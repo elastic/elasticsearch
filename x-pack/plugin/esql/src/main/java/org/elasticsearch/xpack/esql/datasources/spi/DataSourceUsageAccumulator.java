@@ -258,7 +258,7 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[] queryTimeToFirstRow = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryDuration = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryFilesScanned = adders(BUCKET_COUNT);
-    private final LongAdder[] discoveryBytesScanned = adders(BUCKET_COUNT);
+    private final LongAdder[] discoveryBytesListed = adders(BUCKET_COUNT);
     private final LongAdder[] parseDuration = adders(BUCKET_COUNT);
     private final LongAdder[] parseSplitsScanned = adders(BUCKET_COUNT);
 
@@ -368,10 +368,14 @@ public final class DataSourceUsageAccumulator {
         bucketTime(queryTimeToFirstRow, Math.max(0L, millis));
     }
 
-    public void recordDiscovery(long durationMillis, long filesScanned, long bytesScanned) {
+    /**
+     * @param bytesListed total size of the files the listing found, before any pruning, projection or early stop: what
+     *                    discovery saw, not what a query read (that is {@link #recordBytes})
+     */
+    public void recordDiscovery(long durationMillis, long filesScanned, long bytesListed) {
         bucketTime(discoveryDuration, Math.max(0L, durationMillis));
         bucketCount(discoveryFilesScanned, Math.max(0L, filesScanned));
-        bucketCount(discoveryBytesScanned, Math.max(0L, bytesScanned));
+        bucketCount(discoveryBytesListed, Math.max(0L, bytesListed));
     }
 
     public void recordDiscoveryFailure() {
@@ -618,9 +622,9 @@ public final class DataSourceUsageAccumulator {
         return discoveryFilesScanned[bucket].sum();
     }
 
-    public long discoveryBytesScanned(int bucket) {
+    public long discoveryBytesListed(int bucket) {
         checkBucketIndex(bucket);
-        return discoveryBytesScanned[bucket].sum();
+        return discoveryBytesListed[bucket].sum();
     }
 
     public long parseDuration(int bucket) {

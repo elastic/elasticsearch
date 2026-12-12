@@ -34,10 +34,6 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
@@ -51,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -97,6 +94,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -106,6 +104,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.zip.GZIPOutputStream;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
@@ -255,9 +255,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         int parallelism
     ) throws Exception {
         InputStream stream = new ByteArrayInputStream(buildContent(500).getBytes(StandardCharsets.UTF_8));
-        List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> pinned = List.of(datasetColumn("line", DataType.KEYWORD, true));
         ExecutorService executor = Executors.newFixedThreadPool(6);
         try (
             CloseableIterator<Page> iter = StreamingParallelParsingCoordinator.parallelRead(
@@ -2014,9 +2012,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private static final long MTIME = 1_700_000_000_000L;
 
-        private static final List<Attribute> SCHEMA = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
         private final LineFormatReader delegate;
         private final String path;
@@ -2797,8 +2793,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
      * Same gated inter-chunk gap as {@link #testProducerLoopDoesNotDropRowsAcrossDeterministicPoisonGap}
      * but drained with production {@code tryAdvanceOrPark} (no {@code hasNext} fallback). A lone
      * POISON must park, not declare EOF. Wait until the drain parks at chunk 1 before opening the
-     * gate so a late chunk-0 POISON cannot skip the gap. Leftover empty-polls can start after drain;
-     * wait until {@code isExhausted()} is true rather than sampling it once (#164484).
+     * gate so a late chunk-0 POISON cannot skip the gap. Leftover empty-polls after drain are not
+     * producer work, so {@code isExhausted()} stays true (#164484).
      */
     public void testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap() throws Exception {
         int linesPerFile = 2000;
@@ -2843,8 +2839,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
             gate.countDown();
             List<String> rows = done.actionGet(TimeValue.timeValueSeconds(30));
-            assertBusy(() -> assertTrue("drain finished so the iterator must be exhausted", iter.isExhausted()));
             assertEquals("every row across the gated gap must be delivered", linesPerFile, rows.size());
+            assertTrue("drain finished so the iterator must be exhausted", iter.isExhausted());
             for (int i = 0; i < linesPerFile; i++) {
                 assertEquals("row order preserved across the gap", "line-" + String.format(Locale.ROOT, "%04d", i), rows.get(i));
             }
@@ -2861,22 +2857,22 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Leftover {@code runParserOnce} after an inline steal is counted only when it runs. Drain can
-     * already have every row while that empty-poll has incremented {@code tasksOutstanding}, so a
-     * one-shot {@code isExhausted()} is false (#164484). Do not count at submit: a rejected
-     * {@code execute} would stick the counter.
+     * Leftover {@code runParserOnce} after an inline steal empty-polls. That is not producer work:
+     * drain can already be at EOF with unstarted leftovers, and running them must not increment
+     * {@code tasksOutstanding} or flip {@code isExhausted()} (#164484). Do not count at submit: a
+     * rejected {@code execute} would stick the counter, and a drain waiting on queued leftovers
+     * deadlocks when it holds the only free pool slot.
      */
-    public void testIsExhaustedIsFalseWhileLeftoverEmptyPollIsInFlight() throws Exception {
+    public void testLeftoverEmptyPollDoesNotFlipExhausted() throws Exception {
         int linesPerFile = 2000;
         int chunkSize = 64;
         int batchSize = 8;
         int parsingParallelism = 4;
 
-        CountDownLatch leftoverCounted = new CountDownLatch(1);
-        CountDownLatch leftoverHold = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(6);
         AtomicReference<Runnable> segmentator = new AtomicReference<>();
         List<Runnable> parserTasks = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseEmptyPoll = new CountDownLatch(1);
         Executor executor = command -> {
             if (segmentator.compareAndSet(null, command)) {
                 pool.execute(command);
@@ -2885,6 +2881,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             parserTasks.add(command);
         };
         StreamingParallelParsingCoordinator.StreamingParallelIterator it = null;
+        Future<?> leftoverEmptyPoll = null;
         try {
             it = (StreamingParallelParsingCoordinator.StreamingParallelIterator) StreamingParallelParsingCoordinator.parallelRead(
                 new LineFormatReader(chunkSize),
@@ -2899,27 +2896,45 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             List<String> rows = drainLinesViaTryAdvanceOrPark(iter);
             assertEquals(linesPerFile, rows.size());
             assertFalse("dispatch must have submitted leftover parser tasks", parserTasks.isEmpty());
-            iter.afterConsumeChunkCount = () -> {
-                leftoverCounted.countDown();
+            assertTrue("drain EOF is not waiting on unstarted leftover empty-polls", iter.isExhausted());
+            CountDownLatch emptyPollReached = new CountDownLatch(1);
+            iter.afterEmptyPoll = () -> {
+                emptyPollReached.countDown();
                 try {
-                    if (leftoverHold.await(30, TimeUnit.SECONDS) == false) {
-                        throw new AssertionError("timed out holding leftover consumeChunk");
+                    if (releaseEmptyPoll.await(30, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out holding leftover empty-poll");
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new AssertionError("interrupted holding leftover consumeChunk", e);
+                    // CountDownLatch.await throws on a pre-set interrupt even when the latch is
+                    // already 0. finally's shutdownNow races the parked leftover after release.
+                    if (releaseEmptyPoll.getCount() > 0) {
+                        throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    }
                 }
             };
-            pool.execute(parserTasks.remove(0));
-            assertTrue("leftover parser never incremented tasksOutstanding", leftoverCounted.await(30, TimeUnit.SECONDS));
-            assertFalse("in-flight leftover empty-poll is not EOF", iter.isExhausted());
-            iter.afterConsumeChunkCount = null;
-            leftoverHold.countDown();
-            assertBusy(() -> assertTrue("leftover empty-poll finished so the iterator must be exhausted", iter.isExhausted()));
+            leftoverEmptyPoll = pool.submit(parserTasks.remove(0));
+            assertTrue("leftover empty-poll never entered consumeChunk", emptyPollReached.await(30, TimeUnit.SECONDS));
+            assertTrue("in-flight leftover empty-poll must not flip EOF", iter.isExhausted());
+            iter.afterEmptyPoll = null;
+            releaseEmptyPoll.countDown();
+            leftoverEmptyPoll.get(30, TimeUnit.SECONDS);
+            leftoverEmptyPoll = null;
+            for (Runnable leftover : parserTasks) {
+                leftover.run();
+            }
+            assertTrue("empty-poll must not revive outstanding work", iter.isExhausted());
         } finally {
-            leftoverHold.countDown();
+            releaseEmptyPoll.countDown();
+            if (leftoverEmptyPoll != null) {
+                try {
+                    leftoverEmptyPoll.get(10, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // teardown: the hook already failed or the latch timed out
+                }
+            }
             if (it != null) {
-                it.afterConsumeChunkCount = null;
+                it.afterEmptyPoll = null;
                 try {
                     it.close();
                 } catch (IOException ignored) {}
@@ -4622,20 +4637,19 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Production drain: {@code waitForReady} then {@link ExternalSourceDrainUtils#tryAdvanceOrPark}.
      * Does not call {@code hasNext}. Does not close {@code iterator}. {@code onPark} runs on the
-     * consumer thread when the drain parks, with the iterator's chunk cursor after POISON skips.
+     * consumer thread when the drain parks on either wait, with the iterator's chunk cursor after
+     * POISON skips. {@code waitForReady} can skip a POISON and park at the next chunk.
      */
     private static List<String> drainLinesViaTryAdvanceOrPark(CloseableIterator<Page> iterator, @Nullable IntConsumer onPark)
         throws Exception {
         List<String> lines = new ArrayList<>();
         BytesRef scratch = new BytesRef();
         while (true) {
-            awaitReady(iterator);
+            awaitReady(iterator, onPark);
             Holder<SubscribableListener<Void>> blockedOn = new Holder<>();
             Page page = ExternalSourceDrainUtils.tryAdvanceOrPark(iterator, blockedOn);
             if (blockedOn.get() != null) {
-                if (onPark != null && iterator instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
-                    onPark.accept(streaming.consumerChunkIndex());
-                }
+                notifyPark(iterator, onPark);
                 awaitListener(blockedOn.get());
                 continue;
             }
@@ -4650,10 +4664,17 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
-    private static void awaitReady(CloseableIterator<Page> pages) throws Exception {
+    private static void awaitReady(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) throws Exception {
         SubscribableListener<Void> ready = pages.waitForReady();
         if (ready.isDone() == false) {
+            notifyPark(pages, onPark);
             awaitListener(ready);
+        }
+    }
+
+    private static void notifyPark(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) {
+        if (onPark != null && pages instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
+            onPark.accept(streaming.consumerChunkIndex());
         }
     }
 
@@ -5087,7 +5108,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
+            List.of(datasetColumn("line", DataType.KEYWORD, true)),
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -6096,7 +6117,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
         final AtomicInteger metadataCalls;
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
@@ -6119,7 +6140,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         private LineFormatReader(
             long minSegment,
-            List<Attribute> resolvedSchema,
+            List<DatasetField> resolvedSchema,
             AtomicInteger metadataCalls,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
@@ -6146,14 +6167,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             LineFormatReader bound = new LineFormatReader(
                 minSegment,
                 schema,
@@ -6310,7 +6329,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new GatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gatedChunkIndex, gate, gatedReached);
         }
 
@@ -6382,7 +6401,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new AllChunksGatedLineFormatReader((LineFormatReader) delegate.withSchema(schema), gate, parsersAtGate);
         }
 
@@ -6463,9 +6482,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = new ArrayList<>(columns);
+            List<DatasetField> schema = new ArrayList<>(columns);
             for (int c = 0; c < columns; c++) {
-                schema.add(new ReferenceAttribute(Source.EMPTY, null, name(c), DataType.KEYWORD, Nullability.TRUE, null, false));
+                schema.add(datasetColumn(name(c), DataType.KEYWORD, true));
             }
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
@@ -6485,7 +6504,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new WideHeaderLineFormatReader((LineFormatReader) delegate.withSchema(schema), columns);
         }
 
@@ -6554,14 +6573,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return this;
         }
 
@@ -6648,7 +6665,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             // Streaming coordinator swaps `reader` for the result; keep the publishing wrapper so
             // post-inference chunk reads still record under `path`.
             LineFormatReader bound = (LineFormatReader) delegate.withSchema(schema);
@@ -6750,11 +6767,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         public SourceMetadata metadata(StorageObject object) {
             // Return a non-null schema so the coordinator's first-chunk inference does not
             // mask the injected parser failure being tested here.
-            return new SimpleSourceMetadata(
-                List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
-                formatName(),
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("line", DataType.KEYWORD, true)), formatName(), object.path().toString());
         }
 
         @Override
@@ -6820,13 +6833,13 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
 
         private final long minSegment;
-        private final List<Attribute> resolvedSchema;
+        private final List<DatasetField> resolvedSchema;
 
         QuoteAwareLineFormatReader(long minSegment) {
             this(minSegment, null);
         }
 
-        private QuoteAwareLineFormatReader(long minSegment, List<Attribute> resolvedSchema) {
+        private QuoteAwareLineFormatReader(long minSegment, List<DatasetField> resolvedSchema) {
             this.minSegment = minSegment;
             this.resolvedSchema = resolvedSchema;
         }
@@ -6843,14 +6856,12 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
         @Override
         public SourceMetadata metadata(StorageObject object) {
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("line", DataType.KEYWORD, true));
             return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             return new QuoteAwareLineFormatReader(minSegment, schema);
         }
 

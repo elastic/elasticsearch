@@ -207,7 +207,6 @@ public class PreAnalyzerTests extends ESTestCase {
 
     /** One index pattern cannot be resolved as both a standard and a time-series index, whichever source comes first. */
     public void testSameIndexPatternWithDifferentIndexModesFails() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         expectThrows(
             IllegalStateException.class,
             containsString("index pattern 'p' found with different index mode"),

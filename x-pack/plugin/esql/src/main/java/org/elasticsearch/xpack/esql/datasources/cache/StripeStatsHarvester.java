@@ -7,8 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
 
@@ -204,7 +204,7 @@ public final class StripeStatsHarvester {
         String fingerprint,
         String readConfig,
         boolean rowCountReadConfigIndependent,
-        List<Attribute> schema
+        List<DatasetField> schema
     ) {
         if (chunkBytes <= 0) {
             return; // unknown / empty byte range — safe miss
@@ -278,7 +278,7 @@ public final class StripeStatsHarvester {
         boolean eof,
         long rows,
         Map<String, ExternalStats.ColumnStats> cols,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         int maxExtremumBytes
     ) {
         ExternalStats.Stats statsRecord = new ExternalStats.Stats(rows, OptionalLong.empty(), cols);

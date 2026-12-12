@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168442
+summary: "ESQL:DS: Report actual profile `bytes_scanned`; rename the discovery bytes metric to `bytes_listed`"
+type: enhancement

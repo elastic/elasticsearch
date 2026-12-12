@@ -42,6 +42,7 @@ import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ToXContent;
@@ -1369,16 +1370,38 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
     )
     public void testCannotJoinClusterWithDifferentUUID() {
+        checkJoiningClusterWithDifferentUUIDAfterRestart(false);
+    }
+
+    public void testCoordinatingOnlyNodeCanJoinClusterWithDifferentUUIDAfterRestart() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        checkJoiningClusterWithDifferentUUIDAfterRestart(true);
+    }
+
+    private void checkJoiningClusterWithDifferentUUIDAfterRestart(boolean coordinatingOnly) {
         try (Cluster cluster1 = new Cluster(randomIntBetween(1, 3))) {
             cluster1.runRandomly();
             cluster1.stabilise();
 
             final ClusterNode nodeInOtherCluster;
+            final String originalClusterUuid;
             try (Cluster cluster2 = new Cluster(3)) {
                 cluster2.runRandomly();
                 cluster2.stabilise();
 
-                nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                if (coordinatingOnly) {
+                    final int nodeIndex = nextNodeIndex.getAndIncrement();
+                    nodeInOtherCluster = cluster2.new ClusterNode(
+                        nodeIndex, createDiscoveryNode(nodeIndex, Set.of()), cluster2::createFreshPersistedState, NodeRoles.noRoles(),
+                        () -> new StatusInfo(StatusInfo.Status.HEALTHY, "healthy-info")
+                    );
+                    cluster2.clusterNodes.add(nodeInOtherCluster);
+                    cluster2.stabilise();
+                    assertTrue(nodeInOtherCluster.getLastAppliedClusterState().metadata().clusterUUIDCommitted());
+                } else {
+                    nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                }
+                originalClusterUuid = nodeInOtherCluster.getLastAppliedClusterState().metadata().clusterUUID();
             }
 
             final ClusterNode newNode = cluster1.new ClusterNode(
@@ -1393,6 +1416,14 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             );
 
             cluster1.clusterNodes.add(newNode);
+
+            if (coordinatingOnly) {
+                cluster1.stabilise();
+                final String joinedClusterUuid = newNode.getLastAppliedClusterState().metadata().clusterUUID();
+                assertNotEquals(originalClusterUuid, joinedClusterUuid);
+                assertEquals(cluster1.getAnyLeader().getLastAppliedClusterState().metadata().clusterUUID(), joinedClusterUuid);
+                return;
+            }
 
             try (var mockLog = MockLog.capture(JoinHelper.class)) {
                 mockLog.addExpectation(
@@ -2259,6 +2290,58 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                 is(value(cluster.getAnyLeader().getLastAppliedClusterState()))
             );
         }
+    }
+
+    /**
+     * A master-eligible node can restart without any roles, compact its disk state after observing a fresher commit, and rejoin as
+     * master-eligible while still respecting its past votes.
+     */
+    public void testMasterEligibleNodeRestartedWithoutRolesRetainsVotes() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        try (Cluster cluster = new Cluster(randomIntBetween(3, 5))) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final ClusterNode leader = cluster.getAnyLeader();
+            final ClusterNode node = randomFrom(cluster.getAllNodesExcept(leader));
+            assertTrue(node.getLocalNode().isMasterNode());
+            final long term = node.persistedState.getCurrentTerm();
+            final long lastAcceptedTerm = node.persistedState.getLastAcceptedState().term();
+            final long lastAcceptedVersion = node.persistedState.getLastAcceptedState().version();
+            assertThat(term, greaterThan(0L));
+
+            node.close();
+            final ClusterNode coordinatingOnlyNode = node.restartedNode(Function.identity(), Function.identity(), NodeRoles.noRoles());
+            assertFalse(coordinatingOnlyNode.getLocalNode().isMasterNode());
+            assertFalse(coordinatingOnlyNode.getLocalNode().canContainData());
+            cluster.clusterNodes.replaceAll(cn -> cn == node ? coordinatingOnlyNode : cn);
+            cluster.stabilise();
+
+            coordinatingOnlyNode.close();
+            final ClusterNode promotedNode = coordinatingOnlyNode.restartedNodeWithRoles(ALL_ROLES_EXCEPT_VOTING_ONLY);
+            assertTrue(promotedNode.getLocalNode().isMasterNode());
+            cluster.clusterNodes.replaceAll(cn -> cn == coordinatingOnlyNode ? promotedNode : cn);
+
+            assertThat("term retained", promotedNode.persistedState.getCurrentTerm(), equalTo(term));
+            assertThat("accepted term retained", promotedNode.persistedState.getLastAcceptedState().term(), equalTo(lastAcceptedTerm));
+            assertThat(
+                "accepted version retained",
+                promotedNode.persistedState.getLastAcceptedState().version(),
+                equalTo(lastAcceptedVersion)
+            );
+            assertThat(
+                "cannot lead from the compacted state",
+                promotedNode.persistedState.getLastAcceptedState().getLastAcceptedConfiguration(),
+                equalTo(new VotingConfiguration(Set.of(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)))
+            );
+
+            cluster.stabilise();
+        }
+    }
+
+    @Override
+    protected boolean canRestartWithDifferentRoles() {
+        return true;
     }
 
     private ClusterState buildNewClusterStateWithVotingConfigExclusion(

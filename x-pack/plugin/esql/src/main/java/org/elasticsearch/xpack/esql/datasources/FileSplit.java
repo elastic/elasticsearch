@@ -12,11 +12,8 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -86,7 +83,7 @@ public class FileSplit implements ExternalSplit {
      * may self-infer," preserving pre-PR behavior for older nodes or sources that don't compute one.
      */
     @Nullable
-    private final List<Attribute> readSchema;
+    private final List<DatasetField> readSchema;
 
     public FileSplit(
         String sourceType,
@@ -143,7 +140,7 @@ public class FileSplit implements ExternalSplit {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema
+        @Nullable List<DatasetField> readSchema
     ) {
         return new FileSplit(sourceType, path, offset, length, format, config, partitionValues, columnMapping, null, null, readSchema);
     }
@@ -161,7 +158,7 @@ public class FileSplit implements ExternalSplit {
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
         @Nullable Map<String, Object> statistics,
-        @Nullable List<Attribute> readSchema
+        @Nullable List<DatasetField> readSchema
     ) {
         return new FileSplit(
             sourceType,
@@ -208,7 +205,7 @@ public class FileSplit implements ExternalSplit {
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
         @Nullable SplitStats splitStats,
-        @Nullable List<Attribute> readSchema
+        @Nullable List<DatasetField> readSchema
     ) {
         return new FileSplit(
             sourceType,
@@ -236,7 +233,7 @@ public class FileSplit implements ExternalSplit {
         @Nullable ColumnMapping columnMapping,
         @Nullable Map<String, Object> statistics,
         @Nullable SplitStats splitStats,
-        @Nullable List<Attribute> readSchema
+        @Nullable List<DatasetField> readSchema
     ) {
         if (sourceType == null) {
             throw new IllegalArgumentException("sourceType cannot be null");
@@ -326,13 +323,13 @@ public class FileSplit implements ExternalSplit {
         if (in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (in.readBoolean()) {
                 int count = in.readVInt();
-                List<Attribute> attrs = new ArrayList<>(count);
+                List<DatasetField> attrs = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
                     String name = in.readString();
                     // DataType.readFrom throws IOException on unknown; DataType.fromTypeName returns null.
                     DataType type = DataType.readFrom(in.readString());
-                    Nullability nullability = in.readBoolean() ? Nullability.TRUE : Nullability.FALSE;
-                    attrs.add(new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false));
+                    boolean nullable = in.readBoolean();
+                    attrs.add(DatasetField.value(name, type, nullable));
                 }
                 // Local list never escapes; wrap rather than copy.
                 this.readSchema = Collections.unmodifiableList(attrs);
@@ -388,15 +385,13 @@ public class FileSplit implements ExternalSplit {
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             if (readSchema != null) {
                 out.writeBoolean(true);
-                // Primitive (name, typeName, nullable). writeNamedWriteableCollection(Attribute) can't
-                // be used: FileSplit travels on RecyclerBytesStreamOutput, not PlanStreamOutput.
-                // Anything not provably non-null is written as nullable: UNKNOWN (planner-internal) maps to TRUE
-                // on the wire so it can't be reconstituted as a stronger non-null guarantee than the source carried.
+                // Primitive (name, typeName, nullable). writeNamedWriteableCollection can't be used:
+                // FileSplit travels on RecyclerBytesStreamOutput, not PlanStreamOutput.
                 out.writeVInt(readSchema.size());
-                for (Attribute attr : readSchema) {
+                for (DatasetField attr : readSchema) {
                     out.writeString(attr.name());
                     out.writeString(attr.dataType().typeName());
-                    out.writeBoolean(attr.nullable() != Nullability.FALSE);
+                    out.writeBoolean(attr.nullable());
                 }
             } else {
                 out.writeBoolean(false);
@@ -434,6 +429,12 @@ public class FileSplit implements ExternalSplit {
         return config;
     }
 
+    /**
+     * Typed constants this file's folders (and {@code _file.*} listing keys) bind. Hive and
+     * template values are parsed under the resolver schema, not re-detected per page. They are
+     * skip bounds only when the sort key is a partition column or a declared transform of one;
+     * otherwise they affect dispatch order only. Claim-time TopN skip itself is a later change.
+     */
     public Map<String, Object> partitionValues() {
         return partitionValues;
     }
@@ -473,7 +474,7 @@ public class FileSplit implements ExternalSplit {
      * sources that don't compute a per-file schema).
      */
     @Nullable
-    public List<Attribute> readSchema() {
+    public List<DatasetField> readSchema() {
         return readSchema;
     }
 

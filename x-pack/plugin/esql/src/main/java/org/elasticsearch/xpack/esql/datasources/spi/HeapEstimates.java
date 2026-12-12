@@ -43,6 +43,18 @@ public final class HeapEstimates {
     }
 
     /**
+     * {@link #columnBytes} of a field plus, recursively, of each of its children, so a field that describes the
+     * fields inside it is charged for them too.
+     */
+    public static long fieldBytes(DatasetField field) {
+        long bytes = columnBytes(field.name().length());
+        for (DatasetField child : field.children().values()) {
+            bytes += fieldBytes(child);
+        }
+        return bytes;
+    }
+
+    /**
      * About 40 bytes for the {@code String} object and its backing array headers on a 64-bit JVM with compressed
      * references, plus two bytes per character. Both parts round up on purpose (compact Latin-1 strings use one byte
      * per character); this feeds a cache budget, where over-counting evicts a little early and under-counting lets the

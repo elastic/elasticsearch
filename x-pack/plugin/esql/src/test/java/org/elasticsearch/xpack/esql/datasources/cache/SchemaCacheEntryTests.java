@@ -11,6 +11,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -176,6 +177,15 @@ public class SchemaCacheEntryTests extends ESTestCase {
             List.of()
         );
         assertEquals(SchemaCacheEntry.estimatedStringBytes("b") + Long.BYTES + 1, two.estimatedBytes() - one.estimatedBytes());
+        // Columns without children weigh the same whichever way the entry is built.
+        SchemaCacheEntry fromFields = SchemaCacheEntry.from(
+            List.of(DatasetField.value("a", DataType.LONG, true), DatasetField.value("b", DataType.KEYWORD, false)),
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of()
+        );
+        assertEquals(two.estimatedBytes(), fromFields.estimatedBytes());
     }
 
     public void testFromPrimitivesRejectsMismatchedColumnArrays() {
@@ -310,6 +320,91 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(List.of(), SchemaCacheEntry.from(new SimpleSourceMetadata(meta.schema(), "csv", "file:///a.csv")).widenedColumns());
         SchemaCacheEntry bare = SchemaCacheEntry.from(new SimpleSourceMetadata(meta.schema(), "csv", "file:///a.csv"));
         assertTrue("a cached widening record must count against the cache budget", entry.estimatedBytes() > bare.estimatedBytes());
+    }
+
+    public void testToAttributesPreservesChildren() {
+        DatasetField items = withChildren("items");
+        List<DatasetField> schema = List.of(attr("id", DataType.LONG), items);
+
+        SchemaCacheEntry entry = SchemaCacheEntry.from(schema, "parquet", "file:///a.parquet", Map.of(), Map.of());
+
+        assertEquals(schema, entry.toAttributes());
+        assertEquals(items.children(), entry.toAttributes().get(1).children());
+        assertEquals(schema, entry.withSafeMetadata(Map.of("k", "v")).toAttributes());
+    }
+
+    public void testChildrenAreWeighed() {
+        DatasetField items = withChildren("items");
+        SchemaCacheEntry withChildren = SchemaCacheEntry.from(List.of(items), "parquet", "file:///a.parquet", Map.of(), Map.of());
+        SchemaCacheEntry without = SchemaCacheEntry.from(
+            List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)),
+            "parquet",
+            "file:///a.parquet",
+            Map.of(),
+            Map.of()
+        );
+        long childBytes = 0;
+        for (DatasetField child : items.children().values()) {
+            childBytes += HeapEstimates.fieldBytes(child);
+        }
+        // one reference slot for the single column's children, plus the children themselves
+        assertEquals(Long.BYTES + childBytes, withChildren.estimatedBytes() - without.estimatedBytes());
+    }
+
+    public void testConstructorCopiesChildren() {
+        Map<String, DatasetField> children = new HashMap<>();
+        children.put("sku", DatasetField.value("sku", DataType.KEYWORD, true));
+        SchemaCacheEntry entry = new SchemaCacheEntry(
+            new String[] { "items" },
+            new DataType[] { DataType.UNSUPPORTED },
+            new boolean[] { true },
+            List.of(children),
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of(),
+            List.of(),
+            List.of()
+        );
+        long weight = entry.estimatedBytes();
+
+        children.put("qty", DatasetField.value("qty", DataType.LONG, true));
+
+        assertEquals(Set.of("sku"), entry.toAttributes().get(0).children().keySet());
+        assertEquals(weight, entry.withSafeMetadata(Map.of()).estimatedBytes());
+    }
+
+    public void testConstructorRejectsChildKeyedByAnotherName() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new SchemaCacheEntry(
+                new String[] { "items" },
+                new DataType[] { DataType.UNSUPPORTED },
+                new boolean[] { true },
+                List.of(Map.of("qty", DatasetField.value("sku", DataType.KEYWORD, true))),
+                "parquet",
+                "p",
+                Map.of(),
+                Map.of(),
+                List.of(),
+                List.of()
+            )
+        );
+        assertEquals("field [items] has child [sku] keyed as [qty]", e.getMessage());
+    }
+
+    private static DatasetField withChildren(String name) {
+        return new DatasetField(
+            name,
+            DataType.UNSUPPORTED,
+            true,
+            Map.of(
+                "sku",
+                DatasetField.value("sku", DataType.KEYWORD, true),
+                "addr.city",
+                DatasetField.value("addr.city", DataType.KEYWORD, true)
+            )
+        );
     }
 
 }

@@ -118,4 +118,20 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(items.children().keySet(), containsInAnyOrder("sku", "qty", "price", "dims"));
         expectThrows(UnsupportedOperationException.class, () -> items.children().remove("qty"));
     }
+
+    /** {@link HeapEstimates#fieldBytes} charges a field's name and, recursively, each of its children. */
+    public void testFieldBytesIncludesChildrenRecursively() {
+        DatasetField leaf = DatasetField.value("id", DataType.LONG, true);
+        assertThat(HeapEstimates.fieldBytes(leaf), equalTo(HeapEstimates.columnBytes(2)));
+
+        DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
+        DatasetField addr = new DatasetField("addr", DataType.OBJECT, true, Map.of("city", city));
+        DatasetField items = new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("addr", addr, "id", leaf));
+        assertThat(
+            HeapEstimates.fieldBytes(items),
+            equalTo(
+                HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
+            )
+        );
+    }
 }

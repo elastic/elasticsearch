@@ -25,6 +25,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
@@ -38,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -56,11 +58,14 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
 
     private long totalBytesPerNode;
     private RerouteService rerouteService;
+    private AtomicLong currentTimeMillis;
 
     @Before
     public void initMonitorResources() throws Exception {
         totalBytesPerNode = ByteSizeUnit.GB.toBytes(between(2, 16));
         rerouteService = mock(RerouteService.class);
+        // Start the clock well beyond any reroute interval used in this file.
+        currentTimeMillis = new AtomicLong(randomLongBetween(TimeValue.timeValueMinutes(10).millis(), 1_000_000_000));
     }
 
     public void testRerouteIsNotCalledWhenStateIsNotRecovered() {
@@ -290,6 +295,73 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         verifyNoMoreInteractions(rerouteService);
     }
 
+    public void testRerouteRetryRateLimitedWhileNodeRemainsAboveHighWatermark() {
+        final int highWatermarkPercentage = between(2, 97);
+        final int lowWatermarkPercentage = between(1, highWatermarkPercentage - 1);
+        final TimeValue rerouteInterval = TimeValue.timeValueSeconds(between(1, 60));
+
+        final var nodeIds = randNodeIds(2);
+        final var nodeWithHeadroom = randOtherNodeIds(1);
+        final Map<String, NodeHeapMetrics> usages = new HashMap<>(
+            heapMetricsAtPercent(CollectionUtils.concatLists(nodeIds, nodeWithHeadroom), () -> between(0, lowWatermarkPercentage - 1))
+        );
+
+        final ClusterState clusterState = clusterStateWithNodes(usages.keySet());
+        final EstimatedHeapUsageMonitor monitor = createMonitor(
+            true,
+            lowWatermarkPercentage,
+            true,
+            highWatermarkPercentage,
+            rerouteInterval,
+            () -> clusterState
+        );
+
+        // All nodes below the low watermark, nothing to reroute.
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verifyNoInteractions(rerouteService);
+
+        // The first node newly exceeds the high watermark, so the monitor reroutes immediately.
+        usages.putAll(heapMetricsAtPercent(nodeIds.subList(0, 1), () -> between(highWatermarkPercentage + 1, 100)));
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+
+        // It stays above the high watermark, but the interval has not elapsed, so the monitor does not retry.
+        try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "retry skipped while the interval has not elapsed",
+                    EstimatedHeapUsageMonitor.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "not retrying reroute for nodes [" + nodeIds.get(0) + "] above the estimated heap high watermark, last reroute was *"
+                )
+            );
+            final int refreshes = between(1, 3);
+            for (int i = 0; i < refreshes; i++) {
+                currentTimeMillis.addAndGet(randomLongBetween(0, (rerouteInterval.millis() - 1) / refreshes));
+                monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+            }
+            mockLog.assertAllExpectationsMatched();
+        }
+        verifyNoMoreInteractions(rerouteService);
+
+        // The second node newly exceeds the high watermark, so the monitor reroutes immediately.
+        usages.putAll(heapMetricsAtPercent(nodeIds.subList(1, 2), () -> between(highWatermarkPercentage + 1, 100)));
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+
+        // That reroute restarts the interval.
+        currentTimeMillis.addAndGet(randomLongBetween(0, rerouteInterval.millis() - 1));
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verifyNoMoreInteractions(rerouteService);
+
+        // Once the interval has elapsed since the last reroute, the monitor retries.
+        currentTimeMillis.addAndGet(rerouteInterval.millis());
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages remain above high watermark"), eq(Priority.NORMAL), any());
+        verifyNoMoreInteractions(rerouteService);
+    }
+
     public void testRerouteNotRetriedWhileEveryIndexNodeExceedsLowWatermark() {
         final int highWatermarkPercentage = between(2, 97);
         final int lowWatermarkPercentage = between(1, highWatermarkPercentage - 1);
@@ -439,6 +511,25 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         int highWatermarkPercent,
         Supplier<ClusterState> clusterStateSupplier
     ) {
+        // No reroute interval, so the monitor retries on every refresh unless a test sets one.
+        return createMonitor(
+            enabled,
+            lowWatermarkPercent,
+            highWatermarkEnabled,
+            highWatermarkPercent,
+            TimeValue.ZERO,
+            clusterStateSupplier
+        );
+    }
+
+    private EstimatedHeapUsageMonitor createMonitor(
+        boolean enabled,
+        int lowWatermarkPercent,
+        boolean highWatermarkEnabled,
+        int highWatermarkPercent,
+        TimeValue rerouteInterval,
+        Supplier<ClusterState> clusterStateSupplier
+    ) {
         final var clusterSettings = new ClusterSettings(
             Settings.builder()
                 .put(InternalClusterInfoService.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_THRESHOLD_DECIDER_ENABLED.getKey(), enabled)
@@ -454,16 +545,22 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
                     EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK.getKey(),
                     highWatermarkPercent + "%"
                 )
+                .put(
+                    AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL.getKey(),
+                    rerouteInterval
+                )
                 .build(),
             Set.of(
                 InternalClusterInfoService.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_THRESHOLD_DECIDER_ENABLED,
                 EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
                 EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
-                EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK
+                EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
+                AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL
             )
         );
         return new EstimatedHeapUsageMonitor(
             clusterSettings,
+            currentTimeMillis::get,
             clusterStateSupplier,
             rerouteService,
             EstimatedHeapUsageAllocationDecider.monitorConfiguration()

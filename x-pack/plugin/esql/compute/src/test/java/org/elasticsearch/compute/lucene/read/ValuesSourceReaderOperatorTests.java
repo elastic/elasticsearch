@@ -74,6 +74,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
@@ -91,6 +92,7 @@ import org.elasticsearch.index.mapper.TextSearchInfo;
 import org.elasticsearch.index.mapper.TsidExtractingIdFieldMapper;
 import org.elasticsearch.index.mapper.blockloader.ConstantBytes;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
+import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -111,6 +113,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -123,6 +126,7 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -1810,6 +1814,172 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
         operator.sourceLoader(0, Set.of("a"));
         assertThat(sourceLoadersBuilt.get(), equalTo(1));
         operator.close();
+    }
+
+    /** The pages of one segment load {@code _source} with one leaf while they come in document order. */
+    public void testSourceLeafIsKeptAcrossPagesOfOneSegment() throws IOException {
+        int docCount = between(20, 100);
+        // one thread, since a leaf stays on the thread that built it
+        var runner = new TestDriverRunner().numThreads(1).builder(driverContext());
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(runner.context(), docCount, docCount, between(1, 10)));
+        assertThat(input, hasSize(greaterThan(1)));
+        ForwardOnlySourceLoader sourceLoader = new ForwardOnlySourceLoader();
+        List<Page> results = runner.input(input).run(keyAndSourceTextReader(sourceLoader));
+        assertSourceTextMatchesKey(results, docCount);
+        assertThat(sourceLoader.leavesBuilt.get(), equalTo(1));
+        assertDriverContext(runner.context());
+    }
+
+    /** A page that starts before the last document the page before it loaded needs a new leaf. */
+    public void testSourceLeafIsRebuiltWhenPagesGoBack() throws IOException {
+        int docCount = between(20, 100);
+        var runner = new TestDriverRunner().numThreads(1).builder(driverContext());
+        List<Page> input = new ArrayList<>(
+            CannedSourceOperator.collectPages(simpleInput(runner.context(), docCount, docCount, between(1, 10)))
+        );
+        assertThat(input, hasSize(greaterThan(1)));
+        Collections.reverse(input);
+        ForwardOnlySourceLoader sourceLoader = new ForwardOnlySourceLoader();
+        List<Page> results = runner.input(input).run(keyAndSourceTextReader(sourceLoader));
+        assertSourceTextMatchesKey(results, docCount);
+        assertThat(sourceLoader.leavesBuilt.get(), equalTo(input.size()));
+        assertDriverContext(runner.context());
+    }
+
+    /** Each segment of a run loads {@code _source} with its own leaf. */
+    public void testSourceLeafIsBuiltOncePerSegment() throws IOException {
+        int docCount = between(20, 100);
+        var runner = new TestDriverRunner().numThreads(1).builder(driverContext());
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(runner.context(), docCount, between(5, 10), between(1, 10)));
+        int segments = reader.leaves().size();
+        assertThat(segments, greaterThan(1));
+        ForwardOnlySourceLoader sourceLoader = new ForwardOnlySourceLoader();
+        List<Page> results = runner.input(input).run(keyAndSourceTextReader(sourceLoader));
+        assertSourceTextMatchesKey(results, docCount);
+        assertThat(sourceLoader.leavesBuilt.get(), equalTo(segments));
+        assertDriverContext(runner.context());
+    }
+
+    /**
+     * {@link ValuesSourceReaderOperator#takeSourceLeaf} gives back the kept leaf only for the loader and segment it was
+     * built for, from where it stopped, and on the thread that built it.
+     */
+    public void testKeptSourceLeafOnlyMovesForwardsOnItsThread() throws Exception {
+        initIndex(between(10, 20), 5);
+        assertThat(reader.leaves().size(), greaterThan(1));
+        LeafReaderContext segment = reader.leaves().get(0);
+        LeafReaderContext otherSegment = reader.leaves().get(1);
+        SourceLoader loader = new ForwardOnlySourceLoader();
+        ValuesSourceReaderOperator operator = (ValuesSourceReaderOperator) keyAndSourceTextReader(loader).get(driverContext());
+        try {
+            SourceLoader.Leaf leaf = operator.takeSourceLeaf(loader, segment, 0);
+            operator.keepSourceLeaf(loader, segment, leaf, 3);
+            assertThat(operator.takeSourceLeaf(loader, segment, 3), sameInstance(leaf));
+            // taken and not kept, like for a page that failed
+            assertThat(operator.takeSourceLeaf(loader, segment, 4), not(sameInstance(leaf)));
+
+            operator.keepSourceLeaf(loader, segment, leaf, 3);
+            assertThat(operator.takeSourceLeaf(loader, segment, 2), not(sameInstance(leaf)));
+
+            operator.keepSourceLeaf(loader, segment, leaf, 3);
+            assertThat(operator.takeSourceLeaf(loader, otherSegment, 4), not(sameInstance(leaf)));
+
+            operator.keepSourceLeaf(loader, segment, leaf, 3);
+            assertThat(operator.takeSourceLeaf(new ForwardOnlySourceLoader(), segment, 4), not(sameInstance(leaf)));
+
+            operator.keepSourceLeaf(loader, segment, leaf, 3);
+            AtomicReference<SourceLoader.Leaf> onOtherThread = new AtomicReference<>();
+            Thread other = new Thread(() -> {
+                try {
+                    onOtherThread.set(operator.takeSourceLeaf(loader, segment, 4));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            other.start();
+            other.join();
+            assertThat(onOtherThread.get(), notNullValue());
+            assertThat(onOtherThread.get(), not(sameInstance(leaf)));
+        } finally {
+            operator.close();
+        }
+    }
+
+    /** Reads {@code key} and {@code source_text}, which {@code sourceLoader} loads from {@code _source}. */
+    private ValuesSourceReaderOperator.Factory keyAndSourceTextReader(SourceLoader sourceLoader) {
+        return new ValuesSourceReaderOperator.Factory(
+            ByteSizeValue.ofGb(1),
+            List.of(
+                fieldInfo(mapperService.fieldType("key"), ElementType.INT),
+                fieldInfo(mapperService.fieldType("source_text"), ElementType.BYTES_REF)
+            ),
+            new IndexedByShardIdFromSingleton<>(
+                new ValuesSourceReaderOperator.ShardContext(reader, sourcePaths -> sourceLoader, STORED_FIELDS_SEQUENTIAL_PROPORTIONS)
+            ),
+            randomBoolean(),
+            0,
+            randomDoubleBetween(0.1, 10.0, true),
+            docSequenceBytesRefFieldThreshold(),
+            () -> 0L
+        );
+    }
+
+    /** Every document is in {@code results} once, with the {@code source_text} indexed for its {@code key}. */
+    private static void assertSourceTextMatchesKey(List<Page> results, int docCount) {
+        Set<Integer> keys = new HashSet<>();
+        for (Page page : results) {
+            IntVector key = page.<IntBlock>getBlock(1).asVector();
+            BytesRefBlock sourceText = page.getBlock(2);
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                String loaded = sourceText.getBytesRef(sourceText.getFirstValueIndex(p), new BytesRef()).utf8ToString();
+                assertThat(loaded, equalTo(Integer.toString(key.getInt(p))));
+                assertTrue("duplicate key " + key.getInt(p), keys.add(key.getInt(p)));
+            }
+        }
+        assertThat(keys, hasSize(docCount));
+    }
+
+    /**
+     * Loads stored {@code _source} and counts the leaves it builds. Each leaf fails the test if asked for a document before
+     * one it loaded or from a thread that did not build it, which the doc values a synthetic {@code _source} leaf reads
+     * do not allow. Stored {@code _source} would accept both, so it can't catch a leaf kept when it shouldn't be.
+     */
+    private static class ForwardOnlySourceLoader implements SourceLoader {
+        private final AtomicInteger leavesBuilt = new AtomicInteger();
+
+        @Override
+        public boolean reordersFieldValues() {
+            return false;
+        }
+
+        @Override
+        public Set<String> requiredStoredFields() {
+            return Set.of();
+        }
+
+        @Override
+        public Leaf leaf(LeafReaderContext ctx, int[] docIdsInLeaf) throws IOException {
+            assertNull("a kept leaf loads more documents than it was built for", docIdsInLeaf);
+            leavesBuilt.incrementAndGet();
+            Leaf stored = FROM_STORED_SOURCE.leaf(ctx, null);
+            Thread builtOn = Thread.currentThread();
+            return new Leaf() {
+                private int lastDoc = -1;
+
+                @Override
+                public Source source(LeafStoredFieldLoader storedFields, int docId) throws IOException {
+                    assertThat(Thread.currentThread(), sameInstance(builtOn));
+                    assertThat(docId, greaterThanOrEqualTo(lastDoc));
+                    lastDoc = docId;
+                    return stored.source(storedFields, docId);
+                }
+
+                @Override
+                public void write(LeafStoredFieldLoader storedFields, int docId, XContentBuilder b) {
+                    throw new UnsupportedOperationException();
+                }
+            };
+        }
     }
 
     public void testSourceLoadProfileCounters() throws IOException {

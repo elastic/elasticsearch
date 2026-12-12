@@ -53,7 +53,6 @@ import org.junit.After;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -125,6 +124,45 @@ public class ElementDecoderTests extends ESTestCase {
         );
         String expected = "]: field [items.y] has [1] elements in row [6] where [items.x] has [2]";
         assertEquals("Malformed Parquet LIST column [items] in file [" + FILE + expected, e.getMessage());
+    }
+
+    /**
+     * Two leaves that count the same elements in a row but find them at different list entries would pair values from
+     * different elements, so they fail like a count mismatch: swapped null entries, and a leaf with an entry the other
+     * does not have.
+     */
+    public void testLeavesDisagreeingOnElementEntriesFail() {
+        // x: [null entry, {x: 1}]; y: [{y: 1}, null entry].
+        assertEntriesMismatch(new int[] { 0, 1 }, new int[] { 2, 4 }, new int[] { 0, 1 }, new int[] { 4, 2 });
+        // x: [null entry, {x: 1}]; y: [{y: 1}].
+        assertEntriesMismatch(new int[] { 0, 1 }, new int[] { 2, 4 }, new int[] { 0 }, new int[] { 4 });
+    }
+
+    private void assertEntriesMismatch(int[] xReps, int[] xDefs, int[] yReps, int[] yDefs) {
+        Plan plan = plan(items("optional int64 x; optional int64 y;"), value("x", DataType.LONG), value("y", DataType.LONG));
+        int[] values = { 1, 1 };
+        FakeColumnReader x = new FakeColumnReader(xReps, xDefs, Arrays.copyOf(values, xReps.length));
+        FakeColumnReader y = new FakeColumnReader(yReps, yDefs, Arrays.copyOf(values, yReps.length));
+        Iterator<FakeColumnReader> leaves = List.of(x, y).iterator();
+        ListColumnReader[] readers = bindFields(plan, info -> leaves.next());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ElementDecoder.read(plan, readers, null, 1, 9, blockFactory, FILE, warnings::add)
+        );
+        String expected = "]: field [items.y] has elements at other entries than [items.x] in row [10]";
+        assertEquals("Malformed Parquet LIST column [items] in file [" + FILE + expected, e.getMessage());
+    }
+
+    /** Leaves agreeing on which entries are elements may have their null fields in different elements. */
+    public void testLeavesWithNullsInDifferentElementsAgree() {
+        Plan plan = plan(items("optional int64 x; optional int64 y;"), value("x", DataType.LONG), value("y", DataType.LONG));
+        // [{x: 1}, null entry, {y: 1}, {x: 2, y: 2}]
+        int[] reps = { 0, 1, 1, 1 };
+        FakeColumnReader x = new FakeColumnReader(reps, new int[] { 4, 2, 3, 4 }, new int[] { 1, 2, 0, 0 });
+        FakeColumnReader y = new FakeColumnReader(reps, new int[] { 3, 2, 4, 4 }, new int[] { 1, 2, 0, 0 });
+        try (Block block = decode(plan, 1, x, y)) {
+            assertEquals(List.of("[[1, null], [null, 1], [2, 2]]"), render(block));
+        }
     }
 
     /** Absent and unread fields are null in every element, and any subset of the fields unpacks by its slot. */
@@ -206,7 +244,11 @@ public class ElementDecoderTests extends ESTestCase {
             Map.entry("double v", k -> k * 3.5 - 7),
             Map.entry("boolean v", k -> k % 2 == 0),
             Map.entry("binary v (STRING)", k -> "s" + k + "é"),
-            Map.entry("fixed_len_byte_array(16) v (UUID)", k -> fixed(BigInteger.valueOf(k * 31L + 1), 16)),
+            Map.entry("fixed_len_byte_array(16) v (UUID)", k -> {
+                byte[] bytes = new byte[16];
+                Arrays.fill(bytes, (byte) (k * 31 + 1));
+                return Binary.fromConstantByteArray(bytes);
+            }),
             Map.entry("int32 v (DATE)", k -> k * 3 - 100),
             Map.entry("int32 v (TIME(MILLIS,true))", k -> k * 1000),
             Map.entry("int64 v (TIME(MICROS,true))", k -> k * 7L),
@@ -222,19 +264,6 @@ public class ElementDecoderTests extends ESTestCase {
             }
             // A field one file holds as int32 is read as the long another file holds it as.
             assertParity("int32 v", DataType.LONG, int32, dictionary);
-        }
-    }
-
-    /** Element fields stored as a decimal or a float16 are refused by name rather than decoded. */
-    public void testDecimalAndFloat16FieldsAreRefused() throws IOException {
-        for (String type : List.of("int32 v (DECIMAL(9,2))", "binary v (DECIMAL(20,3))", "fixed_len_byte_array(2) v (FLOAT16)")) {
-            byte[] data = writeRows(items("optional " + type + ";"), List.of(Map.of()));
-            ElementRead read = new ElementRead("items", List.of(value("v", DataType.DOUBLE)));
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> decodeFile(data, read, blockFactory, 0, 1));
-            assertEquals(
-                "Cannot read element field [items.v] in [" + FILE + "]: decimal and float16 fields are not supported",
-                e.getMessage()
-            );
         }
     }
 
@@ -316,7 +345,56 @@ public class ElementDecoderTests extends ESTestCase {
         assertEquals("[[null, s10]]", whole.get(1));
     }
 
-    /** A breaker trip at any point releases everything the read built. */
+    /**
+     * With no field decoded, skipped rows are skipped on the count leaf too, including one under a list inside the
+     * element, so the counts after a skip are the counts of the rows that follow it.
+     */
+    public void testSkipThenCountWithoutDecodedFields() throws IOException {
+        Map<String, Object> element = Map.of("sku", "s", "payload", "p");
+        byte[] data = writeRows(
+            items("optional binary sku (STRING); optional binary payload (BSON);"),
+            List.of(element, element, element),
+            List.of(element, element),
+            List.of(element),
+            List.of(),
+            null
+        );
+        ElementRead payloadOnly = new ElementRead("items", List.of(value("payload", DataType.UNSUPPORTED)));
+        try (Block block = decodeFile(data, payloadOnly, blockFactory, 2, 3).get(0)) {
+            assertEquals(List.of(1, 0, 0), counts(block));
+        }
+        data = writeRows(
+            items(TAGS),
+            List.of(Map.of("tags", List.of("a", "b")), Map.of(), Map.of("tags", List.of())),
+            List.of(Map.of("tags", List.of("x", "y", "z"))),
+            Arrays.asList((Object) null),
+            null
+        );
+        try (Block block = decodeFile(data, new ElementRead("items", List.of()), blockFactory, 1, 3).get(0)) {
+            assertEquals(List.of(1, 0, 0), counts(block));
+        }
+    }
+
+    /**
+     * A field under an optional struct inside the element is null both when the struct is null and when the struct is
+     * set without the field: only a value defined all the way down to the leaf is read.
+     */
+    public void testFieldUnderOptionalStructInElement() throws IOException {
+        byte[] data = writeRows(
+            items("optional group s { optional int64 v; }"),
+            List.of(Map.of(), Map.of("s", Map.of()), Map.of("s", Map.of("v", 7L))),
+            List.of(Map.of("s", Map.of()), Map.of("s", Map.of("v", 8L)), Map.of())
+        );
+        ElementRead read = new ElementRead("items", List.of(value("s.v", DataType.LONG)));
+        try (Block block = decodeFile(data, read, blockFactory, 0, 2).get(0)) {
+            assertEquals(List.of("[null, null, 7]", "[null, 8, null]"), render(block));
+        }
+    }
+
+    /**
+     * A breaker trip at any point releases everything the read built: the limit climbs from far too small until the read
+     * first succeeds, and every limit below that trips somewhere and leaves nothing charged.
+     */
     public void testBreakerTripReleasesEverything() throws IOException {
         Object[] rows = new Object[2000];
         for (int r = 0; r < rows.length; r++) {
@@ -325,17 +403,23 @@ public class ElementDecoderTests extends ESTestCase {
         byte[] data = writeRows(items("optional binary sku (STRING); optional int64 qty;"), rows);
         ElementRead read = new ElementRead("items", List.of(value("sku", DataType.KEYWORD), value("qty", DataType.LONG)));
         int tripped = 0;
-        for (long limit : new long[] { 256, 8 * 1024, 64 * 1024, 160 * 1024 }) {
+        for (long limit = 64; true; limit += limit / 4) {
+            assertTrue("the read must succeed under 64mb", limit < ByteSizeValue.ofMb(64).getBytes());
             CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(limit));
+            boolean succeeded = false;
             try {
                 BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
                 Releasables.close(decodeFile(data, read, factory, 0, rows.length));
+                succeeded = true;
             } catch (CircuitBreakingException e) {
                 tripped++;
             }
             assertEquals("limit " + limit, 0, limited.getUsed());
+            if (succeeded) {
+                break;
+            }
         }
-        assertTrue("some limit must trip", tripped > 0);
+        assertTrue("several limits must trip, tripped " + tripped, tripped >= 5);
     }
 
     /** A message with an optional {@code items} list whose optional elements hold {@code fields}. */
@@ -411,7 +495,7 @@ public class ElementDecoderTests extends ESTestCase {
 
     /**
      * Writes one row per entry of {@code rows}: {@code null} is a null list, otherwise a list of elements, each {@code null}
-     * for a null entry or a map of its fields, where a list value is a list of strings.
+     * for a null entry or a map of its fields, where a list value is a list of strings and a map value is a struct.
      */
     private static byte[] writeRows(String schemaText, Object... rows) throws IOException {
         MessageType schema = MessageTypeParser.parseMessageType(schemaText);
@@ -463,21 +547,16 @@ public class ElementDecoderTests extends ESTestCase {
             case String s -> group.append(name, s);
             case Binary b -> group.append(name, b);
             case NanoTime t -> group.append(name, t);
+            case Map<?, ?> struct -> {
+                Group inner = group.addGroup(name);
+                struct.forEach((field, v) -> append(inner, (String) field, v));
+            }
             case List<?> list -> {
                 Group inner = group.addGroup(name);
                 list.forEach(v -> inner.addGroup("list").append("element", (String) v));
             }
             default -> throw new AssertionError(value);
         }
-    }
-
-    /** {@code value} as big-endian two's complement in exactly {@code width} bytes. */
-    private static Binary fixed(BigInteger value, int width) {
-        byte[] raw = value.toByteArray();
-        byte[] out = new byte[width];
-        Arrays.fill(out, value.signum() < 0 ? (byte) 0xFF : 0);
-        System.arraycopy(raw, 0, out, width - raw.length, raw.length);
-        return Binary.fromConstantByteArray(out);
     }
 
     private static DatasetField value(String name, DataType type) {

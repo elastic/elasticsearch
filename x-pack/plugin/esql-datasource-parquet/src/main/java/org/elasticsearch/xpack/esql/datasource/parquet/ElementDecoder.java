@@ -29,21 +29,24 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ElementLeaves.Plan;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetColumnDecoding.ListColumnReader;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 
+import java.util.BitSet;
 import java.util.function.Consumer;
 
 /**
  * Decodes the element fields of a list-of-objects column into the block {@link NestedElements#pack} defines, one leaf
  * at a time. An entry is an element when it starts a list entry ({@code rep <= listRepLevel}) and is defined at least
  * down to the element ({@code def >= elementDefLevel}): a null or empty list has no elements, a null entry in the list
- * is not an element, and an element whose field is null, or that has no field set, is one. Every leaf must count the
- * same elements in every row; a leaf that does not fails the read rather than misalign the fields.
+ * is not an element, and an element whose field is null, or that has no field set, is one. Every leaf must have the
+ * same list entries in every row and find elements at the same entries as the first leaf walked; a leaf that does not
+ * fails the read rather than pair values from different elements.
  */
 final class ElementDecoder {
 
     private ElementDecoder() {}
 
     /**
-     * Decodes the next {@code rows} rows.
+     * Decodes the next {@code rows} rows. After any exception the readers are left part way through a row, so the
+     * caller must abandon the row group.
      *
      * @param fieldReaders per plan field, its bound leaf; non-null iff the field is {@link FieldKind#VALUES}
      * @param countReader  the bound {@link Plan#countLeaf()}; non-null iff the plan has one
@@ -63,13 +66,13 @@ final class ElementDecoder {
         int fieldCount = plan.fields().size();
         Block[] values = new Block[fieldCount];
         Block[] nullOrdinals = new Block[fieldCount];
-        int[] counts = new int[rows];
+        Entries entries = new Entries(rows);
         String countedBy = null;
         boolean success = false;
         try {
             if (countReader != null) {
-                walk(plan, countReader, null, rows, counts, null, plan.column(), firstRow, fileLocation);
-                countedBy = plan.column();
+                // The plan has a count leaf only when no field is decoded, so no other leaf is compared with it.
+                walk(plan, countReader, null, rows, entries, null, firstRow, fileLocation);
             }
             for (int i = 0; i < fieldCount; i++) {
                 Field field = plan.fields().get(i);
@@ -79,8 +82,8 @@ final class ElementDecoder {
                     continue;
                 }
                 String name = plan.column() + "." + field.name();
-                try (FieldValues decode = new FieldValues(field.info(), name, fileLocation, rows, factory)) {
-                    walk(plan, fieldReaders[i], decode, rows, counts, countedBy, name, firstRow, fileLocation);
+                try (FieldValues decode = new FieldValues(field.info(), name, rows, factory)) {
+                    walk(plan, fieldReaders[i], decode, rows, entries, countedBy, firstRow, fileLocation);
                     if (decode.overflowed) {
                         ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
                     }
@@ -91,7 +94,7 @@ final class ElementDecoder {
                     countedBy = name;
                 }
             }
-            IntBlock countBlock = factory.newIntArrayVector(counts, rows).asBlock();
+            IntBlock countBlock = factory.newIntArrayVector(entries.elements, rows).asBlock();
             success = true;
             return NestedElements.pack(countBlock, values, nullOrdinals);
         } finally {
@@ -126,29 +129,58 @@ final class ElementDecoder {
     }
 
     /**
-     * Walks one leaf over {@code rows} rows. With {@code countedBy == null} it records each row's element count in
-     * {@code counts}; otherwise it checks its own count against the one {@code countedBy} recorded.
+     * The list entries of each row in a batch as the first leaf walked found them: how many entries and elements each row
+     * has, and which entries, numbered across the batch, are elements. One bit per entry, beside the values the block
+     * holds for each element.
+     */
+    private static final class Entries {
+        private final int[] perRow;
+        private final int[] elements;
+        private final BitSet isElement = new BitSet();
+
+        Entries(int rows) {
+            this.perRow = new int[rows];
+            this.elements = new int[rows];
+        }
+    }
+
+    /**
+     * Walks one leaf over {@code rows} rows. With {@code countedBy == null} it records each row's entries in
+     * {@code entries}; otherwise it checks its own against the ones {@code countedBy} recorded: the same number of
+     * elements, the same number of entries, and elements at the same entries.
      */
     private static void walk(
         Plan plan,
         ListColumnReader in,
         @Nullable FieldValues field,
         int rows,
-        int[] counts,
+        Entries entries,
         @Nullable String countedBy,
-        String name,
         long firstRow,
         String fileLocation
     ) {
         int listRep = plan.listRepLevel();
         int elementDef = plan.elementDefLevel();
+        int entry = 0;
         for (int r = 0; r < rows; r++) {
             in.ensureRowStart();
             int elements = 0;
+            int rowStart = entry;
+            boolean sameEntries = true;
             do {
                 int rep = in.currentRepetitionLevel();
                 int def = in.currentDefinitionLevel();
-                if (rep <= listRep && def >= elementDef) {
+                boolean startsEntry = rep <= listRep;
+                boolean isElement = startsEntry && def >= elementDef;
+                if (startsEntry) {
+                    if (countedBy == null) {
+                        entries.isElement.set(entry, isElement);
+                    } else {
+                        sameEntries &= entries.isElement.get(entry) == isElement;
+                    }
+                    entry++;
+                }
+                if (isElement) {
                     int ordinal = elements++;
                     if (field == null) {
                         in.skipCurrentValue();
@@ -172,18 +204,30 @@ final class ElementDecoder {
                 field.endRow();
             }
             if (countedBy == null) {
-                counts[r] = elements;
-            } else if (counts[r] != elements) {
+                entries.perRow[r] = entry - rowStart;
+                entries.elements[r] = elements;
+            } else if (entries.elements[r] != elements) {
                 throw new IllegalArgumentException(
                     Strings.format(
                         "Malformed Parquet LIST column [%s] in file [%s]: field [%s] has [%d] elements in row [%d] where [%s] has [%d]",
                         plan.column(),
                         fileLocation,
-                        name,
+                        field.name,
                         elements,
                         firstRow + r + 1,
                         countedBy,
-                        counts[r]
+                        entries.elements[r]
+                    )
+                );
+            } else if (sameEntries == false || entries.perRow[r] != entry - rowStart) {
+                throw new IllegalArgumentException(
+                    Strings.format(
+                        "Malformed Parquet LIST column [%s] in file [%s]: field [%s] has elements at other entries than [%s] in row [%d]",
+                        plan.column(),
+                        fileLocation,
+                        field.name,
+                        countedBy,
+                        firstRow + r + 1
                     )
                 );
             }
@@ -198,6 +242,7 @@ final class ElementDecoder {
 
     /** One field's values and null ordinals, each row's entry opened on its first value or null. */
     private static final class FieldValues implements Releasable {
+        private final String name;
         private final int maxDef;
         private final Decode decode;
         private final Block.Builder values;
@@ -206,9 +251,10 @@ final class ElementDecoder {
         private boolean nullsOpen;
         private boolean overflowed;
 
-        FieldValues(ColumnInfo info, String name, String fileLocation, int rows, BlockFactory factory) {
+        FieldValues(ColumnInfo info, String name, int rows, BlockFactory factory) {
+            this.name = name;
             this.maxDef = info.maxDefLevel();
-            this.decode = decoder(info, name, fileLocation);
+            this.decode = decoder(info, name);
             Block.Builder valuesBuilder = switch (info.esqlType()) {
                 case BOOLEAN -> factory.newBooleanBlockBuilder(rows);
                 case INTEGER -> factory.newIntBlockBuilder(rows);
@@ -230,7 +276,7 @@ final class ElementDecoder {
         }
 
         /** The decode the top-level scalar read of the same column applies, with the same getter. */
-        private Decode decoder(ColumnInfo info, String name, String fileLocation) {
+        private Decode decoder(ColumnInfo info, String name) {
             LogicalTypeAnnotation logical = info.logicalType();
             PrimitiveType.PrimitiveTypeName physical = info.parquetType();
             return switch (info.esqlType()) {
@@ -267,18 +313,12 @@ final class ElementDecoder {
                         return appendLong(ParquetColumnDecoding.convertTemporalToNanos(raw, logical));
                     };
                 }
-                case DOUBLE -> {
-                    if (logical instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation
-                        || logical instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation) {
-                        String message = "Cannot read element field [%s] in [%s]: decimal and float16 fields are not supported";
-                        throw new IllegalArgumentException(Strings.format(message, name, fileLocation));
-                    }
-                    yield switch (physical) {
-                        case FLOAT -> reader -> appendDouble(reader.getFloat());
-                        case DOUBLE -> reader -> appendDouble(reader.getDouble());
-                        case BOOLEAN, INT32, INT64, INT96, BINARY, FIXED_LEN_BYTE_ARRAY -> throw unreachable(info, name);
-                    };
-                }
+                // ElementLeaves refuses decimal and float16 fields, the only DOUBLE fields on another physical type.
+                case DOUBLE -> switch (physical) {
+                    case FLOAT -> reader -> appendDouble(reader.getFloat());
+                    case DOUBLE -> reader -> appendDouble(reader.getDouble());
+                    case BOOLEAN, INT32, INT64, INT96, BINARY, FIXED_LEN_BYTE_ARRAY -> throw unreachable(info, name);
+                };
                 default -> throw unreachable(info, name);
             };
         }

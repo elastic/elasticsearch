@@ -300,7 +300,11 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         try {
             Exception e = expectThrows(
                 Exception.class,
-                client(coordinatingNode).prepareSearch(index).setQuery(sameLookup(1)).execute()::actionGet
+                client(coordinatingNode).prepareSearch(index)
+                    // a can_match round would write another copy, see chargedWhileTheQueryWaits
+                    .setPreFilterShardSize(Integer.MAX_VALUE)
+                    .setQuery(sameLookup(1))
+                    .execute()::actionGet
             );
             assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
             assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));

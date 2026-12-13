@@ -669,11 +669,15 @@ public class IndicesQueryCacheTests extends ESTestCase {
         assertEquals(0L, stats1.getMemorySizeInBytes());
         assertEquals(1L, cache.getStats(shard2, () -> 0L).getCacheSize());
         assertEquals(stats2.getMemorySizeInBytes(), cache.getStats(shard2, () -> 0L).getMemorySizeInBytes());
+        // index2's entry still uses the query, so its memory is kept
+        assertThat(cache.getSharedRamBytesUsed(), greaterThan(0L));
 
-        // Clearing the last index empties the cache
+        // Clearing the last index empties the cache and frees the query too
         cache.clearIndex("index2");
 
         assertEquals(0L, cache.getCache().getCacheSize());
+        assertEquals(0L, cache.getCache().ramBytesUsed());
+        assertEquals(0L, cache.getSharedRamBytesUsed());
         stats2 = cache.getStats(shard2, () -> 0L);
         assertEquals(0L, stats2.getCacheSize());
         assertEquals(0L, stats2.getMemorySizeInBytes());

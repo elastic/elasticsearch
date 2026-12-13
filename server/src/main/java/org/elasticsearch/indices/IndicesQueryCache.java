@@ -312,16 +312,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         for (IndexReader.CacheKey coreKey : coreCacheKeys) {
             cache.clearCoreCacheKey(coreKey);
         }
-        // clearCoreCacheKey only marks the keys. cleanUp() removes their entries.
+        // clearCoreCacheKey only marks the keys. cleanUp() removes their entries and the queries no longer used.
         cache.cleanUp();
-
-        // This cache stores two things: filters, and doc id sets. Calling
-        // clear only removes the doc id sets, but if we reach the situation
-        // that the cache does not contain any DocIdSet anymore, then it
-        // probably means that the user wanted to remove everything.
-        if (cache.getCacheSize() == 0) {
-            cache.clear();
-        }
     }
 
     @Override
@@ -332,9 +324,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         // assert stats2.isEmpty() : stats2;
         assert cache.inFlightPopulations.isEmpty() : cache.inFlightPopulations;
 
-        // This cache stores two things: filters, and doc id sets. At this time
-        // we only know that there are no more doc id sets, but we still track
-        // recently used queries, which we want to reclaim.
+        // Entries of closed segments stay in the cache until cleanUp() runs, so clear() reclaims them and their queries. This runs once
+        // the node has closed all shards, so no search can race with clear(), which resets the stats without a lock.
         cache.clear();
     }
 

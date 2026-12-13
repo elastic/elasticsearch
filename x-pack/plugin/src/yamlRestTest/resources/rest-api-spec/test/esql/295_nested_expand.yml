@@ -1099,6 +1099,14 @@ setup:
 
 ---
 "Full-text matching on an expanded child is a per-row search while the parent's own fields still match":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_match
@@ -1173,6 +1181,14 @@ setup:
 
 ---
 "Full-text matching on a numeric or boolean expanded child matches like an indexed field":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_match_typed
@@ -1244,6 +1260,14 @@ setup:
 
 ---
 "Full-text matching on a text child whose analyzer is defined in the index settings is rejected":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_match_local
@@ -1274,6 +1298,14 @@ setup:
 
 ---
 "Full-text matching on an expanded child searches each of its values and compares a normalized keyword exactly":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_match_multi
@@ -1334,6 +1366,14 @@ setup:
 
 ---
 "Full-text matching on a text child uses its mapped analyzer but neither its mapped position gap nor its search analyzer":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_match_analyzer
@@ -1413,6 +1453,10 @@ setup:
           path: /_query
           parameters: []
           capabilities: [nested_expand]
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
       reason: "NESTED_EXPAND is snapshot-only"
   - do:
       allowed_warnings:
@@ -1471,6 +1515,14 @@ setup:
 
 ---
 "Full-text matching on a keyword cast of an expanded child searches the converted values":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_fulltext_columns]
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       indices.create:
         index: ne_cast_long

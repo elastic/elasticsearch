@@ -5224,6 +5224,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches each row, as it does over any column that is not a field of
+         * an index. Nodes without this reject it, so a mixed cluster must not run tests of the new behavior.
+         * Snapshot-only until the command is advertised.
+         */
+        NESTED_EXPAND_FULLTEXT_COLUMNS(Build.current().isSnapshot()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.

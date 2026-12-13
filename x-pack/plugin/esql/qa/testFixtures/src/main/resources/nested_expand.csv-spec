@@ -113,6 +113,7 @@ id:keyword | items.sku:keyword | events.start:integer
 
 matchOnTextChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -128,6 +129,7 @@ b          | say Hello there
 
 colonOnTextChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -143,6 +145,7 @@ b          | say Hello there
 
 matchPhraseOnTextChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -157,6 +160,7 @@ a          | hello world
 
 matchOnKeywordChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -172,6 +176,7 @@ d          | x1
 
 matchOnChildOrParentCondition
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -188,6 +193,7 @@ d          | nothing
 
 notMatchOnChildKeepsRowsWithoutTheField
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -204,6 +210,7 @@ d          | nothing
 
 matchOnChildAfterRename
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -220,6 +227,7 @@ b          | say Hello there
 
 matchOnChildScoresEachMatchingRowAsOne
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes METADATA _score
 | NESTED_EXPAND items
@@ -236,6 +244,7 @@ b          | 1.0
 
 matchOnParentFieldAfterExpansionStillWorks
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -251,6 +260,7 @@ a          | hello world
 
 matchWithOptionsOnTextChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -265,6 +275,7 @@ a          | hello world
 
 matchOnChildAndParentCondition
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -279,6 +290,7 @@ b          | say Hello there
 
 matchOnNumericChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -294,6 +306,7 @@ d          | 1
 
 matchOnNumericChildWithStringValue
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -309,6 +322,7 @@ b          | 2
 
 matchOnNumericParentWithStringValue
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | WHERE MATCH(rank, "1")
@@ -323,6 +337,7 @@ d          | 1
 
 matchOnBooleanChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -338,6 +353,7 @@ b          | true
 
 matchOnBooleanChildWithStringValue
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -353,6 +369,7 @@ d          | false
 
 matchOnNumericChildWithNonNumericValueMatchesNothing
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -365,6 +382,7 @@ id:keyword | items.qty:integer
 
 matchOnNumericParentWithNonNumericValueMatchesNothing
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | WHERE MATCH(rank, "abc")
@@ -376,6 +394,7 @@ id:keyword | rank:integer
 
 statsByTextChild
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items
@@ -393,6 +412,7 @@ c:long | items.note:text
 
 statsByTextChildAfterMatch
 required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
 
 FROM nested_notes
 | NESTED_EXPAND items

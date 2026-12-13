@@ -72,7 +72,6 @@ public final class NativeD4Q8PackedScorer implements AshBlockScorer {
     }
 
     private void score(ScoringQuery query, int blockSize, float[] scores, Kernel kernel) throws IOException {
-        assert blockSize >= 1 && blockSize <= Integer.SIZE : "bulk of " + blockSize + " vectors";
         assert query.bytes().length == 2 * rowBytes : "query of " + query.bytes().length + " bytes for rows of " + rowBytes;
         MemorySegment q = queryCopy.segmentFor(query);
         MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);

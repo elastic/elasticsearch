@@ -55,10 +55,27 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
     public void testScoresMatchReference() throws IOException {
         int nDims = randomIntBetween(1, 1100);
         int numVectors = randomIntBetween(1, 100);
-        int rowBytes = AshD4Q8.rowBytes(nDims);
         byte[] levels = AshTestUtils.randomLevels(random(), numVectors * nDims, AshD4Q8.BITS_PER_DIM);
-        ScoringQuery q8 = AshD4Q8.buildQuery(randomFloatVector(nDims), nDims).query();
+        assertScorersMatchReference(nDims, numVectors, levels, AshD4Q8.buildQuery(randomFloatVector(nDims), nDims).query());
+    }
 
+    /**
+     * The AVX2 kernels add products in 16-bit lanes and widen them every 8 steps of 32 bytes ({@code I16_STEPS_Q8} in
+     * {@code vec_i4_1.cpp}): rows longer than that, with every level and query value at its largest magnitude, give the
+     * largest sums the lanes ever hold.
+     */
+    public void testLargestSumsAcrossKernelWidening() throws IOException {
+        int nDims = randomIntBetween(576, 2048);
+        int numVectors = randomIntBetween(1, 40);
+        byte[] levels = new byte[numVectors * nDims];
+        Arrays.fill(levels, (byte) ((1 << AshD4Q8.BITS_PER_DIM) - 1));
+        byte[] q8 = new byte[AshD4Q8.paddedDims(nDims)];
+        Arrays.fill(q8, 0, nDims, (byte) (randomBoolean() ? AshD4Q8.MAX_QUERY_VALUE : -AshD4Q8.MAX_QUERY_VALUE));
+        assertScorersMatchReference(nDims, numVectors, levels, new ScoringQuery(q8));
+    }
+
+    private void assertScorersMatchReference(int nDims, int numVectors, byte[] levels, ScoringQuery q8) throws IOException {
+        int rowBytes = AshD4Q8.rowBytes(nDims);
         try (Directory dir = newParametrizedDirectory(directoryType)) {
             try (IndexOutput out = dir.createOutput("rows.bin", IOContext.DEFAULT)) {
                 byte[] row = new byte[rowBytes];

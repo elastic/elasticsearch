@@ -207,7 +207,8 @@ EXPORT void vec_doti4_bulk_masked(
         docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
-// four documents per batch measured faster than two for D4Q8, both in and out of cache
+// four documents per batch measured faster than two for D4Q8, in and out of cache, except for masks selecting only a few
+// documents of a block out of cache
 EXPORT void vec_dotd4q8_packed_bulk(const int8_t* docs, const int8_t* query, int32_t packed_len, int32_t count, f32_t* results) {
     doti4_bulk_impl<int8_t, sequential_mapper, 4, compact_output, I16_STEPS_Q8>(
         docs, query, packed_len, packed_len, NULL, count, results);
@@ -223,7 +224,7 @@ EXPORT void vec_dotd4q8_packed_bulk_masked(
     f32_t* results
 ) {
     const int32_t block_mask = clamp_mask(mask, count);
-    doti4_bulk_impl<int8_t, masked_mapper, 2, masked_output, I16_STEPS_Q8>(
+    doti4_bulk_impl<int8_t, masked_mapper, 4, masked_output, I16_STEPS_Q8>(
         docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 

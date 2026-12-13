@@ -681,3 +681,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.expandInForkBranchesAfterRenamingParent}
+  issue: https://github.com/elastic/elasticsearch/issues/170018

@@ -605,7 +605,8 @@ public final class MappingLookup {
         if (fieldMappers.containsKey(field) == false) {
             return false;
         }
-        if (isRuntimeField(field)) {
+        // Is it a runtime field?
+        if (indexTimeLookup.get(field) != fieldTypeLookup.get(field)) {
             return false;
         }
         String sourceParent = parentObject(field);
@@ -613,10 +614,11 @@ public final class MappingLookup {
     }
 
     /**
-     * Returns true if the field is defined, or overridden, by a runtime field in the index mappings.
+     * Whether {@code field} is defined in the {@code runtime} section of the mapping, including one that shadows a mapped field.
+     * A runtime field is defined at the root of the mapping, whatever its name suggests about the objects it sits under.
      */
     public boolean isRuntimeField(String field) {
-        return indexTimeLookup.get(field) != fieldTypeLookup.get(field);
+        return indexTimeLookup.getFullNameToFieldType().get(field) != fieldTypeLookup.getFullNameToFieldType().get(field);
     }
 
     public boolean isObjectField(String field) {

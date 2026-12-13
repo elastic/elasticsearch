@@ -26,8 +26,10 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
@@ -74,7 +76,11 @@ final class BinaryDocValuesLengthQuery extends Query {
                         if (values == null) {
                             return DocIdSetIterator.empty();
                         }
-                        BinaryDocValuesDecodeCharge.charge(charger, context, values);
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
 
                         Predicate<BytesRef> lengthPredicate = bytes -> bytes.length == length;
                         String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;

@@ -98,8 +98,8 @@ public interface SourceMetadata {
     /**
      * The schemas of the collections of structures the source holds, such as a Parquet {@code list<struct>}. The collections are
      * not columns: a query reads them only through {@code NESTED_ANY}. Each entry maps a collection's path to the type of every
-     * leaf under an element, by the leaf's name relative to the element. A source records them with {@link #stampNestedSchemas}, so they travel
-     * in {@link #sourceMetadata()} through the schema cache and every rebuild of the metadata.
+     * leaf under an element, by the leaf's name relative to the element. A source records them with {@link #stampNestedSchemas}, so they
+     * travel in {@link #sourceMetadata()} through the schema cache and every rebuild of the metadata.
      */
     default Map<String, Map<String, DataType>> nestedSchemas() {
         if (sourceMetadata().get(NESTED_SCHEMAS_KEY) instanceof Map<?, ?> stamped) {

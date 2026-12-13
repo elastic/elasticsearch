@@ -115,7 +115,8 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
         probe("eval then stats", "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | STATS c = COUNT(*) BY hit", offered);
         probe(
             "eval and where",
-            "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) | EVAL hit = NESTED_ANY(answers, answers.type == \"A\") | KEEP question, hit",
+            "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) "
+                + "| EVAL hit = NESTED_ANY(answers, answers.type == \"A\") | KEEP question, hit",
             offered
         );
         probe(

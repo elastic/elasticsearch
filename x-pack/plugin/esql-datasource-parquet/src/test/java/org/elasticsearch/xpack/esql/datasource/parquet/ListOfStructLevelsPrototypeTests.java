@@ -52,7 +52,10 @@ public class ListOfStructLevelsPrototypeTests extends ESTestCase {
 
     record Elem(String type, Long ttl) {}
 
-    /** What one leaf's levels say about the rows. {@code def} meaning for maxDef=4: 0 absent list, 1 empty, 2 null element, 3 null field, 4 value. */
+    /**
+     * What one leaf's levels say about the rows. {@code def} meaning for maxDef=4: 0 absent list, 1 empty, 2 null element,
+     * 3 null field, 4 value.
+     */
     record Leaf(String path, int maxDef, List<int[]> entries, List<Object> values) {}
 
     public void testProbe() throws Exception {

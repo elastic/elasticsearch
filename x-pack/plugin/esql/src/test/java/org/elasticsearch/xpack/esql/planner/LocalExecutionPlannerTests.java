@@ -119,6 +119,7 @@ import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -3472,7 +3473,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDatetime, id)
+                ExternalSchema.fieldsOf(List.of(tsFileDatetime, id))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3483,7 +3484,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
             )
         );
 
@@ -3561,7 +3562,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
             ),
             FileSplit.withReadSchema(
                 "file",
@@ -3572,7 +3573,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(tsFileDateNanos, id)
+                ExternalSchema.fieldsOf(List.of(tsFileDateNanos, id))
             )
         );
         TopNOperator.TopNOperatorFactory uniformMultiFactory = as(
@@ -3896,7 +3897,17 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private static FileSplit fileSplit(String uri, List<Attribute> readSchema) {
-        return FileSplit.withReadSchema("file", StoragePath.of(uri), 0, 100, ".parquet", Map.of(), Map.of(), null, readSchema);
+        return FileSplit.withReadSchema(
+            "file",
+            StoragePath.of(uri),
+            0,
+            100,
+            ".parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            ExternalSchema.fieldsOf(readSchema)
+        );
     }
 
     private static ExternalSourceExec externalParquetSource(List<Attribute> output, List<ExternalSplit> splits) {

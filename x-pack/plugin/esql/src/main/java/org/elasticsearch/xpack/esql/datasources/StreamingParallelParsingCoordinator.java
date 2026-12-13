@@ -19,10 +19,10 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -232,7 +232,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -287,7 +287,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -347,7 +347,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -401,7 +401,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -484,7 +484,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -535,7 +535,7 @@ public final class StreamingParallelParsingCoordinator {
         int parallelism,
         Executor executor,
         ErrorPolicy errorPolicy,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         long baseFileOffset,
         int maxRecordBytes,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -614,7 +614,7 @@ public final class StreamingParallelParsingCoordinator {
         private final ErrorPolicy errorPolicy;
         /** See {@link FormatReadContext#readSchema()}. {@code null} = per-file inference. */
         @Nullable
-        private final List<Attribute> readSchema;
+        private final List<DatasetField> readSchema;
         /**
          * The file's column names in file order, read from chunk 0 by {@link #captureFileHeaderColumns}.
          * Written on the segmentator thread before any chunk is dispatched and read by parser threads;
@@ -854,7 +854,7 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -898,7 +898,7 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -947,7 +947,7 @@ public final class StreamingParallelParsingCoordinator {
             int parallelism,
             Executor executor,
             ErrorPolicy errorPolicy,
-            @Nullable List<Attribute> readSchema,
+            @Nullable List<DatasetField> readSchema,
             long baseFileOffset,
             int maxRecordBytes,
             @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
@@ -1454,7 +1454,7 @@ public final class StreamingParallelParsingCoordinator {
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);
             SourceMetadata metadata = reader.metadata(firstChunkObj);
-            List<Attribute> schema = metadata == null ? null : metadata.schema();
+            List<DatasetField> schema = metadata == null ? null : metadata.schema();
             if (schema == null) {
                 return;
             }
@@ -1467,7 +1467,7 @@ public final class StreamingParallelParsingCoordinator {
                 // Per-file inference is held to schema_max_fields, so what it binds is already bounded.
                 if (readSchema != null) {
                     long bytes = 0;
-                    for (Attribute attribute : schema) {
+                    for (DatasetField attribute : schema) {
                         bytes += HeapEstimates.columnBytes(attribute.name().length());
                     }
                     chargeRetainedSchema(bytes);

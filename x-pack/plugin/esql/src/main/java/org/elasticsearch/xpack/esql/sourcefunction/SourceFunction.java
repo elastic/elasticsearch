@@ -101,7 +101,11 @@ public interface SourceFunction {
      *
      * @param metadataFields the names from the user's {@code METADATA} clause, threaded to every leaf in the source
      *                       list. A leaf that binds its own metadata consumes them; one that does not may ignore
-     *                       them, because the analyzer binds any name absent from a leaf's output to NULL.
+     *                       them, because the analyzer binds any name absent from a leaf's output to NULL. These
+     *                       attributes are shared by every leaf in the list and every place a call is asked from,
+     *                       so a resolved relation that outputs a metadata column mints its own attribute for it
+     *                       rather than putting one of these in its output: two places returning the same one are
+     *                       refused as sharing a column id.
      * @param projectMetadata the cluster state a function may need to look something up in, or {@code null} where
      *                       the caller has none to offer, which is every test that drives the facility on its own
      */

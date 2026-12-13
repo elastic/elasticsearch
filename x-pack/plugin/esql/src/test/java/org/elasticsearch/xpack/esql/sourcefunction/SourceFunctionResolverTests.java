@@ -883,10 +883,9 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /**
      * And the arm asking per place created: ONE call, written once, standing under two parents. A function that
-     * caches per argument is correct for every query that reaches each argument once, and wrong the moment one
-     * is reached twice -- the two places would hold one page and one set of attribute ids. Refused the same
-     * way, and the message has to name that shape, because the author of such a function is looking for a second
-     * call that was never written.
+     * caches per argument is wrong the moment one argument is reached twice in a query -- the two places would
+     * hold one page and one set of attribute ids. Refused the same way, and the message has to name that shape,
+     * because the author of such a function is looking for a second call that was never written.
      */
     public void testOneCallUnderSeveralParentsAnsweredWithOneRelationIsRefused() {
         UnresolvedSourceFunctionRelation shared = named("caching");

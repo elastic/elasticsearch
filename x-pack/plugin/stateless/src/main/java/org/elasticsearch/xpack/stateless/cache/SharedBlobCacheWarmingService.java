@@ -175,7 +175,11 @@ public class SharedBlobCacheWarmingService {
     public enum SearchRecoveryWaitOutcome {
         /** {@link SearchRecoveryTimeout#awaitWarming()} was {@code false}: recovery never waited, warming ran fire-and-forget. */
         NO_WAIT,
-        /** The timeout scheduled by {@link #searchRecoveryWarmingListener} elapsed before warming finished.
+        /** The initial timeout scheduled by {@link #searchRecoveryWarmingListener} elapsed before warming finished and re-evaluation
+         * did not extend it. Warming continues alongside recovery.
+         **/
+        TIMEOUT_NOT_EXTENDED,
+        /** The wait was extended at least once by re-evaluation, but the extended timeout also elapsed before warming finished.
          * Warming continues alongside recovery.
          **/
         TIMEOUT,
@@ -1123,8 +1127,9 @@ public class SharedBlobCacheWarmingService {
 
     /**
      * Completes {@code resumeRecoveryListener} when warming finishes, or when the timeout budget is exhausted (whichever comes first).
-     * Records {@link #searchRecoveryWaitDurationMetric} with {@link SearchRecoveryWaitOutcome#TIMEOUT} or
-     * {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE} depending on which of those two completed first. A warming failure that beats the
+     * Records {@link #searchRecoveryWaitDurationMetric} with {@link SearchRecoveryWaitOutcome#TIMEOUT_NOT_EXTENDED},
+     * {@link SearchRecoveryWaitOutcome#TIMEOUT} (the wait was extended before it timed out) or
+     * {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE} depending on which completed first. A warming failure that beats the
      * timeout also records the metric (attributed to {@link SearchRecoveryWaitOutcome#WARMING_COMPLETE}) and then fails
      * {@code resumeRecoveryListener}.
      *
@@ -1170,9 +1175,8 @@ public class SharedBlobCacheWarmingService {
 
         final ActionListener<SearchRecoveryWaitOutcome> recordOutcomeThenForkResumeToGeneric = resumeRecoveryByForkingToGeneric.<
             SearchRecoveryWaitOutcome>map(outcome -> {
-                assert outcome == SearchRecoveryWaitOutcome.TIMEOUT || outcome == SearchRecoveryWaitOutcome.WARMING_COMPLETE
-                    : "expected TIMEOUT || WARMING_COMPLETE; was " + outcome;
-                if (outcome == SearchRecoveryWaitOutcome.TIMEOUT) {
+                assert outcome != SearchRecoveryWaitOutcome.NO_WAIT : "NO_WAIT is not recorded by a recovery wait";
+                if (outcome == SearchRecoveryWaitOutcome.TIMEOUT || outcome == SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED) {
                     final long dataSetSizeInBytes = directory.estimateDataSetSizeInBytes();
                     final long bytesWarmed = directory.totalBytesWarmedFromObjectStore() - bytesWarmedAtStart;
                     final String contextDescription = timeoutTask.latestTimeoutContextDescription();
@@ -1225,6 +1229,8 @@ public class SharedBlobCacheWarmingService {
         private final SubscribableListener<SearchRecoveryWaitOutcome> recoveryWait;
 
         private volatile SearchRecoveryTimeout latestPlan;
+        /** Whether re-evaluation extended the wait at least once; only written by the (sequentially scheduled) task runs. */
+        private volatile boolean extended;
         private volatile Scheduler.ScheduledCancellable scheduledTask;
 
         ReevaluatingTimeoutTask(
@@ -1272,6 +1278,7 @@ public class SharedBlobCacheWarmingService {
                 );
                 if (extendedPlan.awaitWarming()) {
                     logTimeoutExtension(latestPlan, extendedPlan, elapsed);
+                    extended = true;
                     scheduleNextTimeoutReevaluation(extendedPlan);
                     return;
                 }
@@ -1279,7 +1286,7 @@ public class SharedBlobCacheWarmingService {
                 // offline warming should not fail the recovery, so ignore the exception
                 logger.warn("Search shard recovery offline warming failed.", e);
             }
-            recoveryWait.onResponse(SearchRecoveryWaitOutcome.TIMEOUT);
+            recoveryWait.onResponse(extended ? SearchRecoveryWaitOutcome.TIMEOUT : SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
         }
 
         private void logTimeoutExtension(SearchRecoveryTimeout previousPlan, final SearchRecoveryTimeout plan, final TimeValue elapsed) {

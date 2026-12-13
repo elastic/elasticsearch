@@ -2721,6 +2721,23 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         releaseCurrentReservation();
         rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
 
+        // Clip excess survivor bits from the final Phase-1 batch before building Phase-2 ranges
+        // so payload pages covered only by post-LIMIT survivors are not fetched.
+        if (rowBudget != FormatReader.NO_LIMIT && totalSurvivors > rowBudget) {
+            int lastIdx = survivorCountsPerBatch.size() - 1;
+            int lastSourceRows = sourceRowsPerBatch.get(lastIdx);
+            int lastSurvivorCount = survivorCountsPerBatch.get(lastIdx);
+            int[] lastPositions = survivorPositionsPerBatch.get(lastIdx);
+            int lastBatchStart = (int) (rowsConsumed - lastSourceRows);
+            int keep = (int) (lastSurvivorCount - (totalSurvivors - rowBudget));
+            assert keep >= 1 && keep < lastSurvivorCount
+                : "expected 1 <= keep < lastSurvivorCount, got keep=" + keep + ", lastSurvivorCount=" + lastSurvivorCount;
+            int cut = lastBatchStart + (lastPositions == null ? keep : lastPositions[keep - 1] + 1);
+            for (int pos = cut; pos < (int) rowsConsumed; pos++) {
+                globalSurvivors.clear(pos);
+            }
+        }
+
         RowRanges survivorRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
         // Phase-2 fetch path:
         // - If projection-only columns is empty (shouldn't happen because the gate excludes that

@@ -272,3 +272,18 @@ PROMQL index=otel-metrics step=1h result=(sum without (cpu) (max without (attrib
 result:double | step:datetime            | _timeseries:keyword
 15.0          | 2024-05-10T01:00:00.000Z | {}
 ;
+
+
+// A destination below the passthrough object attributes names the label cpu the series hold, where Prometheus writes a label
+// attributes.cpu of its own, which sum by (state) drops: the relabel changes nothing. The rows are Prometheus' own.
+label_replace_attribute_destination_under_sum_by_other_label
+required_capability: promql_command_v0
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=otel-metrics step=1h result=(sum by (state) (label_replace(metrics.cpu_time, "attributes.cpu", "same", "cpu", ".*")))
+| SORT result;
+
+result:double | step:datetime            | state:keyword
+3.0           | 2024-05-10T01:00:00.000Z | idle
+15.0          | 2024-05-10T01:00:00.000Z | active
+;

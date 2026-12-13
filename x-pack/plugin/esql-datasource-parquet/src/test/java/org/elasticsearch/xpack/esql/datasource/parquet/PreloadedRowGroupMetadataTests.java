@@ -950,14 +950,77 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         }
     }
 
+    /**
+     * The sequential fallback (no storage object) must honour the survivor mask too.
+     */
+    public void testSequentialFallbackSkipsDroppedRowGroups() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+            boolean[] alternating = new boolean[rgCount];
+            for (int rg = 0; rg < rgCount; rg += 2) {
+                alternating[rg] = true;
+            }
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, null, alternating)) {
+                for (int rg = 0; rg < rgCount; rg++) {
+                    boolean survives = alternating[rg];
+                    assertEquals("column index of group [" + rg + "]", survives, metadata.getColumnIndex(rg, "a") != null);
+                    assertEquals("offset index of group [" + rg + "]", survives, metadata.getOffsetIndex(rg, "a") != null);
+                }
+            }
+        }
+    }
+
+    /**
+     * The OffsetIndex row-group limit counts absolute row group positions, so dropping the first
+     * group must not shift a later survivor into the limit.
+     */
+    public void testSurvivorMaskKeepsOffsetIndexRowGroupLimit() throws IOException {
+        MessageType schema = threeColumnInt64Schema();
+        byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, 65_536);
+        StorageObject storage = createRangeReadStorageObject(parquetData);
+
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(new ParquetStorageObjectAdapter(storage, footerByteCache, breaker), options)
+        ) {
+            int rgCount = reader.getRowGroups().size();
+            assertTrue("the file must have several row groups, got " + rgCount, rgCount > 1);
+            boolean[] secondOnly = new boolean[rgCount];
+            secondOnly[1] = true;
+            try (PreloadedRowGroupMetadata metadata = preloadForSurvivors(reader, storage, secondOnly, 1)) {
+                assertNull("dropped group keeps no column index", metadata.getColumnIndex(0, "a"));
+                assertNull("dropped group keeps no offset index", metadata.getOffsetIndex(0, "a"));
+                assertNotNull("survivor keeps its column index", metadata.getColumnIndex(1, "a"));
+                assertNull("survivor past the limit has no offset index", metadata.getOffsetIndex(1, "a"));
+            }
+        }
+    }
+
     private PreloadedRowGroupMetadata preloadForSurvivors(ParquetFileReader reader, StorageObject storage, boolean[] survivors) {
+        return preloadForSurvivors(reader, storage, survivors, Integer.MAX_VALUE);
+    }
+
+    private PreloadedRowGroupMetadata preloadForSurvivors(
+        ParquetFileReader reader,
+        StorageObject storage,
+        boolean[] survivors,
+        int offsetIndexRowGroupLimit
+    ) {
         return PreloadedRowGroupMetadata.preload(
             reader,
             storage,
             Set.of("a"),
             Set.of("a"),
             Set.of("a"),
-            Integer.MAX_VALUE,
+            offsetIndexRowGroupLimit,
             breaker,
             null,
             null,

@@ -250,7 +250,8 @@ final class BatchedTopNCollector implements TopNCollector {
         this.shared = shared;
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
-        this.compactAt = 2 * limit;
+        // Compacting soon after the top N fills keeps the bound tight when few documents match
+        this.compactAt = limit + Math.max(1, limit / 8);
         this.loader = shardContext.blockLoader(
             sort.getFieldName(),
             false,

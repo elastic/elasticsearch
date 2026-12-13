@@ -33,6 +33,12 @@ final class CsvByteRecordScanner {
     /** The buffer a read starts with; it doubles whenever one record fills it. */
     static final int DEFAULT_BUFFER_SIZE = 1 << 20;
 
+    /**
+     * Bytes the first fill asks the stream for. Each later fill asks for twice as many, up to the buffer size, so a read
+     * that stops after a few records, as one under a LIMIT does, has not pulled a whole buffer from storage.
+     */
+    static final int FIRST_READ_SIZE = 1 << 13;
+
     private final InputStream in;
     private final byte quote;
     private final byte delim;
@@ -47,6 +53,7 @@ final class CsvByteRecordScanner {
     private int pos;
     private int limit;
     private boolean eof;
+    private int readAhead = FIRST_READ_SIZE;
 
     private long bytesRead;
     private int lastRecordBytes;
@@ -420,13 +427,14 @@ final class CsvByteRecordScanner {
         final int target = Math.min(buf.length, Math.max(1, 2 * remaining));
         boolean read = false;
         while (limit < target) {
-            int n = readSome(limit, buf.length - limit);
+            int n = readSome(limit, Math.min(buf.length - limit, readAhead));
             if (n < 0) {
                 break;
             }
             limit += n;
             read = true;
         }
+        readAhead = (int) Math.min(buf.length, 2L * readAhead);
         return read;
     }
 

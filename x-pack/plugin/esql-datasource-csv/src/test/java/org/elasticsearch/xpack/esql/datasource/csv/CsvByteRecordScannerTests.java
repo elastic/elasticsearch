@@ -122,6 +122,30 @@ public class CsvByteRecordScannerTests extends ESTestCase {
         assertEquals(2, scanner.fieldCount());
     }
 
+    public void testFirstRecordsDoNotPullAWholeBufferFromTheStream() throws IOException {
+        byte[] bytes = "a,b\n".repeat(CsvByteRecordScanner.DEFAULT_BUFFER_SIZE).getBytes(StandardCharsets.UTF_8);
+        int[] pulled = new int[1];
+        InputStream counting = new ByteArrayInputStream(bytes) {
+            @Override
+            public synchronized int read(byte[] b, int off, int len) {
+                int n = super.read(b, off, len);
+                pulled[0] += Math.max(n, 0);
+                return n;
+            }
+        };
+        CsvByteRecordScanner scanner = scanner(counting);
+        int records = between(1, 100);
+        for (int i = 0; i < records; i++) {
+            assertTrue(scanner.nextRecord());
+        }
+        assertEquals(CsvByteRecordScanner.FIRST_READ_SIZE, pulled[0]);
+        while (scanner.nextRecord()) {
+            assertEquals(2, scanner.fieldCount());
+        }
+        assertEquals(bytes.length, pulled[0]);
+        assertEquals(bytes.length, scanner.bytesRead());
+    }
+
     public void testStreamReturningNoBytesFailsTheRead() {
         InputStream stalled = new InputStream() {
             @Override

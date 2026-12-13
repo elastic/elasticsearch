@@ -354,6 +354,32 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
         }
     }
 
+    /**
+     * The legacy {@code FilterPredicateCompat} path has no pre-warm, so the bloom level is never
+     * gated off and no group is counted as a bloom skip.
+     */
+    public void testBloomFilterSkippedStaysZeroOnLegacyPath() throws IOException {
+        byte[] file = writeFile(true);
+        try (ParquetFileReader reader = open(file)) {
+            List<BlockMetaData> blocks = reader.getRowGroups();
+            FilterPredicate absent = FilterApi.eq(FilterApi.longColumn("id"), 2 * RANGE_STRIDE + 1);
+            ParquetReaderCounters counters = new ParquetReaderCounters();
+            ParquetFormatReader.computeSurvivingRowGroups(
+                reader,
+                blocks,
+                FilterCompat.get(absent),
+                absent,
+                null,
+                null,
+                null,
+                new TreeMap<>(),
+                "memory://surviving-row-groups-test.parquet",
+                counters
+            );
+            assertEquals(0L, counters.snapshot().rowGroupsBloomFilterSkipped());
+        }
+    }
+
     private static int indexOfTrue(boolean[] flags) {
         for (int i = 0; i < flags.length; i++) {
             if (flags[i]) {

@@ -7,10 +7,12 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -97,6 +99,17 @@ public class ParquetReaderStatusTests extends AbstractWireSerializingTestCase<Pa
             instance.predicateColumns(),
             instance.columns()
         );
+    }
+
+    public void testBloomFilterSkippedReadsAsZeroFromOlderNodes() throws IOException {
+        TransportVersion older = TransportVersionUtils.randomVersionNotSupporting(
+            TransportVersion.fromName("esql_parquet_bloom_filter_skipped")
+        );
+        ParquetReaderStatus instance = createTestInstance();
+        ParquetReaderStatus copy = copyInstance(instance, older);
+        assertThat(copy.rowGroupsBloomFilterSkipped(), equalTo(0L));
+        assertThat(copy.rowGroupsKept(), equalTo(instance.rowGroupsKept()));
+        assertThat(copy.pageIndexUsed(), equalTo(instance.pageIndexUsed()));
     }
 
     /** Locks the format_reader JSON shape, including the typed nested per-column entries. */

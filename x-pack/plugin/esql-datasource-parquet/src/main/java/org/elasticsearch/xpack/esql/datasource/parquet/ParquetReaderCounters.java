@@ -93,8 +93,9 @@ public final class ParquetReaderCounters implements FormatReadCounters {
      * Records one row group seen by the filter. {@code kept} is true when the row group survived
      * all filter levels and remains a candidate for column-index page filtering. parquet-mr does
      * not expose which level (stats / dictionary / bloom) rejected a group, so per-level rejections
-     * are not tracked; see {@link #addRowGroupsDictionaryFilterSkipped} for the groups on which the
-     * DICTIONARY level did not run at all.
+     * are not tracked; see {@link #addRowGroupsDictionaryFilterSkipped} and
+     * {@link #addRowGroupsBloomFilterSkipped} for the groups on which the DICTIONARY or BLOOMFILTER
+     * level did not run at all.
      */
     public void addRowGroupFiltered(boolean kept) {
         rowGroupsTotal.increment();

@@ -279,10 +279,20 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             ParquetReaderCounters preWarmedCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, preWarmed, statsSurvivors, preWarmedCounters);
             assertEquals(0L, preWarmedCounters.snapshot().rowGroupsBloomFilterSkipped());
+            assertEquals(
+                "bloom dropped every statistics survivor, so no group reaches the dictionary probe",
+                0L,
+                preWarmedCounters.snapshot().rowGroupsDictionaryFilterSkipped()
+            );
 
             ParquetReaderCounters seededCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), statsSurvivors, seededCounters);
             assertEquals((long) countTrue(statsSurvivors), seededCounters.snapshot().rowGroupsBloomFilterSkipped());
+            assertEquals(
+                "statistics drops are not dictionary skips; each gated survivor has no dictionary column to probe",
+                (long) countTrue(statsSurvivors),
+                seededCounters.snapshot().rowGroupsDictionaryFilterSkipped()
+            );
 
             ParquetReaderCounters unseededCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), null, unseededCounters);
@@ -320,14 +330,13 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             );
 
             int survivor = indexOfTrue(statsSurvivors);
-            boolean dictionaryGated = ParquetFormatReader.dictionaryFilterLevelApplies(
-                blocks.get(survivor),
-                predicateColumns,
-                nothingPreWarmed
-            ) == false;
+            assertTrue(
+                "fixture has no dictionary page to read, so the dictionary gate stays open",
+                ParquetFormatReader.dictionaryFilterLevelApplies(blocks.get(survivor), predicateColumns, nothingPreWarmed)
+            );
             var snap = counters.snapshot();
             assertEquals(1L, snap.rowGroupsBloomFilterSkipped());
-            assertEquals(dictionaryGated ? 1L : 0L, snap.rowGroupsDictionaryFilterSkipped());
+            assertEquals(0L, snap.rowGroupsDictionaryFilterSkipped());
         }
     }
 

@@ -342,11 +342,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    public void testMatchOnTextExpandedChildWithUnreportedAnalyzerIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.legacy, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
-        );
+    public void testMatchOnTextExpandedChildWithUnreportedAnalyzerFallsBackToStandardWithAWarning() {
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.legacy, \"a\") | KEEP id");
+        assertWarnings(standardFallbackWarning("MATCH", "items.legacy"));
+    }
+
+    public void testMatchOnRenamedTextExpandedChildWithUnreportedAnalyzerWarnsOnceWithTheNameItIsSearchedBy() {
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | RENAME items.legacy AS l | WHERE MATCH(l, \"a\") | KEEP id");
+        assertWarnings(standardFallbackWarning("MATCH", "l"));
     }
 
     public void testValuesAnalyzerOnTextExpandedChildWithKnownAnalyzerIsAccepted() {
@@ -355,10 +358,9 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    public void testValuesAnalyzerOnTextExpandedChildWithUnreportedAnalyzerIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(TO_TEXT(items.legacy, {\"analyzer\": \"standard\"}), \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+    public void testValuesAnalyzerOnTextExpandedChildWithUnreportedAnalyzerIsAcceptedWithoutAWarning() {
+        nestedAnalyzer().query(
+            "FROM ne_text | NESTED_EXPAND items | WHERE MATCH(TO_TEXT(items.legacy, {\"analyzer\": \"standard\"}), \"a\") | KEEP id"
         );
     }
 
@@ -385,9 +387,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(AnalyzedTextExpression.valuesAnalyzerOf(stemmed), equalTo("english"));
     }
 
-    public void testTextExpandedChildWithUnreportedAnalyzerStaysAField() {
+    public void testTextExpandedChildWithUnreportedAnalyzerIsAColumnWithoutAValuesAnalyzer() {
         Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
-        assertThat(legacy, instanceOf(FieldAttribute.class));
+        assertThat(legacy, instanceOf(ReferenceAttribute.class));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(legacy), nullValue());
+    }
+
+    private static String standardFallbackWarning(String function, String field) {
+        return "["
+            + function
+            + "] on ["
+            + field
+            + "] falls back to [standard]: its analyzer was not reported under a name any node can rebuild. "
+            + "Results may differ from a search of an indexed field.";
     }
 
     public void testNonNativeAggregationOnAnAggregateMetricDoubleChildReadsItsDefaultMetric() {

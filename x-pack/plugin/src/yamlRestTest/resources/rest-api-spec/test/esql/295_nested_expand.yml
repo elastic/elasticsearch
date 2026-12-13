@@ -1287,9 +1287,9 @@ setup:
           query: 'FROM ne_match_typed | NESTED_EXPAND items | WHERE MATCH(items.qty, "abc", {"lenient": false}) | KEEP id | LIMIT 10'
 
 ---
-"Full-text matching on a text child whose analyzer is defined in the index settings is rejected":
+"Full-text matching on a text child whose analyzer is defined in the index settings uses the standard analyzer and warns":
   - requires:
-      test_runner_features: [capabilities]
+      test_runner_features: [capabilities, warnings]
       capabilities:
         - method: POST
           path: /_query
@@ -1319,10 +1319,18 @@ setup:
                     type: text
                     analyzer: whole_value
   - do:
-      catch: '/Full-text matching on expanded nested fields is not supported yet/'
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_match_local", "_id": "1" } }
+          - { "id": "a", "items": [ { "note": "hello world" } ] }
+  - do:
+      warnings:
+        - '[MATCH] on [items.note] falls back to [standard]: its analyzer is defined in the index settings, which no node can rebuild by name. Results may differ from a search of an indexed field.'
       esql.query:
         body:
           query: 'FROM ne_match_local | NESTED_EXPAND items | WHERE MATCH(items.note, "hello") | KEEP id, items.note | LIMIT 10'
+  - match: { values: [["a", "hello world"]] }
 
 ---
 "Full-text matching on an expanded child searches each of its values and compares a normalized keyword exactly":

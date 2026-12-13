@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.expression.function.fulltext;
 
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -43,6 +44,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
@@ -57,6 +59,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
@@ -79,6 +82,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.highlight.HighlightAnalyzers;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -99,6 +103,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -751,6 +756,62 @@ public abstract class FullTextFunction extends Function
             return null;
         }
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
+    }
+
+    /**
+     * Warns, once per query, when {@code function} searches an expanded nested text child whose analyzer is unknown, which
+     * the per-row search then analyzes with {@code standard}.
+     */
+    protected static void warnOnStandardFallback(LogicalPlan plan, FullTextFunction function, Expression field, Consumer<String> warnings) {
+        if (isInCurrentNode(plan, function) == false || function.isRuntimeSearch() == false) {
+            return;
+        }
+        TextEsField text = expandedTextChild(plan, field);
+        String reason = text == null ? null : HighlightAnalyzers.fallbackReason(text.unknownAnalyzer());
+        if (reason != null) {
+            warnings.accept(
+                Strings.format(
+                    "[%s] on [%s] falls back to [standard]: %s. Results may differ from a search of an indexed field.",
+                    function.functionName(),
+                    field.sourceText(),
+                    reason
+                )
+            );
+        }
+    }
+
+    /** The mapping of the expanded nested text child that {@code field} is, looking through the renames and copies of it. */
+    @Nullable
+    private static TextEsField expandedTextChild(LogicalPlan plan, Expression field) {
+        if (field instanceof Attribute == false) {
+            return null;
+        }
+        Holder<Attribute> current = new Holder<>((Attribute) field);
+        Holder<TextEsField> found = new Holder<>();
+        plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            List<? extends NamedExpression> columns = List.of();
+            if (p instanceof Project project) {
+                columns = project.projections();
+            } else if (p instanceof Eval eval) {
+                columns = eval.fields();
+            }
+            for (NamedExpression column : columns) {
+                if (column instanceof Alias alias && alias.id().equals(current.get().id()) && alias.child() instanceof Attribute next) {
+                    current.set(next);
+                }
+            }
+            if (p instanceof NestedExpand expand) {
+                for (int i = 0; i < expand.expanded().size(); i++) {
+                    if (expand.expanded().get(i).id().equals(current.get().id())
+                        && expand.sources().get(i) instanceof FieldAttribute source
+                        && source.field() instanceof TextEsField text) {
+                        found.set(text);
+                        breakEarly.set(true);
+                    }
+                }
+            }
+        });
+        return found.get();
     }
 
     private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {

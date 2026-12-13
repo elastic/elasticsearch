@@ -883,8 +883,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
     /**
      * And the arm asking per place created: ONE call, written once, standing under two parents. A function that
-     * caches per argument is correct for every query without a FORK or a repeated LET reference, and wrong the
-     * moment there is one -- the two places would hold one page and one set of attribute ids. Refused the same
+     * caches per argument is correct for every query that reaches each argument once, and wrong the moment one
+     * is reached twice -- the two places would hold one page and one set of attribute ids. Refused the same
      * way, and the message has to name that shape, because the author of such a function is looking for a second
      * call that was never written.
      */
@@ -1019,6 +1019,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         );
         assertThat(e.getMessage(), containsString("source function [sharing_column_ids] answered more than one place"));
         assertThat(e.getMessage(), containsString("same column id"));
+        assertThat(e.getMessage(), containsString("Each call in a source list"));
     }
 
     /**

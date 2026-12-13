@@ -19,6 +19,7 @@ import java.util.Set;
 /**
  * Null-safe min/max leaf rules for a Parquet column chunk, shared by {@link TriviallyPassesChecker}
  * and {@link FilterLevelUsefulness} so the two cannot disagree on when a leaf already matches every row.
+ * {@link DictionaryPruning} reuses {@link #mayOmitNaN} and {@link #float16}.
  * The bound comparisons are {@link StatsLeafRules}, which the planner's split classifier also uses.
  * What Parquet adds here is the proof that the chunk has no nulls, and whether its extrema may omit NaN.
  */
@@ -55,9 +56,11 @@ final class NonNullableMinMax {
     /** Float, double, and float16 statistics do not include NaN in min/max. */
     static boolean mayOmitNaN(ColumnChunkMetaData chunk) {
         PrimitiveTypeName type = chunk.getPrimitiveType().getPrimitiveTypeName();
-        return type == PrimitiveTypeName.FLOAT
-            || type == PrimitiveTypeName.DOUBLE
-            || chunk.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
+        return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(chunk);
+    }
+
+    static boolean float16(ColumnChunkMetaData chunk) {
+        return chunk.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
     }
 
     boolean greaterThan(Comparable<?> value) {
@@ -80,7 +83,14 @@ final class NonNullableMinMax {
         return StatsLeafRules.equal(minVs(value), maxVs(value), mayHideNaN);
     }
 
+    /**
+     * A hidden NaN row satisfies {@code != literal} for a finite literal. A NaN literal may equal it
+     * ({@code Double.compare} orders NaN equal to itself), so only a literal known to be finite is trusted.
+     */
     boolean notEqual(Comparable<?> value) {
+        if (mayHideNaN && finite(value) == false) {
+            return false;
+        }
         return StatsLeafRules.notEqual(minVs(value), maxVs(value));
     }
 
@@ -99,19 +109,19 @@ final class NonNullableMinMax {
 
     /**
      * {@code col NOT IN (values)} holds for every row only when no member can equal a column value.
-     * A null member makes the result unknowable, and a hidden NaN row could equal a NaN member
-     * ({@code IN} compares with {@code Double.compare}), so neither matches.
+     * A null member makes the result unknowable, so it never matches.
      */
     boolean notIn(Set<? extends Comparable<?>> values) {
-        if (mayHideNaN) {
-            return false;
-        }
         for (Comparable<?> candidate : values) {
             if (candidate == null || notEqual(candidate) == false) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static boolean finite(Comparable<?> value) {
+        return (value instanceof Double d && d.isNaN() == false) || (value instanceof Float f && f.isNaN() == false);
     }
 
     @SuppressWarnings({ "unchecked", "rawtypes" })

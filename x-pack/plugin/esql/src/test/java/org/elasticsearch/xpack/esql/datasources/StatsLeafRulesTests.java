@@ -63,13 +63,12 @@ public class StatsLeafRulesTests extends ESTestCase {
         assertFalse(StatsLeafRules.notEqual(0, INCOMPARABLE));
     }
 
-    public void testHiddenNaNWithholdsEveryProofExceptNotEqual() {
+    public void testHiddenNaNWithholdsEveryBoundProof() {
         assertFalse(StatsLeafRules.greaterThan(1, true));
         assertFalse(StatsLeafRules.greaterThanOrEqual(1, true));
         assertFalse(StatsLeafRules.lessThan(-1, true));
         assertFalse(StatsLeafRules.lessThanOrEqual(-1, true));
         assertFalse(StatsLeafRules.equal(0, 0, true));
-        assertTrue(StatsLeafRules.notEqual(1, 2));
     }
 
     public void testMayHideNaN() {

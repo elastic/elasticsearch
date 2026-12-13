@@ -72,6 +72,23 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertTrue("a hidden NaN row fails the Eq, so the bloom can still drop the group", bloomOut[0]);
     }
 
+    public void testInOnConstantDoubleColumnIsBloomUsefulBecauseMinMaxOmitNaN() {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(5.0, 5.0);
+        stats.setNumNulls(0L);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+        boolean[] dictOut = new boolean[1];
+        boolean[] bloomOut = new boolean[1];
+        FilterLevelUsefulness.fill(
+            FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0)),
+            List.of(block),
+            new boolean[] { true },
+            dictOut,
+            bloomOut
+        );
+        assertTrue(bloomOut[0]);
+    }
+
     public void testEqMissIsNeitherUseful() {
         BlockMetaData block = dictBlock(10, 20, 0L, 100L, true);
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);

@@ -27,6 +27,8 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.DeleteResponse;
 import org.elasticsearch.action.delete.TransportDeleteAction;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.index.TransportIndexAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
@@ -38,6 +40,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -55,20 +59,24 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
-import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -77,8 +85,8 @@ import static org.hamcrest.Matchers.sameInstance;
  * {@link SystemIndexStreamDeleter} against the real stream system index: the requests it sends, what they do to the documents of a stream,
  * and what it makes of the answers. The deleter runs on one node of the cluster.
  * <p>
- * The streams of a test are stored by {@link SystemIndexStreamWriter}, the writer of the stream POST, so a delete meets the documents
- * it meets in production. The writer needs batch indexing, so these tests do not run where that is not available.
+ * A stream is deleted in this order: the metadata is tombstoned (its expiration is set to the past), the pages are deleted, and the
+ * metadata is deleted last, only if every page is gone. A delete that fails leaves a tombstoned stream, which the next delete finishes.
  */
 public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
@@ -181,19 +189,20 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testDeleteIsOneDeleteThenOneRoutedBulk() {
+    public void testDeleteIsTombstoneThenOneRoutedBulkThenMetadataDelete() {
         int pages = randomIntBetween(1, 20);
         String id = completedStream(pages);
         StreamIndexClient client = new StreamIndexClient();
 
         delete(streamDeleter(client), metadata(id));
 
-        assertThat(client.requests(), hasSize(2));
-        assertThat("the metadata document goes first, on its own", client.requests().get(0), instanceOf(DeleteRequest.class));
-        DeleteRequest metadataDelete = client.deletes().get(0);
-        assertThat(metadataDelete.id(), equalTo(id));
-        assertThat(metadataDelete.index(), equalTo(INDEX));
-        assertThat(metadataDelete.routing(), equalTo(id));
+        assertThat(client.requests(), hasSize(3));
+        assertThat("the tombstone goes first", client.requests().get(0), instanceOf(IndexRequest.class));
+        IndexRequest tombstone = client.indexes().get(0);
+        assertThat(tombstone.id(), equalTo(id));
+        assertThat(tombstone.index(), equalTo(INDEX));
+        assertThat(tombstone.routing(), equalTo(id));
+        assertThat("then the pages, in one bulk", client.requests().get(1), instanceOf(BulkRequest.class));
         List<DocWriteRequest<?>> items = client.bulks().get(0).requests();
         assertThat(items, hasSize(pages));
         for (int seq = 0; seq < pages; seq++) {
@@ -204,6 +213,11 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             assertThat(item.index(), equalTo(INDEX));
             assertThat(item.routing(), equalTo(id));
         }
+        assertThat("the metadata document goes last, on its own", client.requests().get(2), instanceOf(DeleteRequest.class));
+        DeleteRequest metadataDelete = client.deletes().get(0);
+        assertThat(metadataDelete.id(), equalTo(id));
+        assertThat(metadataDelete.index(), equalTo(INDEX));
+        assertThat(metadataDelete.routing(), equalTo(id));
     }
 
     public void testLargeStreamIsDeletedInSeveralBulks() {
@@ -279,23 +293,38 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
      * The stored status does not tell whether a stream is still written: a stream whose writer failed, or whose node is gone, may stay
      * running forever. With {@code force} it is deleted, and it is the caller that makes sure nothing writes it.
      * <p>
-     * The same running stream as in {@link #testRunningStreamIsRejectedWhenNotForced}, deleted with {@code force}: the delete answers
-     * {@code true} and the metadata is gone. A running stream has no number of pages, so no bulk is sent and its page stays.
-     * <p>
-     * Pins today's behaviour: flip the last assertion when the pages of a stream without a number of pages are found with a search.
-     * See the TODO in {@link SystemIndexStreamDeleter#delete}.
+     * A running stream has no number of pages and its pages are not refreshed. The deleter deletes by id, which needs no refresh, a batch
+     * after the other, and stops at the first batch it does not fully delete: that is the end of the pages.
      */
     public void testForcedDeleteOfRunningStream() {
-        String id = createStream(streamId(randomNonNegativeLong())).append(2).id;
+        int batchSize = randomIntBetween(2, 4);
+        int pages = randomIntBetween(1, 3 * batchSize);
+        Writer writer = createStream(streamId(randomNonNegativeLong()));
+        for (int p = 0; p < pages; p++) {
+            writer.append(randomIntBetween(1, 10));
+        }
+        String id = writer.id;
         StreamMetadata running = metadata(id);
         assertThat(running.status(), equalTo(StreamMetadata.Status.RUNNING));
         StreamIndexClient client = new StreamIndexClient();
 
-        assertThat(safeAwait(l -> streamDeleter(client).delete(running, true, l)), is(true));
+        assertThat(safeAwait(l -> streamDeleter(client, batchSize).delete(running, true, l)), is(true));
 
         assertThat(metadata(id), nullValue());
-        assertThat(client.bulks(), hasSize(0));
-        assertThat("flip when the pages of a stream without a number of pages are searched for", pageExists(id, 0), is(true));
+        assertThat("the full batches, and the one that is not full", client.bulks(), hasSize(pages / batchSize + 1));
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(false));
+        }
+    }
+
+    public void testForcedDeleteOfRunningStreamWithoutPages() {
+        String id = createStream(streamId(randomNonNegativeLong())).id;
+        StreamIndexClient client = new StreamIndexClient();
+
+        assertThat(safeAwait(l -> streamDeleter(client).delete(metadata(id), true, l)), is(true));
+
+        assertThat(metadata(id), nullValue());
+        assertThat(client.bulks(), hasSize(1));
     }
 
     public void testDeleteOfFailedOrCanceledStreamDeletesPages() {
@@ -334,10 +363,14 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
     public void testDeleteWithoutIndexIsFalse() {
         assertThat(indexExists(INDEX), is(false));
-        assertThat(delete(streamDeleter(new StreamIndexClient()), neverStored()), is(false));
+        StreamIndexClient client = new StreamIndexClient();
+        assertThat(delete(streamDeleter(client), neverStored()), is(false));
+        assertThat(client.requests(), hasSize(0));
+        assertThat("the delete did not create the index", indexExists(INDEX), is(false));
     }
 
-    public void testDeleteIsFalseWhenDeleteFailsWithIndexNotFound() {
+    public void testDeleteIsFalseWhenDeleteOfMetadataFailsWithIndexNotFound() {
+        String id = completedStream(randomIntBetween(0, 3));
         boolean wrapped = randomBoolean();
         StreamIndexClient failing = new StreamIndexClient() {
             @Override
@@ -346,17 +379,218 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
                 listener.onFailure(wrapped ? new RemoteTransportException("simulated failure on another node", notFound) : notFound);
             }
         };
-        assertThat(delete(streamDeleter(failing), neverStored()), is(false));
+        assertThat(delete(streamDeleter(failing), metadata(id)), is(false));
+    }
+
+    // The tombstone
+
+    public void testTombstoneOnlyChangesTheExpiration() {
+        int pages = randomIntBetween(1, 5);
+        String id = completedStream(pages);
+        StreamMetadata before = metadata(id);
+        long now = System.currentTimeMillis();
+        StreamIndexClient failingBulks = new StreamIndexClient() {
+            @Override
+            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages"));
+            }
+        };
+
+        safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulks, 100, () -> now).delete(before, false, l));
+
+        StreamMetadata after = metadata(id);
+        assertThat(after, equalTo(before.withExpiration(Instant.ofEpochMilli(now - 1))));
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(true));
+        }
+    }
+
+    public void testDeleteOfExpiredStreamWritesNoTombstone() {
+        String id = completedStream(randomIntBetween(0, 3));
+        StreamMetadata stored = metadata(id);
+        long expiration = stored.expiration().toEpochMilli();
+        StreamIndexClient client = new StreamIndexClient();
+
+        long afterExpiration = expiration + randomLongBetween(1, 1_000_000);
+        assertThat(safeAwait(l -> streamDeleter(client, 100, () -> afterExpiration).delete(stored, false, l)), is(true));
+
+        assertThat(client.indexes(), hasSize(0));
+        assertThat(metadata(id), nullValue());
+    }
+
+    public void testTombstoneIsBeforeNowEvenForAStreamAboutToExpire() {
+        String id = completedStream(1);
+        StreamMetadata stored = metadata(id);
+        long now = stored.expiration().toEpochMilli() - randomLongBetween(0, 1);
+        StreamIndexClient failingBulks = new StreamIndexClient() {
+            @Override
+            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages"));
+            }
+        };
+
+        safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulks, 100, () -> now).delete(stored, false, l));
+
+        assertThat(failingBulks.indexes(), hasSize(1));
+        assertThat(metadata(id).expiration().toEpochMilli(), equalTo(now - 1));
+    }
+
+    public void testTombstoneFailureDeletesNothing() {
+        int pages = randomIntBetween(1, 5);
+        String id = completedStream(pages);
+        StreamMetadata before = metadata(id);
+        Exception failure = new EsRejectedExecutionException("simulated rejection of the tombstone");
+        StreamIndexClient failing = new StreamIndexClient() {
+            @Override
+            protected void onIndex(IndexRequest request, ActionListener<DocWriteResponse> listener) {
+                listener.onFailure(failure);
+            }
+        };
+
+        Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failing).delete(before, randomBoolean(), l));
+
+        assertThat(e, sameInstance(failure));
         assertThat(failing.bulks(), hasSize(0));
+        assertThat(failing.deletes(), hasSize(0));
+        assertThat("the stream is as it was", metadata(id), equalTo(before));
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(true));
+        }
+    }
+
+    public void testInterruptedDeleteIsFinishedByTheNextDelete() {
+        int batchSize = 3;
+        int pages = randomIntBetween(batchSize + 1, 3 * batchSize);
+        String id = completedStream(pages);
+        StreamIndexClient failing = new StreamIndexClient() {
+            @Override
+            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages"));
+            }
+        };
+        safeAwaitFailure(Boolean.class, l -> streamDeleter(failing, batchSize).delete(metadata(id), false, l));
+        assertThat("the stream is still found, with all its pages", metadata(id), notNullValue());
+
+        StreamIndexClient healthy = new StreamIndexClient();
+        assertThat(safeAwait(l -> streamDeleter(healthy, batchSize).delete(metadata(id), false, l)), is(true));
+
+        assertThat(healthy.indexes().size(), equalTo(0)); // it has expired already: no new tombstone
+        assertThat(metadata(id), nullValue());
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(false));
+        }
+    }
+
+    // Stored state and concurrency
+
+    public void testUnparsableMetadataFailsTheDeleteAndDeletesNothing() {
+        int pages = randomIntBetween(1, 3);
+        String id = completedStream(pages);
+        StreamMetadata valid = metadata(id);
+        Map<String, Object> source = new HashMap<>(storeClient().prepareGet(INDEX, id).setRouting(id).get().getSourceAsMap());
+        source.put(STREAM_STATUS, "FROM_A_NEWER_NODE");
+        storeClient().prepareIndex(INDEX).setId(id).setRouting(id).setSource(source).get();
+        StreamIndexClient client = new StreamIndexClient();
+
+        Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(client).delete(valid, randomBoolean(), l));
+
+        assertThat(e, instanceOf(IllegalArgumentException.class));
+        assertThat(client.requests(), hasSize(0));
+        assertThat(
+            storeClient().prepareGet(INDEX, id).setRouting(id).get().getSourceAsMap().get(STREAM_STATUS),
+            equalTo("FROM_A_NEWER_NODE")
+        );
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(true));
+        }
+    }
+
+    public void testDeleteStillDeletesTheStreamWhenAnotherDeleteFinishedFirst() {
+        int pages = randomIntBetween(1, 5);
+        String id = completedStream(pages);
+        StreamMetadata stored = metadata(id);
+        AtomicReference<Runnable> heldTombstone = new AtomicReference<>();
+        StreamIndexClient holding = new StreamIndexClient() {
+            @Override
+            protected void onIndex(IndexRequest request, ActionListener<DocWriteResponse> listener) {
+                heldTombstone.set(() -> super.onIndex(request, listener));
+            }
+        };
+        PlainActionFuture<Boolean> slow = new PlainActionFuture<>();
+        streamDeleter(holding).delete(stored, false, slow);
+        assertTrue("the tombstone is held", waitUntil(() -> heldTombstone.get() != null));
+
+        assertThat("the other delete finishes the stream", delete(streamDeleter(new StreamIndexClient()), stored), is(true));
+        assertThat(metadata(id), nullValue());
+        heldTombstone.get().run();
+
+        assertThat(slow.actionGet(SAFE_AWAIT_TIMEOUT), is(true));
+        assertThat(metadata(id), nullValue());
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(false));
+        }
+    }
+
+    public void testDeleteWhenSomePagesAreGoneAlready() {
+        int pages = randomIntBetween(3, 8);
+        String id = completedStream(pages);
+        int gone = randomIntBetween(0, pages - 1);
+        client().delete(new DeleteRequest(INDEX).id(pageId(id, gone)).routing(id)).actionGet();
+
+        assertThat(delete(streamDeleter(new StreamIndexClient()), metadata(id)), is(true));
+
+        assertThat(metadata(id), nullValue());
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(false));
+        }
+    }
+
+    public void testConcurrentDeleteThatFailsMidwayLeavesNoPageWithoutMetadata() {
+        int batchSize = 2;
+        int pages = randomIntBetween(3, 6);
+        String id = completedStream(pages);
+        StreamMetadata stored = metadata(id);
+        AtomicReference<Runnable> heldBulk = new AtomicReference<>();
+        AtomicInteger bulks = new AtomicInteger();
+        StreamIndexClient first = new StreamIndexClient() {
+            @Override
+            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
+                if (bulks.incrementAndGet() == 1) {
+                    super.onBulk(request, listener);
+                } else {
+                    heldBulk.set(() -> listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages")));
+                }
+            }
+        };
+        PlainActionFuture<Boolean> firstResult = new PlainActionFuture<>();
+        streamDeleter(first, batchSize).delete(stored, false, firstResult);
+        assertTrue("the second bulk of the first delete is held", waitUntil(() -> heldBulk.get() != null));
+
+        assertThat(delete(streamDeleter(new StreamIndexClient(), batchSize), stored), is(true));
+        heldBulk.get().run();
+        expectThrows(ElasticsearchException.class, () -> firstResult.actionGet(SAFE_AWAIT_TIMEOUT));
+
+        assertThat(metadata(id), nullValue());
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat("page " + seq + " is left without the metadata", pageExists(id, seq), is(false));
+        }
+    }
+
+    public void testForcedDeleteOfRunningStreamLeavesOtherStreams() {
+        Writer deleted = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
+        Writer other = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
+
+        assertThat(safeAwait(l -> streamDeleter(new StreamIndexClient()).delete(metadata(deleted.id), true, l)), is(true));
+
+        assertThat(metadata(deleted.id), nullValue());
+        assertThat(metadata(other.id).status(), equalTo(StreamMetadata.Status.RUNNING));
+        assertThat(pageExists(other.id, 0), is(true));
+        assertThat(pageExists(other.id, 1), is(true));
     }
 
     // Failures: passed on to the listener
 
-    /**
-     * The pages are deleted only after the metadata document: when its delete fails, the failure is passed on and no page is touched,
-     * so the stream is still there as a whole.
-     */
-    public void testMetadataDeleteFailureIsPassedOnAndKeepsThePages() {
+    public void testMetadataDeleteFailureIsPassedOn() {
         int pages = randomIntBetween(1, 5);
         String id = completedStream(pages);
         ElasticsearchException failure = new ElasticsearchException("simulated failure of the delete");
@@ -370,38 +604,29 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failing).delete(metadata(id), randomBoolean(), l));
 
         assertThat(e, sameInstance(failure));
-        assertThat("no delete of a page was sent", failing.bulks(), hasSize(0));
         StreamMetadata stored = metadata(id);
         assertThat("the metadata document is still there", stored, notNullValue());
-        assertThat(stored.status(), equalTo(StreamMetadata.Status.COMPLETE));
-        assertThat(stored.completionInfo().pages(), equalTo((long) pages));
+        assertThat(stored.expiration().toEpochMilli(), lessThan(System.currentTimeMillis()));
         for (int seq = 0; seq < pages; seq++) {
-            assertThat(pageExists(id, seq), is(true));
+            assertThat(pageExists(id, seq), is(false));
         }
+
+        assertThat(delete(streamDeleter(new StreamIndexClient()), stored), is(true));
+        assertThat(metadata(id), nullValue());
     }
 
-    /**
-     * Pages that could not be deleted fail the delete, with one exception no matter how many failed, after the metadata document is gone:
-     * the stream is gone for every reader, but pages are left behind. The next bulks are still sent, so as much as possible is deleted.
-     * <p>
-     * With bulks of 3 and at least 4 pages, the stream takes two or three bulks. The client answers the first bulk itself, without
-     * sending it to the index, with an answer where every item failed, so its pages are still stored. That is how a bulk comes back when
-     * the shard holding the stream fails, and the delete still goes on. The later bulks reach the index.
-     * <p>
-     * The test checks that the failure counts the 3 failed pages and names the first, that its cause is the item failure, that the
-     * metadata is gone, that every bulk was sent, and that only the pages of the first bulk are left.
-     */
-    public void testPageFailuresDoNotStopLaterBulks() {
+    public void testPageFailureStopsLaterBulks() {
         int batchSize = 3;
         int pages = randomIntBetween(batchSize + 1, 3 * batchSize);
+        int bulks = (pages + batchSize - 1) / batchSize;
+        int failedBulk = randomIntBetween(0, bulks - 1);
+        long firstFailedPage = (long) failedBulk * batchSize;
         String id = completedStream(pages);
         ElasticsearchException pageFailure = new ElasticsearchException("simulated failure of a page");
         StreamIndexClient failingPages = new StreamIndexClient() {
             @Override
             protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
-                // the bulk that starts at page 0 holds the pages 0 to 2
-                boolean firstBulk = request.requests().get(0).id().equals(pageId(id, 0));
-                if (firstBulk) {
+                if (request.requests().get(0).id().equals(pageId(id, firstFailedPage))) {
                     listener.onResponse(new BulkResponse(failAll(request, pageFailure), 1));
                 } else {
                     super.onBulk(request, listener);
@@ -411,78 +636,62 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
         Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failingPages, batchSize).delete(metadata(id), randomBoolean(), l));
 
-        // the first bulk holds the pages 0 to 2
-        assertThat(e.getMessage(), equalTo("failed to delete [3] pages of stream [" + id + "], the first is [" + pageId(id, 0) + "]"));
+        long failedInTheBulk = Math.min(batchSize, pages - firstFailedPage);
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "failed to delete ["
+                    + failedInTheBulk
+                    + "] pages of stream ["
+                    + id
+                    + "], the first is ["
+                    + pageId(id, firstFailedPage)
+                    + "]"
+            )
+        );
         assertThat(e.getCause(), sameInstance(pageFailure));
-        assertThat(metadata(id), nullValue());
-        assertThat("every bulk is sent whatever the first answered", failingPages.bulks(), hasSize((pages + batchSize - 1) / batchSize));
+        assertThat("the stream is kept for a retry", metadata(id), notNullValue());
+        assertThat("the metadata is deleted only when all pages are", failingPages.deletes(), hasSize(0));
+        assertThat("no bulk after the one that failed", failingPages.bulks(), hasSize(failedBulk + 1));
         for (int seq = 0; seq < pages; seq++) {
-            // the pages of the first bulk failed and are left, the later bulks deleted the rest
-            assertThat(pageExists(id, seq), is(seq < batchSize));
+            // the bulks before the failed one deleted their pages
+            assertThat(pageExists(id, seq), is(seq >= firstFailedPage));
         }
     }
 
-    /**
-     * A bulk that fails as a whole fails the delete, after the metadata document is gone, and no bulk is sent after it: the request was
-     * not processed at all, and whatever stopped it would most likely stop the next one too. Pages that failed in an earlier bulk are
-     * kept as a suppressed exception.
-     * <p>
-     * With bulks of 3 and at least 7 pages, the stream takes at least three bulks. At random, the first bulk either reaches the index
-     * and deletes its pages, or is answered by the client with every item failed, as in
-     * {@link #testPageFailuresDoNotStopLaterBulks}, and keeps them. The second bulk fails as a whole without reaching the
-     * index.
-     * <p>
-     * The test checks that the failure names the pages of the second bulk, 3 to 6, and has the bulk failure as its cause. The page
-     * failures of the first bulk are its only suppressed exception, and only when they happened. It also checks that the metadata is
-     * gone, that exactly two bulks were sent, and that the first bulk's pages are gone only if they did not fail.
-     */
     public void testBulkFailureStopsLaterBulks() {
         int batchSize = 3;
-        int pages = randomIntBetween(2 * batchSize + 1, 4 * batchSize);
+        int pages = randomIntBetween(batchSize + 1, 4 * batchSize);
+        int bulks = (pages + batchSize - 1) / batchSize;
+        int failedBulk = randomIntBetween(0, bulks - 1);
+        long firstFailedPage = (long) failedBulk * batchSize;
+        long lastFailedPage = Math.min(pages, firstFailedPage + batchSize) - 1;
         String id = completedStream(pages);
-        boolean pagesFailedInTheFirstBulk = randomBoolean();
-        ElasticsearchException pageFailure = new ElasticsearchException("simulated failure of a page");
         ElasticsearchException bulkFailure = new ElasticsearchException("simulated failure of a bulk of pages");
         StreamIndexClient failingBulk = new StreamIndexClient() {
             @Override
             protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
-                // the bulk that starts at page 0 holds the pages 0 to 2
-                boolean firstBulk = request.requests().get(0).id().equals(pageId(id, 0));
-                if (firstBulk && pagesFailedInTheFirstBulk) {
-                    listener.onResponse(new BulkResponse(failAll(request, pageFailure), 1));
-                } else if (firstBulk) {
-                    super.onBulk(request, listener);
-                } else {
+                if (request.requests().get(0).id().equals(pageId(id, firstFailedPage))) {
                     listener.onFailure(bulkFailure);
+                } else {
+                    super.onBulk(request, listener);
                 }
             }
         };
 
         Exception e = safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulk, batchSize).delete(metadata(id), randomBoolean(), l));
 
-        // the second bulk holds the pages 3 to 5
-        assertThat(e.getMessage(), equalTo("failed to delete the pages [3] to [5] of stream [" + id + "]"));
+        assertThat(
+            e.getMessage(),
+            equalTo("failed to delete the pages [" + firstFailedPage + "] to [" + lastFailedPage + "] of stream [" + id + "]")
+        );
         assertThat(e.getCause(), sameInstance(bulkFailure));
-        if (pagesFailedInTheFirstBulk) {
-            assertThat(e.getSuppressed(), arrayWithSize(1));
-            Throwable pagesFailed = e.getSuppressed()[0];
-            assertThat(
-                pagesFailed.getMessage(),
-                equalTo("failed to delete [3] pages of stream [" + id + "], the first is [" + pageId(id, 0) + "]")
-            );
-            assertThat(pagesFailed.getCause(), sameInstance(pageFailure));
-        } else {
-            assertThat(e.getSuppressed(), emptyArray());
-        }
-        assertThat(metadata(id), nullValue());
-        assertThat("no bulk after the one that failed", failingBulk.bulks(), hasSize(2));
-        for (int seq = 0; seq < batchSize; seq++) {
-            // the first bulk reached the index and deleted its pages, unless the client answered it with failed pages
-            assertThat(pageExists(id, seq), is(pagesFailedInTheFirstBulk));
-        }
-        for (int seq = batchSize; seq < pages; seq++) {
-            // the second bulk failed before reaching the index, and no bulk was sent after it
-            assertThat(pageExists(id, seq), is(true));
+        assertThat(e.getSuppressed(), emptyArray());
+        assertThat("the stream is kept for a retry", metadata(id), notNullValue());
+        assertThat("the metadata is deleted only when all pages are", failingBulk.deletes(), hasSize(0));
+        assertThat("no bulk after the one that failed", failingBulk.bulks(), hasSize(failedBulk + 1));
+        for (int seq = 0; seq < pages; seq++) {
+            assertThat(pageExists(id, seq), is(seq >= firstFailedPage));
         }
     }
 
@@ -581,7 +790,10 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             Request request,
             ActionListener<Response> listener
         ) {
-            if (action == TransportDeleteAction.TYPE) {
+            if (action == TransportIndexAction.TYPE) {
+                requests.add(request);
+                onIndex((IndexRequest) request, (ActionListener<DocWriteResponse>) listener);
+            } else if (action == TransportDeleteAction.TYPE) {
                 requests.add(request);
                 onDelete((DeleteRequest) request, (ActionListener<DeleteResponse>) listener);
             } else if (action == TransportBulkAction.TYPE) {
@@ -590,6 +802,11 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             } else {
                 super.doExecute(action, request, listener);
             }
+        }
+
+        /** Sends the tombstone to the index. A test overrides this to fail it. */
+        protected void onIndex(IndexRequest request, ActionListener<DocWriteResponse> listener) {
+            super.doExecute(TransportIndexAction.TYPE, request, listener);
         }
 
         /** Sends the delete of one document to the index. A test overrides this to fail it. */
@@ -602,9 +819,14 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             super.doExecute(TransportBulkAction.TYPE, request, listener);
         }
 
-        /** The delete and bulk requests the deleter sent through this client, in the order they were sent. */
+        /** The delete, index and bulk requests the deleter sent through this client, in the order they were sent. */
         List<ActionRequest> requests() {
             return List.copyOf(requests);
+        }
+
+        /** The tombstones the deleter sent through this client. */
+        List<IndexRequest> indexes() {
+            return requests().stream().filter(IndexRequest.class::isInstance).map(IndexRequest.class::cast).toList();
         }
 
         /** The deletes of one document the deleter sent through this client. */
@@ -627,6 +849,11 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         return new SystemIndexStreamDeleter(createSystemIndexClient(client, ProjectId.DEFAULT), deleteBatchSize);
     }
 
+    /** A deleter with its own clock. */
+    private static SystemIndexStreamDeleter streamDeleter(Client client, int deleteBatchSize, LongSupplier currentTimeMillis) {
+        return new SystemIndexStreamDeleter(createSystemIndexClient(client, ProjectId.DEFAULT), deleteBatchSize, currentTimeMillis);
+    }
+
     private static List<ColumnInfo> columns() {
         return List.of(new ColumnInfoImpl("n", "long", null));
     }
@@ -647,18 +874,20 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
     /**
      * Stores one stream through {@link SystemIndexStreamWriter}, as the stream POST does. The writer sends its bulks in the
-     * background, so every method here returns only once what it stored can be read. That way a test never races the writer.
+     * background, so every method here returns only once its bulks are acknowledged and what it stored can be read. That way a
+     * test never races the writer.
      */
     private final class Writer {
         final String id;
         private final SystemIndexStreamWriter writer;
         private final AtomicReference<Exception> failure = new AtomicReference<>();
+        private final AtomicInteger bulksInFlight = new AtomicInteger();
         long rows = 0;
         int pages = 0;
 
         private Writer(StreamId streamId) {
             writer = new SystemIndexStreamWriter(
-                storeClient(),
+                countingBulks(storeClient()),
                 internalCluster().getInstance(EscfBulkService.class, nodeName),
                 internalCluster().getInstance(CircuitBreakerService.class, nodeName).getBreaker(CircuitBreaker.REQUEST),
                 TransportVersion.current(),
@@ -666,6 +895,31 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             );
             id = writer.createStarted(streamId, Instant.ofEpochMilli(farFuture()), ZoneOffset.UTC, columns(), Map.of(), List.of());
             awaitStored(() -> assertThat(metadata(id), notNullValue()));
+        }
+
+        /** {@code client}, counting the bulks sent through it that are not answered yet. */
+        private Client countingBulks(Client client) {
+            return new FilterClient(client) {
+                @Override
+                protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                    ActionType<Response> action,
+                    Request request,
+                    ActionListener<Response> listener
+                ) {
+                    if (TransportBulkAction.TYPE.equals(action)) {
+                        bulksInFlight.incrementAndGet();
+                        Releasable release = Releasables.releaseOnce(bulksInFlight::decrementAndGet);
+                        try {
+                            super.doExecute(action, request, ActionListener.runBefore(listener, release::close));
+                        } catch (Throwable t) {
+                            release.close();
+                            throw t;
+                        }
+                    } else {
+                        super.doExecute(action, request, listener);
+                    }
+                }
+            };
         }
 
         /** Stores the next page of the stream, numbered from 0 in the order the pages are stored. */
@@ -708,8 +962,10 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
 
         /**
-         * Waits until {@code stored} passes. A read may fail while the index is being created, which counts as "not stored yet".
-         * A writer that failed drops its rows, so the wait ends there and the test fails.
+         * Waits until {@code stored} passes and the writer has no bulk in flight. A read may fail while the index is being created,
+         * which counts as "not stored yet". A get can see a write on the primary before the replica has it, and the next get can land
+         * on the replica, so a write counts as stored only once its bulk is acknowledged. A writer that failed drops its rows, so the
+         * wait ends there and the test fails.
          */
         private void awaitStored(Runnable stored) {
             try {
@@ -722,6 +978,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
                     } catch (RuntimeException e) {
                         throw new AssertionError("stream [" + id + "] cannot be read yet", e);
                     }
+                    assertThat("bulks of stream [" + id + "] not acknowledged yet", bulksInFlight.get(), equalTo(0));
                 });
             } catch (Exception e) {
                 // assertBusy throws its last AssertionError as is, so what lands here is an interrupt of the wait

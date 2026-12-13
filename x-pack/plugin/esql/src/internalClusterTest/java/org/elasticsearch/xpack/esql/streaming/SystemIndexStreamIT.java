@@ -339,8 +339,10 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         ZoneId zoneId = randomZone();
         String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
         StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
-        // the started metadata is on both copies
         assertMetadata(streamId, started);
+        // A read can be answered by the primary before the replica has the started metadata. Wait for both copies, so the hold below
+        // takes the final status and not the started metadata.
+        assertBusy(() -> assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.RUNNING, StreamMetadata.Status.RUNNING)));
 
         List<CheckedRunnable<Exception>> held = holdTheNextReplicaWriteToTheStreamIndex();
         var finished = new SubscribableListener<Void>();
@@ -402,7 +404,8 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                 // the node has no copy of the shard
                 continue;
             }
-            statuses.add(StreamMetadataDocument.fromSource(response.getSourceAsMap()).status());
+            // null when the copy does not have the stream yet
+            statuses.add(response.isExists() ? StreamMetadataDocument.fromSource(response.getSourceAsMap()).status() : null);
         }
         return statuses;
     }

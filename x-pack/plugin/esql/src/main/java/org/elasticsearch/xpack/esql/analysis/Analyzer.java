@@ -798,11 +798,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
         List<Attribute> attributes = new ArrayList<>(fields.size());
         for (DatasetField field : fields) {
-            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-            // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-            attributes.add(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, null, false));
+            attributes.add(datasetFieldAsAttribute(source, field));
         }
         return attributes;
+    }
+
+    /**
+     * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
+     */
+    public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
+        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
+        return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
+    }
+
+    /**
+     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
+     */
+    public static Nullability datasetFieldNullability(DatasetField field) {
+        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
     }
 
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
@@ -1141,7 +1154,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, resolvedSource.attributes(), context);
+            MetadataBindResult bindResult = bindMetadataFields(plan, datasetFieldsAsAttributes(plan.source(), metadata.schema()), context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,

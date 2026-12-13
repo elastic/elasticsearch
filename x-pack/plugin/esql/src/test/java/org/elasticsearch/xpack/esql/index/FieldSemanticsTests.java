@@ -13,13 +13,16 @@ import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.List;
 import java.util.Map;
 
+import static java.util.Collections.emptySortedSet;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -148,6 +151,98 @@ public class FieldSemanticsTests extends ESTestCase {
 
         FieldSemantics other = of(caps("duration", "double", false, null, Map.of("unit", "ms")));
         assertThat("branches that read different fields have none", FieldSemantics.merge(ms, other), nullValue());
+    }
+
+    public void testMergesAcrossBranchesOfOneOrigin() {
+        FieldSemantics mapped = of(caps("bytes", "long", false, null, Map.of()));
+        FieldSemantics dataset = FieldSemantics.from("bytes", DataType.LONG);
+        assertThat(mapped.origin(), equalTo(FieldSemantics.Origin.MAPPED));
+        assertThat(dataset.origin(), equalTo(FieldSemantics.Origin.DATASET));
+        assertThat("an index field and a dataset column of one name have none", FieldSemantics.merge(mapped, dataset), nullValue());
+        assertThat(FieldSemantics.merge(dataset, FieldSemantics.from("bytes", DataType.LONG)), equalTo(dataset));
+    }
+
+    /**
+     * A dataset column has the role an index field of its type has, since a dataset schema declares no role.
+     */
+    public void testDatasetColumnHasTheRoleOfAnIndexFieldOfItsType() {
+        record Case(String field, String fieldCapsType, DataType type, FieldSemantics.Role role) {}
+        for (Case c : List.of(
+            new Case("@timestamp", "date", DataType.DATETIME, FieldSemantics.Role.TIME),
+            new Case("@timestamp", "date_nanos", DataType.DATE_NANOS, FieldSemantics.Role.TIME),
+            new Case("created", "date", DataType.DATETIME, FieldSemantics.Role.ATTRIBUTE),
+            new Case("host", "keyword", DataType.KEYWORD, FieldSemantics.Role.ATTRIBUTE),
+            new Case("bytes", "long", DataType.LONG, FieldSemantics.Role.NUMERIC),
+            new Case("count", "integer", DataType.INTEGER, FieldSemantics.Role.NUMERIC),
+            new Case("message", "text", DataType.TEXT, FieldSemantics.Role.TEXT),
+            new Case("client.ip", "ip", DataType.IP, FieldSemantics.Role.ATTRIBUTE),
+            new Case("ok", "boolean", DataType.BOOLEAN, FieldSemantics.Role.ATTRIBUTE),
+            new Case("latency", "double", DataType.DOUBLE, FieldSemantics.Role.NUMERIC)
+        )) {
+            FieldSemantics mapped = of(caps(c.field(), c.fieldCapsType(), false, null, Map.of()));
+            FieldSemantics dataset = FieldSemantics.from(c.field(), c.type());
+            assertThat(c.toString(), mapped.role(), equalTo(c.role()));
+            assertThat(c.toString(), dataset.role(), equalTo(c.role()));
+        }
+        assertThat(FieldSemantics.from("x", DataType.UNSUPPORTED).role(), equalTo(FieldSemantics.Role.OTHER));
+        assertThat(FieldSemantics.from("x", DataType.NULL).role(), equalTo(FieldSemantics.Role.OTHER));
+    }
+
+    /**
+     * The other types a dataset schema can hold have the role an index field of their type has, and a non-date
+     * {@code @timestamp} is not the time.
+     */
+    public void testDatasetColumnOfEveryOtherSchemaType() {
+        record Case(String field, DataType type, FieldSemantics.Role role) {}
+        for (Case c : List.of(
+            new Case("created", DataType.DATE_NANOS, FieldSemantics.Role.ATTRIBUTE),
+            new Case("small", DataType.SHORT, FieldSemantics.Role.NUMERIC),
+            new Case("tiny", DataType.BYTE, FieldSemantics.Role.NUMERIC),
+            new Case("ratio", DataType.FLOAT, FieldSemantics.Role.NUMERIC),
+            new Case("half", DataType.HALF_FLOAT, FieldSemantics.Role.NUMERIC),
+            new Case("big", DataType.UNSIGNED_LONG, FieldSemantics.Role.NUMERIC),
+            new Case("release", DataType.VERSION, FieldSemantics.Role.ATTRIBUTE),
+            new Case("@timestamp", DataType.LONG, FieldSemantics.Role.NUMERIC),
+            new Case("@timestamp", DataType.KEYWORD, FieldSemantics.Role.ATTRIBUTE)
+        )) {
+            assertThat(c.toString(), FieldSemantics.from(c.field(), c.type()).role(), equalTo(c.role()));
+        }
+    }
+
+    /**
+     * A dataset schema declares nothing but a column's name and type.
+     */
+    public void testDatasetColumnDeclaresNothingElse() {
+        FieldSemantics column = FieldSemantics.from("latency", DataType.DOUBLE);
+        assertThat(column.field(), equalTo("latency"));
+        assertThat(column.metricType(), nullValue());
+        assertThat(column.units(), empty());
+        assertThat(column.descriptions(), empty());
+        assertThat(column.origin(), equalTo(FieldSemantics.Origin.DATASET));
+    }
+
+    public void testMergeKeepsTheOrigin() {
+        FieldSemantics ms = of(caps("latency", "double", false, null, Map.of("unit", "ms")));
+        FieldSemantics s = of(caps("latency", "double", false, null, Map.of("unit", "s")));
+        assertThat(FieldSemantics.merge(ms, s).origin(), equalTo(FieldSemantics.Origin.MAPPED));
+        FieldSemantics dataset = FieldSemantics.from("latency", DataType.DOUBLE);
+        assertThat(FieldSemantics.merge(dataset, dataset).origin(), equalTo(FieldSemantics.Origin.DATASET));
+    }
+
+    public void testOriginLabels() {
+        assertThat(FieldSemantics.Origin.MAPPED.label(), equalTo("mapped"));
+        assertThat(FieldSemantics.Origin.DATASET.label(), equalTo("dataset"));
+    }
+
+    public void testRoleAndOriginAreRequired() {
+        expectThrows(
+            NullPointerException.class,
+            () -> new FieldSemantics("x", null, null, emptySortedSet(), emptySortedSet(), FieldSemantics.Origin.DATASET)
+        );
+        expectThrows(
+            NullPointerException.class,
+            () -> new FieldSemantics("x", FieldSemantics.Role.OTHER, null, emptySortedSet(), emptySortedSet(), null)
+        );
     }
 
     public void testOnlyBuiltWhenNeeded() {

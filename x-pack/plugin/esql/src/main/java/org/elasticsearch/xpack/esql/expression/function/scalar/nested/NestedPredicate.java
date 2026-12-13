@@ -156,11 +156,6 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, configuration());
     }
 
-    /** The full names of the child fields this predicate reads. */
-    public List<String> fieldNames() {
-        return relativePaths.stream().map(relative -> path + "." + relative).toList();
-    }
-
     /**
      * Conjuncts of the predicate over the child fields themselves.
      *

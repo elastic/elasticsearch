@@ -612,7 +612,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static Map<String, DataType> queryableAsRead(NestedPredicate predicate) {
         Map<String, DataType> queryable = new HashMap<>();
         for (int i = 0; i < predicate.inputs().size(); i++) {
-            queryable.put(predicate.fieldNames().get(i), predicate.inputs().get(i).dataType());
+            queryable.put(predicate.path() + "." + predicate.relativePaths().get(i), predicate.inputs().get(i).dataType());
         }
         return queryable;
     }

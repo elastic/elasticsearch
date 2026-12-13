@@ -304,9 +304,17 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate.body().references(), equalTo(AttributeSet.of(predicate.inputs())));
         FieldAttribute title = as(predicate.inputs().getFirst(), FieldAttribute.class);
         assertThat(title.fieldName().string(), equalTo("items.title"));
+        assertThat(title.parentName(), equalTo("items"));
         TextEsField field = as(title.field(), TextEsField.class);
         assertThat(field.analyzerName(), equalTo("english"));
         assertThat(field.positionIncrementGap(), is(50));
+    }
+
+    public void testToTextAnalyzerOnAChildIsRejectedLikeOnAnyMappedField() {
+        nestedAnalyzer().error(
+            "FROM ne_text | WHERE NESTED_ANY(TO_TEXT(items.title, {\"analyzer\": \"standard\"}) == \"x\")",
+            containsString("[analyzer] option is not supported for [TO_TEXT] on index-mapped field [items.title]")
+        );
     }
 
     public void testTypeMismatchInTheBodyReportsTheComparison() {

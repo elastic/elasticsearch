@@ -195,7 +195,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             relativePaths.add(read.name().substring(NestedScopeField.PREFIX.length() + reads.path().length() + 1));
             FieldAttribute child = field.field() instanceof UnionTypeEsField
                 ? field
-                : new FieldAttribute(attribute.source(), null, null, attribute.name(), scope.leaf());
+                : new FieldAttribute(
+                    attribute.source(),
+                    attribute.name().substring(0, attribute.name().lastIndexOf('.')),
+                    null,
+                    attribute.name(),
+                    scope.leaf()
+                );
             channels.add(child);
             replacement.put(attribute.id(), child);
         }

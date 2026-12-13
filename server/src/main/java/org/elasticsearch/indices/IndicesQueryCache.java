@@ -107,7 +107,7 @@ public class IndicesQueryCache implements QueryCache, Closeable {
 
     public long getCacheSizeForShard(ShardId shardId) {
         Stats stats = shardStats.get(shardId);
-        return stats != null ? stats.cacheSize.sum() : 0L;
+        return stats != null ? stats.cacheSize.get() : 0L;
     }
 
     public long getSharedRamBytesUsed() {
@@ -340,19 +340,19 @@ public class IndicesQueryCache implements QueryCache, Closeable {
     private static class Stats implements Cloneable {
 
         final ShardId shardId;
-        // Cache callbacks on different threads update these at the same time
-        final LongAdder ramBytesUsed = new LongAdder();
+        // Updated by callbacks on many threads. The sizes use AtomicLong, since a LongAdder sum of a value that goes down can be negative.
+        final AtomicLong ramBytesUsed = new AtomicLong();
+        final AtomicLong cacheSize = new AtomicLong();
         final LongAdder hitCount = new LongAdder();
         final LongAdder missCount = new LongAdder();
         final LongAdder cacheCount = new LongAdder();
-        final LongAdder cacheSize = new LongAdder();
 
         Stats(ShardId shardId) {
             this.shardId = shardId;
         }
 
         QueryCacheStats toQueryCacheStats() {
-            return new QueryCacheStats(ramBytesUsed.sum(), hitCount.sum(), missCount.sum(), cacheCount.sum(), cacheSize.sum());
+            return new QueryCacheStats(ramBytesUsed.get(), hitCount.sum(), missCount.sum(), cacheCount.sum(), cacheSize.get());
         }
 
         @Override
@@ -393,7 +393,7 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         if (stats == null) {
             return true;
         }
-        return stats.cacheSize.sum() == 0 && stats.ramBytesUsed.sum() == 0;
+        return stats.cacheSize.get() == 0 && stats.ramBytesUsed.get() == 0;
     }
 
     public void onClose(ShardId shardId) {
@@ -442,8 +442,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             super.onClear();
             for (Stats stats : shardStats.values()) {
                 // don't throw away hit/miss
-                stats.cacheSize.reset();
-                stats.ramBytesUsed.reset();
+                stats.cacheSize.set(0);
+                stats.ramBytesUsed.set(0);
             }
             stats2.clear();
             sharedRamBytesUsed.set(0);
@@ -471,9 +471,9 @@ public class IndicesQueryCache implements QueryCache, Closeable {
             if (shardStats == null) {
                 return;
             }
-            shardStats.cacheSize.increment();
+            shardStats.cacheSize.incrementAndGet();
             shardStats.cacheCount.increment();
-            shardStats.ramBytesUsed.add(ramBytesUsed);
+            shardStats.ramBytesUsed.addAndGet(ramBytesUsed);
 
             stats2.compute(readerCoreKey, (key, statsAndCount) -> {
                 if (statsAndCount == null) {
@@ -498,8 +498,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
                 // instead of relying on close listeners
                 stats2.computeIfPresent(readerCoreKey, (key, statsAndCount) -> {
                     final Stats shardStats = statsAndCount.stats;
-                    shardStats.cacheSize.add(-numEntries);
-                    shardStats.ramBytesUsed.add(-sumRamBytesUsed);
+                    shardStats.cacheSize.addAndGet(-numEntries);
+                    shardStats.ramBytesUsed.addAndGet(-sumRamBytesUsed);
                     statsAndCount.count -= numEntries;
                     return statsAndCount.count == 0 ? null : statsAndCount;
                 });

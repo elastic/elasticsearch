@@ -49,7 +49,9 @@ public class GeoTestUtils {
         CentroidCalculator centroidCalculator = new CentroidCalculator();
         centroidCalculator.add(geometry);
         GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
-        reader.reset(GeometryDocValueWriter.write(indexer.getIndexableFields(normalized), encoder, centroidCalculator, List.of(geometry)));
+        reader.reset(
+            GeometryDocValueWriter.write(indexer.getIndexableFields(normalized), encoder, centroidCalculator, List.of(normalized))
+        );
         return reader;
     }
 
@@ -61,7 +63,7 @@ public class GeoTestUtils {
         GeoShapeIndexer indexer = new GeoShapeIndexer(Orientation.CCW, name);
         Geometry normalized = indexer.normalize(geometry);
         BinaryShapeDocValuesField field = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, format);
-        field.add(indexer.getIndexableFields(normalized), geometry);
+        field.add(indexer.getIndexableFields(normalized), geometry, normalized);
         return field;
     }
 

@@ -80,6 +80,7 @@ import org.elasticsearch.search.sort.SortBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute.FieldName;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
@@ -108,6 +109,7 @@ import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner.PhysicalOperat
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
@@ -750,7 +752,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     private MinCompetitiveQuery.Factory planMinCompetitive(@Nullable LuceneMinCompetitiveTimestampTopN pilot) {
-        if (pilot == null) {
+        if (pilot == null
+            || SearchContextStats.fromShards(shardContexts.iterable()).hasDocValuesOrBKD(new FieldName(pilot.sortFieldName())) == false) {
             return null;
         }
         MinCompetitiveQuery.BuildMinCompetitiveQuery buildMinCompetitiveQuery = (ctx, page) -> {
@@ -759,7 +762,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 pilot.supplier(),
                 pilot.sortFieldName(),
                 pilot.sortFieldType(),
-                executionContext
+                executionContext,
+                pilot.includeBound()
             );
             Query q = minCompetitiveQueries.buildMinCompetitiveQuery(page);
             return q.rewrite(executionContext.searcher());

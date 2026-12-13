@@ -8,8 +8,6 @@
  */
 package org.elasticsearch.index.codec.tsdb;
 
-import com.carrotsearch.randomizedtesting.annotations.Listeners;
-
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -33,7 +31,6 @@ import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
@@ -42,7 +39,6 @@ import java.util.Arrays;
 import java.util.function.LongSupplier;
 
 /** Tests ES87TSDBDocValuesFormat with custom skipper interval size. */
-@Listeners(ReproduceInfoPrinter.class)
 @LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class ES87TSDBDocValuesFormatVariableSkipIntervalTests extends BaseDocValuesFormatTestCase {

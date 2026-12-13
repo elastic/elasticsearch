@@ -37,6 +37,8 @@ import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
@@ -61,9 +63,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -121,7 +125,10 @@ public class NestedChildLoadersTests extends ComputeTestCase {
             {"items": [{"qty": 3, "calc": 9}]}""", """
             {"items": []}""", """
             {"items": [{"qty": 4, "calc": 7}]}"""), List.of("qty", "calc"), List.of(DataType.LONG, DataType.LONG));
-        assertThat(rows, equalTo(List.of(row(0, 1L, List.of(3L, 4L)), row(0, 2L, List.of(3L, 4L)), row(1, 3L, 9L), row(3, 4L, 7L))));
+        assertThat(
+            rows,
+            equalTo(List.of(row(0, 1L, List.of(3L, 4L)), row(0, 2L, List.of(3L, 4L)), row(1, 3L, 9L), row(2, null, null), row(3, 4L, 7L)))
+        );
     }
 
     public void testRuntimeFieldOfAParentWithoutTheValueIsNull() throws IOException {
@@ -603,17 +610,22 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         List<String> paths,
         List<DataType> types
     ) throws IOException {
-        return readChildren(settings, mapping, documents, paths, types, rows -> false);
+        return readChildren(settings, mapping, documents, paths, types, null);
     }
 
-    /** As above, but the first parent's remaining children are skipped once {@code firstParentIsDone} holds for the rows read. */
+    /**
+     * As above, but reads with {@link NestedChildren#read} and skips the first parent's remaining children once
+     * {@code firstParentIsDone} holds for the rows read. A {@code null} {@code firstParentIsDone} reads with
+     * {@link NestedChildren#expand}, which also gives a row of nulls for a parent without children, and checks that
+     * {@link NestedChildren#read}, which NESTED_ANY uses and which takes a different reader path, gives the other rows.
+     */
     private List<List<Object>> readChildren(
         Settings settings,
         String mapping,
         List<String> documents,
         List<String> paths,
         List<DataType> types,
-        Predicate<List<List<Object>>> firstParentIsDone
+        @Nullable Predicate<List<List<Object>>> firstParentIsDone
     ) throws IOException {
         index(settings, mapping, documents);
         NestedChildren.Factory factory = NestedChildren.factory(
@@ -625,6 +637,59 @@ public class NestedChildLoadersTests extends ComputeTestCase {
             PlannerSettings.DEFAULTS,
             EsqlTestUtils.TEST_CFG
         );
+        if (firstParentIsDone != null) {
+            return readRows(factory, firstParentIsDone);
+        }
+        List<List<Object>> expanded = expandRows(factory);
+        List<List<Object>> read = readRows(factory, rows -> false);
+        Set<Object> parentsWithChildren = read.stream().map(row -> row.get(0)).collect(Collectors.toSet());
+        assertThat(parentsWithChildren, equalTo(parentsWithStoredChildren()));
+        assertThat(expanded.stream().filter(row -> parentsWithChildren.contains(row.get(0))).toList(), equalTo(read));
+        return expanded;
+    }
+
+    /** The positions of the parents with a doc stored before them since the previous parent, which is a child. */
+    private Set<Object> parentsWithStoredChildren() {
+        Set<Object> positions = new HashSet<>();
+        for (int i = 0; i < parentDocs.length; i++) {
+            int previous = i == 0 ? -1 : parentDocs[i - 1];
+            if (parentDocs[i] - previous > 1) {
+                positions.add(i);
+            }
+        }
+        return positions;
+    }
+
+    private List<List<Object>> expandRows(NestedChildren.Factory factory) {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        List<List<Object>> rows = new ArrayList<>();
+        try (
+            NestedChildren children = factory.get(driverContext);
+            DocBlock parents = parents(blockFactory, parentDocs);
+            NestedChildren.Expansion expansion = children.expand(parents.asVector(), between(1, 4))
+        ) {
+            while (expansion.hasNext()) {
+                NestedChildren.Rows page = expansion.next();
+                try {
+                    for (int r = 0; r < page.count(); r++) {
+                        List<Object> row = new ArrayList<>();
+                        row.add(page.positions()[page.offset() + r]);
+                        for (Block field : page.fields()) {
+                            row.add(normalize(BlockUtils.toJavaObject(field, r)));
+                        }
+                        rows.add(row);
+                    }
+                } finally {
+                    Releasables.closeExpectNoException(page.fields());
+                }
+            }
+        }
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        return rows;
+    }
+
+    private List<List<Object>> readRows(NestedChildren.Factory factory, Predicate<List<List<Object>>> firstParentIsDone) {
         BlockFactory blockFactory = blockFactory();
         DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
         List<List<Object>> rows = new ArrayList<>();

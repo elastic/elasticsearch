@@ -35,6 +35,7 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.BitsIterator;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.search.dfs.AggregatedDfs;
@@ -53,6 +54,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -234,6 +236,11 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
         /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
         void charge(LeafReaderContext ctx, long bytes, String label);
+
+        /** Reserves {@code source.bytesToCharge()} more for {@code ctx} under {@code label}. */
+        default void charge(LeafReaderContext ctx, BytesChargeable source, String label) {
+            charge(ctx, source.bytesToCharge(), label);
+        }
     }
 
     /**
@@ -253,30 +260,6 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             -1,
             executionAccounting
         );
-    }
-
-    /**
-     * Checkpoint for query-time binary doc values decoding. A large should-fan-out of binary-doc-values matcher queries opens one decoder
-     * per surviving clause/segment pair, each holding a multi-hundred-KB decode buffer that is invisible to any breaker. Passing 0 bytes
-     * means the child breaker never accumulates (nothing to release), but the call still runs the parent's real-heap check, which trips
-     * once the accumulating buffers push heap over the limit - turning a node OOM into a recoverable
-     * {@link org.elasticsearch.common.breaker.CircuitBreakingException}.
-     */
-    public static void checkBinaryDvDecodeBreaker(@Nullable CircuitBreaker breaker) {
-        if (breaker != null) {
-            // Passing 0 bytes means the child breaker never accumulates and hence there is no need to explicitly release anything.
-            // The call still runs the parent's real-heap check, which trips once the accumulating buffers push heap over the limit.
-            breaker.addEstimateBytesAndMaybeBreak(0L, "binary_doc_values_decode");
-        }
-    }
-
-    /**
-     * As {@link #checkBinaryDvDecodeBreaker(CircuitBreaker)}, resolving the breaker from {@code searcher}. Shaped to be
-     * passed as a method reference where a caller can only be handed a searcher - see {@code ScanBudget} in the columnar
-     * library, which has no notion of a circuit breaker of its own.
-     */
-    public static void checkBinaryDvDecodeBreaker(IndexSearcher searcher) {
-        checkBinaryDvDecodeBreaker(circuitBreakerOrNull(searcher));
     }
 
     /**
@@ -423,6 +406,17 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      */
     public void chargeLeaf(LeafReaderContext ctx, long bytes, String label) {
         executionAccounting.charge(ctx, bytes, label);
+    }
+
+    /**
+     * Like {@link #chargeLeaf}, for a caller that learns later how much of the reservation it keeps.
+     *
+     * @return settles the reservation once the caller knows what it keeps: given the bytes actually retained, releases what was
+     *         charged beyond them. Never raises the charge. Call at most once. {@code null} when nothing was charged.
+     */
+    @Nullable
+    LongConsumer reserveLeaf(LeafReaderContext ctx, long bytes, String label) {
+        return executionAccounting.reserve(ctx, bytes, label);
     }
 
     /** Test-only */

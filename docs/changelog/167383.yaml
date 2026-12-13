@@ -1,0 +1,5 @@
+area: Logs
+issues: []
+pr: 167383
+summary: Fix match tail bugs in `_search` sorted by @timestamp
+type: bug

@@ -14,8 +14,11 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.shard.ShardId;
@@ -25,6 +28,7 @@ import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.ConnectTransportException;
@@ -247,10 +251,13 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
         assertFalse(bulk.get().hasFailures());
         ensureGreen(fast, slow);
 
-        CountDownLatch fastAnswered = queryPhaseAnswered(coordinator, fastNode);
+        // the node-level reduction makes the node of the fast index send exactly LIMIT rows
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), true).build()
+        );
         EsqlQueryRequest request = EsqlQueryRequest.asyncEsqlQueryRequest(
             "FROM " + fast + "," + slow + " | WHERE pause >= 0 | SORT ts DESC | LIMIT " + LIMIT + " | KEEP ts, payload"
-        ).pragmas(fetchPhase()).allowPartialResults(true);
+        ).pragmas(pragmas).allowPartialResults(true);
         request.profile(true);
         request.waitForCompletionTimeout(TimeValue.timeValueMillis(1));
         request.keepOnCompletion(true);
@@ -261,8 +268,10 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
         }
         try {
             assertTrue("the slow index pauses", SimplePauseFieldPlugin.startEmitting.await(30, TimeUnit.SECONDS));
-            // the node of the fast index answers once the coordinator fetched all its pages
-            safeAwait(fastAnswered);
+            // The rows of the fast index are selected once the cut of the coordinator received them. The response of their node
+            // comes too early to tell: the coordinator adds the last page to its exchange on another thread, and the stop
+            // discards a page that arrives after it.
+            assertBusy(() -> assertThat(rowsReceivedByTheCut(coordinator), equalTo((long) LIMIT)));
             ActionFuture<EsqlQueryResponse> stop = client(coordinator).execute(EsqlAsyncStopAction.INSTANCE, new AsyncStopRequest(id));
             assertBusy(() -> {
                 try (EsqlQueryResponse running = EsqlAsyncTestUtils.getAsyncResponse(client(coordinator), id)) {
@@ -360,6 +369,28 @@ public class EsqlFetchFailuresIT extends AbstractEsqlIntegTestCase {
         transport.addMessageListener(listener);
         removeMessageListeners.add(() -> transport.removeMessageListener(listener));
         return answered;
+    }
+
+    /**
+     * The rows the {@code TopN} operators of the drivers on {@code coordinator} received. A driver publishes the status of its
+     * operators whenever it waits for input, so this covers every page it took from the exchange before it waited again.
+     */
+    private static long rowsReceivedByTheCut(String coordinator) {
+        String nodeId = internalCluster().getInstance(TransportService.class, coordinator).getLocalNode().getId();
+        List<TaskInfo> drivers = clusterAdmin().prepareListTasks(nodeId)
+            .setActions(DriverTaskRunner.ACTION_NAME)
+            .setDetailed(true)
+            .get()
+            .getTasks();
+        long rows = 0;
+        for (TaskInfo driver : drivers) {
+            for (OperatorStatus operator : ((DriverStatus) driver.status()).activeOperators()) {
+                if (operator.status() instanceof TopNOperatorStatus topN) {
+                    rows += topN.rowsReceived();
+                }
+            }
+        }
+        return rows;
     }
 
     private static void assertSinksFinished(String node) {

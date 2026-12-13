@@ -62,6 +62,18 @@ public class ServerLuceneForkTests extends ESTestCase {
             0,
             "Delete RunEndCachingBitDocIdSet and its tests, and the cacheImpl override in IndicesQueryCache."
         ),
+        workaround(
+            "org.elasticsearch.index.query.IntervalsSourceProvider",
+            "apache/lucene#17084",
+            11,
+            0,
+            0,
+            "Remove SizedSource, getSizedSource and Disjunction#groupByWidth, IntervalBuilder#analyzeTextWithWidth, "
+                + "DisjunctionWidthGroupingTests, and the width tests in IntervalBuilderTests and IntervalQueryBuilderTests. "
+                + "Only once Lucene also stops grouping where it can change matches (filters, and combinations with a "
+                + "variable-width or repeated sub-source), otherwise keep getUngroupedSource and the rules in "
+                + "Combine#getSizedSource."
+        ),
         permanent("org.elasticsearch.lucene.comparators.XNumericComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XLongComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XUpdateableDocIdSetIterator", "Elasticsearch-specific sort skipping behaviour"),

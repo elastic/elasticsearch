@@ -67,16 +67,28 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
 
     private final Literal start, end;
     private final QueryParams params;
+    @Nullable
+    private final String anyParamValue;
 
-    PromqlExpressionBuilder(Literal start, Literal end, QueryParams params, @Nullable String viewName) {
+    /**
+     * @param anyParamValue the reserved value of the enclosing ES|QL query, which a parameter can't have where PromQL reads it, or
+     *                      {@code null} if none is recognized
+     */
+    PromqlExpressionBuilder(Literal start, Literal end, QueryParams params, @Nullable String anyParamValue, @Nullable String viewName) {
         super(viewName);
         this.start = start;
         this.end = end;
         this.params = params;
+        this.anyParamValue = anyParamValue;
     }
 
     protected QueryParams params() {
         return params;
+    }
+
+    @Nullable
+    protected String anyParamValue() {
+        return anyParamValue;
     }
 
     protected Expression expression(ParseTree ctx) {
@@ -126,6 +138,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         if (param == null) {
             throw new ParsingException(paramSource, "Parameter [{}] value not found", paramNode.getText());
         }
+        ExpressionBuilder.rejectAnyParam(params, anyParamValue, param, paramSource, paramNode.getText());
         if (param.classification() == PATTERN) {
             throw new ParsingException(
                 paramSource,
@@ -245,7 +258,13 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         };
 
         Duration d = switch (o) {
-            case Duration duration -> duration;
+            case Duration duration -> {
+                // a range or resolution must be longer than zero; an offset may be zero, as in Prometheus
+                if (positive && duration.isPositive() == false) {
+                    throw new ParsingException(source(ctx), "Invalid time duration [{}], zero value specified", source(ctx).text());
+                }
+                yield duration;
+            }
             // A number is a duration in seconds - a float literal, or a duration literal spelled with units, which the
             // expression grammar already reads as its number of seconds; truncated to the millisecond, like Prometheus.
             case Number num -> {
@@ -443,6 +462,7 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         if (param == null) {
             throw new ParsingException(source, "No value found for parameter [{}]", node.getText());
         }
+        ExpressionBuilder.rejectAnyParam(params, anyParamValue, param, source, node.getText());
         if (param.type() != DataType.KEYWORD && param.type() != DataType.TEXT) {
             throw new ParsingException(
                 source,
@@ -454,11 +474,9 @@ class PromqlExpressionBuilder extends PromqlIdentifierBuilder {
         return param.value().toString();
     }
 
+    /** A duration literal such as {@code 5m}; zero is valid here, as an offset, and rejected where a range needs more. */
     private static Duration parseTimeValue(Source source, String text) {
         Duration duration = PromqlParserUtils.parseDuration(source, text);
-        if (duration.isZero()) {
-            throw new ParsingException(source, "Invalid time duration [{}], zero value specified", text);
-        }
         validateDurationRange(source, duration);
         return duration;
     }

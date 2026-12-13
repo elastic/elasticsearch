@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -30,6 +31,7 @@ import org.hamcrest.Matcher;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -47,6 +49,11 @@ abstract class NestedPredicateOperatorTestCase extends NestedIndexOperatorTestCa
 
     static boolean matches(int parent) {
         return highestPrice(parent) > THRESHOLD;
+    }
+
+    /** What the predicate gives for {@code parent}, where {@code null} is unknown. */
+    Boolean expected(int parent) {
+        return matches(parent);
     }
 
     static Expression priceAbove(Expression bound) {
@@ -81,11 +88,11 @@ abstract class NestedPredicateOperatorTestCase extends NestedIndexOperatorTestCa
         for (Page result : results) {
             BooleanBlock flags = result.getBlock(result.getBlockCount() - 1);
             for (int p = 0; p < result.getPositionCount(); p++) {
-                assertThat(
-                    "parent " + parent(result, p),
-                    flags.getBoolean(flags.getFirstValueIndex(p)),
-                    equalTo(matches(parent(result, p)))
-                );
+                Boolean actual = flags.isNull(p) ? null : flags.getBoolean(flags.getFirstValueIndex(p));
+                assertThat("parent " + parent(result, p), actual, equalTo(expected(parent(result, p))));
+                if (actual == null) {
+                    assertThat("a predicate that gives null must say it can", predicate().nullable(), is(Nullability.TRUE));
+                }
                 position++;
             }
         }

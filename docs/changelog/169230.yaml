@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 169230
+summary: Improve wildcard field approximation queries
+type: enhancement

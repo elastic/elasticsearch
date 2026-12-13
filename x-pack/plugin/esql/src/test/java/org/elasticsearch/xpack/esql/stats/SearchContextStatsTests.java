@@ -1413,6 +1413,19 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    /** A segment with the field but no skipper gives no exact bounds and isn't known to be single-valued. */
+    public void testNothingKnownWithoutTheSkipperOfTheMapping() throws IOException {
+        List<List<IndexableField>> docs = List.of(
+            List.of(new SortedNumericDocValuesField("f", 1), new SortedNumericDocValuesField("f", 2))
+        );
+        try (Shard shard = shard(SKIPPER_SETTINGS, mapping("long", false), docs, false)) {
+            assertNull(shard.reader.leaves().get(0).reader().getDocValuesSkipper("f"));
+            SearchStats stats = exactStats(List.of(shard.context(this)));
+            assertFalse(stats.isSingleValue(F));
+            assertNull(stats.exactMinMax(F));
+        }
+    }
+
     /** A field alias has no data of its own: its bounds are those of the field it points to, also in an object. */
     public void testExactMinMaxThroughFieldAlias() throws IOException {
         ExactType type = EXACT_TYPES.get(2);

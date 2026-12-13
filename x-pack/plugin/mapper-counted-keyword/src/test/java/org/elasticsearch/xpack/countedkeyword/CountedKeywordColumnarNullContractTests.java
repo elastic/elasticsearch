@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.countedkeyword;
 
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -15,7 +15,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class CountedKeywordColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class CountedKeywordColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

@@ -194,18 +194,20 @@ public class DelayedDataDetectorFactoryTests extends ESTestCase {
         assertThat(detector, instanceOf(NullDelayedDataDetector.class));
     }
 
-    public void testBuilderGivenEsqlDatafeedWithoutSummaryCountFieldShouldFailWithValidatorMessage() {
+    public void testBuilderGivenEsqlDatafeedWithoutSummaryCountFieldShouldReturnRowCountingDetector() {
         Job job = createJob(TimeValue.timeValueSeconds(2), null);
         DatafeedConfig datafeedConfig = createEsqlDatafeed(
             DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueMinutes(10))
         );
 
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> DelayedDataDetectorFactory.buildDetector(job, datafeedConfig, mock(Client.class), xContentRegistry())
+        DelayedDataDetector detector = DelayedDataDetectorFactory.buildDetector(
+            job,
+            datafeedConfig,
+            mock(Client.class),
+            xContentRegistry()
         );
 
-        assertEquals(Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD), e.getMessage());
+        assertThat(((DatafeedDelayedDataDetector) detector).getBucketEventCounter(), instanceOf(EsqlBucketEventCounter.class));
     }
 
     private DatafeedConfig createEsqlDatafeed(DelayedDataCheckConfig delayedDataCheckConfig) {

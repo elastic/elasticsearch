@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168493
+summary: Log the planning CPU and split discovery time and CPU of ES|QL queries
+type: enhancement

@@ -1925,6 +1925,7 @@ public class DatafeedConfigTests extends AbstractBWCSerializationTestCase<Datafe
 
         ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, builder::build);
         assertThat(e.getMessage(), equalTo(DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED));
+        assertThat("grouping_interval was removed", e.getMessage(), not(containsString("grouping")));
     }
 
     public void testBuildEsqlQueryAloneShouldSucceed() {

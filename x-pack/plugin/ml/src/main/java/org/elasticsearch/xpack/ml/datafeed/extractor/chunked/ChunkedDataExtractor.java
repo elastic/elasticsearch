@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlResult;
 
 import java.io.IOException;
 import java.util.List;
@@ -222,7 +223,7 @@ public class ChunkedDataExtractor implements DataExtractor {
                 continue;
             }
             if (context.hasEsqlQuery() && result.data().isPresent()) {
-                chunkSpan = esqlSizing.regrownSpan(chunkSpan, result.rowCount());
+                chunkSpan = esqlSizing.regrownSpan(chunkSpan, rowCount(result));
             }
             if (result.data().isPresent()) {
                 return result;
@@ -250,11 +251,11 @@ public class ChunkedDataExtractor implements DataExtractor {
                 setUpChunkedSearch();
             }
         }
-        return new Result(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
+        return new DataResult(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
     }
 
     private boolean handleTruncatedEsqlResult(Result result) throws IOException {
-        if (context.hasEsqlQuery() == false || esqlSizing.isTruncated(result.rowCount()) == false) {
+        if (context.hasEsqlQuery() == false || esqlSizing.isTruncated(rowCount(result)) == false) {
             return false;
         }
         OptionalLong shrunkEnd = esqlSizing.onTruncated(currentStart, currentEnd, isCancelled(), result.searchInterval());
@@ -274,9 +275,15 @@ public class ChunkedDataExtractor implements DataExtractor {
             context.jobId(),
             currentStart,
             currentEnd,
-            result.rowCount()
+            rowCount(result)
         );
         return true;
+    }
+
+    /** Rows reported by an ES|QL extraction result. */
+    private static long rowCount(Result result) {
+        assert result instanceof EsqlResult : "ES|QL extraction returned " + result.getClass();
+        return ((EsqlResult) result).rowCount();
     }
 
     /** Installs a new delegate extractor for the current chunk window. */

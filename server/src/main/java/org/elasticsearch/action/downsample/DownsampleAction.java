@@ -122,6 +122,12 @@ public class DownsampleAction extends ActionType<AcknowledgedResponse> {
             if (targetIndex == null) {
                 validationException = addValidationError("target index name is missing", validationException);
             }
+            if (sourceIndex != null && sourceIndex.equals(targetIndex)) {
+                validationException = addValidationError(
+                    "target index [" + targetIndex + "] must be different from the source index",
+                    validationException
+                );
+            }
             if (downsampleConfig == null) {
                 validationException = addValidationError("downsample configuration is missing", validationException);
             }

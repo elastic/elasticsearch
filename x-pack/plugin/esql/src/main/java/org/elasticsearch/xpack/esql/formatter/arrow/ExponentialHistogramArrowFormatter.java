@@ -224,6 +224,15 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         addNonNullableListBuffers(bufs, bufWriters, offsets, Long.BYTES, out -> writeLongs(out, counts));
     }
 
+    /**
+     * Converts a nullable {@code float64} child ({@code sum}, {@code min}, or {@code max}) backed by an
+     * {@link ExponentialHistogramBlock} sub-block.
+     * <p>
+     * When {@code asList} is {@code false}, the parent block is single-valued (or a {@code ConstantNullBlock}), so the
+     * sub-block has one position per parent position and is delegated directly to {@link ScalarArrowFormatters.AsFloat64}.
+     * In list mode, null parent positions are omitted from the struct items while non-null empty histograms still
+     * contribute null sub-block entries.
+     */
     private void addDoubleSubBlockChild(
         ExponentialHistogramBlock parentBlock,
         DoubleBlock subBlock,
@@ -235,9 +244,15 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         List<Releasable> releasables
     ) {
         if (asList == false) {
-            // Single-valued blocks (and ConstantNullBlock) align 1:1 with sub-block positions.
-            assert subBlock.getPositionCount() == parentBlock.getPositionCount()
-                : "Expected sub-block with [" + parentBlock.getPositionCount() + "] positions, got [" + subBlock.getPositionCount() + "]";
+            if (subBlock.getPositionCount() != parentBlock.getPositionCount()) {
+                throw new IllegalStateException(
+                    "Expected exponential histogram sub-block with ["
+                        + parentBlock.getPositionCount()
+                        + "] positions, got ["
+                        + subBlock.getPositionCount()
+                        + "]"
+                );
+            }
             doubleFormatter.convert(subBlock, false, nodes, bufs, bufWriters, releasables);
             return;
         }

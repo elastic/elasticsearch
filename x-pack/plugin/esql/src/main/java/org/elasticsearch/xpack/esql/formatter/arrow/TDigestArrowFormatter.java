@@ -100,6 +100,13 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
         addListChild(bufs, bufWriters, block, offsets, Long.BYTES, (out, it) -> out.writeLongLE(it.currentCount()));
     }
 
+    /**
+     * Converts a nullable {@code float64} child ({@code min}, {@code max}, or {@code sum}) backed by a
+     * {@link TDigestBlock} sub-block.
+     * <p>
+     * T-Digest columns are single-valued (enforced by {@link #isMultivalued}), so each sub-block has one position per
+     * parent position and can be delegated directly to {@link ScalarArrowFormatters.AsFloat64}.
+     */
     private void convertDoubleChild(
         DoubleBlock childBlock,
         int expectedPositions,
@@ -108,8 +115,11 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
         List<BufWriter> bufWriters,
         List<Releasable> releasables
     ) {
-        assert childBlock.getPositionCount() == expectedPositions
-            : "Expected tdigest sub-block with [" + expectedPositions + "] positions, got [" + childBlock.getPositionCount() + "]";
+        if (childBlock.getPositionCount() != expectedPositions) {
+            throw new IllegalStateException(
+                "Expected tdigest sub-block with [" + expectedPositions + "] positions, got [" + childBlock.getPositionCount() + "]"
+            );
+        }
         doubleFormatter.convert(childBlock, false, nodes, bufs, bufWriters, releasables);
     }
 

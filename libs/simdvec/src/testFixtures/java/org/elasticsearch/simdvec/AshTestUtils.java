@@ -47,7 +47,10 @@ public final class AshTestUtils {
         return sum;
     }
 
-    /** The {@link AshD4Q8} raw score of a vector's levels: their dot product with the int8 query {@code q8}. */
+    /**
+     * The {@link AshD4Q8} raw score of a vector's levels: their dot product with the int8 query {@code q8}. It works on the
+     * levels rather than packed rows, so that a packing bug does not cancel out in the tests.
+     */
     public static long d4q8Dot(byte[] levels, int offset, int nDims, byte[] q8) {
         long sum = 0;
         for (int j = 0; j < nDims; j++) {

@@ -38,8 +38,8 @@ public final class AshD4Q8 {
     public static final int BITS_PER_DIM = 4;
 
     /**
-     * Dimensions are padded to a multiple of this, so that a row, and each half of the query, is a whole number of 32-byte
-     * loads.
+     * Dimensions are padded to a multiple of this, so that a row, and each half of the query, is a multiple of 32 bytes: no
+     * kernel needs a scalar tail.
      */
     public static final int PAD_DIMS = 64;
 
@@ -99,6 +99,7 @@ public final class AshD4Q8 {
         float scale = maxAbs > 0 ? maxAbs / MAX_QUERY_VALUE : 1f;
         byte[] q8 = new byte[paddedDims(nDims)];
         for (int j = 0; j < nDims; j++) {
+            // the clamp only matters when maxAbs is subnormal and its scale underflows to 0, making the quotient infinite
             q8[j] = (byte) Math.clamp(Math.round(q[j] / scale), -MAX_QUERY_VALUE, MAX_QUERY_VALUE);
         }
         // the kernels multiply unsigned levels; subtracting CENTER * sum(q) once centers them for every document

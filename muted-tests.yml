@@ -676,3 +676,8 @@ tests:
   tasks:
   - :x-pack:plugin:sql:qa:jdbc:v9.6.1#bwcTest
   issue: https://github.com/elastic/elasticsearch/issues/169943
+- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/156415

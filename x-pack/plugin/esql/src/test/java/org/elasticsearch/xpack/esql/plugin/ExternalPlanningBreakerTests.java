@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -687,7 +688,8 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             // Holds no node back, so every node of a state is a worker.
             new ExternalWorkerReadiness(clusterService, null, threadPool, false),
             null,
-            null
+            null,
+            new ReplicaSelectionStats(new ResponseCollectorService(clusterService), EsExecutors.DIRECT_EXECUTOR_SERVICE)
         );
     }
 

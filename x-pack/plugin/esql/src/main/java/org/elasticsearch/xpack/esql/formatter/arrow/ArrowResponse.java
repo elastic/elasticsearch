@@ -57,6 +57,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     private record IndexedColumn(Column column, BlockArrowFormatter converter, int blockIndex, boolean asList) {}
 
     private final List<IndexedColumn> columns;
+    private final ArrowResponseState state;
     private Iterator<ResponseSegment> segments;
     private ResponseSegment currentSegment;
 
@@ -77,16 +78,18 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                     + "] columns"
             );
         }
+        this.state = new ArrowResponseState();
         List<IndexedColumn> indexedColumns = new ArrayList<>(columns.size());
         for (int blockIndex = 0; blockIndex < columns.size(); blockIndex++) {
             if (dropColumns[blockIndex] == false) {
                 Column column = columns.get(blockIndex);
-                BlockArrowFormatter converter = ESQL_FORMATTERS.get(column.esqlType);
-                if (converter == null) {
+                BlockArrowFormatter.Factory factory = ESQL_FORMATTERS.get(column.esqlType);
+                if (factory == null) {
                     throw new IllegalArgumentException(
                         "ES|QL type [" + column.esqlType.outputType() + "] is not supported by the Arrow format"
                     );
                 }
+                BlockArrowFormatter converter = factory.create(state);
                 boolean asList = converter.alwaysList();
                 if (asList == false) {
                     for (Page page : pages) {
@@ -148,6 +151,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     public void close() {
         currentSegment = null;
         segments = null;
+        state.close();
     }
 
     /**
@@ -285,6 +289,8 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             // - for strings, there's a validity buffer, an offsets buffer and a data buffer
             // See https://arrow.apache.org/docs/format/Columnar.html#recordbatch-message
 
+            response.state.startPage();
+
             // Field metadata
             List<ArrowFieldNode> nodes = new ArrayList<>(response.columns.size());
 
@@ -347,6 +353,11 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                     );
                 }
 
+                // Formatters must not create Arrow buffers that own memory, which Elasticsearch can't account for: they are all
+                // size-only handles.
+                assert bufs.stream().allMatch(buf -> buf.capacity() == 0 && buf.getReferenceManager() == null)
+                    : "Arrow buffers of a record batch must only have a size";
+
                 // Create the batch and serialize it
                 ArrowRecordBatch batch = new ArrowRecordBatch(
                     page.getPositionCount(),
@@ -388,27 +399,38 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
     }
 
     /**
-     * Converters for every ES|QL type
+     * Factories of the formatters for every ES|QL type. Formatters hold state, so a response creates its own, one per column.
      */
-    static final EnumMap<DataType, BlockArrowFormatter> ESQL_FORMATTERS;
+    static final EnumMap<DataType, BlockArrowFormatter.Factory> ESQL_FORMATTERS;
 
     static {
         ESQL_FORMATTERS = new EnumMap<>(DataType.class);
         for (var type : DataType.values()) {
-            var formatter = formatterForType(type);
-            assert (formatter != null) == DataType.isRepresentableInOutput(type)
+            var factory = formatterFactory(type);
+            assert (factory != null) == DataType.isRepresentableInOutput(type)
                 : "Unexpected Arrow formatter registration for [" + type + "]";
-            if (formatter != null) {
-                ESQL_FORMATTERS.put(type, formatter);
+            if (factory != null) {
+                ESQL_FORMATTERS.put(type, factory);
             }
         }
     }
 
     /**
-     * Converters for every ES|QL response type. Returns null for types excluded by
+     * A formatter for a type, with a state of its own. For tests, a response creates its formatters with a shared state.
+     */
+    static BlockArrowFormatter newFormatter(DataType type) {
+        BlockArrowFormatter.Factory factory = ESQL_FORMATTERS.get(type);
+        if (factory == null) {
+            throw new IllegalArgumentException("ES|QL type [" + type.outputType() + "] is not supported by the Arrow format");
+        }
+        return factory.create(new ArrowResponseState());
+    }
+
+    /**
+     * Formatter factories for every ES|QL response type. Returns null for types excluded by
      * {@link DataType#isRepresentableInOutput(DataType)}.
      */
-    private static BlockArrowFormatter formatterForType(DataType type) {
+    private static BlockArrowFormatter.Factory formatterFactory(DataType type) {
         // Explicitly list every unsupported type so that compilation fails when we add a new type and must take care of it.
         //
         // For reference:
@@ -416,54 +438,59 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
         // - ResponseValueUtils: conversions to a toString-able representation for text output
         // - PositionToXContent: conversions for ESQL JSON output
         return switch (type) {
-            case UNSUPPORTED, NULL -> new ScalarArrowFormatters.AsNull(type);
+            case UNSUPPORTED, NULL -> state -> new ScalarArrowFormatters.AsNull(state, type);
 
-            case BOOLEAN -> new ScalarArrowFormatters.AsBoolean(type);
+            case BOOLEAN -> state -> new ScalarArrowFormatters.AsBoolean(state, type);
 
-            case INTEGER, COUNTER_INTEGER -> new ScalarArrowFormatters.AsInt32(type);
-            case LONG, COUNTER_LONG -> new ScalarArrowFormatters.AsInt64(type);
-            case UNSIGNED_LONG -> new ScalarArrowFormatters.AsFlippedSignInt64(type);
+            case INTEGER, COUNTER_INTEGER -> state -> new ScalarArrowFormatters.AsInt32(state, type);
+            case LONG, COUNTER_LONG -> state -> new ScalarArrowFormatters.AsInt64(state, type);
+            case UNSIGNED_LONG -> state -> new ScalarArrowFormatters.AsFlippedSignInt64(state, type);
 
-            case DOUBLE, COUNTER_DOUBLE -> new ScalarArrowFormatters.AsFloat64(type);
+            case DOUBLE, COUNTER_DOUBLE -> state -> new ScalarArrowFormatters.AsFloat64(state, type);
 
-            case KEYWORD, TEXT -> new BytesRefArrowFormatter(type, MinorType.VARCHAR);
+            case KEYWORD, TEXT -> state -> new BytesRefArrowFormatter(state, type, MinorType.VARCHAR);
 
-            case DATETIME -> new ScalarArrowFormatters.AsInt64(type, MinorType.TIMESTAMPMILLI);
-            case DATE_NANOS -> new ScalarArrowFormatters.AsInt64(type, MinorType.TIMESTAMPNANO);
+            case DATETIME -> state -> new ScalarArrowFormatters.AsInt64(state, type, MinorType.TIMESTAMPMILLI);
+            case DATE_NANOS -> state -> new ScalarArrowFormatters.AsInt64(state, type, MinorType.TIMESTAMPNANO);
 
             // ip are represented as 16-byte ipv6 addresses. We shorten mapped ipv4 addresses to 4 bytes.
             // Another option would be to use a fixed size binary to avoid the offset array. But with mostly
             // ipv4 addresses it would still be twice as big.
-            case IP -> new BytesRefArrowFormatter.TransformedBytesRef(type, MinorType.VARBINARY, ValueConversions::shortenIpV4Addresses);
+            case IP -> state -> new BytesRefArrowFormatter.AsIp(state, type);
 
             // Geo types: keep the WKB format (JSON converts to WKT), tagged with the geoarrow.wkb extension type
-            case GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE -> new BytesRefArrowFormatter.AsGeoArrowWkb(type);
+            case GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE -> state -> new BytesRefArrowFormatter.AsGeoArrowWkb(state, type);
 
             // version: convert to string
-            case VERSION -> new BytesRefArrowFormatter.TransformedBytesRef(type, MinorType.VARCHAR, ValueConversions::versionToString);
+            case VERSION -> state -> new BytesRefArrowFormatter.TransformedBytesRef(
+                state,
+                type,
+                MinorType.VARCHAR,
+                ValueConversions::versionToString
+            );
 
             // _source: json, tagged with the arrow.json extension type
             // TODO: support also CBOR and SMILE with an additional formatting parameter
-            case SOURCE -> new BytesRefArrowFormatter.AsJson(type);
+            case SOURCE -> state -> new BytesRefArrowFormatter.AsJson(state, type);
 
-            case DATE_RANGE -> RangeArrowFormatter.dateRange(type);
-            case DOUBLE_RANGE -> RangeArrowFormatter.doubleRange(type);
+            case DATE_RANGE -> state -> RangeArrowFormatter.dateRange(state, type);
+            case DOUBLE_RANGE -> state -> RangeArrowFormatter.doubleRange(state, type);
 
-            case TSID_DATA_TYPE -> new BytesRefArrowFormatter(type, MinorType.VARBINARY);
-            case DENSE_VECTOR -> new ScalarArrowFormatters.AsDenseVector(type);
+            case TSID_DATA_TYPE -> state -> new BytesRefArrowFormatter(state, type, MinorType.VARBINARY);
+            case DENSE_VECTOR -> state -> new ScalarArrowFormatters.AsDenseVector(state, type);
 
-            case AGGREGATE_METRIC_DOUBLE -> new AggregateMetricDoubleArrowFormatter(type);
-            case EXPONENTIAL_HISTOGRAM -> new ExponentialHistogramArrowFormatter(type);
-            case FLATTENED -> new BytesRefArrowFormatter.AsJson(type);
+            case AGGREGATE_METRIC_DOUBLE -> state -> new AggregateMetricDoubleArrowFormatter(state, type);
+            case EXPONENTIAL_HISTOGRAM -> state -> new ExponentialHistogramArrowFormatter(state, type);
+            case FLATTENED -> state -> new BytesRefArrowFormatter.AsJson(state, type);
             // Geo grid cells don't fit in GeoArrow. Geohash and geohex are output as their long block value.
             // Geohash uses all 64 bits (60 bits of hash + 4 bits of level), so it's output as unsigned.
             // Geohex never sets bit 63, so signed int64 is fine.
             // Geotile is output as a struct with zoom, x and y fields.
-            case GEOHASH -> new ScalarArrowFormatters.AsInt64(type, MinorType.UINT8);
-            case GEOHEX -> new ScalarArrowFormatters.AsInt64(type);
-            case GEOTILE -> new GeoTileArrowFormatter(type);
-            case HISTOGRAM -> new HistogramArrowFormatter(type);
-            case TDIGEST -> new TDigestArrowFormatter(type);
+            case GEOHASH -> state -> new ScalarArrowFormatters.AsInt64(state, type, MinorType.UINT8);
+            case GEOHEX -> state -> new ScalarArrowFormatters.AsInt64(state, type);
+            case GEOTILE -> state -> new GeoTileArrowFormatter(state, type);
+            case HISTOGRAM -> state -> new HistogramArrowFormatter(state, type);
+            case TDIGEST -> state -> new TDigestArrowFormatter(state, type);
 
             // Types that should not appear in ESQL outputs
             case SHORT -> null;

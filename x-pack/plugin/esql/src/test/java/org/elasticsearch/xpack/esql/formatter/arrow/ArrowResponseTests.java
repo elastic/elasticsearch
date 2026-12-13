@@ -251,6 +251,24 @@ public class ArrowResponseTests extends ESTestCase {
         }
     );
 
+    /**
+     * Expected Arrow value of an IP: IPv4-mapped IPv6 addresses are shortened to their 4 bytes.
+     * See https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
+     */
+    private static BytesRef shortenIpV4Addresses(BytesRef value) {
+        if (value.length == 16) {
+            boolean isIpV4 = true;
+            for (int i = 0; i < 10; i++) {
+                isIpV4 &= value.bytes[value.offset + i] == 0;
+            }
+            isIpV4 &= value.bytes[value.offset + 10] == (byte) 0xFF && value.bytes[value.offset + 11] == (byte) 0xFF;
+            if (isIpV4) {
+                return new BytesRef(value.bytes, value.offset + 12, 4);
+            }
+        }
+        return value;
+    }
+
     static final ValueType IP_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarBinaryVector>(
         "ip",
         factory -> factory.newBytesRefBlockBuilder(0),
@@ -259,7 +277,7 @@ public class ArrowResponseTests extends ESTestCase {
             assertEquals(16, addr.length); // Make sure all is ipv6-mapped
             block.appendBytesRef(new BytesRef(addr));
         },
-        (b, i, s) -> ValueConversions.shortenIpV4Addresses(b.getBytesRef(i, s), new BytesRef()),
+        (b, i, s) -> shortenIpV4Addresses(b.getBytesRef(i, s)),
         (v, i) -> new BytesRef(v.get(i))
     );
 
@@ -1609,10 +1627,15 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testTransformedValuesAreConvertedOnce() throws IOException {
         AtomicInteger conversionCount = new AtomicInteger();
-        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
-            conversionCount.incrementAndGet();
-            return value;
-        });
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
         var nodes = new ArrayList<ArrowFieldNode>();
         var bufs = new ArrayList<ArrowBuf>();
         var bufWriters = new ArrayList<BlockArrowFormatter.BufWriter>();
@@ -1639,10 +1662,15 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testTransformedBytesRefAllNullShortCircuit() throws IOException {
         AtomicInteger conversionCount = new AtomicInteger();
-        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
-            conversionCount.incrementAndGet();
-            return value;
-        });
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
         for (boolean asList : new boolean[] { false, true }) {
             var nodes = new ArrayList<ArrowFieldNode>();
             var bufs = new ArrayList<ArrowBuf>();
@@ -1702,7 +1730,7 @@ public class ArrowResponseTests extends ESTestCase {
                 ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
                 VectorSchemaRoot root = reader.getVectorSchemaRoot()
             ) {
-                BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+                BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
                 assertFieldNodes(formatter, mixedBlock, false, new ArrowFieldNode(5, 3));
                 assertFieldNodes(formatter, allEmptyBlock, false, new ArrowFieldNode(2, 2));
 
@@ -1773,7 +1801,7 @@ public class ArrowResponseTests extends ESTestCase {
                 ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
                 VectorSchemaRoot root = reader.getVectorSchemaRoot()
             ) {
-                BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+                BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
                 assertFieldNodes(formatter, mixedBlock, true, new ArrowFieldNode(6, 3), new ArrowFieldNode(4, 0));
                 assertFieldNodes(formatter, allEmptyMultivalued, true, new ArrowFieldNode(2, 2), new ArrowFieldNode(0, 0));
 
@@ -1811,11 +1839,16 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testTransformedBytesRefSkipsConverterOnEmptyValues() {
         AtomicInteger conversionCount = new AtomicInteger();
-        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
-            assertTrue("Converter should not be called for zero-length values", value.length > 0);
-            conversionCount.incrementAndGet();
-            return value;
-        });
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                assertTrue("Converter should not be called for zero-length values", value.length > 0);
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
 
         BytesRefBlock singleValued;
         try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
@@ -1872,8 +1905,8 @@ public class ArrowResponseTests extends ESTestCase {
             ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
             VectorSchemaRoot root = reader.getVectorSchemaRoot()
         ) {
-            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.IP), singleIp, false, new ArrowFieldNode(3, 1));
-            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION), singleVersion, false, new ArrowFieldNode(3, 1));
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.IP), singleIp, false, new ArrowFieldNode(3, 1));
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.VERSION), singleVersion, false, new ArrowFieldNode(3, 1));
 
             assertTrue(reader.loadNextBatch());
             VarBinaryVector ipVector = (VarBinaryVector) root.getVector("ip");
@@ -1925,15 +1958,9 @@ public class ArrowResponseTests extends ESTestCase {
             ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
             VectorSchemaRoot root = reader.getVectorSchemaRoot()
         ) {
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.IP), mvIp, true, new ArrowFieldNode(4, 1), new ArrowFieldNode(5, 0));
             assertFieldNodes(
-                ArrowResponse.ESQL_FORMATTERS.get(DataType.IP),
-                mvIp,
-                true,
-                new ArrowFieldNode(4, 1),
-                new ArrowFieldNode(5, 0)
-            );
-            assertFieldNodes(
-                ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION),
+                ArrowResponse.newFormatter(DataType.VERSION),
                 mvVersion,
                 true,
                 new ArrowFieldNode(4, 1),
@@ -2013,7 +2040,7 @@ public class ArrowResponseTests extends ESTestCase {
         var bufs = new ArrayList<ArrowBuf>();
         var releasables = new ArrayList<Releasable>();
         try {
-            ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION).convert(ordinalBlock, false, nodes, bufs, new ArrayList<>(), releasables);
+            ArrowResponse.newFormatter(DataType.VERSION).convert(ordinalBlock, false, nodes, bufs, new ArrayList<>(), releasables);
             assertEquals(version.length(), bufs.getLast().writerIndex());
             assertEquals(1, nodes.size());
             assertEquals(2, nodes.getFirst().getLength());
@@ -2078,7 +2105,7 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testAsNullIgnoresListWrapping() throws IOException {
         for (DataType type : List.of(DataType.NULL, DataType.UNSUPPORTED)) {
-            BlockArrowFormatter formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
+            BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
             BitSet nulls = new BitSet(2);
             nulls.set(0, 2);
             DoubleBlock block = blockFactory.newDoubleArrayBlock(

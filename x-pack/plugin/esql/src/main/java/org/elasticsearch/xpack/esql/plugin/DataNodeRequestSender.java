@@ -145,6 +145,7 @@ abstract class DataNodeRequestSender {
     private final AtomicInteger remainingUnavailableShardResolutionAttempts;
     private final ShardResolutionMetrics metrics;
     private boolean attemptsExhaustedCounted = false; // guarded by sendingLock
+    private final ReplicaSelectionStats replicaSelectionStats;
 
     DataNodeRequestSender(
         ClusterService clusterService,
@@ -159,7 +160,8 @@ abstract class DataNodeRequestSender {
         boolean allowPartialResults,
         int concurrentRequests,
         int unavailableShardResolutionAttempts,
-        ShardResolutionMetrics metrics
+        ShardResolutionMetrics metrics,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.clusterService = clusterService;
         this.projectResolver = projectResolver;
@@ -177,6 +179,7 @@ abstract class DataNodeRequestSender {
             unavailableShardResolutionAttempts >= 0 ? unavailableShardResolutionAttempts : Integer.MAX_VALUE
         );
         this.metrics = metrics;
+        this.replicaSelectionStats = replicaSelectionStats;
     }
 
     /**
@@ -420,9 +423,13 @@ abstract class DataNodeRequestSender {
             }
         }
         final ActionListener<DriverCompletionInfo> listener = computeListener.acquireCompute();
+        final String nodeId = request.node.getId();
+        final long startNanos = System.nanoTime();
+        replicaSelectionStats.onRequestSent(nodeId);
         sendRequest(request.node, request.shards, request.aliasFilters, new NodeListener() {
 
             void onAfterRequest() {
+                replicaSelectionStats.onRequestCompleted(nodeId);
                 nodePermits.get(request.node).release();
                 if (concurrentRequests != null) {
                     concurrentRequests.release();
@@ -433,6 +440,8 @@ abstract class DataNodeRequestSender {
             @Override
             public void onResponse(DataNodeComputeResponse response) {
                 try {
+                    // ranks the copies for the queries that start from now on
+                    replicaSelectionStats.onResponse(nodeId, response, System.nanoTime() - startNanos);
                     // remove failures of successful shards
                     for (var shard : request.shards) {
                         ShardId shardId = shard.shardId();

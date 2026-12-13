@@ -7,13 +7,16 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.operator.topn.TopNOperator.InputOrdering;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
@@ -293,6 +296,150 @@ public class ExternalDistributionTests extends ESTestCase {
         assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
         PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
         assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingReducingGateTable() {
+        PhysicalPlan stats = new AggregateExec(
+            SRC,
+            createExternalSourceExec(),
+            List.of(),
+            List.of(),
+            AggregatorMode.SINGLE,
+            List.of(),
+            null
+        );
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        DiscoveryNode local = DiscoveryNodeUtils.builder("search-1").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNode remote = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNodes single = DiscoveryNodes.builder().add(local).build();
+        DiscoveryNodes multi = DiscoveryNodes.builder().add(local).add(remote).build();
+        DiscoveryNode index = DiscoveryNodeUtils.builder("index-1").roles(Set.of(INDEX_ROLE)).build();
+        DiscoveryNodes indexOnly = DiscoveryNodes.builder().add(index).build();
+        QueryPragmas pagedAdaptive = pagedReducers(null);
+        QueryPragmas pagedPinned = pagedReducers("coordinator_only");
+        QueryPragmas pagedRoundRobin = pagedReducers("round_robin");
+        // The pragma is snapshot-only; a release build must stay eager even when the setting is present.
+        boolean snapshot = Build.current().isSnapshot();
+
+        assertEquals("pinned reducing plan pages", snapshot, ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null));
+        assertEquals(
+            "single-node reducing plan pages",
+            snapshot,
+            ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null)
+        );
+        assertEquals(
+            "index-only reducing plan pages",
+            snapshot,
+            ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null)
+        );
+        assertFalse("remote workers stay eager", ComputeService.requestPagedListing(stats, pagedAdaptive, multi, local, null));
+        assertFalse("pragma off stays eager", ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null));
+        assertFalse("round_robin stays eager", ComputeService.requestPagedListing(stats, pagedRoundRobin, single, local, null));
+        assertFalse("2-arg STATS stays eager without a local node", ComputeService.requestPagedListing(stats, pagedAdaptive));
+        assertTrue("LIMIT-only still pages without the reducer pragma", ComputeService.requestPagedListing(limitPlan, QueryPragmas.EMPTY));
+        assertTrue("LIMIT-only still pages when pinned", ComputeService.requestPagedListing(limitPlan, pagedPinned, multi, local, null));
+    }
+
+    public void testCoordinatorOnlyScanPredicate() {
+        DiscoveryNode local = DiscoveryNodeUtils.builder("search-1").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNode remote = DiscoveryNodeUtils.builder("search-2").roles(Set.of(SEARCH_ROLE)).build();
+        DiscoveryNodes single = DiscoveryNodes.builder().add(local).build();
+        DiscoveryNodes multi = DiscoveryNodes.builder().add(local).add(remote).build();
+        QueryPragmas pinned = new QueryPragmas(Settings.builder().put("external_distribution", "coordinator_only").build());
+
+        assertTrue(ComputeService.coordinatorOnlyScan(pinned, multi, local));
+        assertTrue(ComputeService.coordinatorOnlyScan(QueryPragmas.EMPTY, single, local));
+        assertFalse(ComputeService.coordinatorOnlyScan(QueryPragmas.EMPTY, multi, local));
+        assertFalse(ComputeService.coordinatorOnlyScan(QueryPragmas.EMPTY, multi, null));
+        assertFalse(ComputeService.coordinatorOnlyScan(QueryPragmas.EMPTY, single, null));
+    }
+
+    public void testPlaceCoordinatorScanSelfAssignsContinuationAtAnySplitCount() {
+        for (int splitCount : new int[] { 0, 1, 3 }) {
+            List<ExternalSplit> splits = fileSplits(splitCount);
+            PhysicalPlan plan = statsPlanWithContinuation();
+            var result = ComputeService.placeCoordinatorScan(plan, splits, "index-1");
+            assertTrue("continuation with " + splitCount + " splits must self-assign", result.isDistributed());
+            assertEquals(Set.of("index-1"), result.distributionPlan().nodeAssignments().keySet());
+            assertEquals(splitCount, result.distributionPlan().nodeAssignments().get("index-1").size());
+            assertTrue(result.coordinatorSplits().isEmpty());
+        }
+    }
+
+    public void testPlaceCoordinatorScanCollapsesEmptySplitsWithoutContinuation() {
+        PhysicalPlan plan = statsPlan(null);
+        var result = ComputeService.placeCoordinatorScan(plan, List.of(), "index-1");
+        assertFalse(result.isDistributed());
+        assertNull(result.distributionPlan());
+        assertTrue(result.coordinatorSplits().isEmpty());
+    }
+
+    public void testLocalExternalScanResultSelfAssignsContinuationWithOneSplit() {
+        List<ExternalSplit> splits = fileSplits(1);
+        var result = ComputeService.localExternalScanResult(statsPlanWithContinuation(), splits, "index-1");
+        assertTrue(result.isDistributed());
+        assertEquals(Set.of("index-1"), result.distributionPlan().nodeAssignments().keySet());
+        assertEquals(1, result.distributionPlan().nodeAssignments().get("index-1").size());
+    }
+
+    public void testIsExternalSourceComputeIncludesEmptySplitsWithContinuation() {
+        PhysicalPlan with = createExternalSourceExec().withListingContinuation(listingContinuation());
+        PhysicalPlan flagged = createExternalSourceExec().withPagedListing(true);
+        PhysicalPlan without = createExternalSourceExec();
+        assertTrue(ComputeService.isExternalSourceCompute(fileSplits(1), without));
+        assertTrue(ComputeService.isExternalSourceCompute(List.of(), with));
+        assertTrue(
+            "serialized flag without continuation still routes to external compute",
+            ComputeService.isExternalSourceCompute(List.of(), flagged)
+        );
+        assertFalse(ComputeService.isExternalSourceCompute(List.of(), without));
+    }
+
+    public void testRequireListingContinuationAfterLocalPlanFailsClosed() {
+        PhysicalPlan with = createExternalSourceExec().withListingContinuation(listingContinuation());
+        PhysicalPlan without = createExternalSourceExec();
+        ComputeService.requireListingContinuationAfterLocalPlan(with, with);
+        ComputeService.requireListingContinuationAfterLocalPlan(without, without);
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> ComputeService.requireListingContinuationAfterLocalPlan(with, without)
+        );
+        assertTrue(e.getMessage().contains("page-1-only"));
+    }
+
+    /**
+     * A serialized hop drops the continuation and keeps {@code pagedListing}. Fail closed on that
+     * shape so a page-1-only COUNT cannot succeed.
+     */
+    public void testRequirePagedListingHasContinuationFailsWhenFlagLacksContinuation() {
+        PhysicalPlan flagged = createExternalSourceExec().withPagedListing(true);
+        ComputeService.requirePagedListingHasContinuation(createExternalSourceExec());
+        ComputeService.requirePagedListingHasContinuation(createExternalSourceExec().withListingContinuation(listingContinuation()));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> ComputeService.requirePagedListingHasContinuation(flagged)
+        );
+        assertTrue(e.getMessage().contains("page-1-only"));
+        IllegalStateException after = expectThrows(
+            IllegalStateException.class,
+            () -> ComputeService.requireListingContinuationAfterLocalPlan(flagged, createExternalSourceExec())
+        );
+        assertTrue(after.getMessage().contains("page-1-only"));
+    }
+
+    public void testLocalPlanKeepsListingContinuationWithEmptySplits() {
+        ExternalRelation external = createExternalRelation().withListingContinuation(listingContinuation());
+        FragmentExec fragment = new FragmentExec(external);
+        ExchangeSinkExec sink = new ExchangeSinkExec(SRC, external.output(), false, fragment);
+
+        PhysicalPlan expanded = runLocalPlan(sink);
+
+        List<ExternalSourceExec> sources = new ArrayList<>();
+        expanded.forEachDown(ExternalSourceExec.class, sources::add);
+        assertEquals(1, sources.size());
+        assertNotNull("Stage 0: continuation must survive localPlan with empty splits", sources.get(0).listingContinuation());
+        assertEquals("tok-1", sources.get(0).listingContinuation().resume().token());
+        ComputeService.requireListingContinuationAfterLocalPlan(sink, expanded);
     }
 
     // --- Exchange collapsing tests (safety net for PR5) ---
@@ -963,6 +1110,37 @@ public class ExternalDistributionTests extends ESTestCase {
             Map.of(),
             null
         );
+    }
+
+    private static QueryPragmas pagedReducers(@Nullable String distribution) {
+        Settings.Builder settings = Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true);
+        if (distribution != null) {
+            settings.put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), distribution);
+        }
+        return new QueryPragmas(settings.build());
+    }
+
+    private static List<ExternalSplit> fileSplits(int count) {
+        List<ExternalSplit> splits = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            splits.add(
+                new FileSplit("parquet", StoragePath.of("s3://bucket/file" + i + ".parquet"), 0, 1024, ".parquet", Map.of(), Map.of())
+            );
+        }
+        return splits;
+    }
+
+    private static PhysicalPlan statsPlanWithContinuation() {
+        return statsPlan(listingContinuation());
+    }
+
+    private static PhysicalPlan statsPlan(@Nullable ListingContinuation continuation) {
+        ExternalRelation external = createExternalRelation();
+        if (continuation != null) {
+            external = external.withListingContinuation(continuation);
+        }
+        Aggregate aggregate = new Aggregate(SRC, external, List.of(), List.of());
+        return new Mapper().map(new Versioned<>(aggregate, TransportVersion.current()));
     }
 
     private static ListingContinuation listingContinuation() {

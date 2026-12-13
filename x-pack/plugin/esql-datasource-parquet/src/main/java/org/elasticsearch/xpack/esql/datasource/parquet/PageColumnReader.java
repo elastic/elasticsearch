@@ -113,6 +113,8 @@ final class PageColumnReader implements Releasable {
     private final ColumnDescriptor descriptor;
     private final ColumnInfo info;
     private final RowRanges rowRanges;
+    /** Set by the latest {@link #readSurvivors}: the bulk arm ran. */
+    private boolean lastReadWasBulk;
     /** Per-value declared-coercion failure sink ({@code null} = strict); see the 6-arg constructor. */
     @Nullable
     private final SkipWarnings coercionWarnings;
@@ -404,6 +406,54 @@ final class PageColumnReader implements Releasable {
     }
 
     /**
+     * Survivor fraction of a batch at or above which {@link #readSurvivors} bulk-decodes.
+     * Per-run decode is ahead at about 1% survivors; bulk is ahead from about 10% on
+     * (4k-row shuffled pages). Below this, and for a single contiguous run at any density,
+     * per-run stays.
+     */
+    static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
+
+    /**
+     * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
+     * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
+     * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
+     * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
+     *
+     * <p>Bulk is safe only when {@link #rowRanges} is null or {@link RowRanges#isAll()}. A filtered
+     * page store omits gaps, and the positions are source coordinates.
+     */
+    Block readSurvivors(int sourceRows, BlockFactory blockFactory, int[] positions, int count) {
+        lastReadWasBulk = preferBulkDecode(rowRanges == null || rowRanges.isAll(), info, sourceRows, positions, count);
+        if (lastReadWasBulk) {
+            return readBatchFiltered(sourceRows, blockFactory, positions, count);
+        }
+        return readBatchSparse(sourceRows, blockFactory, positions, count);
+    }
+
+    /** Whether the latest {@link #readSurvivors} took the bulk arm. */
+    boolean lastReadWasBulk() {
+        return lastReadWasBulk;
+    }
+
+    /**
+     * Whether {@link #readSurvivors} should bulk-decode this batch. Package-visible so tests can
+     * pin the choice without a reader.
+     */
+    static boolean preferBulkDecode(boolean allPagesPresent, ColumnInfo info, int sourceRows, int[] positions, int count) {
+        if (allPagesPresent == false || positions == null || count <= 1 || sourceRows <= 0) {
+            return false;
+        }
+        if ((long) count * 100 < (long) sourceRows * BULK_DECODE_MIN_SURVIVOR_PERCENT) {
+            return false;
+        }
+        // One run is already a single decode of exactly the survivors.
+        if (positions[count - 1] - positions[0] == count - 1) {
+            return false;
+        }
+        return ParquetColumnDecoding.decodeCanFailOrWarn(info) == false;
+    }
+
+    /**
      * Reads a batch and filters it to retain only the surviving positions.
      * When all rows survive, delegates directly to {@link #readBatch}. When none
      * survive, skips the rows and returns an empty constant null block.
@@ -412,7 +462,8 @@ final class PageColumnReader implements Releasable {
      * then cast, so the cast costs survivors rather than the whole batch and a value the filter
      * rejects is never converted: under a strict policy it does not fail the read, and under a
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
-     * coordinates; the only caller (late materialization) never arms {@link #failedPositionSink}.
+     * coordinates. Callers ({@link #readSurvivors} and late materialization) do not arm
+     * {@link #failedPositionSink}.
      * Columns read without a page reader (LIST columns) do not come through here and are still
      * cast before the filter, as are casts fused into the decode itself (see
      * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).

@@ -339,9 +339,10 @@ public final class ExternalSourceSettings {
 
     /**
      * How long a node waits for the cluster state before failing the query with a retryable 503: a worker that has not
-     * applied its first state, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}); each wait
-     * bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
-     * escape hatch, not a knob to tune. {@code 0} fails at once.
+     * applied its first state, a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}), or a coordinator
+     * whose workers for a group of splits are all gone, waiting for one that can take them; each wait bounded on its own.
+     * Not documented: a healthy node applies a state in well under a second, so this is an escape hatch, not a knob to tune.
+     * {@code 0} fails at once.
      */
     public static final Setting<TimeValue> WORKER_READY_TIMEOUT = Setting.timeSetting(
         "esql.external.worker_ready_timeout",

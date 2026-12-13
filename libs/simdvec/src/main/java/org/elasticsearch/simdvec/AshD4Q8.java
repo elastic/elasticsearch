@@ -99,7 +99,8 @@ public final class AshD4Q8 {
         float scale = maxAbs > 0 ? maxAbs / MAX_QUERY_VALUE : 1f;
         byte[] q8 = new byte[paddedDims(nDims)];
         for (int j = 0; j < nDims; j++) {
-            // the clamp only matters when maxAbs is subnormal and its scale underflows to 0, making the quotient infinite
+            // the clamp only matters when the scale is subnormal: it loses precision, so the quotient can exceed
+            // MAX_QUERY_VALUE, or it underflows to 0 and the quotient is infinite
             q8[j] = (byte) Math.clamp(Math.round(q[j] / scale), -MAX_QUERY_VALUE, MAX_QUERY_VALUE);
         }
         // the kernels multiply unsigned levels; subtracting CENTER * sum(q) once centers them for every document

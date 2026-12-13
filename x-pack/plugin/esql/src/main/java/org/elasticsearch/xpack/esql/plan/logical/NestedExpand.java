@@ -15,6 +15,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -52,13 +53,14 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     @Nullable
     private final String path;
     private final List<Attribute> expanded;
+    private final List<Attribute> sources;
     private final List<String> paths;
 
     private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of());
+        this(source, child, target, null, List.of(), List.of(), List.of());
     }
 
     public NestedExpand(
@@ -67,12 +69,14 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         @Nullable NamedExpression target,
         @Nullable String path,
         List<Attribute> expanded,
+        List<Attribute> sources,
         List<String> paths
     ) {
         super(source, child);
         this.target = target;
         this.path = path;
         this.expanded = List.copyOf(expanded);
+        this.sources = List.copyOf(sources);
         this.paths = List.copyOf(paths);
     }
 
@@ -82,6 +86,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             in.readNamedWriteable(LogicalPlan.class),
             null,
             in.readString(),
+            in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readNamedWriteableCollectionAsList(Attribute.class),
             in.readStringCollectionAsList()
         );
@@ -104,6 +109,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         out.writeNamedWriteable(child());
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
+        out.writeNamedWriteableCollection(sources);
         out.writeStringCollection(paths);
     }
 
@@ -129,6 +135,11 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /** One column per child field, named by its full path. */
     public List<Attribute> expanded() {
         return expanded;
+    }
+
+    /** The mapped field each of the {@link #expanded()} columns at the same position is read from. */
+    public List<Attribute> sources() {
+        return sources;
     }
 
     /** Each child field's path relative to the nested object. */
@@ -167,31 +178,31 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
                     result.add(attribute);
                 }
             }
-            output = mergeOutputAttributes(expanded.stream().map(NestedExpand::asColumn).toList(), result);
+            output = mergeOutputAttributes(expanded, result);
         }
         return output;
     }
 
     /**
-     * An expanded child is a column of the expanded rows, not a field of the parent document the {@link EsRelation} reads, so
-     * a full-text function over it has no index to search and takes the per-row runtime search. It is exposed as a
-     * {@link ReferenceAttribute} with the child's id, name and type, and a {@code text} child carries the name of its mapped
-     * analyzer. Its mapped position gap and search analyzer do not apply to the search.
-     * These children stay {@link FieldAttribute}s: the children whose types conflict across indices and the conversions that the
-     * analyzer generates for them, which its type-conflict resolution works on; children of an unsupported type; and a
-     * {@code text} child whose analyzer is unknown, which has none to search with, so a full-text function over it is rejected.
+     * The column of the expanded rows that reads {@code source}. It is a new {@link ReferenceAttribute} with the type of the child,
+     * not the field the {@link EsRelation} reads, so a full-text function over it has no index to search and takes the per-row
+     * runtime search. A {@code text} child carries the name of its mapped analyzer. Its mapped position gap and search analyzer do not
+     * apply to the search.
+     * These children are their own column: the children whose types conflict across indices and the conversions that the analyzer
+     * generates for them, which its type-conflict resolution works on; children of an unsupported type; and a {@code text} child
+     * whose analyzer is unknown, which has none to search with, so a full-text function over it is rejected.
      */
-    private static Attribute asColumn(Attribute attribute) {
-        if (attribute instanceof FieldAttribute child
+    public static Attribute columnOf(Attribute source) {
+        if (source instanceof FieldAttribute child
             && child.field() instanceof UnionTypeEsField == false
             && child.field() instanceof TypeConflictedField == false
             && child.field() instanceof UnsupportedEsField == false) {
             if (child.field() instanceof TextEsField text) {
-                return text.unknownAnalyzer() == TextEsField.UnknownAnalyzer.NONE ? referenceTo(child, text.analyzerName()) : attribute;
+                return text.unknownAnalyzer() == TextEsField.UnknownAnalyzer.NONE ? referenceTo(child, text.analyzerName()) : source;
             }
             return referenceTo(child, null);
         }
-        return attribute;
+        return source;
     }
 
     private static ReferenceAttribute referenceTo(FieldAttribute child, @Nullable String valuesAnalyzer) {
@@ -201,7 +212,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             child.name(),
             child.dataType(),
             child.nullable(),
-            child.id(),
+            new NameId(),
             child.synthetic(),
             valuesAnalyzer
         );
@@ -215,12 +226,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
-        return new NestedExpand(source(), newChild, target, path, expanded, paths);
+        return new NestedExpand(source(), newChild, target, path, expanded, sources, paths);
     }
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths);
+        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, sources, paths);
     }
 
     @Override
@@ -231,7 +242,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path, expanded, sources, paths);
     }
 
     @Override
@@ -243,6 +254,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return Objects.equals(target, other.target)
             && Objects.equals(path, other.path)
             && expanded.equals(other.expanded)
+            && sources.equals(other.sources)
             && paths.equals(other.paths);
     }
 }

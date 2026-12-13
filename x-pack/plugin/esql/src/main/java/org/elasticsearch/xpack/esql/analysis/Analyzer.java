@@ -2155,7 +2155,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
             }
             children.sort(Comparator.comparing(FieldAttribute::name));
-            List<Attribute> expanded = new ArrayList<>();
+            List<Attribute> sources = new ArrayList<>();
             List<String> paths = new ArrayList<>();
             Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
             for (FieldAttribute child : children) {
@@ -2172,7 +2172,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 paths.add(relative);
                 FieldAttribute parentField = runtimeParents.get(childName);
                 if (parentField == null) {
-                    expanded.add(expandedChild);
+                    sources.add(expandedChild);
                     continue;
                 }
                 // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
@@ -2184,9 +2184,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     + "] in others";
                 List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
                     .toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+                sources.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            List<Attribute> expanded = sources.stream().map(NestedExpand::columnOf).toList();
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, sources, paths);
         }
 
         /**
@@ -5024,6 +5025,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     return expand;
                 }
                 List<Attribute> expanded = new ArrayList<>(expand.expanded());
+                List<Attribute> sources = new ArrayList<>(expand.sources());
                 List<String> paths = new ArrayList<>(expand.paths());
                 for (FieldAttribute generated : unionFieldAttributes) {
                     FieldAttribute child = state.convertedChildren.get(generated.id());
@@ -5036,12 +5038,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     }
                     if (index >= 0 && expanded.contains(generated) == false) {
                         expanded.add(generated);
+                        sources.add(generated);
                         paths.add(expand.paths().get(index));
                     }
                 }
                 return expanded.size() == expand.expanded().size()
                     ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths);
+                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, sources, paths);
             });
         }
 

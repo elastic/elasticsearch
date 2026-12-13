@@ -58,15 +58,15 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
     }
 
     /**
-     * The child columns of a {@link NestedExpand}, by id. Each one reads the field of the parent document it is named after, so it
-     * holds an empty string only where that field does.
+     * The mapped field each child column of a {@link NestedExpand} reads, by the id of the column. A child column reads the field of
+     * the parent document it is named after, so it holds an empty string only where that field does.
      */
     private static Map<NameId, FieldAttribute> expandedChildren(LogicalPlan plan) {
         final Map<NameId, FieldAttribute> children = new HashMap<>();
         plan.forEachDown(NestedExpand.class, expand -> {
-            for (Attribute child : expand.expanded()) {
-                if (child instanceof FieldAttribute field) {
-                    children.put(field.id(), field);
+            for (int i = 0; i < expand.expanded().size(); i++) {
+                if (expand.sources().get(i) instanceof FieldAttribute field) {
+                    children.put(expand.expanded().get(i).id(), field);
                 }
             }
         });

@@ -57,6 +57,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -234,6 +235,38 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id");
     }
 
+    public void testExpandedChildrenAreFreshColumnsOverTheirSourceFields() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items"));
+        assertThat(names(expand.sources()), equalTo(names(expand.expanded())));
+        assertThat(types(expand.sources()), equalTo(types(expand.expanded())));
+        for (int i = 0; i < expand.expanded().size(); i++) {
+            assertThat(expand.sources().get(i), instanceOf(FieldAttribute.class));
+            assertThat(expand.expanded().get(i), instanceOf(ReferenceAttribute.class));
+            assertThat(expand.expanded().get(i).id(), not(equalTo(expand.sources().get(i).id())));
+        }
+        assertThat(expand.output(), hasItems(expand.expanded().toArray(new Attribute[0])));
+    }
+
+    public void testParentColumnsKeepTheirAttributes() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | NESTED_EXPAND items");
+        NestedExpand expand = expand(plan);
+        for (Attribute parent : expand.child().output()) {
+            if (expand.output().stream().anyMatch(a -> a.name().equals(parent.name()))) {
+                assertThat(expand.output(), hasItem(parent));
+            }
+        }
+    }
+
+    public void testConflictingChildIsItsOwnSource() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x"));
+        for (int i = 0; i < expand.expanded().size(); i++) {
+            if (expand.expanded().get(i) instanceof FieldAttribute field && field.field() instanceof UnionTypeEsField) {
+                assertThat(expand.sources().get(i), sameInstance(expand.expanded().get(i)));
+            }
+        }
+        assertThat(expand.sources(), hasSize(expand.expanded().size()));
+    }
+
     public void testKeepAfterExpansionIsConsistent() {
         assertConsistent(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku"));
     }
@@ -371,13 +404,12 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(AnalyzedTextExpression.valuesAnalyzerOf(qty), nullValue());
     }
 
-    public void testExpandedColumnKeepsTheIdOfTheField() {
+    public void testOutputColumnIsTheExpandedAttributeWithTheTypeOfItsSource() {
         NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.note"));
-        for (Attribute field : expand.expanded()) {
-            assertThat(field, instanceOf(FieldAttribute.class));
-            Attribute column = expandedColumn(expand, field.name());
-            assertThat(column.id(), equalTo(field.id()));
-            assertThat(column.dataType(), equalTo(field.dataType()));
+        for (int i = 0; i < expand.expanded().size(); i++) {
+            Attribute column = expandedColumn(expand, expand.expanded().get(i).name());
+            assertThat(column.id(), equalTo(expand.expanded().get(i).id()));
+            assertThat(column.dataType(), equalTo(expand.sources().get(i).dataType()));
         }
     }
 

@@ -26,6 +26,7 @@ import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.ne
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 
 /** Only a bound {@link NestedExpand} is serialized, and it is read back without the name the user wrote. */
@@ -35,7 +36,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Source source = randomSource();
         LogicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomExpanded(size), randomPaths(size));
     }
 
     @Override
@@ -43,20 +44,23 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         LogicalPlan child = instance.child();
         String path = instance.path();
         List<Attribute> expanded = instance.expanded();
+        List<Attribute> sources = instance.sources();
         List<String> paths = instance.paths();
         int size = paths.size();
-        switch (size == 0 ? between(0, 2) : between(0, 4)) {
+        switch (size == 0 ? between(0, 2) : between(0, 5)) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> path = randomValueOtherThan(path, () -> randomAlphaOfLength(5));
             case 2 -> {
                 expanded = randomExpanded(size + 1);
+                sources = randomExpanded(size + 1);
                 paths = randomPaths(size + 1);
             }
             case 3 -> expanded = randomValueOtherThan(expanded, () -> randomExpanded(size));
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
+            case 5 -> sources = randomValueOtherThan(sources, () -> randomExpanded(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpand(instance.source(), child, null, path, expanded, paths);
+        return new NestedExpand(instance.source(), child, null, path, expanded, sources, paths);
     }
 
     @Override
@@ -74,6 +78,13 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedExpand("FROM ne_types | NESTED_EXPAND items | KEEP items.small | LIMIT 10"));
+    }
+
+    public void testRoundTripsTheSourceFieldsOfTheExpandedColumns() throws IOException {
+        NestedExpand expand = analyzedExpand("FROM ne_text | NESTED_EXPAND items | LIMIT 10");
+        assertThat(expand.sources(), hasSize(expand.expanded().size()));
+        assertThat(expand.sources().getFirst(), instanceOf(FieldAttribute.class));
+        SerializationTestUtils.assertSerialization(expand);
     }
 
     public void testRoundTripsAChildTheExpansionConverts() throws IOException {

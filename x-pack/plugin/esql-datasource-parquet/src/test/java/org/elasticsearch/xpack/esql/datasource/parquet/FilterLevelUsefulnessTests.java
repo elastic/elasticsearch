@@ -55,38 +55,16 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testEqOnConstantDoubleColumnIsBloomUsefulBecauseMinMaxOmitNaN() {
-        DoubleStatistics stats = new DoubleStatistics();
-        stats.setMinMax(5.0, 5.0);
-        stats.setNumNulls(0L);
-        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
-        boolean[] dictOut = new boolean[1];
-        boolean[] bloomOut = new boolean[1];
-        FilterLevelUsefulness.fill(
-            FilterApi.eq(FilterApi.doubleColumn(COL), 5.0),
-            List.of(block),
-            new boolean[] { true },
-            dictOut,
-            bloomOut
-        );
-        assertTrue("a hidden NaN row fails the Eq, so the bloom can still drop the group", bloomOut[0]);
+    public void testEqOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.eq(FilterApi.doubleColumn(COL), 5.0), block);
+        assertFalse("5.0 is a stored value, so the bloom cannot reject it whatever NaN rows are hidden", bloom[0]);
     }
 
-    public void testInOnConstantDoubleColumnIsBloomUsefulBecauseMinMaxOmitNaN() {
-        DoubleStatistics stats = new DoubleStatistics();
-        stats.setMinMax(5.0, 5.0);
-        stats.setNumNulls(0L);
-        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
-        boolean[] dictOut = new boolean[1];
-        boolean[] bloomOut = new boolean[1];
-        FilterLevelUsefulness.fill(
-            FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0)),
-            List.of(block),
-            new boolean[] { true },
-            dictOut,
-            bloomOut
-        );
-        assertTrue(bloomOut[0]);
+    public void testInOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0, 7.0)), block);
+        assertFalse(bloom[0]);
     }
 
     public void testEqMissIsNeitherUseful() {
@@ -287,6 +265,20 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     }
 
     // ----- helpers -----
+
+    private static BlockMetaData constantDoubleBlock(double value) {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(value, value);
+        stats.setNumNulls(0L);
+        return blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+    }
+
+    private static boolean[] bloomUseful(FilterPredicate pred, BlockMetaData block) {
+        boolean[] dictOut = new boolean[1];
+        boolean[] bloomOut = new boolean[1];
+        FilterLevelUsefulness.fill(pred, List.of(block), new boolean[] { true }, dictOut, bloomOut);
+        return bloomOut;
+    }
 
     private static void assertUseful(FilterPredicate pred, BlockMetaData block, boolean dict, boolean bloom) {
         boolean[] dictOut = new boolean[1];

@@ -84,6 +84,25 @@ final class NonNullableMinMax {
     }
 
     /**
+     * True when {@code min == max == value}, so {@code value} is a stored value of the column whatever NaN
+     * rows the extrema omit. This is an existence proof, enough to show a bloom filter cannot reject
+     * {@code value}. It does not prove every row equals {@code value}; use {@link #equal} for that.
+     */
+    boolean storesConstant(Comparable<?> value) {
+        return StatsLeafRules.equal(minVs(value), maxVs(value), false);
+    }
+
+    /** True when {@link #storesConstant} holds for some non-null member of {@code values}. */
+    boolean storesConstantIn(Set<? extends Comparable<?>> values) {
+        for (Comparable<?> candidate : values) {
+            if (candidate != null && storesConstant(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * A hidden NaN row satisfies {@code != literal} for a finite literal. A NaN literal may equal it
      * ({@code Double.compare} orders NaN equal to itself), so only a literal known to be finite is trusted.
      */

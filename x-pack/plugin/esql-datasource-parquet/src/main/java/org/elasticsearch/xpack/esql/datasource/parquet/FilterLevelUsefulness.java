@@ -42,8 +42,9 @@ import java.util.Set;
  * <ul>
  *   <li>MISS ({@link StatisticsFilter#canDrop}): the leaf cannot keep the group; bloom does not
  *       help.</li>
- *   <li>MATCH (the null-safe min/max rules of {@link TriviallyPassesChecker}, shared through
- *       {@link NonNullableMinMax}): every row already satisfies the leaf, so bloom cannot drop the group.</li>
+ *   <li>STORED (null-free {@code min == max == literal}, via {@link NonNullableMinMax}): the literal is a
+ *       value in the column, so bloom cannot reject it. Hidden NaN rows do not matter here, unlike for
+ *       {@link TriviallyPassesChecker}, which must prove every row matches.</li>
  *   <li>AMBIGUOUS or missing stats: bloom is useful when the chunk records a bloom offset and
  *       length and the op is {@code Eq} / {@code In}. Null-valued {@code Eq}/{@code NotEq} and
  *       {@code In}/{@code NotIn} sets that contain null are not useful: parquet-mr answers
@@ -141,7 +142,7 @@ final class FilterLevelUsefulness {
                 return false;
             }
             NonNullableMinMax rules = NonNullableMinMax.of(column(eq.getColumn()));
-            if (rules != null && rules.equal(eq.getValue())) {
+            if (rules != null && rules.storesConstant(eq.getValue())) {
                 return false;
             }
             return bloom(eq.getColumn());
@@ -180,7 +181,7 @@ final class FilterLevelUsefulness {
             }
             if (values != null && values.isEmpty() == false) {
                 NonNullableMinMax rules = NonNullableMinMax.of(column(in.getColumn()));
-                if (rules != null && rules.in(values)) {
+                if (rules != null && rules.storesConstantIn(values)) {
                     return false;
                 }
             }

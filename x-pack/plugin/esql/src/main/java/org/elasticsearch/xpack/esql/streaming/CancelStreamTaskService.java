@@ -88,13 +88,16 @@ public class CancelStreamTaskService {
      * cancelled.
      */
     public void cancel(StreamId streamId, ActionListener<Boolean> listener) {
-        final String id = streamId.encoded();
-        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? projectResolver.getProjectId() : null;
-        final EsqlStreamQueryRequestTask task = findStreamTask(streamId, requestProject);
+        final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
         if (task == null) {
             listener.onResponse(false);
             return;
         }
+        cancel(task, listener);
+    }
+
+    void cancel(EsqlStreamQueryRequestTask task, ActionListener<Boolean> listener) {
+        final String id = task.streamId().encoded();
         SubscribableListener.<Boolean>newForked(
             isRunning -> reader.getStreamMetadata(
                 id,
@@ -138,7 +141,8 @@ public class CancelStreamTaskService {
     }
 
     @Nullable
-    private EsqlStreamQueryRequestTask findStreamTask(StreamId streamId, @Nullable ProjectId requestProject) {
+    EsqlStreamQueryRequestTask findStreamTask(StreamId streamId) {
+        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? projectResolver.getProjectId() : null;
         Task task = taskManager.getTask(streamId.taskId().getId());
         if (task instanceof EsqlStreamQueryRequestTask streamTask && streamTask.streamId().equals(streamId)) {
             // The task manager is node-wide: a stream task of another project is not found. As in the tasks API, a task that has no

@@ -81,6 +81,13 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         return builder.module("stateless")
             .setting("xpack.ml.enabled", "false")
             .setting("xpack.watcher.enabled", "false")
+            // NOCOMMIT: temporary logging to confirm root cause of latest testWithTightDataNodeRecoveryThrottling failure
+            .setting("logger.org.elasticsearch.action.admin.indices.refresh.TransportShardRefreshAction", "DEBUG")
+            .setting("logger.org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction", "TRACE")
+            .setting("logger.org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction", "DEBUG")
+            .setting("logger.org.elasticsearch.xpack.stateless.recovery.TransportSendRecoveryCommitRegistrationAction", "DEBUG")
+            .setting("logger.org.elasticsearch.xpack.stateless.commits.StatelessCommitService", "DEBUG")
+            .setting("logger.org.elasticsearch.action.search.TransportSearchAction", "TRACE")
             .user(USER, PASSWORD)
             .build();
     }
@@ -354,6 +361,35 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         return successful == total && failed == 0;
     }
 
+    // NOCOMMIT: temporary diagnostics to confirm root cause of latest testWithTightDataNodeRecoveryThrottling failure
+    /// Repeats a search with an unexpected hit count a few times without a refresh, to show whether the stale search
+    /// copies catch up on their own, e.g. once a later commit notification reaches them.
+    private static String searchFailureDiagnostics(Request search) {
+        final var diagnostics = new StringBuilder();
+        for (int retry = 1; retry <= 5; retry++) {
+            safeSleep(500);
+            try {
+                final var retryResponse = ObjectPath.createFromResponse(client().performRequest(search));
+                diagnostics.append(
+                    Strings.format(
+                        "\nretry [%d] without refresh: hits [%s], search %s",
+                        retry,
+                        retryResponse.evaluate("hits.total.value"),
+                        retryResponse.evaluate("_shards")
+                    )
+                );
+            } catch (IOException e) {
+                diagnostics.append(Strings.format("\nretry [%d] without refresh failed: %s", retry, e));
+            }
+        }
+        final var nodes = new Request("GET", "/_cat/nodes");
+        nodes.addParameter("v", "true");
+        nodes.addParameter("full_id", "true");
+        nodes.addParameter("h", "id,name");
+        diagnostics.append("\nnodes:\n").append(catOutput(nodes));
+        return diagnostics.toString();
+    }
+
     private static void assertAllShardsSucceeded(String description, ObjectPath response) throws IOException {
         assertTrue(description + " did not succeed on all shards: " + response.evaluate("_shards"), allShardsSucceeded(response));
     }
@@ -504,7 +540,10 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                             shards.addParameter("v", "true");
                             shards.addParameter("h", "shard,prirep,state,node");
                             try (var singleNodeClient = buildSingleNodeClient(searchResponse.getHost())) {
-                                fail(message + "\nshards:\n" + catOutput(singleNodeClient, shards));
+                                final var shardsOutput = catOutput(singleNodeClient, shards);
+                                final var diagnostics = searchFailureDiagnostics(search);
+                                logger.error("--> diagnostics for [{}]:{}", indexName, diagnostics);
+                                fail(message + diagnostics + "\nshards:\n" + shardsOutput);
                             }
                         }
                         verifiedSearches++;

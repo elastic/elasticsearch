@@ -15,6 +15,8 @@ import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
@@ -22,7 +24,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.elasticsearch.xpack.esql.expression.function.FieldAttributeTests.createFieldAttribute;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -96,6 +100,19 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         assertThat(copy.relativePaths(), equalTo(predicate.relativePaths()));
     }
 
+    public void testRoundTripKeepsTheChildMapping() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(items.title == \"ring\") | LIMIT 10");
+        NestedPredicate copy = (NestedPredicate) SerializationTestUtils.serializeDeserialize(
+            (Expression) predicate,
+            PlanStreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(Expression.class)
+        );
+        FieldAttribute title = as(copy.body().references().iterator().next(), FieldAttribute.class);
+        TextEsField field = as(title.field(), TextEsField.class);
+        assertThat(field.analyzerName(), equalTo("english"));
+        assertThat(field.positionIncrementGap(), is(50));
+    }
+
     public void testRoundTripsAPredicateOverTheCollection() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedPredicate("FROM ne | EVAL hit = NESTED_ANY(items, true) | LIMIT 10"));
     }
@@ -115,7 +132,7 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
     private static List<Attribute> randomInputs(int size) {
         List<Attribute> inputs = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
-            inputs.add(randomReferenceAttribute(false));
+            inputs.add(randomBoolean() ? createFieldAttribute(0, false) : randomReferenceAttribute(false));
         }
         return inputs;
     }

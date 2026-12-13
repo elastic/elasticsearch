@@ -27,7 +27,6 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
@@ -42,10 +41,10 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -170,26 +169,21 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     public record ChildConjuncts(List<Expression> conjuncts, boolean complete) {}
 
     /**
-     * The top-level conjuncts of the predicate that read only child fields, each rewritten over the child fields themselves
-     * for Lucene to match within each child document. A conjunct that reads anything else, or a child that a cast reads per
-     * index, is left out.
+     * The top-level conjuncts of the predicate that read only child fields, for Lucene to match within each child document. A
+     * conjunct that reads anything else, or a child that a cast reads per index, is left out.
      */
     public ChildConjuncts childConjuncts() {
-        Map<NameId, FieldAttribute> fields = new HashMap<>();
-        List<String> names = fieldNames();
-        for (int i = 0; i < inputs.size(); i++) {
-            Attribute input = inputs.get(i);
-            if (EsPhysicalOperationProviders.findUnionTypes(input) != null) {
-                continue;
+        Set<NameId> fields = new HashSet<>();
+        for (Attribute input : inputs) {
+            if (input instanceof FieldAttribute && EsPhysicalOperationProviders.findUnionTypes(input) == null) {
+                fields.add(input.id());
             }
-            EsField field = new EsField(names.get(i), input.dataType(), Map.of(), true, EsField.TimeSeriesFieldType.NONE);
-            fields.put(input.id(), new FieldAttribute(input.source(), names.get(i), field));
         }
         List<Expression> all = Predicates.splitAnd(body);
         List<Expression> conjuncts = new ArrayList<>();
         for (Expression conjunct : all) {
-            if (conjunct.references().stream().allMatch(attribute -> fields.containsKey(attribute.id()))) {
-                conjuncts.add(conjunct.transformUp(Attribute.class, attribute -> fields.get(attribute.id())));
+            if (conjunct.references().stream().allMatch(attribute -> fields.contains(attribute.id()))) {
+                conjuncts.add(conjunct);
             }
         }
         return new ChildConjuncts(conjuncts, conjuncts.size() == all.size());

@@ -14,6 +14,7 @@ import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -22,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
@@ -36,6 +38,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -224,6 +227,47 @@ public class NestedPredicateTests extends ESTestCase {
             childConjuncts.conjuncts().stream().flatMap(conjunct -> conjunct.references().stream()).map(Object::getClass).toList(),
             contains(FieldAttribute.class, FieldAttribute.class)
         );
+    }
+
+    public void testConjunctsOverChildFieldsKeepTheChildMapping() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(items.title == \"ring\") | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        FieldAttribute title = as(childConjuncts.conjuncts().getFirst().references().iterator().next(), FieldAttribute.class);
+        assertThat(title.fieldName().string(), equalTo("items.title"));
+        TextEsField field = as(title.field(), TextEsField.class);
+        assertThat(field.analyzerName(), equalTo("english"));
+        assertThat(field.positionIncrementGap(), is(50));
+    }
+
+    public void testAConjunctOverAnInputThatIsNotAFieldIsLeftOut() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10");
+        Attribute sku = predicate.inputs().getFirst();
+        ReferenceAttribute reference = new ReferenceAttribute(
+            sku.source(),
+            null,
+            sku.name(),
+            sku.dataType(),
+            sku.nullable(),
+            sku.id(),
+            false
+        );
+        NestedPredicate overAReference = new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            predicate.body().transformUp(Attribute.class, attribute -> reference),
+            List.of(reference),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
+
+        NestedPredicate.ChildConjuncts childConjuncts = overAReference.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(false));
+        assertThat(childConjuncts.conjuncts(), is(empty()));
     }
 
     public void testOnlyTopLevelConjunctsAreSplit() {

@@ -458,6 +458,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                     )
                 )
             )
+            .addIndex(
+                "ne_text",
+                resolution(
+                    "ne_text",
+                    index(
+                        "ne_text",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.title", "text").indexAnalyzer("english")
+                            .indexAnalyzerPositionIncrementGap(50)
+                            .build()
+                    )
+                )
+            )
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",

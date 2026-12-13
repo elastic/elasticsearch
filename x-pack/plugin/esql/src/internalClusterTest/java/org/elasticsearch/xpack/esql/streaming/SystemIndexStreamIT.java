@@ -13,20 +13,30 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -39,20 +49,32 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(MockTransportService.TestPlugin.class);
+        return plugins;
+    }
 
     @BeforeClass
     public static void requireBatchIndexing() {
@@ -67,6 +89,9 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
     @After
     public void resetBatchIndexing() {
         updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node).clearAllRules();
+        }
     }
 
     public void testStartAppendPagesAndComplete() throws Exception {
@@ -262,6 +287,124 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
         assertThat(safeGet(failure), instanceOf(RuntimeException.class));
         awaitCapacity(writer);
+        // a failed writer writes nothing more, so onFinished fails
+        assertThat(safeAwaitFailure(Void.class, writer::onFinished), instanceOf(RuntimeException.class));
+    }
+
+    public void testOnFinishedIsCalledWhenTheFinalStatusIsStored() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        awaitCapacity(writer);
+
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        assertFalse("the stream has no final status yet", finished.isDone());
+
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata expected;
+        switch (randomFrom(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.FAILED, StreamMetadata.Status.CANCELED)) {
+            case COMPLETE -> {
+                writer.markComplete(false, 10);
+                expected = started.complete(false, 10, 0, 0);
+            }
+            case FAILED -> {
+                RuntimeException failure = new RuntimeException("test");
+                writer.markFailed(10, failure);
+                expected = started.failed(10, 0, 0, failure);
+            }
+            case CANCELED -> {
+                writer.markCanceled(10);
+                expected = started.canceled(10, 0, 0);
+            }
+            default -> throw new AssertionError();
+        }
+        safeAwait(finished);
+        // Called after the bulk was acknowledged, so the final status is on every copy.
+        assertMetadata(streamId, expected);
+
+        // A late listener is called at once.
+        var late = new SubscribableListener<Void>();
+        writer.onFinished(late);
+        assertTrue(late.isDone());
+    }
+
+    public void testOnFinishedWaitsForTheReplica() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        // the started metadata is on both copies
+        assertMetadata(streamId, started);
+
+        List<CheckedRunnable<Exception>> held = holdTheNextReplicaWriteToTheStreamIndex();
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        try {
+            writer.markComplete(false, 10);
+            assertBusy(() -> {
+                synchronized (held) {
+                    assertThat("the replica write of the final status is held", held.size(), equalTo(1));
+                }
+            });
+            assertThat(
+                "the primary has the final status and the replica does not",
+                statusOnEachCopy(streamId),
+                containsInAnyOrder(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.RUNNING)
+            );
+            assertFalse("the replica does not have the final status yet", finished.isDone());
+        } finally {
+            synchronized (held) {
+                for (CheckedRunnable<Exception> write : held) {
+                    write.run();
+                }
+                held.clear();
+            }
+        }
+        safeAwait(finished);
+        assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
+    }
+
+    private List<CheckedRunnable<Exception>> holdTheNextReplicaWriteToTheStreamIndex() {
+        List<CheckedRunnable<Exception>> held = new ArrayList<>();
+        AtomicBoolean taken = new AtomicBoolean();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[r]", (handler, request, channel, task) -> {
+                    boolean toTheStreamIndex = request instanceof TransportReplicationAction.ConcreteShardRequest<?> concrete
+                        && concrete.getRequest() instanceof BulkShardRequest bulk
+                        && bulk.index().startsWith(INDEX);
+                    if (toTheStreamIndex && taken.compareAndSet(false, true)) {
+                        synchronized (held) {
+                            held.add(() -> handler.messageReceived(request, channel, task));
+                        }
+                    } else {
+                        handler.messageReceived(request, channel, task);
+                    }
+                });
+        }
+        return held;
+    }
+
+    private List<StreamMetadata.Status> statusOnEachCopy(String streamId) throws IOException {
+        List<StreamMetadata.Status> statuses = new ArrayList<>();
+        for (String name : internalCluster().getNodeNames()) {
+            String node = internalCluster().getInstance(ClusterService.class, name).localNode().getId();
+            GetResponse response;
+            try {
+                response = client().prepareGet(INDEX, streamId).setRouting(streamId).setPreference("_only_nodes:" + node).get();
+            } catch (NoShardAvailableActionException | IllegalArgumentException e) {
+                // the node has no copy of the shard
+                continue;
+            }
+            statuses.add(StreamMetadataDocument.fromSource(response.getSourceAsMap()).status());
+        }
+        return statuses;
     }
 
     private void assertMetadata(String streamId, StreamMetadata expected) throws Exception {

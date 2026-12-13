@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
@@ -19,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -75,6 +77,8 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
      *   <li>{@code limitFooter}: the last line when the listener ends the response at {@code max_rows} or {@code max_bytes}, so that
      *       a stored stream reports its stored time and warnings. It must be a line with status 200 and no error. {@code null}
      *       lets the listener build the line.</li>
+     *   <li>{@code writerStarted}: the listener calls it with the completion of the writer when it creates one, see
+     *       {@link EsqlStreamQueryRequestTask#writerStarted}. The read of a stored stream stores nothing and passes a no-op.</li>
      * </ul>
      * <p>The two suppliers are read after the response is marked as ended, so they must not throw: nothing else would write the
      * last line.</p>
@@ -90,12 +94,14 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
         Map<String, String> originHeaders,
         long firstRow,
         BooleanSupplier complete,
-        @Nullable Supplier<PageStreamPublisher.StreamFooter> limitFooter
+        @Nullable Supplier<PageStreamPublisher.StreamFooter> limitFooter,
+        Consumer<SubscribableListener<Void>> writerStarted
     ) {
         public ResultStream {
             originHeaders = originHeaders == null ? Map.of() : Map.copyOf(originHeaders);
             // read only when the stream ends, where a null would surface after the rows were sent
             Objects.requireNonNull(complete, "[complete] must not be null: it says whether the whole result was delivered");
+            Objects.requireNonNull(writerStarted, "[writerStarted] must not be null: a delete of the stream waits for its writer");
         }
 
         /** The stream of a running query: rows counted from 0, complete when it ends. */
@@ -107,9 +113,23 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
             @Nullable StreamId streamId,
             BooleanSupplier isPartial,
             Supplier<Set<String>> completedWarnings,
-            Map<String, String> originHeaders
+            Map<String, String> originHeaders,
+            Consumer<SubscribableListener<Void>> writerStarted
         ) {
-            this(columns, publisher, nullColumns, zoneId, streamId, isPartial, completedWarnings, originHeaders, 0L, () -> true, null);
+            this(
+                columns,
+                publisher,
+                nullColumns,
+                zoneId,
+                streamId,
+                isPartial,
+                completedWarnings,
+                originHeaders,
+                0L,
+                () -> true,
+                null,
+                writerStarted
+            );
         }
     }
 }

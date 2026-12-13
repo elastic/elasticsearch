@@ -85,7 +85,25 @@ public record EsqlDataExtractorFactory(
     }
 
     @Override
+    public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
+        // The rows of one ES|QL time bucket must come from one query. Raw rows may be read in windows down to 1 ms.
+        long minWindowMs = timeColumn.bucketMillis() > 0 ? timeColumn.bucketMillis() : 1L;
+        return new EsqlWindowedDataExtractor(
+            newEsqlExtractor(start, end),
+            bucketSpanMs,
+            multiBucket,
+            maxSpanMs,
+            minWindowMs,
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
+        );
+    }
+
+    @Override
     public DataExtractor newExtractor(long start, long end) {
+        return newEsqlExtractor(start, end);
+    }
+
+    private EsqlDataExtractor newEsqlExtractor(long start, long end) {
         EsqlDataExtractorContext ctx = new EsqlDataExtractorContext(
             job.getId(),
             datafeed.getEsqlQuery(),

@@ -257,8 +257,10 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
     }
 
     /**
-     * The bloom-skip counter counts statistics survivors whose bloom level was gated off, and
-     * never a group the bloom level ran on, including one it dropped.
+     * The bloom-skip counter counts groups whose bloom level did not run: groups statistics already
+     * rejected and survivors whose bloom level was gated off. It never counts a group the bloom
+     * level ran on, including one it dropped. The dictionary counter counts every group its probe
+     * did not run on, including groups an earlier level already rejected.
      */
     public void testBloomFilterSkippedCounter() throws IOException {
         byte[] file = writeFile(true);
@@ -278,33 +280,37 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
 
             ParquetReaderCounters preWarmedCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, preWarmed, statsSurvivors, preWarmedCounters);
-            assertEquals(0L, preWarmedCounters.snapshot().rowGroupsBloomFilterSkipped());
             assertEquals(
-                "bloom dropped every statistics survivor, so no group reaches the dictionary probe",
-                0L,
+                "only statistics drops skip the bloom level when every bloom page is pre-warmed",
+                (long) (blocks.size() - countTrue(statsSurvivors)),
+                preWarmedCounters.snapshot().rowGroupsBloomFilterSkipped()
+            );
+            assertEquals(
+                "statistics and bloom rejected every group, so the dictionary probe ran on none",
+                (long) blocks.size(),
                 preWarmedCounters.snapshot().rowGroupsDictionaryFilterSkipped()
             );
 
             ParquetReaderCounters seededCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), statsSurvivors, seededCounters);
-            assertEquals((long) countTrue(statsSurvivors), seededCounters.snapshot().rowGroupsBloomFilterSkipped());
+            assertEquals((long) blocks.size(), seededCounters.snapshot().rowGroupsBloomFilterSkipped());
             assertEquals(
-                "statistics drops are not dictionary skips; each gated survivor has no dictionary column to probe",
-                (long) countTrue(statsSurvivors),
+                "statistics drops and gated survivors without a dictionary column to probe are all dictionary skips",
+                (long) blocks.size(),
                 seededCounters.snapshot().rowGroupsDictionaryFilterSkipped()
             );
 
             ParquetReaderCounters unseededCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), null, unseededCounters);
-            assertEquals((long) countTrue(statsSurvivors), unseededCounters.snapshot().rowGroupsBloomFilterSkipped());
+            assertEquals((long) blocks.size(), unseededCounters.snapshot().rowGroupsBloomFilterSkipped());
         }
     }
 
     /**
      * Without a {@code FilterPredicate} parquet-mr filters each gate bucket in one call. The skip
-     * counters still count only groups that survive statistics.
+     * counters count every group of a gated bucket, including groups statistics drops.
      */
-    public void testSkippedCountersWithoutPredicateIgnoreStatisticsDrops() throws IOException {
+    public void testSkippedCountersWithoutPredicateCountStatisticsDrops() throws IOException {
         byte[] file = writeFile(true);
         try (ParquetFileReader reader = open(file)) {
             List<BlockMetaData> blocks = reader.getRowGroups();
@@ -335,7 +341,7 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
                 ParquetFormatReader.dictionaryFilterLevelApplies(blocks.get(survivor), predicateColumns, nothingPreWarmed)
             );
             var snap = counters.snapshot();
-            assertEquals(1L, snap.rowGroupsBloomFilterSkipped());
+            assertEquals((long) blocks.size(), snap.rowGroupsBloomFilterSkipped());
             assertEquals(0L, snap.rowGroupsDictionaryFilterSkipped());
         }
     }

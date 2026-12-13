@@ -3842,6 +3842,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
             for (int i = 0; i < blocks.size(); i++) {
                 if (statsSurvivors[i] == false) {
+                    bloomSkipped++;
                     continue;
                 }
                 BlockMetaData block = blocks.get(i);
@@ -3864,17 +3865,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, withBloom, reader), flags);
-            List<BlockMetaData> statsOnlyKept = filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader);
-            markSurvivors(blocks, statsOnlyKept, flags);
-            bloomSkipped = statsOnlyKept.size();
+            markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, statsOnly, reader), flags);
+            bloomSkipped = statsOnly.size();
         }
         // Legacy FilterPredicateCompat has no pre-warm and is allowed the synchronous dictionary read.
         boolean allowSyncDictionaryRead = predicateColumnPaths == null;
         int dictionarySkipped = 0;
         for (int i = 0; i < blocks.size(); i++) {
-            // Statistics or bloom already rejected the group, so the probe does not run and there is
-            // nothing to skip. Only groups still in play are counted below when the probe does not run.
+            // Statistics or bloom already rejected the group, so the probe does not run. Count that
+            // before columns: a statistics miss is an empty set on the pushed path, and can still
+            // name a column on the legacy path (a plain range under AND). A group the probe itself
+            // drops is not counted. flags[i] is still true here.
             if (flags[i] == false) {
+                dictionarySkipped++;
                 continue;
             }
             Set<String> probeColumns = dictionaryColumns != null
@@ -3952,14 +3955,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         boolean[] flags = new boolean[blocks.size()];
         markSurvivors(blocks, filterRowGroups(ALL_ROW_GROUP_FILTER_LEVELS, recordFilter, dictAndBloom, reader), flags);
-        List<BlockMetaData> bloomOnlyKept = filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, bloomOnly, reader);
-        markSurvivors(blocks, bloomOnlyKept, flags);
-        List<BlockMetaData> dictOnlyKept = filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_BLOOM, recordFilter, dictOnly, reader);
-        markSurvivors(blocks, dictOnlyKept, flags);
-        List<BlockMetaData> neitherKept = filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, neither, reader);
-        markSurvivors(blocks, neitherKept, flags);
-        int dictionarySkipped = bloomOnlyKept.size() + neitherKept.size();
-        int bloomSkipped = dictOnlyKept.size() + neitherKept.size();
+        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_DICTIONARY, recordFilter, bloomOnly, reader), flags);
+        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_WITHOUT_BLOOM, recordFilter, dictOnly, reader), flags);
+        markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, neither, reader), flags);
+        int dictionarySkipped = bloomOnly.size() + neither.size();
+        int bloomSkipped = dictOnly.size() + neither.size();
         if (dictionarySkipped > 0) {
             logger.debug(
                 "Skipped DICTIONARY row-group filtering for [{}] of [{}] row groups in [{}]: "

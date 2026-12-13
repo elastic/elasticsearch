@@ -184,11 +184,7 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         );
         assertEquals(List.of(), result.ids());
         assertEquals(0L, result.status().rowGroupsKept());
-        assertEquals(
-            "groups dropped by statistics are not counted as dictionary skips",
-            0L,
-            result.status().rowGroupsDictionaryFilterSkipped()
-        );
+        assertEquals(result.status().rowGroupsTotal(), result.status().rowGroupsDictionaryFilterSkipped());
         assertEquals(0L, result.syncGets());
         assertNoDictBloomOnlyGets(result, "all-MISS must not pre-warm dictionary or bloom pages");
     }
@@ -244,8 +240,8 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         assertThat(result.status().rowGroupsTotal(), greaterThan(result.status().rowGroupsKept()));
         assertThat(result.status().rowGroupsKept(), greaterThan(0L));
         assertEquals(
-            "groups dropped by statistics are not counted as dictionary skips",
-            0L,
+            "MISS groups must not pre-warm dictionary pages",
+            result.status().rowGroupsTotal() - result.status().rowGroupsKept(),
             result.status().rowGroupsDictionaryFilterSkipped()
         );
         assertEquals(0L, result.syncGets());

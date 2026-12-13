@@ -105,11 +105,10 @@ public final class ParquetReaderCounters implements FormatReadCounters {
     }
 
     /**
-     * Records row groups still in play after statistics and bloom whose dictionary probe did not
-     * run, because their dictionary pages were not pre-warmed or no column has a dictionary that
-     * can prove the predicate false. A group already rejected by statistics or bloom is not
-     * counted, and neither is a group the probe runs on, including one the probe drops. See
-     * {@link #addRowGroupsBloomFilterSkipped} for the bloom counterpart.
+     * Records row groups whose dictionary probe did not run. That includes groups already rejected
+     * by statistics or bloom, groups whose dictionary pages were not pre-warmed, and groups with no
+     * column a dictionary can prove false. A group the probe runs on is not counted, including one
+     * the probe drops. See {@link #addRowGroupsBloomFilterSkipped} for the bloom counterpart.
      */
     public void addRowGroupsDictionaryFilterSkipped(int count) {
         if (count > 0) {
@@ -118,10 +117,10 @@ public final class ParquetReaderCounters implements FormatReadCounters {
     }
 
     /**
-     * Records row groups whose bloom filter level was gated off because the bloom pages of the
-     * predicate columns were not all pre-warmed (unknown bloom length, no pre-warm range, or the
-     * level was not useful after statistics). A group the bloom level runs on is not counted,
-     * including one it drops.
+     * Records row groups whose bloom filter level did not run. That includes groups already
+     * rejected by statistics, and groups whose bloom pages of the predicate columns were not all
+     * pre-warmed (unknown bloom length or no pre-warm range). A group the bloom level runs on is
+     * not counted, including one it drops.
      */
     public void addRowGroupsBloomFilterSkipped(int count) {
         if (count > 0) {

@@ -26,13 +26,14 @@ import java.util.TreeMap;
  * crosses the wire directly, replacing the {@code Map}-flattening that the previous generic-map
  * carrier required.
  *
- * @param rowGroupsDictionaryFilterSkipped row groups still in play after STATISTICS and bloom whose
- *                                         DICTIONARY probe did not run (pages not pre-warmed, or not
- *                                         dictionary-useful); zero when received from a node that
- *                                         predates the field
+ * @param rowGroupsDictionaryFilterSkipped row groups filtered without parquet-mr's DICTIONARY level
+ *                                         (already rejected by STATISTICS or bloom, pages not
+ *                                         pre-warmed, or skipped as not dictionary-useful); zero when
+ *                                         received from a node that predates the field
  * @param rowGroupsBloomFilterSkipped      row groups filtered without parquet-mr's BLOOMFILTER level
- *                                         (bloom pages not all pre-warmed, or bloom length unknown);
- *                                         zero when received from a node that predates the field
+ *                                         (already rejected by STATISTICS, bloom pages not all
+ *                                         pre-warmed, or bloom length unknown); zero when received
+ *                                         from a node that predates the field
  * @param predicateColumns                 columns referenced by pushed-down predicates, sorted for
  *                                         determinism
  * @param columns                          per-column read counters keyed by column path

@@ -63,7 +63,8 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
                 || unary instanceof CompoundOutputEval<?>
                 || unary instanceof InferencePlan<?>
                 || unary instanceof Highlight) {
-                if (false == local && unary instanceof Eval && evalAliasNeedsData((Eval) unary)) {
+                if (unary instanceof Eval eval
+                    && ((false == local && evalAliasNeedsData(eval)) || PushDownNestedPredicateEvalPastLimit.needsReader(eval))) {
                     // do not push down the limit through an eval that needs data (e.g. a score function) during initial planning
                     return limit;
                 } else {

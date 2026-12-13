@@ -1,0 +1,1 @@
+FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) | EVAL hit = NESTED_ANY(answers, answers.type == "A") | KEEP question, hit

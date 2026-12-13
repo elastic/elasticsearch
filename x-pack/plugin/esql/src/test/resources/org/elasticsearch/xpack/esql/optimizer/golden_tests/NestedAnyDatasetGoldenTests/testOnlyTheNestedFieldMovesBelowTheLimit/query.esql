@@ -1,0 +1,1 @@
+FROM dns | SORT question | LIMIT 5 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60), len = LENGTH(question) | KEEP question, hit, len

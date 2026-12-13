@@ -1,0 +1,4 @@
+Project[[question{r}#0]]
+\_Limit[1000[INTEGER],false,false]
+  \_Filter[NESTEDPREDICATE(answers.type{r}#1 == CNAME[KEYWORD] AND answers.ttl{r}#2 < 60[INTEGER])]
+    \_ExternalRelation[dns.parquet][parquet][question{r}#0]

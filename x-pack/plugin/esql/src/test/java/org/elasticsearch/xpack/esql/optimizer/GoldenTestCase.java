@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.datasources.DatasetRewriter;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
+import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.dsltranslate.RequestFilterRewriter;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -275,6 +276,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private FormatReaderRegistry formatReaderRegistry;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
 
         private TestBuilder(
@@ -424,6 +426,12 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public ExternalSourceResolution externalSourceResolution() {
             return externalSourceResolution;
+        }
+
+        /** Readers the local physical stage consults for external sources, such as filter pushdown. Unset means no readers. */
+        public TestBuilder formatReaderRegistry(FormatReaderRegistry formatReaderRegistry) {
+            this.formatReaderRegistry = formatReaderRegistry;
+            return this;
         }
 
         /**
@@ -651,7 +659,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
-                flags
+                flags,
+                formatReaderRegistry
             );
         }
 
@@ -801,7 +810,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
-        EsqlFlags flags
+        EsqlFlags flags,
+        FormatReaderRegistry formatReaderRegistry
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
@@ -1059,15 +1069,26 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
 
         private PhysicalPlan localOptimize(PhysicalPlan plan, Configuration conf) {
-            PhysicalPlan localPlan = PlannerUtils.localPlan(
-                PlannerSettings.DEFAULTS,
-                new EsqlFlags(false),
-                conf,
-                conf.newFoldContext(),
-                plan,
-                searchStats,
-                new PlanTimeProfile()
-            );
+            PhysicalPlan localPlan = formatReaderRegistry == null
+                ? PlannerUtils.localPlan(
+                    PlannerSettings.DEFAULTS,
+                    new EsqlFlags(false),
+                    conf,
+                    conf.newFoldContext(),
+                    plan,
+                    searchStats,
+                    new PlanTimeProfile()
+                )
+                : PlannerUtils.localPlan(
+                    PlannerSettings.DEFAULTS,
+                    new EsqlFlags(false),
+                    conf,
+                    conf.newFoldContext(),
+                    plan,
+                    searchStats,
+                    formatReaderRegistry,
+                    new PlanTimeProfile()
+                );
             assertTrue(
                 "[" + MetadataAttribute.TIMESERIES + "] is loaded per document below a time-series aggregation:\n" + localPlan,
                 checkTimeSeriesMetadataLoadOncePerTimeSeries(localPlan)

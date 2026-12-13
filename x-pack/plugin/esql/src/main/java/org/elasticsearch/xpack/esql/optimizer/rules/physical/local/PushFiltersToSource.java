@@ -267,19 +267,41 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         ExternalSourceExec externalExec,
         LocalPhysicalOptimizerContext ctx
     ) {
+        return pushToExternalSource(filterExec, externalExec, List.of(), ctx).plan();
+    }
+
+    /**
+     * What {@link #pushToExternalSource} made of a source and the filter above it: the plan to use in their place, and the computed
+     * columns the source now emits.
+     */
+    record ExternalPush(PhysicalPlan plan, List<Alias> acceptedColumns) {}
+
+    /**
+     * Pushes the conjuncts of {@code filterExec}, if any, and asks the reader to emit {@code columns} as outputs of the source. With
+     * columns, {@code externalExec} gains one attribute per accepted column and the plan is that source, under the remainder filter
+     * if some conjunct stays.
+     */
+    static ExternalPush pushToExternalSource(
+        @Nullable FilterExec filterExec,
+        ExternalSourceExec externalExec,
+        List<Alias> columns,
+        LocalPhysicalOptimizerContext ctx
+    ) {
+        PhysicalPlan unchanged = filterExec != null ? filterExec : externalExec;
+        ExternalPush none = new ExternalPush(unchanged, List.of());
         // If the external source already has a pushed filter, don't push again.
         // With RECHECK semantics the FilterExec remains in the plan for row-level
         // correctness, so the rule would see the same FilterExec -> ExternalSourceExec
         // pattern on every iteration. Without this guard, the optimizer loops until
         // the rule execution limit is reached.
         if (externalExec.pushedFilter() != null) {
-            return filterExec;
+            return none;
         }
 
         FormatReader formatReader = resolveFormatReader(externalExec.sourceType(), ctx);
         FilterPushdownSupport pushdownSupport = formatReader != null ? formatReader.filterPushdownSupport() : null;
         if (pushdownSupport == null) {
-            return filterExec;
+            return none;
         }
 
         // Withhold pushdown when the reader cannot honour skip_row on its filtered decode path. Parquet turns on
@@ -295,11 +317,11 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // (rows would leak unfiltered) nor undo the late-mat decision it implies.
         if (formatReader.dropsRowsUnderPushedFilter() == false
             && externalExec.declaredReadSpec().dropsRowsOnCoercionFailure(ErrorPolicy.forReader(externalExec.config(), formatReader))) {
-            return filterExec;
+            return none;
         }
 
         // Split filter condition by AND and reorder by estimated selectivity
-        List<Expression> filters = splitAnd(filterExec.condition());
+        List<Expression> filters = filterExec == null ? List.of() : splitAnd(filterExec.condition());
 
         // Conjuncts that reference partition columns are evaluated against the constant blocks
         // injected by VirtualColumnIterator (and used as L1 pruning hints in FileSplitProvider).
@@ -373,16 +395,25 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         }
 
         // Use the SPI to push filters
-        FilterPushdownSupport.PushdownResult result = pushableCandidates.isEmpty()
+        FilterPushdownSupport.PushdownResult result = pushableCandidates.isEmpty() && columns.isEmpty()
             ? FilterPushdownSupport.PushdownResult.none(List.of())
-            : pushdownSupport.pushFilters(mintInputWithBounds);
+            : pushdownSupport.pushFilters(mintInputWithBounds, columns);
 
         if (result.hasPushedFilter()) {
+            List<Alias> accepted = columns.stream()
+                .filter(column -> result.pushedExpressions().stream().anyMatch(e -> e instanceof Alias a && a.id().equals(column.id())))
+                .toList();
+            List<Expression> pushedFilters = result.pushedExpressions().stream().map(e -> e instanceof Alias a ? a.child() : e).toList();
             // Create new ExternalSourceExec with the (physical) pushed filter and the pushed ESQL expressions in logical space
             ExternalSourceExec newExternalExec = externalExec.withPushedFilterAndExpressions(
                 result.pushedFilter(),
-                PhysicalNames.translateExpressionNames(result.pushedExpressions(), toLogical)
+                PhysicalNames.translateExpressionNames(pushedFilters, toLogical)
             );
+            if (accepted.isEmpty() == false) {
+                List<Attribute> attributes = new ArrayList<>(newExternalExec.output());
+                accepted.forEach(column -> attributes.add(column.toAttribute()));
+                newExternalExec = newExternalExec.withAttributes(attributes);
+            }
 
             // Combine partition conjuncts (always kept) with the SPI's remainder (mapped back to logical), if any,
             // and the conjuncts over reconciliation-cast columns the SPI did not already hand back.
@@ -397,13 +428,13 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
                 }
             }
             if (remainder.isEmpty()) {
-                return newExternalExec;
+                return new ExternalPush(newExternalExec, accepted);
             }
-            return new FilterExec(filterExec.source(), newExternalExec, Predicates.combineAnd(remainder));
+            return new ExternalPush(new FilterExec(filterExec.source(), newExternalExec, Predicates.combineAnd(remainder)), accepted);
         }
 
         // No pushable filters - return original plan
-        return filterExec;
+        return none;
     }
 
     static boolean referencesAnyColumn(Expression expr, Set<String> columnNames) {

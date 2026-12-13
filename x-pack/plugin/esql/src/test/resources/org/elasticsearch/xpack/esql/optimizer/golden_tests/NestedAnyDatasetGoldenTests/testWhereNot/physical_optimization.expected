@@ -1,0 +1,8 @@
+ProjectExec[[question{r}#0]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[question{r}#0],false]
+    \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[question{r}#0]]
+\_Limit[1000[INTEGER],false,false]
+  \_Filter[NOT(NESTEDPREDICATE(answers.ttl{r}#1 < 60[INTEGER]))]
+    \_ExternalRelation[dns.parquet][parquet][question{r}#0]<>]]

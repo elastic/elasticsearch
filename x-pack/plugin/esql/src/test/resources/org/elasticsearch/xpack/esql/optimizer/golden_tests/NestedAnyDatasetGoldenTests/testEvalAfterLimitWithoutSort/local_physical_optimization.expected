@@ -1,0 +1,8 @@
+ProjectExec[[question{r}#0, hit{r}#1]]
+\_LimitExec[5[INTEGER],null]
+  \_ExchangeExec[[question{r}#0, hit{r}#1],false]
+    \_ProjectExec[[question{r}#0, hit{r}#1]]
+      \_LimitExec[5[INTEGER],51]
+        \_ProjectExec[[question{r}#0, hit{r}#1]]
+          \_EvalExec[[$$nested_any$0{r}#2 AS hit#1]]
+            \_ExternalSourceExec[dns.parquet][parquet][filter=stub-nested-filter][dataset=dns][question{r}#0, $$nested_any$0{r}#2]

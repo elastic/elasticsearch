@@ -27,6 +27,7 @@ import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.LocalInputFile;
 import org.apache.parquet.io.LocalOutputFile;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -334,6 +335,40 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
             0L
         );
         assertTrue(NonNullableMinMax.mayOmitNaN(chunk));
+    }
+
+    public void testFloat16ComparisonDoesNotTriviallyPassBecauseMinMaxOmitNaN() {
+        PrimitiveType float16 = Types.required(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(2)
+            .as(LogicalTypeAnnotation.float16Type())
+            .named(COL);
+        Statistics<?> stats = Statistics.createStats(float16);
+        stats.updateStats(Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 }));
+        stats.setNumNulls(0L);
+        ColumnChunkMetaData chunk = ColumnChunkMetaData.get(
+            ColumnPath.get(COL),
+            float16,
+            CompressionCodecName.UNCOMPRESSED,
+            null,
+            EnumSet.of(Encoding.PLAIN),
+            stats,
+            0L,
+            0L,
+            100L,
+            0L,
+            0L
+        );
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100L);
+        block.addColumn(chunk);
+        Binary below = Binary.fromConstantByteArray(new byte[] { 0x00, 0x3C });
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(FilterApi.binaryColumn(COL), below), block));
+        assertFalse(
+            TriviallyPassesChecker.check(
+                FilterApi.eq(FilterApi.binaryColumn(COL), Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 })),
+                block
+            )
+        );
     }
 
     public void testDoubleNotInStillTriviallyPassesUnlessSetHoldsNaN() {

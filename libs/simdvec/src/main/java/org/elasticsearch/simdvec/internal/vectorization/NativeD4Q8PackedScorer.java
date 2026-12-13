@@ -52,27 +52,28 @@ public final class NativeD4Q8PackedScorer implements AshBlockScorer {
 
     @Override
     public void scoreBulk(ScoringQuery query, int blockSize, float[] scores) throws IOException {
-        MemorySegment q = queryCopy.segmentFor(query);
-        MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);
-        IndexInputUtils.withVoidSlice(
-            in,
-            (long) blockSize * rowBytes,
-            scratch,
-            rows -> DISTANCE_FUNCS.dotProductD4Q8PackedBulk(rows, q, rowBytes, blockSize, out)
-        );
-        MemorySegment.copy(out, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
+        score(query, blockSize, scores, (rows, q, out) -> DISTANCE_FUNCS.dotProductD4Q8PackedBulk(rows, q, rowBytes, blockSize, out));
     }
 
     @Override
     public void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
+        score(
+            query,
+            blockSize,
+            scores,
+            (rows, q, out) -> DISTANCE_FUNCS.dotProductD4Q8PackedBulkMasked(rows, q, rowBytes, rowBytes, mask, blockSize, out)
+        );
+    }
+
+    /** A native kernel call, scoring the bulk's {@code rows} against {@code query} into {@code scores}. */
+    private interface Kernel {
+        void score(MemorySegment rows, MemorySegment query, MemorySegment scores);
+    }
+
+    private void score(ScoringQuery query, int blockSize, float[] scores, Kernel kernel) throws IOException {
         MemorySegment q = queryCopy.segmentFor(query);
         MemorySegment out = scoresScratch.apply(blockSize * Float.BYTES);
-        IndexInputUtils.withVoidSlice(
-            in,
-            (long) blockSize * rowBytes,
-            scratch,
-            rows -> DISTANCE_FUNCS.dotProductD4Q8PackedBulkMasked(rows, q, rowBytes, rowBytes, mask, blockSize, out)
-        );
+        IndexInputUtils.withVoidSlice(in, (long) blockSize * rowBytes, scratch, rows -> kernel.score(rows, q, out));
         MemorySegment.copy(out, ValueLayout.JAVA_FLOAT, 0L, scores, 0, blockSize);
     }
 }

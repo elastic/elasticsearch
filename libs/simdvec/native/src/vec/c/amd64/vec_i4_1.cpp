@@ -15,12 +15,9 @@
 // The unpacked vector is read as signed bytes, so the same kernels score both the
 // 4-bit queries of vec_doti4 and the int8 queries of vec_dotd4q8_packed. Only how
 // long the 16-bit accumulators may run before widening differs, see I16_STEPS_*.
-
-// maddubs with int4 values produces at most 15*15+15*15 = 450 per 16-bit lane.
-// Safe to accumulate floor(32767/450) = 72 iterations before signed 16-bit overflow.
-constexpr int I16_STEPS_Q4 = 64;
-// With an int8 query a lane gets at most 2*15*127 = 3810 in magnitude per iteration: 8 iterations.
-constexpr int I16_STEPS_Q8 = 8;
+// The D4Q8 exports score four documents per batch rather than two: measured faster
+// in and out of cache, except for masks selecting only a few documents of a block
+// out of cache.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -28,6 +25,12 @@ constexpr int I16_STEPS_Q8 = 8;
 #include "vec.h"
 #include "vec_common.h"
 #include "amd64/amd64_vec_common.h"
+
+// maddubs with int4 values produces at most 15*15+15*15 = 450 per 16-bit lane.
+// Safe to accumulate floor(32767/450) = 72 iterations before signed 16-bit overflow.
+constexpr int I16_STEPS_Q4 = 64;
+// With an int8 query a lane gets at most 2*15*127 = 3810 in magnitude per iteration: 8 iterations.
+constexpr int I16_STEPS_Q8 = 8;
 
 template <int i16_steps>
 static inline int32_t doti4_inner(const int8_t* query, const int8_t* doc, int32_t packed_len) {
@@ -207,8 +210,6 @@ EXPORT void vec_doti4_bulk_masked(
         docs, query, packed_len, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
-// four documents per batch measured faster than two for D4Q8, in and out of cache, except for masks selecting only a few
-// documents of a block out of cache
 EXPORT void vec_dotd4q8_packed_bulk(const int8_t* docs, const int8_t* query, int32_t packed_len, int32_t count, f32_t* results) {
     doti4_bulk_impl<int8_t, sequential_mapper, 4, compact_output, I16_STEPS_Q8>(
         docs, query, packed_len, packed_len, NULL, count, results);

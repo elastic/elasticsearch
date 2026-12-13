@@ -639,10 +639,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
     }
 
-    /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */
+    /**
+     * Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. That is the
+     * name of the attribute, not of the field it loads: two conversions of a field with a different type in each index load the same
+     * field into two different columns.
+     */
     private String registerReader(Attribute attribute, Map<String, Operator.OperatorFactory> readers, Set<String> nullsFiltered) {
         var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
-        String name = fieldInfos.get(0).name();
+        String name = attribute.name();
         readers.computeIfAbsent(
             name,
             ignored -> valuesSourceReader(
@@ -779,6 +783,13 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             var autoStrategy = context.timeSeries()
                 ? context.autoPartitioningStrategy()
                 : LuceneSourceOperator.Factory.autoStrategy(minCostForDoc);
+            if (esQueryExec.residualFilter() != null) {
+                // The limit of a source that evaluates a filter counts the docs the filter keeps, not the docs its query matches, so
+                // it says nothing about how much of the shard the source reads. Partition it like the same scan without the limit,
+                // which is what the source is when the filter runs after it.
+                var scanStrategy = autoStrategy;
+                autoStrategy = ignoredLimit -> scanStrategy.pickStrategy(NO_LIMIT);
+            }
             luceneFactory = new LuceneSourceOperator.Factory(
                 shardContexts,
                 querySupplier(esQueryExec.queryBuilderAndTags()),

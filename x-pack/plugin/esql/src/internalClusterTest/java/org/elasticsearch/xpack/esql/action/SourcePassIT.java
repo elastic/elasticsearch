@@ -421,6 +421,20 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRowsIn("only_x", "WHERE a * b > 5 OR k IS NULL | KEEP id | SORT id | LIMIT 500");
     }
 
+    public void testConversionsOfAFieldWithTwoTypesMatchWithoutThePass() {
+        for (String type : List.of("keyword", "text")) {
+            assertAcked(
+                client().admin().indices().prepareCreate("two_types_" + type).setMapping("hex", "type=" + type, "base", "type=integer")
+            );
+        }
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        bulk.add(client().prepareIndex("two_types_keyword").setSource("hex", "ff", "base", 16));
+        bulk.add(client().prepareIndex("two_types_text").setSource("hex", "10", "base", 16));
+        assertFalse(bulk.get().hasFailures());
+
+        sameRowsIn("two_types_*", "STATS m = MAX(TO_LONG(hex, 16)), s = SUM(TO_INTEGER(hex, 16))");
+    }
+
     public void testTheRequestFilterStillNarrowsAFilterTheSourceEvaluates() {
         String query = "FROM " + INDEX + " | WHERE a * b > 5 | STATS c = COUNT(*)";
         List<List<Object>> expected = rowsWithFilter(query, false);

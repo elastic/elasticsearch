@@ -17,11 +17,16 @@ import org.elasticsearch.xpack.esql.datasources.StatsLeafRules;
 import java.util.Set;
 
 /**
- * Null-safe min/max leaf rules for a Parquet column chunk, shared by {@link TriviallyPassesChecker}
- * and {@link FilterLevelUsefulness} so the two cannot disagree on when a leaf already matches every row.
- * {@link DictionaryPruning} reuses {@link #mayOmitNaN} and {@link #float16}.
- * The bound comparisons are {@link StatsLeafRules}, which the planner's split classifier also uses.
- * What Parquet adds here is the proof that the chunk has no nulls, and whether its extrema may omit NaN.
+ * Null-safe min/max leaf rules for a Parquet column chunk. The bound comparisons are {@link StatsLeafRules},
+ * which the planner's split classifier also uses. What Parquet adds here is the proof that the chunk has no
+ * nulls, and whether its extrema may omit NaN.
+ * <ul>
+ *   <li>All-rows rules ({@link #equal}, {@link #in}, {@link #greaterThan} and the like), used by
+ *       {@link TriviallyPassesChecker}: every row satisfies the leaf, so hidden NaN rows withhold the proof.</li>
+ *   <li>Existence rules ({@link #storesConstant}, {@link #storesConstantIn}), used by
+ *       {@link FilterLevelUsefulness}: the literal is a stored value, which hidden NaN rows do not change.</li>
+ *   <li>{@link #mayOmitNaN} and {@link #float16}, which {@link DictionaryPruning} reuses.</li>
+ * </ul>
  */
 final class NonNullableMinMax {
 

@@ -37,12 +37,10 @@ import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExistingUnsupportedAttributes;
+import static org.elasticsearch.xpack.esql.expression.NamedExpressions.appendUnshadowedExpressions;
 
 /**
  * When {@code SET unmapped_fields="LOAD_ALL"} is in effect, annotates
@@ -56,7 +54,8 @@ import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExist
  *
  * <p>The rule also leaves the plan untouched when the query has a column named {@code _unmapped_fields} of its own, at any
  * node: a mapped or demand-loaded field, an {@code EVAL} or {@code RENAME} target, an {@code ENRICH} or {@code LOOKUP JOIN}
- * field. The query's column wins, and a warning says so. Adding the
+ * field. The query's column wins, and a warning says so, unless the query has no relation that reads {@code _source}, as a lone
+ * {@code ROW}, where renaming the column would not get any unmapped field. Adding the
  * {@link UnmappedFieldsAttribute} next to it would not work, since {@code EVAL} shadows by name and union and fork branches line
  * their columns up by name.
  *
@@ -96,8 +95,11 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
         }
         if (hasColumnNamedLikeUnmappedFields(plan)) {
             // Warn even if no unmapped field could have been returned anyway, e.g. after an exact KEEP: the column of that name is
-            // then the query's own, which is not what a user reading its name expects.
-            context.deferredHeaderWarnings().add(UNMAPPED_FIELDS_NAME_TAKEN_WARNING);
+            // then the query's own, which is not what a user reading its name expects. But not for a query with no relation that reads
+            // _source, as a lone ROW: the warning says to rename the column to get the unmapped fields, and there are none to get.
+            if (hasRelationThatReadsSource(plan)) {
+                context.deferredHeaderWarnings().add(UNMAPPED_FIELDS_NAME_TAKEN_WARNING);
+            }
             return plan;
         }
         UnmappedFieldsPattern pattern = computeUnmappedFieldsToKeep(plan);
@@ -145,6 +147,17 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
             plan,
             new ResolvingProject.Command(ResolvingProject.Kind.KEEP, List.of(new UnresolvedStar(Source.EMPTY, null)), attrs -> attrs)
         );
+    }
+
+    /**
+     * Whether the query has an index that could supply unmapped fields: not a lookup index, nor a view, which has no {@code _source}.
+     * A view body is not looked into, and neither is its root, which {@link ViewUtils#anyMatchOutsideViews} would test: a view defined
+     * as {@code FROM test} is not a source of the query because its body is one.
+     */
+    private static boolean hasRelationThatReadsSource(LogicalPlan plan) {
+        boolean[] found = { false };
+        ViewUtils.forEachOutsideViews(plan, p -> found[0] |= p instanceof EsRelation esr && esr.indexMode() != IndexMode.LOOKUP);
+        return found[0];
     }
 
     /**
@@ -266,11 +279,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
         if (unmapped.isEmpty()) {
             return noStaleFields;
         }
-        Set<String> names = new HashSet<>(Expressions.names(noStaleFields.projections()));
-        List<UnmappedFieldsAttribute> missing = unmapped.stream()
-            .filter(attr -> names.contains(attr.name()) == false)
-            .collect(Collectors.toList());
-        return noStaleFields.withAdditionalProjections(missing);
+        return noStaleFields.withProjections(appendUnshadowedExpressions(noStaleFields.projections(), unmapped));
     }
 
     /** Drop {@code <no-fields>} from a KEEP * once the relation has real columns. */

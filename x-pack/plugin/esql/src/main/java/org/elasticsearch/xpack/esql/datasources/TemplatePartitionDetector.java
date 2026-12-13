@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -49,12 +48,19 @@ public final class TemplatePartitionDetector implements PartitionDetector {
     private final List<String> columnNames;
     /** Original placeholder names that {@link ReservedPartitionNames#surface} renamed, for the per-detect warning. */
     private final List<String> renamedColumns;
+    private final Map<String, DataType> declaredTypes;
 
     public TemplatePartitionDetector(String template) {
+        this(template, Map.of());
+    }
+
+    /** @param declaredTypes column name to the type the dataset declares for it; a column absent from it is inferred */
+    public TemplatePartitionDetector(String template, Map<String, DataType> declaredTypes) {
         if (template == null || template.isEmpty()) {
             throw new IllegalArgumentException("template cannot be null or empty");
         }
         this.template = template;
+        this.declaredTypes = declaredTypes;
         // Reserved metadata names are dedicated; a template placeholder like {_index} cannot claim
         // one (the placeholder grammar accepts any \w+ name, including underscore-led standard
         // metadata names). Surface those columns under the _partition.* prefix — same contract as
@@ -126,24 +132,10 @@ public final class TemplatePartitionDetector implements PartitionDetector {
             }
         }
 
-        LinkedHashMap<String, DataType> partitionColumns = Maps.newLinkedHashMapWithExpectedSize(columnCount);
-        Object[][] valuesByColumn = new Object[columnCount][];
-        HivePartitionDetector.CastInterner interner = new HivePartitionDetector.CastInterner();
-        for (int c = 0; c < columnCount; c++) {
-            DataType type = HivePartitionDetector.inferType(Arrays.asList(rawValues[c]));
-            partitionColumns.put(columnNames.get(c), type);
-            Object[] column = new Object[fileCount];
-            String[] rawColumn = rawValues[c];
-            for (int i = 0; i < fileCount; i++) {
-                column[i] = HivePartitionDetector.castValue(rawColumn[i], type, interner);
-            }
-            valuesByColumn[c] = column;
-        }
-
         // Only now is the rename true: the bail-outs above surface no partition column at all, and a notice raised
         // before them would ride the cached listing into every later run.
         ReservedPartitionNames.warnRenamed(renamedColumns, warningSink);
-        return PartitionMetadata.columnar(partitionColumns, valuesByColumn, fileCount);
+        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink);
     }
 
     /**
@@ -296,8 +288,10 @@ public final class TemplatePartitionDetector implements PartitionDetector {
 
     /**
      * Whether {@code globPart} is a fixed-depth TEMPLATE walk shape: no {@code **}, every directory
-     * slot is either {@code *} or a glob-free literal, and at least one directory {@code *} remains.
-     * Alignment against the prefix is {@link #walkLayout}; this is only the glob-side gate.
+     * slot is either {@code *} or a non-empty glob-free literal, and at least one directory {@code *}
+     * remains. An empty slot (a double slash in the glob) is not a literal: detection skips empty
+     * path segments, so treating it as a placeholder binding misaligns later filters. Alignment
+     * against the prefix is {@link #walkLayout}; this is only the glob-side gate.
      */
     public static boolean walkableGlob(String glob) {
         if (glob == null || glob.isEmpty() || glob.contains("**")) {
@@ -322,7 +316,13 @@ public final class TemplatePartitionDetector implements PartitionDetector {
     /**
      * Maps remaining glob-directory levels onto {@code template} by the same right-alignment rewrite
      * and {@link #columnValue} use. {@code null} when the glob is not a fixed-depth walk, the prefix
-     * plus glob cannot cover the template, or a glob literal disagrees with a template literal.
+     * plus glob cannot cover the template, a glob literal disagrees with a template literal, or two
+     * spellings of the same placeholder disagree.
+     * <p>
+     * A glob-free literal at a placeholder (an exact-string splice such as region {@code us-east-1}
+     * while a numeric account stays {@code *}) is a pre-bound value, not a reject. The walk still
+     * enumerates remaining {@code *} placeholders. Two prefix dirs for the same placeholder that
+     * decode differently used to last-win; that now returns {@code null}.
      */
     @Nullable
     public static WalkLayout walkLayout(StoragePath prefix, String glob, String template) {
@@ -341,6 +341,30 @@ public final class TemplatePartitionDetector implements PartitionDetector {
             return null;
         }
         int offset = fullDirCount - segments.size();
+        LinkedHashMap<String, String> prefixBindings = new LinkedHashMap<>();
+        for (int t = 0; t < segments.size(); t++) {
+            int fullIdx = offset + t;
+            if (fullIdx >= prefixDirs.size()) {
+                break;
+            }
+            String dir = prefixDirs.get(fullIdx);
+            switch (segments.get(t)) {
+                case TemplateSegment.Placeholder(String name) -> {
+                    if (bindIfAgree(
+                        prefixBindings,
+                        ReservedPartitionNames.surface(name),
+                        HivePartitionDetector.decodePartitionValue(dir)
+                    ) == false) {
+                        return null;
+                    }
+                }
+                case TemplateSegment.Literal(String value) -> {
+                    if (value.equals(dir) == false) {
+                        return null;
+                    }
+                }
+            }
+        }
         List<WalkLayout.Level> levels = new ArrayList<>(globDirCount);
         Set<String> keys = new HashSet<>();
         boolean placeholderLevel = false;
@@ -352,13 +376,19 @@ public final class TemplatePartitionDetector implements PartitionDetector {
             }
             switch (segments.get(templateIdx)) {
                 case TemplateSegment.Placeholder(String name) -> {
-                    if ("*".equals(globParts[i]) == false) {
-                        return null;
-                    }
                     String surface = ReservedPartitionNames.surface(name);
-                    levels.add(WalkLayout.Level.placeholder(surface));
-                    keys.add(surface);
-                    placeholderLevel = true;
+                    if ("*".equals(globParts[i])) {
+                        levels.add(WalkLayout.Level.placeholder(surface));
+                        keys.add(surface);
+                        placeholderLevel = true;
+                    } else {
+                        // Exact string already in this slot. globSpelled skip is the glob text (raw);
+                        // prefixBindings stores the decoded value for {x}/{x} / prefix agreement.
+                        if (bindIfAgree(prefixBindings, surface, HivePartitionDetector.decodePartitionValue(globParts[i])) == false) {
+                            return null;
+                        }
+                        levels.add(WalkLayout.Level.globSpelled(globParts[i]));
+                    }
                 }
                 case TemplateSegment.Literal(String value) -> {
                     if ("*".equals(globParts[i]) == false && value.equals(globParts[i]) == false) {
@@ -375,26 +405,13 @@ public final class TemplatePartitionDetector implements PartitionDetector {
         if (placeholderLevel == false) {
             return null;
         }
-        LinkedHashMap<String, String> prefixBindings = new LinkedHashMap<>();
-        for (int t = 0; t < segments.size(); t++) {
-            int fullIdx = offset + t;
-            if (fullIdx >= prefixDirs.size()) {
-                break;
-            }
-            String dir = prefixDirs.get(fullIdx);
-            switch (segments.get(t)) {
-                case TemplateSegment.Placeholder(String name) -> prefixBindings.put(
-                    ReservedPartitionNames.surface(name),
-                    HivePartitionDetector.decodePartitionValue(dir)
-                );
-                case TemplateSegment.Literal(String value) -> {
-                    if (value.equals(dir) == false) {
-                        return null;
-                    }
-                }
-            }
-        }
         return new WalkLayout(List.copyOf(levels), Set.copyOf(keys), Map.copyOf(prefixBindings), offset, List.copyOf(segments));
+    }
+
+    /** {@code false} when {@code key} is already bound to a different decoded spelling. */
+    private static boolean bindIfAgree(LinkedHashMap<String, String> into, String key, String decoded) {
+        String previous = into.put(key, decoded);
+        return previous == null || previous.equals(decoded);
     }
 
     private static boolean hasPlaceholder(List<TemplateSegment> segments) {
@@ -407,6 +424,9 @@ public final class TemplatePartitionDetector implements PartitionDetector {
     }
 
     private static boolean isSimpleDirSegment(String segment) {
+        if (segment.isEmpty()) {
+            return false;
+        }
         if ("*".equals(segment)) {
             return true;
         }
@@ -434,8 +454,8 @@ public final class TemplatePartitionDetector implements PartitionDetector {
 
     /**
      * Remaining glob-directory roles for a TEMPLATE walk. {@link #prefixBindings()} are placeholders
-     * already spelled in the listing prefix (exact-string splice); {@link #bindings(String)} adds
-     * folders listed so far, including the current directory.
+     * already spelled in the listing prefix or as a glob-free literal in a remaining slot (exact-string
+     * splice); {@link #bindings(String)} adds folders listed so far, including the current directory.
      */
     public record WalkLayout(
         List<Level> levels,
@@ -454,10 +474,22 @@ public final class TemplatePartitionDetector implements PartitionDetector {
 
         /**
          * Template placeholder bindings of a directory path, using this layout's right-align offset
-         * so a partial path does not bind the wrong slots.
+         * so a partial path does not bind the wrong slots. Filename is kept — a directory path's last
+         * folder is a value. For a file path use {@link #fileBindings}.
          */
         public Map<String, String> bindings(String directoryPath) {
-            List<String> dirs = nonEmptySegments(directoryPath);
+            return bindingsFrom(nonEmptySegments(directoryPath));
+        }
+
+        /**
+         * Same as {@link #bindings(String)} with the leaf name dropped, so a file
+         * {@code year=2024/2025/a.parquet} binds {@code {year}} to {@code 2025} not {@code a.parquet}.
+         */
+        public Map<String, String> fileBindings(String filePath) {
+            return bindingsFrom(directorySegments(filePath));
+        }
+
+        private Map<String, String> bindingsFrom(List<String> dirs) {
             LinkedHashMap<String, String> into = new LinkedHashMap<>(prefixBindings);
             for (int t = 0; t < segments.size(); t++) {
                 int fullIdx = dirOffset + t;
@@ -484,7 +516,11 @@ public final class TemplatePartitionDetector implements PartitionDetector {
                 return new Level(null, value, false);
             }
 
-            /** Glob already spelled this name: a sibling cannot match and is skipped. */
+            /**
+             * Glob already spelled this name: a sibling cannot match and is skipped.
+             * Skip compares this raw glob text to {@code objectName()}; decoded agreement lives in
+             * {@link WalkLayout#prefixBindings()}.
+             */
             static Level globSpelled(String value) {
                 return new Level(null, value, true);
             }

@@ -1072,8 +1072,7 @@
         stored_fields: [ _ignored ]
   - match: { _ignored: [ "kw" ] }
 
-  # The mixed-array document must not have triggered the nullability violation.
-  # Synthetic source preserves the original array including the leading null, so _source.kw is [null, "val"].
+  # The mixed-array document must not have triggered the nullability violation, and "val" reached the primary column.
   - do:
       get:
         index: test_on_failure_nullability_null
@@ -1082,10 +1081,13 @@
   - is_false: _ignored
 
   - do:
-      get:
+      search:
         index: test_on_failure_nullability_null
-        id: "4"
-  - match: { _source.kw: [null, "val"] }
+        body:
+          query:
+            term:
+              kw: "val"
+  - match: { hits.total.value: 1 }
 
 ---
 "nullability=false with on_failure=ignore accepts null and empty arrays (columnar)":
@@ -1170,8 +1172,7 @@
         stored_fields: [ _ignored ]
   - match: { _ignored: [ "kw" ] }
 
-  # The mixed-array document must not have triggered the nullability violation.
-  # Synthetic source preserves the original array including the leading null, so _source.kw is [null, "val"].
+  # The mixed-array document must not have triggered the nullability violation, and "val" reached the primary column.
   - do:
       get:
         index: test_on_failure_nullability_null_columnar
@@ -1180,10 +1181,52 @@
   - is_false: _ignored
 
   - do:
-      get:
+      search:
         index: test_on_failure_nullability_null_columnar
-        id: "4"
-  - match: { _source.kw: [null, "val"] }
+        body:
+          query:
+            term:
+              kw: "val"
+  - match: { hits.total.value: 1 }
+
+---
+"nullability=false with on_failure=ignore rebuilds a mixed array without its null (columnar)":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes, doc_values_on_failure, columnar_drops_null_elements ]
+      cluster_features: ["mapper.doc_values.on_failure", "mapper.doc_values.top_level_attributes"]
+      reason: "null array elements are dropped in strictly columnar indices"
+
+  - do:
+      indices.create:
+        index: test_on_failure_nullability_mixed_columnar
+        body:
+          settings:
+            index.mode: columnar
+            index.mapping.source.mode: synthetic
+          mappings:
+            properties:
+              kw:
+                type: keyword
+                nullability: false
+                on_failure: ignore
+
+  - do:
+      index:
+        index: test_on_failure_nullability_mixed_columnar
+        id: "1"
+        refresh: true
+        body:
+          kw: [null, "val"]
+
+  - do:
+      get:
+        index: test_on_failure_nullability_mixed_columnar
+        id: "1"
+  - match: { _source.kw: "val" }
 
 ---
 # on_failure is resolved per required field: a field configured with on_failure=ignore is silently

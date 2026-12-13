@@ -93,6 +93,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvMedi
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvMin;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvSum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.ChangeCase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
@@ -326,7 +327,6 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
     }
 
     public void testScorePredicateStaysWithRuntimeSearchAfterSubqueries() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String t = " | eval t = to_text(concat(first_name, last_name))";
         String prefix = "from (from test metadata _score | where emp_no > 10010"
             + t
@@ -6977,6 +6977,33 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         as(filter.child(), EsRelation.class);
     }
 
+    /**
+     * A multi-valued literal must stay on {@code Equals}. Rewriting it to {@code InsensitiveEquals}
+     * compares the field with the collection's string form and drops the multi-value warning.
+     * https://github.com/elastic/elasticsearch/issues/166897
+     */
+    public void testReplaceStringCasingWithInsensitiveEqualsMultiValuedConstant() {
+        for (var fn : List.of("TO_LOWER", "TO_UPPER")) {
+            for (var op : List.of("==", "!=")) {
+                var query = "FROM test | WHERE " + fn + "(first_name) " + op + " [\"georgi\", \"bezalel\"]";
+                var plan = optimizedPlan(query);
+                var limit = as(plan, Limit.class);
+                var filter = as(limit.child(), Filter.class);
+                Equals equals;
+                if (op.equals("!=")) {
+                    var not = as(filter.condition(), Not.class);
+                    equals = as(not.field(), Equals.class);
+                } else {
+                    equals = as(filter.condition(), Equals.class);
+                }
+                as(equals.left(), ChangeCase.class);
+                var literal = as(equals.right(), Literal.class);
+                assertThat(query, literal.value(), instanceOf(List.class));
+                as(filter.child(), EsRelation.class);
+            }
+        }
+    }
+
     @Override
     protected List<String> filteredWarnings() {
         return withDefaultLimitWarning(super.filteredWarnings());
@@ -12060,6 +12087,15 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         }
         var relation = as(limitBy.child(), EsRelation.class);
         assertThat(relation.output().stream().anyMatch(a -> a instanceof UnsupportedAttribute), equalTo(true));
+    }
+
+    public void testDedupOnlyOverAlwaysNullColumnBecomesLimit() {
+        assumeTrue("Requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        var analyzer = analyzerWithEnrichPolicies().addIndex("test_with_unsupported", "mapping-multi-field-with-nested.json");
+        var plan = optimize(analyzer.query("FROM test_with_unsupported | KEEP unsupported | DEDUP"));
+
+        plan.forEachDown(p -> assertThat(p, not(instanceOf(LimitBy.class))));
+        assertThat(plan.collect(Limit.class).stream().anyMatch(l -> l.limit().fold(FoldContext.small()).equals(1)), is(true));
     }
 
     public void testTopSnippetsQueryMustBeFoldable() {

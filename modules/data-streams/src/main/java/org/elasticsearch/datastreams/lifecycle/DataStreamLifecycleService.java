@@ -361,7 +361,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 logger.trace("Clearing the error store as we are not the elected master anymore");
                 errorStore.clearStore();
             }
-        }
+        } // else master is unchanged (may have been re-elected without standing down but that's ok here)
     }
 
     @Override
@@ -718,12 +718,9 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             new MarkIndicesForFrozenTask(
                 projectState.projectId(),
                 indicesForFrozenConversion,
+                RepositoriesService.DEFAULT_REPOSITORY_SETTING.get(settings),
                 ActionListener.wrap(
-                    ackedResponse -> logger.info(
-                        "DLM successfully marked {} indices as ready to be frozen: {}",
-                        indicesForFrozenConversion.size(),
-                        indicesForFrozenConversion.stream().map(Index::getName).toList()
-                    ),
+                    ackedResponse -> {},
                     exception -> logger.warn(
                         Strings.format(
                             "DLM was unable to mark %s indices as ready to be frozen, it will be retried",
@@ -875,18 +872,28 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 backingIndex,
                 round.fixedInterval()
             );
+            if (downsampleIndexName.equals(sourceIndex.getName())) {
+                // The backing index is the downsampled index for this round, so this round is already complete.
+                continue;
+            }
             IndexMetadata targetDownsampleIndexMeta = project.index(downsampleIndexName);
             boolean targetDownsampleIndexExists = targetDownsampleIndexMeta != null;
             boolean roundInProgress = targetDownsampleIndexExists
                 && DownsampleConfig.isTargetOfSource(targetDownsampleIndexMeta, backingIndex.getIndex());
             if (roundInProgress) {
+                // The target already exists, so it has to be completed with the sampling method it was created with.
+                // As long as the requested method is compatible with the target index method, we use the request so it
+                // correctly deduplicated.
+                var targetSamplingMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(targetDownsampleIndexMeta);
+                var methodInUse = DownsampleConfig.SamplingMethod.getOrDefault(downsamplingMethod) == DownsampleConfig.SamplingMethod
+                    .getOrDefault(targetSamplingMethod) ? downsamplingMethod : targetSamplingMethod;
                 Index downsamplingNotComplete = evaluateDownsampleStatus(
                     project.id(),
                     dataStream,
                     INDEX_DOWNSAMPLE_STATUS.get(targetDownsampleIndexMeta.getSettings()),
                     round,
                     lastRound,
-                    downsamplingMethod,
+                    methodInUse,
                     backingIndex,
                     targetDownsampleIndexMeta.getIndex()
                 );
@@ -2049,7 +2056,7 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 try {
                     final MarkIndicesForFrozenTask task = taskContext.getTask();
                     state = task.execute(state);
-                    taskContext.success(task);
+                    taskContext.success(task::onPublicationSuccess, task);
                 } catch (Exception e) {
                     taskContext.onFailure(e);
                 }

@@ -932,15 +932,15 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
             var mapper = (GeoPointFieldMapper) mapperService.mappingLookup().getMapper(field);
             String prefix = field + ".";
             List<EscfColumn> cols = new ArrayList<>();
-            List<String> keys = new ArrayList<>();
+            List<SubFieldPath> paths = new ArrayList<>();
             for (int i = 0; i < escfBatch.columnCount(); i++) {
                 String path = escfBatch.schema().getFullPath(i);
                 if (path.startsWith(prefix)) {
                     cols.add(escfBatch.column(i));
-                    keys.add(path.substring(prefix.length()));
+                    paths.add(SubFieldPath.of(path.substring(prefix.length())));
                 }
             }
-            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), keys.toArray(String[]::new));
+            mapper.mapColumnGroupBatch(ctx, cols.toArray(EscfColumn[]::new), paths.toArray(SubFieldPath[]::new));
             assertions.accept(ctx.columns().toColumnBatch());
         }
     }

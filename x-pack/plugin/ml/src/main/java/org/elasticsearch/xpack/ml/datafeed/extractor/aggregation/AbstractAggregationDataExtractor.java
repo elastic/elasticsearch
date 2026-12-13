@@ -108,7 +108,7 @@ abstract class AbstractAggregationDataExtractor implements DataExtractor {
             if (aggs == null) {
                 searchTelemetry.recordSearchResults(ExtractorType.AGGREGATION, 0, null);
                 hasNext = false;
-                return new Result(searchInterval, Optional.empty(), lastLinkedClusterStates);
+                return new DataResult(searchInterval, Optional.empty(), lastLinkedClusterStates);
             }
             initAggregationProcessor(aggs);
         }
@@ -120,7 +120,7 @@ abstract class AbstractAggregationDataExtractor implements DataExtractor {
         // We process the whole search. So, if we are chunking or not, we have nothing more to process given the current query
         hasNext = false;
 
-        return new Result(
+        return new DataResult(
             searchInterval,
             // Every emitted document retains the time field (queueDocToWrite), so document count and
             // key-value count cross zero together; this gate matches the former getKeyValueCount() check.

@@ -25,11 +25,13 @@ import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
@@ -49,6 +51,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.StaticPipelineConfigResolver;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
+import org.elasticsearch.index.mapper.SliceIdFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
@@ -151,6 +154,27 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
         """;
 
+    private static final String COLUMNAR_IP_MAPPING = """
+        {
+            "properties": {
+                "ip": {
+                    "type": "ip"
+                },
+                "ip_single": {
+                    "type": "ip",
+                    "multi_value": false
+                },
+                "ip_points": {
+                    "type": "ip",
+                    "index": true
+                },
+                "ip_keyword": {
+                    "type": "keyword"
+                }
+            }
+        }
+        """;
+
     private static final String COLUMNAR_MAPPING = """
         {
             "properties": {
@@ -231,6 +255,40 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             false,
             dataStreamTimestampBloomFilterNodeSettings()
         );
+        assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertWarnings(
+            "[index.bloom_filter_for_id_field.enabled] setting was deprecated in Elasticsearch and will be removed in a future release. "
+                + "See the deprecation documentation for the next major version."
+        );
+    }
+
+    public void testUseBloomFilterWithTimestampFieldEnabled_noTimeSeriesMode_idBloomFilterEnabled() throws IOException {
+        PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(true, true, false, Settings.EMPTY);
+        assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(true));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(ES87BloomFilterPostingsFormat.class));
+        assertThat(perFieldMapperCodec.useBloomFilter("another_field"), is(false));
+    }
+
+    public void testUseBloomFilterWithTimestampFieldEnabled_noTimeSeriesMode_idBloomFilterOverridesNodeSetting() throws IOException {
+        PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(
+            true,
+            false,
+            false,
+            dataStreamTimestampBloomFilterNodeSettings()
+        );
+        assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+    }
+
+    public void testUseBloomFilter_idBloomFilterDisabled() throws IOException {
+        PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(false, false, false, Settings.EMPTY);
+        assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+    }
+
+    public void testUseBloomFilter_idBloomFilterEnabled_disableBloomFilter() throws IOException {
+        PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(randomBoolean(), true, true, Settings.EMPTY);
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
         assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
         assertWarnings(
@@ -485,6 +543,42 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         return new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
     }
 
+    private PerFieldFormatSupplier createFormatSupplierWithIdBloomFilter(
+        boolean timestampField,
+        boolean idBloomFilter,
+        boolean disableBloomFilter,
+        Settings nodeSettings
+    ) throws IOException {
+        Settings.Builder settings = Settings.builder();
+        if (disableBloomFilter) {
+            settings.put(IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.getKey(), false);
+        }
+        MapperService mapperService = MapperTestUtils.newMapperService(
+            xContentRegistry(),
+            createTempDir(),
+            settings.build(),
+            nodeSettings,
+            "test"
+        );
+        String mapping = Strings.format("""
+            {
+                "_id": {
+                    "bloom_filter": %s
+                },
+                "_data_stream_timestamp": {
+                    "enabled": %s
+                },
+                "properties": {
+                    "@timestamp": {
+                        "type": "date"
+                    }
+                }
+            }
+            """, idBloomFilter, timestampField);
+        mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
+        return new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+    }
+
     public void testUseES87TSDBEncodingSettingDisabled() throws IOException {
         PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplier(false, false, IndexMode.TIME_SERIES, MULTI_METRIC_MAPPING);
         assertThat((perFieldMapperCodec.useTSDBDocValuesFormat("@timestamp")), is(false));
@@ -720,6 +814,78 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertFalse(supplier.getDocValuesFormatForField("category") instanceof ColumNARDocValuesFormat);
     }
 
+    private static final StringColumnOptions ID_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
+        DictionaryPolicy.NONE,
+        SummaryPolicy.NONE
+    ).withSingleValued(true);
+
+    public void testColumnarUsedForIdInColumnarMode() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
+            final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
+            final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version);
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("_id"), instanceOf(ColumNARDocValuesFormat.class));
+            assertEquals(ID_OPTIONS, supplier.columnarFields().stringOptionsOf("_id"));
+        }
+    }
+
+    public void testColumnarNotUsedForIdBeforeColumnarIdFieldVersion() throws IOException {
+        final IndexVersion oldVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_ID_FIELD)
+        );
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), oldVersion);
+        assertFalse(supplier.getDocValuesFormatForField("_id") instanceof ColumNARDocValuesFormat);
+    }
+
+    public void testColumnarNotUsedForIdInNonColumnarMode() throws IOException {
+        final IndexMode nonColumnarMode = randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB);
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(nonColumnarMode, IndexVersion.current());
+        assertFalse(supplier.getDocValuesFormatForField("_id") instanceof ColumNARDocValuesFormat);
+    }
+
+    public void testSliceIdColumnarStringOptions() {
+        assertEquals(ID_OPTIONS, SliceIdFieldMapper.COLUMNAR.columnarStringOptions());
+        assertNull(SliceIdFieldMapper.DOCUMENT.columnarStringOptions());
+    }
+
+    public void testColumnarUsedForIpInColumnarMode() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+            final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version, COLUMNAR_IP_MAPPING);
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip"), instanceOf(ColumNARDocValuesFormat.class));
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip_single"), instanceOf(ColumNARDocValuesFormat.class));
+            assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip"));
+            assertEquals(StringColumnOptions.DEFAULT.withSingleValued(true), supplier.columnarFields().stringOptionsOf("ip_single"));
+        }
+    }
+
+    public void testColumnarUsedForIpWithPoints() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), version, COLUMNAR_IP_MAPPING);
+        assertThat(supplier.getDocValuesFormatForField("ip_points"), instanceOf(ColumNARDocValuesFormat.class));
+        assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip_points"));
+    }
+
+    public void testColumnarNotUsedForIpBeforeColumnarIpFieldVersion() throws IOException {
+        final IndexVersion oldVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IP_FIELD)
+        );
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), oldVersion, COLUMNAR_IP_MAPPING);
+        assertFalse(supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+        assertFalse(supplier.getDocValuesFormatForField("ip_single") instanceof ColumNARDocValuesFormat);
+        assertThat(supplier.getDocValuesFormatForField("ip_keyword"), instanceOf(ColumNARDocValuesFormat.class));
+    }
+
+    public void testColumnarNotUsedForIpInNonColumnarMode() throws IOException {
+        final IndexMode nonColumnarMode = randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB);
+        final String mapping = """
+            {"properties": {"ip": {"type": "ip"}}}
+            """;
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(nonColumnarMode, IndexVersion.current(), mapping);
+        assertFalse("mode=" + nonColumnarMode, supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+    }
+
     public void testColumnarUsedForTextInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, randomColumnarEligibleIndexVersion());
@@ -777,17 +943,28 @@ public class PerFieldMapperCodecTests extends ESTestCase {
      * columns around it are written in.
      */
     public void testVectorDbColumnarIdDocValuesFormat() throws IOException {
-        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(
-            IndexMode.VECTORDB_COLUMNAR,
-            randomColumnarEligibleIndexVersion()
+        final IndexVersion beforeColumnarId = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_ID_FIELD)
         );
-        final DocValuesFormat idFormat = supplier.getDocValuesFormatForField(IdFieldMapper.NAME);
-        final DocValuesFormat otherFormat = supplier.getDocValuesFormatForField("size");
+        final PerFieldFormatSupplier oldSupplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, beforeColumnarId);
+        final DocValuesFormat oldIdFormat = oldSupplier.getDocValuesFormatForField(IdFieldMapper.NAME);
+        final DocValuesFormat oldOtherFormat = oldSupplier.getDocValuesFormatForField("size");
 
-        assertNotSame("_id is written by its own instance", idFormat, otherFormat);
-        assertThat("but by the same format, so one reader serves both", idFormat.getName(), equalTo(otherFormat.getName()));
-        assertThat(((ES819TSDBDocValuesFormat) idFormat).binaryBlockCountThreshold(), equalTo(128));
-        assertThat(((ES819TSDBDocValuesFormat) otherFormat).binaryBlockCountThreshold(), equalTo(8096));
+        assertNotSame("_id is written by its own instance", oldIdFormat, oldOtherFormat);
+        assertThat("but by the same format, so one reader serves both", oldIdFormat.getName(), equalTo(oldOtherFormat.getName()));
+        assertThat(((ES819TSDBDocValuesFormat) oldIdFormat).binaryBlockCountThreshold(), equalTo(128));
+        assertThat(((ES819TSDBDocValuesFormat) oldOtherFormat).binaryBlockCountThreshold(), equalTo(8096));
+    }
+
+    public void testVectorDbColumnarIdUsesSmallChunks() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, version);
+        assertThat(supplier.getDocValuesFormatForField(IdFieldMapper.NAME), instanceOf(ColumNARDocValuesFormat.class));
+        final StringColumnOptions options = supplier.columnarFields().stringOptions(IdFieldMapper.NAME, ColumnarFieldType.STRING);
+        assertEquals(DictionaryPolicy.NONE, options.dictionary());
+        assertThat(options.sizes().plainChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
+        assertThat(options.sizes().escapeChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
     }
 
     /**
@@ -1020,11 +1197,16 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     }
 
     private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion) throws IOException {
+        return createColumnarFormatSupplier(mode, indexVersion, COLUMNAR_MAPPING);
+    }
+
+    private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion, final String mapping)
+        throws IOException {
         final Settings.Builder settings = Settings.builder();
         settings.put(IndexSettings.MODE.getKey(), mode);
         settings.put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion);
         final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings.build(), "test");
-        mapperService.merge("type", new CompressedXContent(COLUMNAR_MAPPING), MapperService.MergeReason.MAPPING_UPDATE);
+        mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         return new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
     }
 

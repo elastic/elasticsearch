@@ -18,14 +18,12 @@ import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.RatioValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Predicates;
-import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
@@ -42,9 +40,8 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 
 import java.nio.ByteBuffer;
-import java.util.Iterator;
-import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
@@ -54,40 +51,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
 
     private static final Logger logger = LogManager.getLogger(StatelessSharedBlobCacheService.class);
 
-    // Overall setting to disable/enable the cache boost preference feature.
-    public static final Setting<Boolean> STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING = Setting.boolSetting(
-        "stateless.cache_boost_preference.enabled",
-        false,
-        // Boost preference relies on timestamp ranges in {@link BlobFileRanges} which are only built up when use of replicated content is
-        // enabled.
-        new Setting.Validator<>() {
-            @Override
-            public void validate(Boolean value) {}
-
-            @Override
-            public void validate(Boolean value, Map<Setting<?>, Object> settings) {
-                final boolean replicatedContentEnabled = (boolean) settings.get(
-                    SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT
-                );
-                if (value && replicatedContentEnabled == false) {
-                    throw new IllegalArgumentException(
-                        Strings.format(
-                            "Setting [%s] cannot be [true] unless setting [%s] is also [true]",
-                            STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING.getKey(),
-                            SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey()
-                        )
-                    );
-                }
-            }
-
-            @Override
-            public Iterator<Setting<?>> settings() {
-                return Iterators.single(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT);
-            }
-        },
-        Setting.Property.NodeScope
-    );
-
     /**
      * Fraction of total regions that must be consecutively rejected by the eviction policy within a single eviction
      * scan before the cache enters a node-wide eviction degradation period. When {@code rejectedCount / numRegions} exceeds
@@ -96,7 +59,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
      * {@link DefaultEvictionPolicy} does not reject eviction and so this setting is effectively ignored.
      */
     public static final Setting<RatioValue> STATELESS_CACHE_EVICTION_POLICY_DEGRADATION_THRESHOLD_SETTING = Setting.ratioSetting(
-        "stateless.cache_boost_preference.eviction_policy_degradation.threshold",
+        "stateless.cache.eviction_policy_degradation.threshold",
         RatioValue.ofPercent(95),
         Setting.Property.NodeScope
     );
@@ -108,18 +71,17 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
      * {@link DefaultEvictionPolicy} does not reject eviction and so this setting is effectively ignored.
      */
     public static final Setting<TimeValue> STATELESS_CACHE_EVICTION_POLICY_DEGRADATION_DURATION_SETTING = Setting.timeSetting(
-        "stateless.cache_boost_preference.eviction_policy_degradation.duration",
+        "stateless.cache.eviction_policy_degradation.duration",
         TimeValue.timeValueMinutes(5),
         TimeValue.ZERO,
         Setting.Property.NodeScope
     );
 
     /// Setting gating eviction of cache regions that belong to obsolete segments on search directories (see
-    /// [org.elasticsearch.xpack.stateless.lucene.SearchDirectory#retainFiles]). This maintenance work was previously gated
-    /// behind [#STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING]; it is now controlled independently so it can be rolled out
-    /// (and, if necessary, disabled) at runtime on its own. Obsolete-region eviction keys off active/inactive regions per
-    /// batched-compound-commit generation and needs neither content timestamps nor the pinned-window eviction policy, so
-    /// unlike the boost-preference flag it needs no validator and a dynamic flip can never leave the cache in an invalid state.
+    /// [org.elasticsearch.xpack.stateless.lucene.SearchDirectory#retainFiles]). It can be rolled out (and, if necessary,
+    /// disabled) at runtime on its own. Obsolete-region eviction keys off active/inactive regions per batched-compound-commit
+    /// generation and needs neither content timestamps nor the pinned-window eviction policy, so it needs no validator and a
+    /// dynamic flip can never leave the cache in an invalid state.
     public static final Setting<Boolean> STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING = Setting.boolSetting(
         "stateless.cache.evict_obsolete_regions.enabled",
         true,
@@ -177,7 +139,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
     private final PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricsHolder;
     private final boolean hasSearchRole;
     private final boolean objectStorePrefetchEnabled;
-    private final boolean cacheBoostPreferenceEnabled;
     private volatile boolean evictObsoleteRegionsEnabled;
     private volatile boolean demoteClosedShardRegionsEnabled;
     private volatile boolean evictDeletedIndexRegionsEnabled;
@@ -248,7 +209,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         this.metricsHolder = metricsHolder;
         this.hasSearchRole = DiscoveryNode.hasRole(settings, DiscoveryNodeRole.SEARCH_ROLE);
         this.objectStorePrefetchEnabled = STATELESS_CACHE_OBJECT_STORE_PREFETCH_ENABLED_SETTING.get(settings);
-        this.cacheBoostPreferenceEnabled = STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING.get(settings);
         this.evictionDegradationThreshold = (int) (numRegions * STATELESS_CACHE_EVICTION_POLICY_DEGRADATION_THRESHOLD_SETTING.get(settings)
             .getAsRatio());
         this.evictionDegradationDurationMillis = STATELESS_CACHE_EVICTION_POLICY_DEGRADATION_DURATION_SETTING.get(settings).millis();
@@ -283,6 +243,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         Supplier<ByteBuffer> writeBufferSupplier,
         IntConsumer bytesCopiedConsumer,
         Executor fetchExecutor,
+        RegionFetchScheduler regionScheduler,
         boolean force,
         long timestampMillis,
         boolean awaitPendingFill,
@@ -293,6 +254,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         var endRegion = getEndingRegion(byteRange.end());
         try (RefCountingListener listeners = new RefCountingListener(listener)) {
             for (int region = startRegion; region <= endRegion; region++) {
+                final int regionToFetch = region;
                 long regionRangeStart = Math.max(getRegionStart(region), byteRange.start());
                 long regionRangeEnd = Math.min(getRegionEnd(region), byteRange.end());
                 var adjustedByteRange = cacheBlobReader.getRange(
@@ -300,31 +262,51 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                     Math.toIntExact(regionRangeEnd - regionRangeStart),
                     byteRange.end() - regionRangeStart
                 );
-                fetchRange(
-                    cacheKey,
-                    region,
-                    adjustedByteRange,
-                    // this is not really used
-                    byteRange.length(),
-                    new LazyRangeMissingHandler<>(
-                        () -> new SequentialRangeMissingHandler(
-                            initiator,
-                            cacheKey.fileName(),
-                            adjustedByteRange,
-                            cacheBlobReader,
-                            () -> writeBufferSupplier.get().clear(),
-                            bytesCopiedConsumer,
-                            threadPools
-                        )
+                regionScheduler.schedule(
+                    regionRangeStart,
+                    regionListener -> fetchRange(
+                        cacheKey,
+                        regionToFetch,
+                        adjustedByteRange,
+                        // this is not really used
+                        byteRange.length(),
+                        new LazyRangeMissingHandler<>(
+                            () -> new SequentialRangeMissingHandler(
+                                initiator,
+                                cacheKey.fileName(),
+                                adjustedByteRange,
+                                cacheBlobReader,
+                                () -> writeBufferSupplier.get().clear(),
+                                bytesCopiedConsumer,
+                                threadPools
+                            )
+                        ),
+                        fetchExecutor,
+                        force,
+                        timestampMillis,
+                        awaitPendingFill,
+                        regionListener
                     ),
-                    fetchExecutor,
-                    force,
-                    timestampMillis,
-                    awaitPendingFill,
                     listeners.acquire().map(populated -> null)
                 );
             }
         }
+    }
+
+    /// Decides when the fetch of each region of a range starts. The fetch of a region allocates the region in the cache, which can no
+    /// longer be evicted until the region is fetched, and then fetches it. So the caller can order the regions, for example by their offset
+    /// in their blob, and bound how many of them are in flight, before any of them is allocated.
+    @FunctionalInterface
+    interface RegionFetchScheduler {
+        /// Starts the fetch of the region right away.
+        RegionFetchScheduler IMMEDIATE = (regionBlobOffset, regionFetch, listener) -> regionFetch.accept(listener);
+
+        /// @param regionBlobOffset the offset in its blob of the first byte of the range of the region
+        /// @param regionFetch allocates the region in the cache and fetches it, and completes the listener it is given once the region is
+        /// fetched
+        /// @param listener completed once the region is fetched; it is the one to give to {@code regionFetch}, or to fail if the fetch of
+        /// the region is never started
+        void schedule(long regionBlobOffset, Consumer<ActionListener<Boolean>> regionFetch, ActionListener<Boolean> listener);
     }
 
     void fetchRange(
@@ -335,6 +317,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
         Supplier<ByteBuffer> writeBufferSupplier,
         IntConsumer bytesCopiedConsumer,
         Executor fetchExecutor,
+        RegionFetchScheduler regionScheduler,
         boolean force,
         long timestampMillis,
         boolean awaitPendingFill,
@@ -348,6 +331,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
             writeBufferSupplier,
             bytesCopiedConsumer,
             fetchExecutor,
+            regionScheduler,
             force,
             timestampMillis,
             awaitPendingFill,
@@ -444,10 +428,6 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
 
     public PluggableDirectoryMetricsHolder<BlobStoreCacheDirectoryMetrics> metricsHolder() {
         return metricsHolder;
-    }
-
-    public boolean isCacheBoostPreferenceEnabled() {
-        return cacheBoostPreferenceEnabled;
     }
 
     /**

@@ -11,6 +11,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.xpack.esql.expression.function.WindowFilter;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingWritables;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.ConfidenceInterval;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.ClampMax;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.ClampMin;
@@ -72,6 +73,9 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Substring;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToUpper;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
@@ -147,6 +151,7 @@ public class ScalarFunctionWritables {
         entries.add(Substring.ENTRY);
         entries.add(StartsWith.ENTRY);
         entries.add(Tau.ENTRY);
+        entries.add(TsidHash.ENTRY);
         entries.add(ToLower.ENTRY);
         entries.add(ToUpper.ENTRY);
         entries.add(HistogramFraction.ENTRY);
@@ -158,6 +163,9 @@ public class ScalarFunctionWritables {
         entries.add(FloatToLabelValue.ENTRY);
         entries.add(WindowFilter.ENTRY);
         entries.add(NestedPredicate.ENTRY);
+        entries.add(TimeSeriesMetadataFilter.ENTRY);
+        entries.add(TimeSeriesMetadataPath.ENTRY);
+        entries.add(TimeSeriesMetadataSet.ENTRY);
 
         entries.addAll(GroupingWritables.getNamedWriteables());
         return entries;

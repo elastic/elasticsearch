@@ -1,0 +1,24 @@
+{
+  "mappings": {
+    "properties": {
+      "i": { "type": "integer" },
+      "int": { "type": "integer" },
+      "lng": { "type": "long" },
+      "dbl": { "type": "double" },
+      "bool": { "type": "boolean" },
+      "dt": { "type": "date" },
+      "dn": { "type": "date_nanos" },
+      "ul": { "type": "unsigned_long" },
+      "ip": { "type": "ip" },
+      "v": { "type": "version" },
+      "tx": { "type": "text" },
+      "kw": { "type": "keyword" },
+      "gp": { "type": "geo_point" },
+      "gs": { "type": "geo_shape" },
+      "cp": { "type": "point" },
+      "cs": { "type": "shape" },
+      "dr": { "type": "date_range" },
+      "dbr": { "type": "double_range" }
+    }
+  }
+}

@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
@@ -183,9 +184,9 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
 
     private static LogicalPlan pushDownPastJoin(Filter filter, Join join, FoldContext foldCtx) {
         LogicalPlan plan = filter;
-        // pushdown only through LEFT joins
+        // pushdown only through LEFT joins and INNER joins on a subquery
         // TODO: generalize this for other join types
-        if (join.config().type() == JoinTypes.LEFT) {
+        if (join.config().type() == JoinTypes.LEFT || (join instanceof SubqueryJoin && join.config().type() == JoinTypes.INNER)) {
             LogicalPlan left = join.left();
             LogicalPlan right = join.right();
             var conjunctions = Predicates.splitAnd(filter.condition());
@@ -197,7 +198,7 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
             // its result. Note that relaxing this once the right side has been resolved into a LocalRelation, and thus no longer
             // depends on the left, would be dead code today: the logical optimizer runs exactly once, before any sub-plan is
             // executed, and the plan rebuilt after a sub-plan result is substituted in is marked optimized without being
-            // re-optimized (see the TODO in InlineJoin#newMainPlan).
+            // re-optimized (see the TODO in InlineJoin#withSubPlanResult).
             // For the rest of the joins we use the standard scoping:
             // - filters scoped to the left
             // - filters scoped to the right

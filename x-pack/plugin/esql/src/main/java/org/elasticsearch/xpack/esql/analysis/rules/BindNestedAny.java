@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
@@ -197,7 +198,15 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (field.field() instanceof UnionTypeEsField) {
                 channels.add(field);
             } else {
-                ReferenceAttribute ref = new ReferenceAttribute(attribute.source(), attribute.name(), attribute.dataType());
+                ReferenceAttribute ref = new ReferenceAttribute(
+                    attribute.source(),
+                    null,
+                    attribute.name(),
+                    attribute.dataType(),
+                    Nullability.TRUE,
+                    null,
+                    false
+                );
                 channels.add(ref);
                 replacement.put(attribute.id(), ref);
             }

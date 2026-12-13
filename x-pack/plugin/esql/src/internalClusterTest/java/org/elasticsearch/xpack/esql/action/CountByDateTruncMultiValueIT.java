@@ -156,6 +156,40 @@ public class CountByDateTruncMultiValueIT extends AbstractEsqlIntegTestCase {
         assertThat(run("FROM " + INDEX + query, filter, true), equalTo(expected));
     }
 
+    /**
+     * The last bucket starts at the inclusive upper bound of the filter, so once merged with it, its range is a single point.
+     * The date field has a custom format, which the bounds of the range, in ISO format, must not be parsed with.
+     */
+    public void testInclusiveUpperBoundOnLastBucketWithCustomFormat() {
+        String customFormat = "custom_format_dates";
+        client().admin()
+            .indices()
+            .prepareCreate(customFormat)
+            .setSettings(Settings.builder().put("index.number_of_shards", 1))
+            .setMapping("d", "type=date,format=yyyy-MM-dd")
+            .get();
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        bulk.add(client().prepareIndex(customFormat).setSource("d", "2013-07-29"));
+        bulk.add(client().prepareIndex(customFormat).setSource("d", "2013-07-30"));
+        bulk.add(client().prepareIndex(customFormat).setSource("d", "2013-07-31"));
+        bulk.add(client().prepareIndex(customFormat).setSource("d", "2013-07-31"));
+        assertFalse(bulk.get().hasFailures());
+
+        // The inclusive upper bound is what makes the range of the last bucket a single point, once it is merged with the bucket's range
+        String query = "FROM " + customFormat + """
+             | WHERE d >= "2013-07-29" AND d <= "2013-07-31"
+             | STATS c = COUNT(*) BY bucket = DATE_TRUNC(1 day, d)
+             | SORT bucket
+            """;
+        List<List<Object>> expected = List.of(
+            List.of(1L, "2013-07-29T00:00:00.000Z"),
+            List.of(1L, "2013-07-30T00:00:00.000Z"),
+            List.of(2L, "2013-07-31T00:00:00.000Z")
+        );
+        assertThat(run(query, false), equalTo(expected));
+        assertThat(run(query, true), equalTo(expected));
+    }
+
     private List<List<Object>> run(String query, boolean pushDown) {
         return run(query, null, pushDown);
     }

@@ -26,6 +26,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.util.ArrayList;
@@ -86,6 +87,8 @@ public class Driver implements Releasable, Describable {
     private final long startNanos;
     private final DriverContext driverContext;
     private final Supplier<String> description;
+    @Nullable
+    private final SourceOperator discardTrackingSource;
     protected List<Operator> activeOperators;
     private final List<OperatorStatus> statusOfCompletedOperators = new ArrayList<>();
     /**
@@ -177,8 +180,12 @@ public class Driver implements Releasable, Describable {
      */
     private long finishNanos;
 
+    /** Set while a driver loop runs on this thread. */
+    private static final ThreadLocal<Boolean> LOOP_RUNNING = new ThreadLocal<>();
+
     /** Set with {@link #loadTarget(TaskLoadAttribution.Target)}, or {@code null}. */
     private TaskLoadAttribution.Target loadTarget;
+    private final QueryLoad searchLoad = new QueryLoad();
     /** The time since the last status update already reported by a source operator when it closed. */
     private long reportedByClosedSource;
 
@@ -219,6 +226,7 @@ public class Driver implements Releasable, Describable {
         this.activeOperators.add(source);
         this.activeOperators.addAll(intermediateOperators);
         this.activeOperators.add(sink);
+        this.discardTrackingSource = source.tracksDiscardedOutput() ? source : null;
         this.statusNanos = statusInterval.nanos();
         this.releasable = releasable;
         this.status = new AtomicReference<>(
@@ -263,7 +271,24 @@ public class Driver implements Releasable, Describable {
         if (loadTarget != null) {
             TaskLoadAttribution.attribute(loadTarget);
         }
-        return driverContext.meteredCpu(() -> runLoop(maxTime, maxIterations, currentTimeNanosSupplier));
+        return driverContext.meteredCpu(() -> {
+            Boolean outer = LOOP_RUNNING.get();
+            LOOP_RUNNING.set(Boolean.TRUE);
+            try {
+                return runLoop(maxTime, maxIterations, currentTimeNanosSupplier);
+            } finally {
+                if (outer == null) {
+                    LOOP_RUNNING.remove();
+                }
+            }
+        });
+    }
+
+    /**
+     * Whether a driver loop runs on this thread. The loop charges its own time at its status updates.
+     */
+    static boolean loopRunningOnThisThread() {
+        return LOOP_RUNNING.get() != null;
     }
 
     private SubscribableListener<Void> runLoop(TimeValue maxTime, int maxIterations, LongSupplier currentTimeNanosSupplier) {
@@ -444,7 +469,13 @@ public class Driver implements Releasable, Describable {
                     try {
                         driverContext.checkForEarlyTermination();
                     } catch (DriverEarlyTerminationException | TaskCancelledException e) {
-                        page.releaseBlocks();
+                        try {
+                            if (discardTrackingSource != null) {
+                                notifySourceOfDiscard(page);
+                            }
+                        } finally {
+                            page.releaseBlocks();
+                        }
                         throw e;
                     }
                     nextOp.addInput(page);
@@ -512,7 +543,7 @@ public class Driver implements Releasable, Describable {
                     if (op instanceof SourceOperator sourceOperator) {
                         long now = currentTimeNanosSupplier.getAsLong();
                         // report one last time before closing
-                        if (sourceOperator.reportSearchLoad(now - lastStatusUpdate - reportedByClosedSource, now)) {
+                        if (sourceOperator.reportSearchLoad(now - lastStatusUpdate - reportedByClosedSource, now, searchLoad)) {
                             reportedByClosedSource = now - lastStatusUpdate;
                         }
                     }
@@ -611,9 +642,21 @@ public class Driver implements Releasable, Describable {
         if (driver.activeOperators.isEmpty() == false) {
             if (driver.activeOperators.getLast() instanceof ExchangeSinkOperator sinkOperator) {
                 sinkOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
+                if (driver.discardTrackingSource != null) {
+                    sinkOperator.setOnPageDiscarded(driver::notifySourceOfDiscard);
+                }
             } else if (driver.activeOperators.getLast() instanceof StreamingPageOperator streamingOperator) {
                 streamingOperator.addCompletionListener(ActionListener.running(driver::finishEarly));
             }
+        }
+    }
+
+    // The exchange releases the remaining pages only if this returns normally, so a failing hook must not escape.
+    private void notifySourceOfDiscard(Page page) {
+        try {
+            discardTrackingSource.outputDiscarded(page);
+        } catch (Exception e) {
+            LOGGER.debug("source of driver [{}] failed to handle a discarded page", shortDescription, e);
         }
     }
 
@@ -677,14 +720,16 @@ public class Driver implements Releasable, Describable {
     private void recordStatusBeforeClose(Operator op) {
         int statusIndex = statusOfCompletedOperators.size();
         try {
-            statusOfCompletedOperators.add(new OperatorStatus(op.toString(), op.status()));
+            statusOfCompletedOperators.add(operatorStatus(op));
             if (op.finalStatusAfterAsyncActions()) {
                 pendingFinalStatus.add(new PendingFinalStatus(statusIndex, op, planNodeIds.get(op), exchangeIds.get(op)));
             }
         } catch (Exception statusFailure) {
             LOGGER.debug("failed to read the status of an operator that is being closed [{}]", shortDescription, statusFailure);
             if (statusOfCompletedOperators.size() == statusIndex) {
-                statusOfCompletedOperators.add(new OperatorStatus(op.getClass().getSimpleName(), null));
+                statusOfCompletedOperators.add(
+                    new OperatorStatus(op.getClass().getSimpleName(), null, planNodeIds.get(op), exchangeIds.get(op))
+                );
             }
         }
     }
@@ -829,7 +874,14 @@ public class Driver implements Releasable, Describable {
      */
     public void loadTarget(TaskLoadAttribution.Target loadTarget) {
         assert started.get() == false : "driver already started";
-        this.loadTarget = loadTarget;
+        this.loadTarget = loadTarget == null ? null : searchLoad.charging(loadTarget);
+    }
+
+    /**
+     * What this driver charged, whether to its shards or to its {@link #loadTarget load target}.
+     */
+    public QueryLoad searchLoad() {
+        return searchLoad;
     }
 
     private void reportSearchLoad(long extraDriverNanos, long now) {
@@ -840,7 +892,7 @@ public class Driver implements Releasable, Describable {
             .filter(o -> o instanceof SourceOperator)
             .map(o -> (SourceOperator) o)
             .findFirst()
-            .map(sourceOperator -> sourceOperator.reportSearchLoad(extraDriverNanos, now))
+            .map(sourceOperator -> sourceOperator.reportSearchLoad(extraDriverNanos, now, searchLoad))
             .orElse(false);
         if (attributed == false && loadTarget != null) {
             TaskLoadAttribution.charge(loadTarget, extraDriverNanos, now);

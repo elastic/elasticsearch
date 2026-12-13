@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -208,17 +209,31 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testQueryStringInTheBodyIsRejected() {
+    public void testQueryStringOverANamedCollectionSearchesItsChildren() {
+        NestedPredicate predicate = predicate(nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\"))"));
+        assertThat(predicate.path(), equalTo("items"));
+        assertThat(predicate.body(), instanceOf(QueryString.class));
+        assertThat(predicate.inputs(), is(empty()));
+    }
+
+    public void testQueryStringBesideAChildFieldSearchesThatFieldsCollection() {
+        NestedPredicate predicate = predicate(
+            nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\") AND items.qty > 1)")
+        );
+        assertThat(predicate.path(), equalTo("items"));
+    }
+
+    public void testQueryStringAloneWithoutACollectionIsRejected() {
         nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(QSTR(\"items.sku:a\"))",
-            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
+            containsString("NESTED_ANY requires a mapped nested field")
         );
     }
 
     public void testKqlInTheBodyIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | WHERE NESTED_ANY(KQL(\"items.sku:a\"))",
-            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE and the : operator as its only full-text functions")
+            "FROM ne | WHERE NESTED_ANY(items, KQL(\"items.sku:a\"))",
+            containsString("NESTED_ANY allows MATCH, MATCH_PHRASE, QSTR and the : operator as its only full-text functions")
         );
     }
 

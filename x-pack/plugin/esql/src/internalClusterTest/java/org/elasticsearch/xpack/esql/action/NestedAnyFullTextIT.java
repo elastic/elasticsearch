@@ -156,6 +156,26 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         assertSameParents("NESTED_ANY(MATCH(items.note, \"goodbye\") OR items.tag == \"q\")", "a", "e");
     }
 
+    public void testQueryStringOverANamedCollection() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.note:hello\"))", "a", "b", "f", "g");
+    }
+
+    public void testQueryStringOnAKeywordChildIsExact() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.tag:x1\"))", "a", "d");
+    }
+
+    public void testQueryStringAndAComparisonHoldForTheSameChild() {
+        assertSameParents("NESTED_ANY(QSTR(\"items.note:hello\") AND items.tag == \"x1\")", "a");
+    }
+
+    public void testQueryStringOnAFieldOutsideTheNestedObjectsMatchesNoChild() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"id:a\"))");
+    }
+
+    public void testQueryStringWithoutAFieldSearchesTheFieldsOfEachChild() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\"))", "a");
+    }
+
     private void assertSameParents(String condition, String... expected) {
         List<List<Object>> rows = Arrays.stream(expected).map(id -> List.<Object>of(id)).toList();
         for (boolean expensive : new boolean[] { true, false }) {

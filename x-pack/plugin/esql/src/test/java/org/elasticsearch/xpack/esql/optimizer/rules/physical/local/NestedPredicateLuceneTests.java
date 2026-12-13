@@ -13,6 +13,7 @@ import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.QueryStringQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -537,6 +538,21 @@ public class NestedPredicateLuceneTests extends ESTestCase {
 
             assertThat(body, translation.exact(), is(true));
         }
+    }
+
+    public void testAQueryStringOverANamedCollectionTranslatesToAnExactNestedQueryStringQuery() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, QSTR(\"items.sku:a\")) | LIMIT 10");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            statsSearchable(Map.of())
+        );
+
+        assertThat(translation.exact(), is(true));
+        QueryBuilder child = childQuery(translation.query());
+        assertThat(child, instanceOf(QueryStringQueryBuilder.class));
+        assertThat(((QueryStringQueryBuilder) child).queryString(), equalTo("items.sku:a"));
     }
 
     public void testAMatchOnAChildTheShardsCannotSearchDoesNotTranslate() {

@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
@@ -272,8 +273,10 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             toEvaluator.plannerSettings(),
             configuration()
         );
-        // The child documents follow the fields in the pages NestedChildren reads, and a body with no fields is constant.
-        int[] fieldChannels = new int[inputs.isEmpty() ? 0 : inputs.size() + 1];
+        // The child documents follow the fields in the pages NestedChildren reads. A body with no fields is constant, unless a
+        // full-text function in it, such as QSTR, searches the child documents.
+        boolean constant = inputs.isEmpty() && body.anyMatch(FullTextFunction.class::isInstance) == false;
+        int[] fieldChannels = new int[constant ? 0 : inputs.size() + 1];
         for (int i = 0; i < fieldChannels.length; i++) {
             fieldChannels[i] = i + 1;
         }

@@ -17,9 +17,13 @@ import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.io.stream.MockBytesRefRecycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.escf.EscfEncoder;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentType;
+
+import java.util.Set;
 
 public class BulkBatchEncodersTests extends ESTestCase {
 
@@ -45,6 +49,38 @@ public class BulkBatchEncodersTests extends ESTestCase {
             assertEquals(
                 BulkBatchEncoders.NOT_BATCHABLE,
                 encoders.tryEncodeAndRoute(request("{\"s\":\"bad\\qescape\"}"), index.getIndex(), routing, project)
+            );
+            assertTrue(encoders.disabled());
+        }
+    }
+
+    public void testMalformedStringAfterAFloatVectorAbandonsTheBatch() {
+        assumeTrue("strings are staged unread only on the simdjson path", EscfEncoder.isSimdEnabled());
+        IndexMetadata index = IndexMetadata.builder("index")
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                    .put(IndexMetadata.SETTING_INDEX_UUID, "index-uuid")
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            )
+            .putMapping("{\"properties\":{\"v\":{\"type\":\"dense_vector\",\"dims\":16},\"s\":{\"type\":\"keyword\"}}}")
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(ProjectId.DEFAULT).put(index, false).build();
+        IndexRouting routing = IndexRouting.fromIndexMetadata(index);
+        String vector = "[" + "0.5,".repeat(15) + "0.5]";
+        String valid = "{\"v\":" + vector + ",\"s\":\"ok\"}";
+        String malformed = "{\"v\":" + vector + ",\"s\":\"bad\\qescape\"}";
+        try (
+            MockBytesRefRecycler recycler = new MockBytesRefRecycler();
+            BulkBatchEncoders encoders = new BulkBatchEncoders(recycler, true)
+        ) {
+            assertEquals(Set.of("v"), BulkBatchEncoders.floatElementPaths(index));
+            assertEquals(0, encoders.tryEncodeAndRoute(request(valid), index.getIndex(), routing, project));
+            assertEquals(
+                BulkBatchEncoders.NOT_BATCHABLE,
+                encoders.tryEncodeAndRoute(request(malformed), index.getIndex(), routing, project)
             );
             assertTrue(encoders.disabled());
         }

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.HashMap;
@@ -35,12 +34,12 @@ import java.util.Optional;
 public interface SourceMetadata {
 
     /**
-     * Returns the resolved schema as ESQL attributes.
-     * The attributes represent the columns available for querying.
+     * Returns the resolved schema as dataset fields.
+     * The fields represent the columns available for querying.
      *
-     * @return list of attributes representing the schema, never null
+     * @return list of fields representing the schema, never null
      */
-    List<Attribute> schema();
+    List<DatasetField> schema();
 
     /**
      * Returns the source type identifier.

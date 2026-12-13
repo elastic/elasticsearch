@@ -33,12 +33,15 @@ import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -106,7 +109,7 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
             1024
         );
         SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
-        assertThat(Expressions.names(metadata.schema()), contains("question"));
+        assertThat(metadata.schema().stream().map(DatasetField::name).toList(), contains("question"));
         assertThat(metadata.nestedSchemas().keySet(), contains("answers"));
         assertThat(
             metadata.nestedSchemas().get("answers"),
@@ -263,7 +266,7 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
     public void testTheReaderReportsEveryListOfStructsAsItsOwnCollection() throws IOException {
         byte[] file = twoCollections(1024);
         SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
-        assertThat(Expressions.names(metadata.schema()), contains("question"));
+        assertThat(metadata.schema().stream().map(DatasetField::name).toList(), contains("question"));
         assertThat(metadata.nestedSchemas().keySet(), containsInAnyOrder("answers", "tags"));
         assertThat(metadata.nestedSchemas().get("answers"), equalTo(Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)));
         assertThat(metadata.nestedSchemas().get("tags"), equalTo(Map.of("key", DataType.KEYWORD, "value", DataType.KEYWORD)));
@@ -417,8 +420,12 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         SourceMetadata metadata = reader.metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
         ProjectMetadata project = datasetProject();
-        var testAnalyzer = analyzer().externalSourceUnresolved(project, PATH, metadata.schema(), metadata.nestedSchemas())
-            .minimumTransportVersion(NestedPredicate.VERSION);
+        var testAnalyzer = analyzer().externalSourceUnresolved(
+            project,
+            PATH,
+            Analyzer.datasetFieldsAsAttributes(Source.EMPTY, metadata.schema()),
+            metadata.nestedSchemas()
+        ).minimumTransportVersion(NestedPredicate.VERSION);
         LogicalPlan rewritten = rewriteDatasetsUnsecured(
             TEST_PARSER.parseQuery(query),
             project,

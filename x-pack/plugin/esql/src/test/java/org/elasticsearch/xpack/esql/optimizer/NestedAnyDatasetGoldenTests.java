@@ -16,13 +16,13 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 
@@ -33,7 +33,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Golden (plan) tests for {@code NESTED_ANY} over a dataset: the logical hoist of the {@code EVAL} below a {@code LIMIT}, and the
@@ -158,7 +157,10 @@ public class NestedAnyDatasetGoldenTests extends GoldenTestCase {
 
     /** A {@code question} column and an {@code answers} list of structs, which a query reads only through {@code NESTED_ANY}. */
     private static ExternalSourceMetadata dnsSchema() {
-        List<Attribute> schema = List.of(referenceAttribute("question", DataType.KEYWORD), referenceAttribute("ttl_cap", DataType.LONG));
+        List<DatasetField> schema = List.of(
+            DatasetField.value("question", DataType.KEYWORD, true),
+            DatasetField.value("ttl_cap", DataType.LONG, true)
+        );
         Map<String, DataType> answers = new LinkedHashMap<>();
         answers.put("name", DataType.KEYWORD);
         answers.put("type", DataType.KEYWORD);
@@ -175,7 +177,7 @@ public class NestedAnyDatasetGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -56,6 +57,7 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 
 /**
@@ -273,6 +275,35 @@ public class FileSourceFactoryTests extends ESTestCase {
                 assertEquals(3, built.filteredLimitRampCap());
             }
         }
+    }
+
+    public void testRefillPageCoalescesForAReducerNotForPagedLimit() {
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < SplitCoalescer.COALESCING_THRESHOLD + 8; i++) {
+            splits.add(new FileSplit("file", StoragePath.of("s3://bucket/part-" + i + ".csv"), 0, 1024, "csv", Map.of(), Map.of()));
+        }
+        SplitDiscoveryResult page = new SplitDiscoveryResult(splits, splits.size(), false, 0L);
+        SplitDiscoveryResult coalesced = FileSourceFactory.coalesceRefillPage(page, 8);
+        assertTrue("reducer floor coalesces a refill page", coalesced.splits().size() < splits.size());
+        assertThat(coalesced.splits().size(), greaterThanOrEqualTo(8));
+        SplitDiscoveryResult limit = FileSourceFactory.coalesceRefillPage(page, 0);
+        assertEquals("paged LIMIT keeps listing order and count", splits.size(), limit.splits().size());
+        assertSame(page, limit);
+    }
+
+    public void testPrefetchCapPriorIsCumulativeForLimitAndZeroForReducers() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation continuation = new ListingContinuation(seed, new ListingResume("tok-2", 2, 2));
+        ExternalSliceQueue limit = new ExternalSliceQueue(List.of(), continuation);
+        ExternalSliceQueue reducer = new ExternalSliceQueue(List.of(), continuation, 1, 1);
+        assertEquals(FileSplitProvider.CUMULATIVE_DISCOVERED_CAP, FileSourceFactory.prefetchCapPrior(limit));
+        assertEquals(0, FileSourceFactory.prefetchCapPrior(reducer));
     }
 
     /**

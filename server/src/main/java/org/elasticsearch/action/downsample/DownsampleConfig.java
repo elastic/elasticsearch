@@ -295,7 +295,6 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
 
     /**
      * @return true if the {@code target} is a valid in progress or completed downsampled index of the {@code source}.
-     * Note: if the target name matches the source and it is a downsampled index, we also consider it true.
      */
     public static boolean isTargetOfSource(IndexMetadata target, Index source) {
         Settings indexSettings = target.getSettings();
@@ -306,10 +305,9 @@ public class DownsampleConfig implements NamedWriteable, ToXContentObject {
         // completing might not be resumable because source name and uuid might not be set correctly
         // (https://github.com/elastic/elasticsearch/pull/99061). We accept this risk since it is unlikely.
         return downsampleTaskStatus != IndexMetadata.DownsampleTaskStatus.UNKNOWN
-            && (target.getIndex().equals(source)
-                || (recordedSourceName != null
-                    && recordedSourceUuid != null
-                    && source.equals(new Index(recordedSourceName, recordedSourceUuid))));
+            && recordedSourceName != null
+            && recordedSourceUuid != null
+            && source.equals(new Index(recordedSourceName, recordedSourceUuid));
     }
 
     /**

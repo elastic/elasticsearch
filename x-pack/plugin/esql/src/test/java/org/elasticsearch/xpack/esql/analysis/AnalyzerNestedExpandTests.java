@@ -234,7 +234,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id");
     }
 
-
     public void testKeepAfterExpansionIsConsistent() {
         assertConsistent(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku"));
     }
@@ -309,7 +308,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
             containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
         );
     }
-
 
     public void testMatchOnTextExpandedChildWithUnreportedAnalyzerIsRejected() {
         nestedAnalyzer().error(

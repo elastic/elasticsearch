@@ -120,7 +120,9 @@ public final class ParquetReaderCounters implements FormatReadCounters {
      * Records row groups whose bloom filter level did not run. That includes groups already
      * rejected by statistics, and groups whose bloom pages of the predicate columns were not all
      * pre-warmed (unknown bloom length or no pre-warm range). A group the bloom level runs on is
-     * not counted, including one it drops.
+     * not counted, including one it drops. Statistics rejections are counted exactly only when the
+     * statistics result is known per group; parquet-mr filters the other buckets in one call, so
+     * there a statistics rejection inside a bucket where bloom was allowed is not counted.
      */
     public void addRowGroupsBloomFilterSkipped(int count) {
         if (count > 0) {

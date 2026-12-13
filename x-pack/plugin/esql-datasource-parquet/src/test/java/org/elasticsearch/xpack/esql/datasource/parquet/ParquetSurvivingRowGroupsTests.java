@@ -303,6 +303,14 @@ public class ParquetSurvivingRowGroupsTests extends ESTestCase {
             ParquetReaderCounters unseededCounters = new ParquetReaderCounters();
             survivingWithCounters(reader, blocks, filter, absent, predicateColumns, new TreeMap<>(), null, unseededCounters);
             assertEquals((long) blocks.size(), unseededCounters.snapshot().rowGroupsBloomFilterSkipped());
+
+            ParquetReaderCounters unseededPreWarmedCounters = new ParquetReaderCounters();
+            survivingWithCounters(reader, blocks, filter, absent, predicateColumns, preWarmed, null, unseededPreWarmedCounters);
+            assertEquals(
+                "without a per-group statistics result, a statistics drop in a bucket where bloom is allowed is not counted",
+                0L,
+                unseededPreWarmedCounters.snapshot().rowGroupsBloomFilterSkipped()
+            );
         }
     }
 

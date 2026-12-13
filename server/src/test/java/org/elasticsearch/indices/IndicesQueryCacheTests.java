@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -673,6 +674,56 @@ public class IndicesQueryCacheTests extends ESTestCase {
         IOUtils.close(r2, dir2);
         cache.onClose(shard2);
 
+        cache.close(); // this triggers some assertions
+    }
+
+    public void testConcurrentCachingKeepsShardStatsExact() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());
+        w.addDocument(new Document());
+        DirectoryReader r = DirectoryReader.open(w);
+        w.close();
+        ShardId shard = new ShardId("index", "_na_", 0);
+        r = ElasticsearchDirectoryReader.wrap(r, shard);
+        IndexSearcher s = new IndexSearcher(r);
+        s.setQueryCachingPolicy(TrivialQueryCachingPolicy.ALWAYS);
+
+        // Smaller than the number of distinct queries, so threads evict entries while others cache them
+        Settings settings = Settings.builder()
+            .put(IndicesQueryCache.INDICES_CACHE_QUERY_COUNT_SETTING.getKey(), 256)
+            .put(IndicesQueryCache.INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING.getKey(), true)
+            .build();
+        IndicesQueryCache cache = new IndicesQueryCache(settings);
+        s.setQueryCache(cache);
+
+        // Each thread caches its own queries, which spread over all partitions, so the stats hooks of different partitions run
+        // at the same time. Each query runs twice, so the second run is usually a hit.
+        int threads = 8;
+        int queriesPerThread = 500;
+        runInParallel(threads, t -> {
+            for (int i = 0; i < queriesPerThread; i++) {
+                DummyQuery query = new DummyQuery(t * queriesPerThread + i);
+                try {
+                    assertEquals(1, s.count(query));
+                    assertEquals(1, s.count(query));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        });
+
+        // All entries belong to the one shard, so its stats must match the cache's own counts
+        QueryCacheStats stats = cache.getStats(shard, () -> 0L);
+        assertEquals(cache.getCache().getCacheCount(), stats.getCacheCount());
+        assertEquals(cache.getCache().getCacheSize(), stats.getCacheSize());
+        assertEquals(cache.getCache().getHitCount(), stats.getHitCount());
+        assertEquals(cache.getCache().getMissCount(), stats.getMissCount());
+        assertThat(stats.getHitCount(), greaterThan(0L));
+        // The cache's memory is the entries' memory, kept per shard, plus the queries' memory, which shards share
+        assertEquals(cache.getCache().ramBytesUsed(), stats.getMemorySizeInBytes() + cache.getSharedRamBytesUsed());
+
+        IOUtils.close(r, dir);
+        cache.onClose(shard);
         cache.close(); // this triggers some assertions
     }
 

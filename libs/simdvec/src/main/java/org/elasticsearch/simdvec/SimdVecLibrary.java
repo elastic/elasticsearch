@@ -273,7 +273,8 @@ public abstract class SimdVecLibrary {
     //
     // Int4 is asymmetric: the query holds one value per byte (`2 * documentBytes`) while the document
     // packs two nibbles per byte (`documentBytes`). `documentBytes` is the *packed* byte count, not the
-    // logical dimension count.
+    // logical dimension count. The kernels read the query bytes as signed, so the D4Q8 bindings below use
+    // them with an int8 query; a 4-bit query gives the same results either way.
 
     @Function("vec_doti4")
     public abstract int dotProductI4(

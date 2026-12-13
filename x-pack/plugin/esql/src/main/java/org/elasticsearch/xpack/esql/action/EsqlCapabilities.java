@@ -12,7 +12,6 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -1246,6 +1245,12 @@ public class EsqlCapabilities {
          * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
          */
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
@@ -3857,6 +3862,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FORK_DROP_MATERIALIZES_SIBLINGS,
 
         /**
+         * {@code FORK} unmapped-field alignment skips the right side of an {@code IndependentSubqueryJoin}, so unmapped fields mentioned
+         * or dropped only inside an IN subquery (or a {@code JOIN} on a subquery) do not leak into the {@code FORK} output or into
+         * sibling branches.
+         */
+        OPTIONAL_FIELDS_FORK_SKIP_SUBQUERY_SCOPE,
+
+        /**
          * _source and synthetic source with LOAD_ALL
          * Also, proper column ordering after loading all unmapped fields. This covers KEEP, DROP and EVAL generated columns.
          * See https://github.com/elastic/elasticsearch/issues/156381 and https://github.com/elastic/elasticsearch/issues/156433
@@ -4282,13 +4294,13 @@ public class EsqlCapabilities {
          * Enables {@code FROM index METADATA _slice}, {@code KEEP _slice}, and pushable
          * {@code WHERE _slice ==} / {@code LIKE} / {@code RLIKE} filters.
          */
-        METADATA_SLICE(SliceIndexing.SLICE_FEATURE_FLAG),
+        METADATA_SLICE,
 
         /**
          * A source reads the slices selected by a {@code _slice == <literal>} or {@code _slice IN (<literals>)} condition that
          * filters it before any {@code LIMIT} or {@code STATS}. A knn function fails on a slice-enabled index without one.
          */
-        SLICE_SELECTION_FROM_FILTER(SliceIndexing.SLICE_FEATURE_FLAG),
+        SLICE_SELECTION_FROM_FILTER,
 
         /**
          * Support for the {@code _class} and {@code _name} metadata fields: {@code _class} is the kind
@@ -4468,6 +4480,19 @@ public class EsqlCapabilities {
          * being rejected as a zero duration. A range or a subquery resolution of zero is still rejected.
          */
         FIX_PROMQL_ZERO_OFFSET(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * PromQL {@code sort} and {@code sort_desc} below the top level. They pass their input through, and the result keeps
+         * their order through steps that pass the values through unchanged.
+         */
+        PROMQL_SORT_BELOW_TOP_LEVEL(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code histogram_quantile} and {@code histogram_fraction} over {@code topk}, {@code bottomk}, {@code limitk},
+         * {@code limit_ratio} or a {@code without(...)} aggregate: the buckets regroup by the label container without {@code le}.
+         * It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_HISTOGRAM_OVER_REDUCTION_OR_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 
         /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
@@ -4981,6 +5006,13 @@ public class EsqlCapabilities {
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
 
         /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
+
+        /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the
          * expression always evaluates to NULL, or a NULL in an IN list never matches.
          */
@@ -5192,6 +5224,18 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
@@ -5356,6 +5400,29 @@ public class EsqlCapabilities {
          * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
          */
         LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
+
+        /**
+         * Fix INLINE STATS whose aggregations all fold to null dropping left-hand side columns that only exist as aliases.
+         * https://github.com/elastic/elasticsearch/issues/161123
+         */
+        FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
+
+        /**
+         * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
+         */
+        APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

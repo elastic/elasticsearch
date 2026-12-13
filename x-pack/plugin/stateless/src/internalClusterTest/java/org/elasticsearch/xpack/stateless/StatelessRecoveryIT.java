@@ -197,6 +197,7 @@ public class StatelessRecoveryIT extends AbstractStatelessPluginIntegTestCase {
 
         // we ought to crash, but do not flush on close in stateless
         internalCluster().stopNode(indexNode2);
+        ensureStableCluster(2); // master + indexNode
         updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", (String) null), indexName);
         ensureGreen();
 

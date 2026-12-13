@@ -18,10 +18,6 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
@@ -29,6 +25,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -394,7 +391,7 @@ final class LanceFormatReader implements RelatedFileReader, RangeAwareFormatRead
     }
 
     private SourceMetadata buildSourceMetadata(StorageObject object, LanceManifest manifest) {
-        List<Attribute> schema = new ArrayList<>(manifest.fields().size());
+        List<DatasetField> schema = new ArrayList<>(manifest.fields().size());
         for (var field : manifest.fields()) {
             DataType type = switch (field.type()) {
                 case "bool" -> DataType.BOOLEAN;
@@ -404,7 +401,7 @@ final class LanceFormatReader implements RelatedFileReader, RangeAwareFormatRead
                 case "string" -> DataType.KEYWORD;
                 default -> DataType.UNSUPPORTED;
             };
-            schema.add(new ReferenceAttribute(Source.EMPTY, null, field.name(), type, Nullability.TRUE, null, false));
+            schema.add(DatasetField.value(field.name(), type, true));
         }
         return new SimpleSourceMetadata(schema, formatName(), object.path().toString());
     }

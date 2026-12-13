@@ -84,8 +84,7 @@ public final class InternalSettingsPlugin extends Plugin {
                 IndexService.RETENTION_LEASE_SYNC_INTERVAL_SETTING,
                 IndexSettings.FILE_BASED_RECOVERY_THRESHOLD_SETTING,
                 IndexModule.INDEX_QUERY_CACHE_EVERYTHING_SETTING,
-                FsService.ALWAYS_REFRESH_SETTING,
-                IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING
+                FsService.ALWAYS_REFRESH_SETTING
             )
         );
         // The stateless plugin registers these itself, and a setting cannot be registered twice.
@@ -96,7 +95,9 @@ public final class InternalSettingsPlugin extends Plugin {
                     RecoveryGateMonitor.ENABLE_RECOVERY_GATES_SETTING,
                     RecoveryGateMonitor.RECHECK_INTERVAL_SETTING,
                     RecoveryDirectCancellationService.ENABLE_DIRECT_RECOVERY_CANCELLATIONS_SETTING,
-                    RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING
+                    RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING,
+                    IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING,
+                    IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING
                 )
             );
         }

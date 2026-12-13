@@ -20,9 +20,12 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -39,6 +42,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -50,6 +54,8 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class IpFieldMapperTests extends MapperTestCase {
 
@@ -625,20 +631,162 @@ public class IpFieldMapperTests extends MapperTestCase {
         return DocValuesType.BINARY;
     }
 
+    private DocumentMapper columnarDocumentMapper(IndexVersion version, CheckedConsumer<XContentBuilder, IOException> mapping)
+        throws IOException {
+        Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, columnarSettings, fieldMapping(mapping)).documentMapper();
+    }
+
     /**
-     * IP high-cardinality doc values have used the SeparateCount format since their introduction. This test pins that contract for
-     * the current index version.
+     * Before {@link IndexVersions#COLUMNAR_IP_FIELD}, IP high-cardinality doc values keep the SeparateCount format in strict
+     * columnar modes, because readers take the framing from the mapping.
      */
     public void testHighCardinalityDocValuesUsesSeparateCountFormat() throws IOException {
-        DocumentMapper mapper = createColumnarModeDocumentMapper(fieldMapping(b -> b.field("type", "ip")));
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IP_FIELD);
+        DocumentMapper mapper = columnarDocumentMapper(version, b -> b.field("type", "ip"));
 
         ParsedDocument doc = mapper.parse(source(b -> b.field("field", "::1")));
 
         assertFalse(
             "primary IP high-cardinality doc_values must be written in SeparateCount format (with .counts companion) for the "
-                + "current index version",
+                + "index version before COLUMNAR_IP_FIELD",
             doc.rootDoc().getFields("field.counts").isEmpty()
         );
+        assertNull(ipMapper(mapper).columnarStringOptions());
+    }
+
+    public void testColumnarPayloadFromColumnarIpFieldVersion() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_IP_FIELD, b -> b.field("type", "ip"));
+        IpFieldMapper ipMapper = ipMapper(mapper);
+        assertEquals(BinaryDocValuesFormat.COLUMNAR_PAYLOAD, ipMapper.fieldType().binaryFormat());
+        assertEquals(StringColumnOptions.DEFAULT, ipMapper.columnarStringOptions());
+        assertNull(ipMapper.getOffsetFieldName());
+        assertTrue(ipMapper.storesArrayValuesInOrder());
+
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "::1", "::2", "::1")));
+
+        assertThat(doc.rootDoc().getField("field"), instanceOf(ColumnarBinaryDocValuesField.class));
+        assertThat(doc.rootDoc().getFields("field.counts"), empty());
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+    }
+
+    /** As for a numeric payload, nulls and empty arrays record nothing, so a document holding only those has no field at all. */
+    public void testColumnarPayloadKeepsNoNullsOrEmptyArrays() throws IOException {
+        for (boolean indexed : new boolean[] { false, true }) {
+            DocumentMapper mapper = columnarDocumentMapper(
+                IndexVersions.COLUMNAR_IP_FIELD,
+                b -> b.field("type", "ip").field("index", indexed)
+            );
+
+            ParsedDocument mixed = mapper.parse(
+                source(b -> b.startArray("field").nullValue().value("::1").nullValue().value("::2").endArray())
+            );
+            List<IndexableField> payloads = mixed.rootDoc()
+                .getFields("field")
+                .stream()
+                .filter(f -> f instanceof ColumnarBinaryDocValuesField)
+                .toList();
+            assertThat(payloads, hasSize(1));
+            assertThat(
+                payloads.get(0).binaryValue(),
+                equalTo(
+                    payload(
+                        new BytesRef(InetAddressPoint.encode(forString("::1"))),
+                        new BytesRef(InetAddressPoint.encode(forString("::2")))
+                    )
+                )
+            );
+
+            for (CheckedConsumer<XContentBuilder, IOException> allNull : List.<CheckedConsumer<XContentBuilder, IOException>>of(
+                b -> b.startArray("field").nullValue().nullValue().endArray(),
+                b -> b.startArray("field").nullValue().endArray(),
+                b -> b.nullField("field")
+            )) {
+                assertThat("indexed=" + indexed, mapper.parse(source(allNull)).rootDoc().getFields("field"), empty());
+            }
+
+            LuceneDocument empty = new LuceneDocument();
+            ipMapper(mapper).recordEmptyArrayInOrder(empty);
+            assertThat("indexed=" + indexed, empty.getFields("field"), empty());
+        }
+    }
+
+    public void testColumnarPlainWhenMultiValueFalse() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersions.COLUMNAR_IP_FIELD,
+            b -> b.field("type", "ip").field("multi_value", false)
+        );
+        IpFieldMapper ipMapper = ipMapper(mapper);
+        assertEquals(BinaryDocValuesFormat.PLAIN, ipMapper.fieldType().binaryFormat());
+        assertEquals(StringColumnOptions.DEFAULT.withSingleValued(true), ipMapper.columnarStringOptions());
+
+        ParsedDocument doc = mapper.parse(source(b -> b.field("field", "::1")));
+
+        IndexableField field = doc.rootDoc().getField("field");
+        assertThat(field, not(instanceOf(ColumnarBinaryDocValuesField.class)));
+        assertEquals(DocValuesType.BINARY, field.fieldType().docValuesType());
+        assertEquals(new BytesRef(InetAddressPoint.encode(forString("::1"))), field.binaryValue());
+        assertThat(doc.rootDoc().getFields("field.counts"), empty());
+    }
+
+    public void testColumnarPayloadWithPoints() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(IndexVersions.COLUMNAR_IP_FIELD, b -> b.field("type", "ip").field("index", true));
+        IpFieldMapper ipMapper = ipMapper(mapper);
+        assertEquals(BinaryDocValuesFormat.COLUMNAR_PAYLOAD, ipMapper.fieldType().binaryFormat());
+        assertEquals(StringColumnOptions.DEFAULT, ipMapper.columnarStringOptions());
+        assertNull(ipMapper.getOffsetFieldName());
+
+        ParsedDocument doc = mapper.parse(source(b -> b.array("field", "::2", "::1", "::2")));
+
+        assertThat(doc.rootDoc().getFields("field").stream().filter(f -> f.fieldType().pointDimensionCount() > 0).count(), equalTo(3L));
+        List<IndexableField> payloads = doc.rootDoc()
+            .getFields("field")
+            .stream()
+            .filter(f -> f instanceof ColumnarBinaryDocValuesField)
+            .toList();
+        assertThat(payloads, hasSize(1));
+        assertThat(
+            payloads.get(0).binaryValue(),
+            equalTo(
+                payload(
+                    new BytesRef(InetAddressPoint.encode(forString("::2"))),
+                    new BytesRef(InetAddressPoint.encode(forString("::1"))),
+                    new BytesRef(InetAddressPoint.encode(forString("::2")))
+                )
+            )
+        );
+        assertThat(doc.rootDoc().getFields("field.counts"), empty());
+        assertThat(doc.rootDoc().getFields("field.offsets"), empty());
+    }
+
+    public void testColumnarPlainWithPoints() throws IOException {
+        DocumentMapper mapper = columnarDocumentMapper(
+            IndexVersions.COLUMNAR_IP_FIELD,
+            b -> b.field("type", "ip").field("index", true).field("multi_value", false)
+        );
+        IpFieldMapper ipMapper = ipMapper(mapper);
+        assertEquals(BinaryDocValuesFormat.PLAIN, ipMapper.fieldType().binaryFormat());
+        assertEquals(StringColumnOptions.DEFAULT.withSingleValued(true), ipMapper.columnarStringOptions());
+    }
+
+    public void testNotColumnarOutsideStrictColumnarModes() throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB.getName()).build();
+        DocumentMapper mapper = createMapperService(IndexVersions.COLUMNAR_IP_FIELD, settings, fieldMapping(b -> b.field("type", "ip")))
+            .documentMapper();
+        assertNull(ipMapper(mapper).columnarStringOptions());
+    }
+
+    private static IpFieldMapper ipMapper(DocumentMapper mapper) {
+        return (IpFieldMapper) mapper.mappers().getMapper("field");
+    }
+
+    private static InetAddress forString(String ip) {
+        return InetAddresses.forString(ip);
+    }
+
+    private static BytesRef payload(BytesRef... slots) {
+        StringBinaryPayload.Builder builder = new StringBinaryPayload.Builder();
+        return builder.encode(Arrays.asList(slots));
     }
 
     /**

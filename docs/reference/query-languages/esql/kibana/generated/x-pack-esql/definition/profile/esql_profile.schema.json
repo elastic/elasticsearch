@@ -194,6 +194,8 @@
         "planning_cpu_nanos",
         "field_caps_calls",
         "unmapped_fields",
+        "split_discovery_nanos",
+        "split_discovery_cpu_nanos",
         "drivers",
         "plans",
         "minimumTransportVersion"
@@ -1366,6 +1368,12 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
         }
       },
       "required" : [
@@ -2096,6 +2104,21 @@
       },
       "required" : [
         "partitioning"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorExtraStatus_eval_per_evaluator_nanos" : {
+      "type" : "object",
+      "properties" : {
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
+        }
+      },
+      "required" : [
+        "process_nanos_per_evaluator"
       ],
       "additionalProperties" : false
     }

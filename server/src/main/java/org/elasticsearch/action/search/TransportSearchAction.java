@@ -111,6 +111,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -348,9 +349,6 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Map<Index, IndexMetadata> concreteLocalIndicesMetadata,
         String[] requestedIndices
     ) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return null;
-        }
         final boolean fromSlice = searchRequest.isRoutingFromSlice();
         final String requestedSlice = fromSlice ? searchRequest.searchSlice() : null;
         final boolean anySliceEnabled = concreteLocalIndicesMetadata.values()
@@ -436,7 +434,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             ActionListener.releaseBefore(coordination, listener),
             searchCaptureContextBuilder,
             l -> ActionListener.run(
-                l,
+                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
                 inner -> executeRequest(
                     (SearchTask) task,
                     searchRequest,
@@ -447,6 +445,14 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 )
             )
         );
+    }
+
+    /**
+     * Adds the peak of the query on this node, which also counts the shards it searched, to {@code response}.
+     */
+    private static SearchResponse withPeakMemory(SearchResponse response, QueryScheduler.QueryPart coordination) {
+        response.setDirectoryMetrics(response.getDirectoryMetrics().merge(SearchMemoryMetrics.directoryMetricsOf(coordination)));
+        return response;
     }
 
     void executeOpenPit(
@@ -2095,6 +2101,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.getLocalClusterAlias(),
                 indicesAndAliases,
                 concreteLocalIndices,
+                responseCollectorService,
+                searchTransportService.getPendingSearchRequests(),
                 false
             );
 
@@ -2814,6 +2822,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     /**
      * Create a list of {@link SearchShardIterator}s for the local indices we are searching.
      * This resolves aliases and index expressions.
+     *
+     * @param collector       the statistics that adaptive replica selection ranks the copies of each shard by
+     * @param pendingRequests the requests in flight per node id, a copy that the ranking changes
      */
     List<SearchShardIterator> getLocalShardsIterator(
         ProjectState projectState,
@@ -2821,6 +2832,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         String clusterAlias,
         Set<ResolvedExpression> indicesAndAliases,
         String[] concreteIndices,
+        ResponseCollectorService collector,
+        Map<String, Long> pendingRequests,
         boolean shouldSort
     ) {
         concreteIndices = ignoreBlockedIndices(projectState, concreteIndices);
@@ -2831,15 +2844,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest.indices()
         );
         List<SearchShardRouting> shardRoutings = clusterService.operationRouting()
-            .searchShards(
-                projectState,
-                concreteIndices,
-                routingMap,
-                searchRequest.preference(),
-                responseCollectorService,
-                searchTransportService.getPendingSearchRequests(),
-                shouldSort
-            );
+            .searchShards(projectState, concreteIndices, routingMap, searchRequest.preference(), collector, pendingRequests, shouldSort);
         final Map<String, OriginalIndices> originalIndices = buildPerIndexOriginalIndices(
             projectState,
             indicesAndAliases,

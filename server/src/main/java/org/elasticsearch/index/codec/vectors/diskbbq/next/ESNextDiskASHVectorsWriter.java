@@ -390,7 +390,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         }
         // In the sliced flush case (single centroid), skip writing per-block doc IDs.
         // The reader uses vector ordinal order for doc translation via ordToDoc().
-        boolean skipDocIds = sliceField != null && centroidSupplier.size() == 1;
+        boolean skipDocIds = sliceField != null && centroidSupplier.slices() == null;
         var ashWriter = new AshPostingsListWriter();
         var result = ashWriter.buildAndWrite(
             fieldInfo,

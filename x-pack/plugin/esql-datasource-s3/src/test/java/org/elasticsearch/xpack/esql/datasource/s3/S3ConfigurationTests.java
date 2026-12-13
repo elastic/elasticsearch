@@ -176,6 +176,17 @@ public class S3ConfigurationTests extends ESTestCase {
         assertNull(S3Configuration.fromMap(new HashMap<>()));
     }
 
+    public void testFromMapWithPreexistingSecretsAndNoSettingsRejectsUnresolvedAuth() {
+        ValidationException forNull = expectThrows(ValidationException.class, () -> S3Configuration.fromMap(null, Set.of()));
+        assertThat(forNull.getMessage(), containsString(S3Configuration.UNRESOLVED_AUTH_MESSAGE));
+        ValidationException forEmpty = expectThrows(ValidationException.class, () -> S3Configuration.fromMap(Map.of(), Set.of()));
+        assertThat(forEmpty.getMessage(), containsString(S3Configuration.UNRESOLVED_AUTH_MESSAGE));
+    }
+
+    public void testFromMapWithNoSettingsAndCarriedForwardCredentialsBuildsConfig() {
+        assertNotNull(S3Configuration.fromMap(Map.of(), Set.of("access_key", "secret_key")));
+    }
+
     public void testFromMapRejectsUnknownKeys() {
         Map<String, Object> raw = new HashMap<>();
         raw.put("access_key", "ak");

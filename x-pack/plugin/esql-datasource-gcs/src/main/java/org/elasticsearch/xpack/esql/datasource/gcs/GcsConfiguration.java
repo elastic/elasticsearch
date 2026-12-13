@@ -84,12 +84,14 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return secretFieldNamesFrom(FIELDS);
     }
 
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static GcsConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static GcsConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw, preexistingSecretKeys);
+        return new GcsConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -199,13 +201,15 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return hasStoredSecret(CREDENTIALS.name()) || hasStoredSecret(ACCESS_TOKEN.name());
     }
 
+    static final String UNRESOLVED_AUTH_MESSAGE = "GCS data source requires credentials: set credentials (a service-account JSON key) "
+        + "or access_token for short-lived OAuth credentials; "
+        + "set auth=anonymous for public buckets; "
+        + "set auth=managed_identity to use the node's metadata-server credentials "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with sts_audience";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "GCS data source requires credentials: set credentials (a service-account JSON key) "
-            + "or access_token for short-lived OAuth credentials; "
-            + "set auth=anonymous for public buckets; "
-            + "set auth=managed_identity to use the node's metadata-server credentials "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with sts_audience";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 }

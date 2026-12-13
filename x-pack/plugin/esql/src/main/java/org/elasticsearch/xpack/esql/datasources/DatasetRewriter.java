@@ -55,8 +55,8 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 
 /**
- * Rewrites {@code FROM <dataset>} into the same {@link UnresolvedExternalRelation} the
- * {@code EXTERNAL} command produces, so both paths converge at the existing resolver + analyzer.
+ * Rewrites {@code FROM <dataset>} into an {@link UnresolvedExternalRelation}, which the external source resolver and the
+ * analyzer then resolve.
  * Runs once on the parsed plan before pre-analysis.
  *
  * <p>Pattern expansion (wildcards, exclusions, date math, hidden flag) is <b>not</b> done here. It happens in the
@@ -325,9 +325,7 @@ public final class DatasetRewriter {
      *
      * <p>Throws {@link VerificationException} for: non-{@code STANDARD} {@link IndexMode} on a dataset, or
      * branch-cap exceeded. Designed
-     * to run once on the parsed plan before pre-analysis (so the analyzer sees a uniform
-     * {@code UnresolvedExternalRelation} tree regardless of whether the user wrote {@code FROM <dataset>} or inline
-     * {@code EXTERNAL}).
+     * to run once on the parsed plan before pre-analysis, so the analyzer sees {@code UnresolvedExternalRelation} leaves.
      *
      * @param resolutions per-relation resolution keyed by relation identity (see {@link DatasetResolver}). A relation
      *                    absent from the map (e.g. remote-prefixed, or no pattern could match a dataset name) is left
@@ -678,10 +676,8 @@ public final class DatasetRewriter {
     /**
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
-     * {@link DefinitionVersion} of the two definitions. The single builder for both the coordinator, which
-     * puts it on the relation here, and the executing node, which rebuilds it from its own cluster state
-     * ({@link DatasetConfigResolver}) instead of trusting the copy that arrived with the plan. One builder,
-     * so the two cannot diverge.
+     * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
+     * the executing node reads it as carried.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = mergeSettings(parent, dataset);

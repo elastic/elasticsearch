@@ -9,10 +9,20 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.store.Directory;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.test.NoOpReleasable;
+import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -38,6 +48,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -56,6 +67,7 @@ import static org.hamcrest.Matchers.sameInstance;
 public class NestedPredicateTests extends ESTestCase {
     private static final String QUERY = "FROM ne | WHERE NESTED_ANY(CLAMP(items.qty, 1, 5) > 2) | LIMIT 10";
     private static final String EVALUABLE_QUERY = "FROM ne | WHERE NESTED_ANY(items.qty > 2) | LIMIT 10";
+    private final MapperServiceTestCase mappers = new MapperServiceTestCase() {};
 
     public void testBodyIsTheOnlyChild() {
         NestedPredicate predicate = analyzedPredicate(QUERY);
@@ -339,6 +351,69 @@ public class NestedPredicateTests extends ESTestCase {
 
         assertThat(FullTextFunction.containsScoringSearch(predicate.body()), is(true));
         assertThat(FullTextFunction.containsScoringSearch(new Not(Source.EMPTY, predicate)), is(false));
+    }
+
+    public void testSearchingAChildThatIsARuntimeFieldOnTheShardIsRefused() throws IOException {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+        // The shard defines the planned text child as a runtime field, as it does when one is added after the query is planned.
+        MapperService mapperService = mappers.createMapperService("""
+            {
+              "_doc": {
+                "runtime": { "items.note": { "type": "keyword" } },
+                "properties": { "items": { "type": "nested", "properties": { "qty": { "type": "long" } } } }
+              }
+            }
+            """);
+        try (Directory directory = newDirectory()) {
+            new IndexWriter(directory, new IndexWriterConfig()).close();
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                SearchExecutionContext context = mappers.createSearchExecutionContext(mapperService, newSearcher(reader));
+                EsPhysicalOperationProviders.DefaultShardContext shard = new EsPhysicalOperationProviders.DefaultShardContext(
+                    0,
+                    new NoOpReleasable(),
+                    context,
+                    AliasFilter.EMPTY
+                );
+
+                IllegalArgumentException e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard)))
+                );
+
+                assertThat(
+                    e.getMessage(),
+                    equalTo(
+                        "NESTED_ANY cannot search [items.note] with [MATCH]: it is a runtime field in [" + shard.shardIdentifier() + "]"
+                    )
+                );
+            }
+        } finally {
+            mapperService.close();
+        }
+    }
+
+    private static EvaluatorMapper.ToEvaluator toEvaluator(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        return new EvaluatorMapper.ToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FoldContext foldCtx() {
+                return FoldContext.small();
+            }
+
+            @Override
+            public IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts() {
+                return shards;
+            }
+
+            @Override
+            public PlannerSettings plannerSettings() {
+                return PlannerSettings.DEFAULTS;
+            }
+        };
     }
 
     public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {

@@ -11,7 +11,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -45,12 +44,8 @@ public final class VectorBinarySet extends VectorBinaryOperator {
     private final SetOp op;
 
     public VectorBinarySet(Source source, LogicalPlan left, LogicalPlan right, VectorMatch match, SetOp op) {
-        this(source, left, right, match, PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled(), op);
-    }
-
-    public VectorBinarySet(Source source, LogicalPlan left, LogicalPlan right, VectorMatch match, boolean enableTsMetaFunctions, SetOp op) {
         // Set operators preserve the metric name (__name__); unlike arithmetic/comparison operators they do not drop it.
-        super(source, left, right, match, false, enableTsMetaFunctions, op);
+        super(source, left, right, match, false, op);
         this.op = op;
     }
 
@@ -89,16 +84,11 @@ public final class VectorBinarySet extends VectorBinaryOperator {
 
     @Override
     public VectorBinarySet replaceChildren(LogicalPlan newLeft, LogicalPlan newRight) {
-        return new VectorBinarySet(source(), newLeft, newRight, match(), enableTsMetaFunctions(), op());
-    }
-
-    @Override
-    public VectorBinarySet withEnableTsMetaFunctions(boolean enableTsMetaFunctions) {
-        return new VectorBinarySet(source(), left(), right(), match(), enableTsMetaFunctions, op());
+        return new VectorBinarySet(source(), newLeft, newRight, match(), op());
     }
 
     @Override
     protected NodeInfo<VectorBinarySet> info() {
-        return NodeInfo.create(this, VectorBinarySet::new, left(), right(), match(), enableTsMetaFunctions(), op());
+        return NodeInfo.create(this, VectorBinarySet::new, left(), right(), match(), op());
     }
 }

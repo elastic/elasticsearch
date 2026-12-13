@@ -192,10 +192,6 @@ public class PromqlGoldenTests extends GoldenTestCase {
     // to the outer aggregate (columns-only identity out of by(dst)). Uses the flat-dimension k8s index so the source label
     // being read is materialized as a supported column - a passthrough dimension is unsupported in this static analyzer.
     public void testSumByDerivedLabel() {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
-        );
         assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
         assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
         builder("""
@@ -214,10 +210,6 @@ public class PromqlGoldenTests extends GoldenTestCase {
     // Uses the flat-dimension k8s index (rather than the labels.* passthrough index) so the stored dimension being
     // overwritten is materialized as a supported column - a passthrough dimension is unsupported in this static analyzer.
     public void testLabelReplaceOverwritesStoredLabel() {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
-        );
         assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
         assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
         builder("""
@@ -234,10 +226,6 @@ public class PromqlGoldenTests extends GoldenTestCase {
     // No-match preserves the existing destination: the outer COALESCE falls back to the stored pod rather than "".
     // Uses the flat-dimension k8s index so the preserved stored destination is materialized as a supported column.
     public void testLabelReplaceNoMatchPreservesExisting() {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
-        );
         assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
         assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
         builder("""
@@ -254,10 +242,6 @@ public class PromqlGoldenTests extends GoldenTestCase {
     // A source named like the step column, which no label is named like: without the time series metadata functions the relabel
     // reads the column, with them the label is absent and reads as the empty string.
     public void testLabelReplaceReadsStepColumnNameAsAbsentLabel() {
-        assumeTrue(
-            "PromQL time series metadata functions are required",
-            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
-        );
         assumeTrue("requires PromQL support", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
         assumeTrue("requires PromQL label functions", EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.isEnabled());
         builder("""

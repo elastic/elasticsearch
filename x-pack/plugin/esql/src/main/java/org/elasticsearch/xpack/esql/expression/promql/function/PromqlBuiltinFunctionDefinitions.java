@@ -49,19 +49,13 @@ public class PromqlBuiltinFunctionDefinitions {
      * translator (see {@code AcrossSeriesReduction#translate}) appends the ranking/limiting step itself.
      */
     private static final String LABEL_FUNCTION_NOT_SUPPORTED_YET =
-        "A call that isn't aggregated or is under `without(...)`, and a destination label named `step`, which is an output "
-            + "column of the `PROMQL` command, aren't supported yet.\n\n"
-            + "{applies_to}`stack: ga =9.6` A call over an aggregation, such as `label_replace(sum by (job) (x), ...)`, "
-            + "isn't supported yet.\n\n"
-            + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A call over anything other than a `by(...)` aggregation "
-            + "or `count_values`, such as `sum(x)`, a `without(...)` aggregation, `topk`, or a binary operator, and a call that "
-            + "overwrites a grouping label or the `count_values` label, such as "
-            + "`label_replace(sum by (job) (x), \"job\", \"$1\", \"job\", \"(.*)\")`, aren't supported yet. Write a new label "
-            + "instead.\n\n";
+        "A destination label named `step`, which is an output column of the `PROMQL` command, isn't supported yet.\n\n"
+            + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A destination written with the prefix of the stored "
+            + "labels or of a passthrough object, such as `labels.pod` or `attributes.cpu`, where the operand may hold that label, "
+            + "isn't supported. Write the label without the prefix, such as `pod`.\n\n";
 
     private static final String SORT_DIVERGENCE =
-        "A call below the top level of the query, such as `abs(sort(x))`, isn't supported yet. {{prom}} applies the "
-            + "ordering there too. On a range query the ordering is discarded in both, but {{prom}} returns the series ordered by their "
+        "On a range query the ordering is discarded in both, but {{prom}} returns the series ordered by their "
             + "labels, where {{es}} returns them in input order.";
 
     public static final PromqlFunctionDefinition TOPK = PromqlFunctionDefinition.def()
@@ -73,8 +67,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .example("topk(3, http_requests_total)")
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .stdDivergence(
-            "`without(...)`, such as `topk without (instance) (1, x)`, and a `k` that isn't a number literal, such as "
-                + "`topk(scalar(a), b)`, aren't supported yet. "
+            "A `k` that isn't a number literal, such as `topk(scalar(a), b)`, isn't supported yet. "
                 + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
                 + "buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit. "
                 + "A `NaN` value ranks above `+Inf` rather than last, so a series whose value is `NaN` wins a slot ahead "
@@ -97,8 +90,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .example("bottomk(3, http_requests_total)")
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .stdDivergence(
-            "`without(...)`, such as `bottomk without (instance) (1, x)`, isn't supported yet. "
-                + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
+            "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
                 + "buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit."
         )
         .name("bottomk");
@@ -116,8 +108,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .example("limitk(3, http_requests_total)")
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .stdDivergence(
-            "`without(...)`, such as `limitk without (instance) (1, x)`, isn't supported yet. "
-                + "Within a shard, elements follow storage order (first-k) rather than truly arbitrary order. "
+            "Within a shard, elements follow storage order (first-k) rather than truly arbitrary order. "
                 + "Across shards the merge keeps k of those partials with no global tsid sort, so the subset is not "
                 + "stable. "
                 + "A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a "
@@ -136,8 +127,7 @@ public class PromqlBuiltinFunctionDefinitions {
         .example("limit_ratio(0.5, http_requests_total)")
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .stdDivergence(
-            "`without(...)`, such as `limit_ratio without (instance) (0.5, x)`, isn't supported yet. "
-                + "Series are kept by hashing the series identity rather than the {{prom}} label serialization, "
+            "Series are kept by hashing the series identity rather than the {{prom}} label serialization, "
                 + "so the kept subset has the same statistical properties but is generally a different subset than "
                 + "the one {{prom}} keeps. `by` is a membership no-op as in "
                 + "{{prom}}."
@@ -166,8 +156,7 @@ public class PromqlBuiltinFunctionDefinitions {
             "`without(...)`, such as `count_values without (instance) (\"v\", x)`, and native histogram samples aren't "
                 + "supported yet. A label named `step` or `_timeseries`, or with the same name as the value column (set by "
                 + "`name=(...)`), such as `value=(count_values(\"value\", x))`, isn't supported: the `PROMQL` command reserves "
-                + "these names for its own columns. A binary operator between `count_values` and a vector that isn't "
-                + "aggregated, such as `count_values(\"v\", vector(1)) / x`, isn't supported yet. The `or` operator with a vector "
+                + "these names for its own columns. The `or` operator with a vector "
                 + "that has a label of the same name mapped as a type other than `keyword`, such as "
                 + "`sum by (shard) (x) or count_values(\"shard\", x)` where `shard` is a `long` field, isn't supported yet."
         )
@@ -211,10 +200,9 @@ public class PromqlBuiltinFunctionDefinitions {
             "The destination can be a new label or an existing stored label (a dimension or `__name__`). Regular "
                 + "expressions use the RE2 engine (RE2 syntax including `(?P<name>)`, `$1`/`$name`/`${name}` replacement "
                 + "expansion, no backreferences, fully anchored as `^(?s:regex)$`), matching Prometheus.\n\n"
-                + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A call over a `by(...)` aggregation, directly or under "
-                + "`topk`, `bottomk`, `limitk`, or `limit_ratio`, or over `count_values`, is supported when the destination is a "
-                + "new label, such as "
-                + "`label_replace(sum by (job) (x), \"dst\", \"$1\", \"job\", \"(.*)\")`."
+                + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A call is supported over any expression, such as "
+                + "`label_replace(sum without (instance) (x), \"dst\", \"$1\", \"job\", \"(.*)\")`, and may overwrite a label. "
+                + "A call that leaves two series with one label set fails the query, as in {{prom}}."
         )
         .stdDivergence(
             LABEL_FUNCTION_NOT_SUPPORTED_YET
@@ -252,10 +240,9 @@ public class PromqlBuiltinFunctionDefinitions {
         .stack(PromqlFunctionDefinition.STACK_GA_9_6)
         .extendedDescription(
             "The destination can be a new label or an existing stored label (a dimension or `__name__`).\n\n"
-                + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A call over a `by(...)` aggregation, directly or under "
-                + "`topk`, `bottomk`, `limitk`, or `limit_ratio`, or over `count_values`, is supported when the destination is a "
-                + "new label, such as "
-                + "`label_replace(sum by (job) (x), \"dst\", \"$1\", \"job\", \"(.*)\")`."
+                + "{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A call is supported over any expression, such as "
+                + "`label_replace(sum without (instance) (x), \"dst\", \"$1\", \"job\", \"(.*)\")`, and may overwrite a label. "
+                + "A call that leaves two series with one label set fails the query, as in {{prom}}."
         )
         .stdDivergence(
             LABEL_FUNCTION_NOT_SUPPORTED_YET

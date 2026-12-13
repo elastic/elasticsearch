@@ -20,13 +20,12 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * A full-text function in a {@code NESTED_ANY} body gives the same parents whether Lucene runs it as a nested query, which is the
- * mapping's own search, or the children are read and searched row by row, which {@code search.allow_expensive_queries: false}
- * forces. A child the row-by-row search cannot stand in for is refused there rather than searched differently.
+ * A full-text function in a {@code NESTED_ANY} body gives the same parents whether Lucene runs it inside a nested query or on each
+ * child document the children are read from, which {@code search.allow_expensive_queries: false} forces. Both are searches of the
+ * index, so either way the mapping decides how the field is analyzed.
  */
 @ESIntegTestCase.ClusterScope(numDataNodes = 1)
 public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
@@ -36,6 +35,7 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         assertAcked(
             prepareCreate("notes").setSettings(
                 Settings.builder()
+                    .put("index.number_of_shards", randomIntBetween(1, 3))
                     .put("index.analysis.normalizer.folding.type", "custom")
                     .putList("index.analysis.normalizer.folding.filter", "lowercase")
             ).setMapping("""
@@ -43,13 +43,15 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
                   "note": {"type": "text"},
                   "tag": {"type": "keyword"},
                   "folded": {"type": "keyword", "normalizer": "folding"},
-                  "searched": {"type": "text", "search_analyzer": "whitespace"}
+                  "searched": {"type": "text", "search_analyzer": "whitespace"},
+                  "cased": {"type": "text", "analyzer": "whitespace"},
+                  "gapless": {"type": "text", "position_increment_gap": 0}
                 }}}}
                 """)
         );
         index("a", """
               {"id": "a", "items": [
-            {"note": "hello world", "tag": "x1", "folded": "Abc", "searched": "Hello"},
+            {"note": "hello world", "tag": "x1", "folded": "Abc", "searched": "Hello", "cased": "Running", "gapless": ["red", "fox"]},
             {"note": "goodbye", "tag": "y"}]}""");
         index("b", """
             {"id": "b", "items": [{"note": "say Hello there", "tag": "x2"}]}""");
@@ -129,20 +131,29 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testKeywordChildWithANormalizerIsSearchedByLuceneAndRefusedRowByRow() {
-        String query = "FROM notes | WHERE NESTED_ANY(MATCH(items.folded, \"ABC\")) | KEEP id | SORT id";
-        allowExpensiveQueries(true);
-        assertRows(query, List.of(List.of("a")));
-        allowExpensiveQueries(false);
-        assertRefused(query, "NESTED_ANY cannot search [items.folded]");
+    public void testMatchOnAKeywordChildWithANormalizerNormalizesTheQuery() {
+        assertSameParents("NESTED_ANY(MATCH(items.folded, \"ABC\"))", "a");
     }
 
-    public void testTextChildWithASearchAnalyzerIsSearchedByLuceneWithItAndRefusedRowByRow() {
-        String query = "FROM notes | WHERE NESTED_ANY(MATCH(items.searched, \"Hello\")) | KEEP id | SORT id";
-        allowExpensiveQueries(true);
-        assertRows(query, List.of());
-        allowExpensiveQueries(false);
-        assertRefused(query, "NESTED_ANY cannot search [items.searched]");
+    public void testMatchOnATextChildSearchesWithItsSearchAnalyzer() {
+        assertSameParents("NESTED_ANY(MATCH(items.searched, \"Hello\"))");
+    }
+
+    public void testMatchOnATextChildUsesItsAnalyzer() {
+        assertSameParents("NESTED_ANY(MATCH(items.cased, \"Running\"))", "a");
+        assertSameParents("NESTED_ANY(MATCH(items.cased, \"running\"))");
+    }
+
+    public void testMatchPhraseHonoursThePositionGapOfTheChild() {
+        assertSameParents("NESTED_ANY(MATCH_PHRASE(items.gapless, \"red fox\"))", "a");
+    }
+
+    public void testMatchAndAFunctionOfTheSameChild() {
+        assertSameParents("NESTED_ANY(MATCH(items.note, \"hello\") AND LENGTH(items.note) > 5)", "a", "b");
+    }
+
+    public void testMatchOrAComparison() {
+        assertSameParents("NESTED_ANY(MATCH(items.note, \"goodbye\") OR items.tag == \"q\")", "a", "e");
     }
 
     private void assertSameParents(String condition, String... expected) {
@@ -161,11 +172,6 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse response = run(query)) {
             assertThat(query, getValuesList(response), equalTo(expected));
         }
-    }
-
-    private void assertRefused(String query, String message) {
-        Exception e = expectThrows(Exception.class, () -> run(query).close());
-        assertThat(e.getMessage(), containsString(message));
     }
 
     private void index(String id, String source) {

@@ -15,8 +15,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -25,7 +23,6 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
-import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -123,34 +120,28 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         Inputs inputs = inputs(nested, input, reads, schema);
-        Expression bound = searchChildrenPerRow(nested, body).transformUp(
-            Attribute.class,
-            attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute)
-        );
+        checkSearchesChildren(nested, body);
+        Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
         return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
     }
 
     /**
-     * Makes each full-text function of {@code body} search the values of the child it names row by row, as the analyzer the mapping
-     * gives the child: the children are read in memory wherever Lucene does not run the search. A child that no row-by-row search
-     * can stand in for, or anything else than a child, is an error.
+     * Each full-text function of {@code body} must search a field of the nested objects, which Lucene then searches in each child
+     * document. Anything else, such as an expression over a child, is an error.
      */
-    private static Expression searchChildrenPerRow(NestedAny nested, Expression body) {
-        return body.transformUp(SingleFieldFullTextFunction.class, function -> {
-            String analyzer = function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField
-                ? FullTextFunction.nestedChildAnalyzer(function, child)
-                : null;
-            if (analyzer == null) {
-                throw error(
-                    nested,
-                    "NESTED_ANY cannot search ["
-                        + function.field().sourceText()
-                        + "] with ["
-                        + function.functionName()
-                        + "]: only a text field whose analyzer all indices report and agree on, or a keyword field, can be searched"
-                );
+    private static void checkSearchesChildren(NestedAny nested, Expression body) {
+        body.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField) {
+                return;
             }
-            return function.searchingPerRow(analyzer);
+            throw error(
+                nested,
+                "NESTED_ANY can only search a field of the nested objects with ["
+                    + function.functionName()
+                    + "], not ["
+                    + function.field().sourceText()
+                    + "]"
+            );
         });
     }
 
@@ -224,21 +215,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 throw lookupError(nested, publicName(read));
             }
             relativePaths.add(read.name().substring(NestedScopeField.PREFIX.length() + reads.path().length() + 1));
-            if (field.field() instanceof UnionTypeEsField) {
-                channels.add(field);
-            } else {
-                ReferenceAttribute ref = new ReferenceAttribute(
-                    attribute.source(),
-                    null,
-                    attribute.name(),
-                    attribute.dataType(),
-                    Nullability.TRUE,
-                    null,
-                    false
-                );
-                channels.add(ref);
-                replacement.put(attribute.id(), ref);
-            }
+            FieldAttribute child = field.field() instanceof UnionTypeEsField
+                ? field
+                : new FieldAttribute(attribute.source(), null, null, attribute.name(), scope.leaf());
+            channels.add(child);
+            replacement.put(attribute.id(), child);
         }
         return new Inputs(channels, relativePaths, replacement);
     }

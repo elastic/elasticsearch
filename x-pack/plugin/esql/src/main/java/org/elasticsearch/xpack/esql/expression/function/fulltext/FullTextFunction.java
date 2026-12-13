@@ -43,9 +43,6 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
-import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
@@ -130,9 +127,6 @@ public abstract class FullTextFunction extends Function
         PostOptimizationVerificationAware,
         RewriteableAware,
         PostOptimizationPlanVerificationAware {
-
-    /** The prebuilt analyzer that keeps a whole value as one token, which is how an exact {@code keyword} field is matched. */
-    private static final String KEYWORD_ANALYZER = "keyword";
 
     public static final TransportVersion ESQL_OPTIONS_FOR_SEARCH_FUNCTIONS = TransportVersion.fromName("esql_options_for_search_functions");
 
@@ -279,7 +273,7 @@ public abstract class FullTextFunction extends Function
                 checkScoreFunction(plan, failures, scoreFunction);
                 plan.forEachExpression(FullTextFunction.class, scoredFTFs::add);
             });
-            // The body of a NESTED_ANY searches the values of the nested children in memory, wherever it is.
+            // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
             plan.forEachExpression(
                 NestedPredicate.class,
                 predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
@@ -764,29 +758,6 @@ public abstract class FullTextFunction extends Function
             return null;
         }
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
-    }
-
-    /**
-     * The analyzer that makes a per-row search of the nested child {@code child} behave like the search the mapping defines,
-     * or {@code null} when no per-row search can stand in for it: other functions, other field types, and text fields whose
-     * analyzer the indices do not agree on or do not report, or whose {@code position_increment_gap} is not the one a per-row
-     * search applies. The child is a field read inside {@code NESTED_ANY}.
-     */
-    @Nullable
-    public static String nestedChildAnalyzer(FullTextFunction function, FieldAttribute child) {
-        if (function instanceof Match == false && function instanceof MatchPhrase == false) {
-            return null;
-        }
-        if (child.dataType() == KEYWORD) {
-            return KEYWORD_ANALYZER;
-        }
-        EsField field = child.field() instanceof NestedScopeField scope && scope.leaf() != null ? scope.leaf() : child.field();
-        if (field instanceof TextEsField text
-            && text.unknownAnalyzer() == TextEsField.UnknownAnalyzer.NONE
-            && text.positionIncrementGap() == TextEsField.DEFAULT_POSITION_INCREMENT_GAP) {
-            return text.analyzerName();
-        }
-        return null;
     }
 
     private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {

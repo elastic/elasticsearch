@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.stats;
 
-import org.apache.lucene.analysis.core.WhitespaceAnalyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.DoubleField;
 import org.apache.lucene.document.Field;
@@ -1871,33 +1870,6 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(SearchContextStats.from(List.of(mapped, missingField)).nestedFieldIsSearchableAs(field, DataType.TEXT));
     }
 
-    /**
-     * A per-row search analyzes the query and the values with one analyzer, so it only stands in for an index search of a child
-     * whose search analyzers are the one the values are indexed with, and whose keyword values are not normalized.
-     */
-    public void testPerRowSearchStandsInForTheIndexSearchOnlyForTheAnalyzerTheFieldIsIndexedWith() throws IOException {
-        SearchExecutionContext context = statsContext("""
-            { "doc": { "properties": { "items": { "type": "nested", "properties": {
-              "note": { "type": "text" },
-              "searched_differently": { "type": "text", "search_analyzer": "other" },
-              "phrased_differently": { "type": "text", "search_quote_analyzer": "other" },
-              "sku": { "type": "keyword" },
-              "normalized": { "type": "keyword", "normalizer": "lowercase" }
-            } } } } }""");
-        assertTrue(SearchContextStats.searchesAsAnalyzed(context, "items.note", "default"));
-        assertFalse(SearchContextStats.searchesAsAnalyzed(context, "items.note", "other"));
-        assertFalse(SearchContextStats.searchesAsAnalyzed(context, "items.searched_differently", "default"));
-        assertFalse(SearchContextStats.searchesAsAnalyzed(context, "items.phrased_differently", "default"));
-        assertTrue(SearchContextStats.searchesAsAnalyzed(context, "items.sku", "keyword"));
-        assertFalse(SearchContextStats.searchesAsAnalyzed(context, "items.normalized", "keyword"));
-    }
-
-    public void testPerRowSearchOfAFieldAShardDoesNotMapStandsIn() throws IOException {
-        SearchExecutionContext unmapped = statsContext("""
-            { "doc": { "properties": { "id": { "type": "keyword" } } } }""");
-        assertTrue(SearchContextStats.searchesAsAnalyzed(unmapped, "items.note", "default"));
-    }
-
     private static boolean isQueryable(SearchExecutionContext context, String field, DataType type) {
         return SearchContextStats.isQueryable(context, field, type, false);
     }
@@ -1906,12 +1878,7 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
     @Override
     protected IndexAnalyzers createIndexAnalyzers(IndexSettings indexSettings) {
         return IndexAnalyzers.of(
-            Map.of(
-                "default",
-                new NamedAnalyzer("default", AnalyzerScope.INDEX, new StandardAnalyzer()),
-                "other",
-                new NamedAnalyzer("other", AnalyzerScope.INDEX, new WhitespaceAnalyzer())
-            ),
+            Map.of("default", new NamedAnalyzer("default", AnalyzerScope.INDEX, new StandardAnalyzer())),
             Map.of("lowercase", new NamedAnalyzer("lowercase", AnalyzerScope.INDEX, new LowercaseNormalizer()))
         );
     }

@@ -179,6 +179,11 @@ public class NodeIndexingMetricsIT extends ESIntegTestCase {
             "es.indexing.indexing.failed.too_many_docs.total"
         );
         assertThat(indexingFailedDueToTooManyDocsTotal.getLong(), equalTo(0L));
+        var indexingFailedDueToImmenseTermTotal = getSingleRecordedMetric(
+            plugin::getLongAsyncCounterMeasurement,
+            "es.indexing.indexing.failed.immense_term.total"
+        );
+        assertThat(indexingFailedDueToImmenseTermTotal.getLong(), equalTo(0L));
     }
 
     public void testMetricsForIndexingVersionConflicts() {

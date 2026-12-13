@@ -11,8 +11,10 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
@@ -22,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -31,6 +34,8 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -51,7 +56,7 @@ import java.util.Set;
  * The source-specific metadata is stored in the {@link SourceMetadata} interface, which
  * provides:
  * <ul>
- *   <li>ExternalSchema attributes via {@link SourceMetadata#schema()}</li>
+ *   <li>The source's columns via {@link SourceMetadata#schema()}</li>
  *   <li>Source type via {@link SourceMetadata#sourceType()}</li>
  *   <li>Configuration via {@link SourceMetadata#config()}</li>
  *   <li>Opaque source metadata via {@link SourceMetadata#sourceMetadata()}</li>
@@ -233,9 +238,10 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // contract is "positional column layout for the source", which is the file's actual schema —
         // not the projection. Reusing {@code output} here would mis-align readSchema for any query
         // that triggers projection pushdown on the external source.
-        List<Attribute> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
-            ? in.readNamedWriteableCollectionAsList(Attribute.class)
-            : output;
+        // A sender without the schema slot falls back to {@code output}, less the virtual columns the metadata bind added.
+        List<DatasetField> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
+            ? ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class))
+            : ExternalSchema.dataAttributesOf(output).attributes();
         String datasetName = in.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME) ? in.readOptionalString() : null;
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
@@ -266,7 +272,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeGenericValue(metadata.sourceMetadata());
         // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
-            out.writeNamedWriteableCollection(metadata.schema());
+            out.writeNamedWriteableCollection(schemaAttributes());
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
             out.writeOptionalString(datasetName);
@@ -286,6 +292,30 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         } else if (paged) {
             throw new IllegalArgumentException("paged listing is not supported on all nodes in the cluster; retry after the upgrade");
         }
+    }
+
+    /**
+     * {@code metadata.schema()} as the attributes the wire carries. A column the relation outputs is written as that output
+     * attribute, which the stream then writes as a reference to the one already in {@code output}; other columns get new
+     * attributes.
+     */
+    private List<Attribute> schemaAttributes() {
+        Map<String, Attribute> outputByName = new HashMap<>();
+        for (Attribute attribute : output) {
+            outputByName.putIfAbsent(attribute.name(), attribute);
+        }
+        List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
+        for (DatasetField field : metadata.schema()) {
+            Attribute same = outputByName.get(field.name());
+            if (same instanceof ReferenceAttribute
+                && same.dataType() == field.dataType()
+                && same.nullable() == Analyzer.datasetFieldNullability(field)) {
+                attributes.add(same);
+            } else {
+                attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));
+            }
+        }
+        return attributes;
     }
 
     @Override
@@ -430,14 +460,14 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * this produces the same narrow schema on a data node (where the fileList is {@code UNRESOLVED}) as on the
      * coordinator — previously the data-node build silently kept the wider, partition-inclusive view.
      * <p>
-     * Delegates to {@link ExternalSchema#dataAttributesOf(List, Set)}. {@code metadata.schema()} is
-     * constrained to {@code ReferenceAttribute}, so the virtual-column arm is a no-op: the metadata
-     * bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
+     * Delegates to {@link ExternalSchema#withoutPartitionColumns(List, Set)}. {@code metadata.schema()} holds
+     * no virtual columns: the metadata bind appends to the relation's {@code output}, not to
+     * {@code metadata.schema()}. A bound
      * metadata name can therefore leave this unified view wider than the query schema;
      * {@code ColumnMapping.pruneToPerFileQuery} drops the extra output slot.
      */
     private ExternalSchema dataOnlyUnifiedSchema() {
-        return ExternalSchema.dataAttributesOf(metadata.schema(), partitionColumnNames());
+        return ExternalSchema.withoutPartitionColumns(metadata.schema(), partitionColumnNames());
     }
 
     @Override

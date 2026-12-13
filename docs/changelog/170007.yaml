@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 170007
-summary: Add Parquet bloom-filter skip profile counter
-type: enhancement

@@ -560,3 +560,18 @@ id:keyword
 6
 7
 ;
+
+dateAndDateNanosChildIsReadAsDateNanos
+required_capability: fn_nested_any
+required_capability: nested_mixed_date_types
+
+FROM nested_dates_millis, nested_dates_nanos
+| WHERE NESTED_ANY(items.ts > TO_DATE_NANOS("2020-01-01T00:00:00.001Z"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+m1
+n1
+;

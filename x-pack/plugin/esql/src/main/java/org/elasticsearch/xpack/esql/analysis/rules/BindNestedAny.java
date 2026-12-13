@@ -254,7 +254,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {
                     return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
                 }
-                EsField read = scope.leaf() instanceof TypeConflictedField ? scope.leaf() : field.field();
+                EsField read = scope.leaf() instanceof TypeConflictedField || scope.leaf() instanceof UnionTypeEsField
+                    ? scope.leaf()
+                    : field.field();
                 return new FieldAttribute(
                     attribute.source(),
                     field.name(),

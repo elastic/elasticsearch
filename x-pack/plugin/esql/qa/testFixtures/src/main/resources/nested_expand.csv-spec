@@ -110,3 +110,54 @@ id:keyword | items.sku:keyword | events.start:integer
 3          | c                 | 30
 3          | c                 | 31
 ;
+
+dateAndDateNanosChildIsReadAsDateNanos
+required_capability: nested_expand
+required_capability: nested_mixed_date_types
+
+FROM nested_dates_millis, nested_dates_nanos METADATA _index
+| NESTED_EXPAND items
+| KEEP _index, id, items.ts
+| SORT _index, id, items.ts
+;
+
+_index:keyword      | id:keyword | items.ts:date_nanos
+nested_dates_millis | m1         | 2020-01-01T00:00:00.000Z
+nested_dates_millis | m1         | 2021-06-01T12:30:45.123Z
+nested_dates_millis | m2         | null
+nested_dates_nanos  | n1         | 2020-01-01T00:00:00.123456789Z
+nested_dates_nanos  | n2         | null
+;
+
+dateAndDateNanosChildIsReadLikeTheParentColumn
+required_capability: nested_expand
+required_capability: nested_mixed_date_types
+
+FROM nested_dates_millis, nested_dates_nanos
+| NESTED_EXPAND items
+| WHERE id == "m1" OR id == "n1"
+| KEEP id, ts, items.ts
+| SORT id, items.ts
+;
+
+id:keyword | ts:date_nanos                  | items.ts:date_nanos
+m1         | 2020-01-01T00:00:00.000Z       | 2020-01-01T00:00:00.000Z
+m1         | 2020-01-01T00:00:00.000Z       | 2021-06-01T12:30:45.123Z
+n1         | 2020-01-01T00:00:00.123456789Z | 2020-01-01T00:00:00.123456789Z
+;
+
+dateAndDateNanosChildFilteredAndAggregated
+required_capability: nested_expand
+required_capability: nested_mixed_date_types
+
+FROM nested_dates_millis, nested_dates_nanos METADATA _index
+| NESTED_EXPAND items
+| WHERE items.ts >= TO_DATE_NANOS("2020-01-01T00:00:00.001Z")
+| STATS items = COUNT(*), latest = MAX(items.ts) BY _index
+| SORT _index
+;
+
+items:long | latest:date_nanos              | _index:keyword
+1          | 2021-06-01T12:30:45.123Z       | nested_dates_millis
+1          | 2020-01-01T00:00:00.123456789Z | nested_dates_nanos
+;

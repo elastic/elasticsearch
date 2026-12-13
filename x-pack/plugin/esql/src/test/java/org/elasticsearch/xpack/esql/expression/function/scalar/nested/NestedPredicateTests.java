@@ -28,8 +28,10 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -330,6 +332,13 @@ public class NestedPredicateTests extends ESTestCase {
 
         assertThat(childConjuncts.conjuncts(), hasSize(2));
         assertThat(childConjuncts.conjuncts().getFirst(), instanceOf(Match.class));
+    }
+
+    public void testNestedAnyAddsNoScoreForTheSearchesInItsBody() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne_text | WHERE NESTED_ANY(MATCH(items.note, \"a\")) | LIMIT 10");
+
+        assertThat(FullTextFunction.containsScoringSearch(predicate.body()), is(true));
+        assertThat(FullTextFunction.containsScoringSearch(new Not(Source.EMPTY, predicate)), is(false));
     }
 
     public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {

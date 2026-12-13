@@ -628,14 +628,35 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(new PushNestedPredicateToSource().apply(filter, context(statsSearchable(Map.of()))), equalTo(filter));
     }
 
-    public void testEvalOfAMatchThatCanBeNullIsEvaluatedByReadingTheChildren() {
-        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\")");
-        EvalExec eval = eval(predicate);
+    public void testEvalOfAMatchIsEvaluatedByLucene() {
+        for (String body : List.of("MATCH(items.sku, \"a\")", "NOT MATCH(items.sku, \"a\")")) {
+            NestedPredicate predicate = predicate(body);
+            PhysicalPlan planned = new EvaluateNestedPredicateInLucene().apply(
+                eval(predicate),
+                context(statsSearchable(Map.of("items.sku", DataType.KEYWORD)))
+            );
 
-        assertThat(
-            new EvaluateNestedPredicateInLucene().apply(eval, context(statsSearchable(Map.of("items.sku", DataType.KEYWORD)))),
-            equalTo(eval)
+            assertThat(body, only(planned).queryBuilder(), is(notNullValue()));
+        }
+    }
+
+    public void testEvalOfAMatchBesideAConjunctThatCanBeNullIsEvaluatedByReadingTheChildren() {
+        NestedPredicate predicate = predicate("MATCH(items.sku, \"a\") AND items.qty > 1");
+        EvalExec eval = eval(predicate);
+        Map<String, DataType> searchable = Map.of("items.sku", DataType.KEYWORD, "items.qty", DataType.LONG);
+
+        assertThat(new EvaluateNestedPredicateInLucene().apply(eval, context(statsSearchable(searchable))), equalTo(eval));
+    }
+
+    public void testANegatedMatchIsPushedAsMustNotExactly() {
+        PushNestedPredicateToSource.Pushed pushed = PushNestedPredicateToSource.push(
+            predicate("MATCH(items.sku, \"a\")"),
+            true,
+            CHILDREN,
+            statsSearchable(Map.of("items.sku", DataType.KEYWORD))
         );
+
+        assertThat(pushed.exact(), is(true));
     }
 
     private static List<String> childClauseFields(QueryBuilder query) {
@@ -784,7 +805,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     private static Map<String, DataType> queryableAsRead(NestedPredicate predicate) {
         Map<String, DataType> queryable = new HashMap<>();
         for (int i = 0; i < predicate.inputs().size(); i++) {
-            queryable.put(predicate.fieldNames().get(i), predicate.inputs().get(i).dataType());
+            queryable.put(predicate.path() + "." + predicate.relativePaths().get(i), predicate.inputs().get(i).dataType());
         }
         return queryable;
     }

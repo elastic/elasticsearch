@@ -14,6 +14,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
@@ -26,7 +27,7 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
-import static org.elasticsearch.xpack.esql.expression.function.FieldAttributeTests.createFieldAttribute;
+import static org.elasticsearch.xpack.esql.expression.function.FieldAttributeTestUtils.createFieldAttribute;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -115,7 +116,8 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
             PlanStreamOutput::writeNamedWriteable,
             in -> in.readNamedWriteable(Expression.class)
         );
-        FieldAttribute title = as(copy.body().references().iterator().next(), FieldAttribute.class);
+        assertThat(copy.body().references(), equalTo(AttributeSet.of(copy.inputs())));
+        FieldAttribute title = as(copy.inputs().getFirst(), FieldAttribute.class);
         TextEsField field = as(title.field(), TextEsField.class);
         assertThat(field.analyzerName(), equalTo("english"));
         assertThat(field.positionIncrementGap(), is(50));
@@ -129,7 +131,7 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
         assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
         assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedPredicate> found = new ArrayList<>();
-        nestedAnalyzer(NestedPredicate.VERSION).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
+        nestedAnalyzer(NestedPredicate.FULL_TEXT).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
         return found.getFirst();
     }
 

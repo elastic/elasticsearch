@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -86,6 +87,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
             if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
                 throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
+            }
+            if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false) {
+                p.forEachExpression(NestedAny.class, any -> {
+                    if (any.body().anyMatch(FullTextFunction.class::isInstance)) {
+                        throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+                    }
+                });
             }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
@@ -217,7 +225,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             relativePaths.add(read.name().substring(NestedScopeField.PREFIX.length() + reads.path().length() + 1));
             FieldAttribute child = field.field() instanceof UnionTypeEsField
                 ? field
-                : new FieldAttribute(attribute.source(), null, null, attribute.name(), scope.leaf());
+                : new FieldAttribute(
+                    attribute.source(),
+                    attribute.name().substring(0, attribute.name().lastIndexOf('.')),
+                    null,
+                    attribute.name(),
+                    scope.leaf()
+                );
             channels.add(child);
             replacement.put(attribute.id(), child);
         }

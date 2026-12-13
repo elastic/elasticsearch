@@ -20,6 +20,7 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -154,6 +155,28 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
 
     public void testMatchOrAComparison() {
         assertSameParents("NESTED_ANY(MATCH(items.note, \"goodbye\") OR items.tag == \"q\")", "a", "e");
+    }
+
+    public void testMatchOnARuntimeFieldUnderTheNestedPathIsRefused() {
+        assertAcked(prepareCreate("runtime_notes").setMapping("""
+            {"runtime": {"items.calc": {"type": "keyword"}},
+             "properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "long"}}}}}
+            """));
+        prepareIndex("runtime_notes").setId("a").setSource("""
+            {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
+        refresh("runtime_notes");
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            for (String query : List.of(
+                "FROM runtime_notes | WHERE NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id",
+                "FROM runtime_notes | EVAL h = NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id, h"
+            )) {
+                Exception e = expectThrows(Exception.class, () -> run(query).close());
+                assertThat(query, e.getMessage(), containsString("NESTED_ANY cannot search [items.calc] with [MATCH]"));
+            }
+        }
+        allowExpensiveQueries(false);
+        assertRows("FROM runtime_notes | WHERE NESTED_ANY(items.calc == \"x\") | KEEP id", List.of(List.of("a")));
     }
 
     private void assertSameParents(String condition, String... expected) {

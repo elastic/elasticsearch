@@ -1854,6 +1854,20 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.missing"), DataType.TEXT));
     }
 
+    public void testNestedRuntimeChildIsNotSearchable() throws IOException {
+        SearchExecutionContext runtime = statsContext("""
+            { "doc": {
+              "runtime": { "items.calc": { "type": "keyword" } },
+              "properties": { "items": { "type": "nested", "properties": { "note": { "type": "text" } } } } } }""");
+        SearchExecutionContext mapped = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": {
+              "calc": { "type": "keyword" } } } } } }""");
+        var field = new FieldAttribute.FieldName("items.calc");
+        assertFalse(SearchContextStats.from(List.of(runtime)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+        assertFalse(SearchContextStats.from(List.of(mapped, runtime)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+        assertTrue(SearchContextStats.from(List.of(mapped)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+    }
+
     public void testNestedChildSearchEligibilityAcrossShards() throws IOException {
         SearchExecutionContext mapped = statsContext("""
             { "doc": { "properties": { "items": { "type": "nested", "properties": { "note": { "type": "text" } } } } } }""");

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
@@ -61,7 +62,19 @@ import static org.hamcrest.Matchers.startsWith;
  *     and nested {@code events} with {@code start}.</li>
  *     <li>{@code ne_orders}: only {@code id}.</li>
  *     <li>{@code ne_lookup}: a lookup index with {@code id} and nested {@code items}.</li>
+ *     <li>{@code ne_lookup_rt}: a lookup index with {@code id}, a runtime {@code long} {@code items.qty} and a {@code long}
+ *     {@code items.calc}, resolved without nested fields as every lookup index is.</li>
  *     <li>{@code ne_conflict}: two indices, one maps {@code items.sub} as an object and the other as nested.</li>
+ *     <li>{@code ne_rt}: nested {@code items} with {@code sku}, and a runtime {@code long} {@code items.calc}.</li>
+ *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
+ *     nested {@code items}.</li>
+ *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
+ *     <li>{@code ne_rt_qty}: {@code id} and nested {@code items}, with a runtime {@code long} {@code items.qty}.</li>
+ *     <li>{@code ne_rt_qty_mix}: {@code ne} and {@code ne_rt_qty}.</li>
+ *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
+ *     nested {@code items}, and the other the other way around.</li>
+ *     <li>{@code ne_rt_cast}: three indices, one defines {@code items.calc} as a runtime {@code long} and the others map it as a
+ *     child of nested {@code items}, a {@code keyword} and a {@code long}.</li>
  *     <li>{@code ne_ts}: a time-series index with nested {@code items}.</li>
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
@@ -383,6 +396,91 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testRuntimeFieldNamedUnderTheCollectionIsNotExpanded() {
+        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne_rt | NESTED_EXPAND items"));
+        assertThat(names(expand.expanded()), contains("items.sku"));
+    }
+
+    public void testRuntimeFieldNamedUnderTheCollectionIsAnOrdinaryColumnAfterExpansion() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt | NESTED_EXPAND items | KEEP id, items.sku, items.calc");
+        assertThat(names(plan.output()), contains("id", "items.sku", "items.calc"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.KEYWORD, DataType.LONG));
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relations::add);
+        assertThat(names(relations.getFirst().output()), hasItem("items.calc"));
+        assertConsistent(plan);
+    }
+
+    public void testRuntimeFieldNamedUnderTheCollectionIsAnOrdinaryColumnBeforeExpansion() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt | WHERE items.calc > 1 | NESTED_EXPAND items | KEEP id, items.calc");
+        assertThat(names(plan.output()), contains("id", "items.calc"));
+        assertThat(names(expand(plan).expanded()), contains("items.sku"));
+    }
+
+    public void testUndeclaredNameStillLoadsFromTheParentNextToARuntimeField() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "SET unmapped_fields=\"load\"; FROM ne_rt | NESTED_EXPAND items | EVAL u = items.undeclared, c = items.calc | KEEP id, u, c"
+        );
+        assertThat(names(expand(plan).expanded()), contains("items.sku"));
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relations::add);
+        assertThat(names(relations.getFirst().output()), hasItems("items.undeclared", "items.calc"));
+    }
+
+    public void testRuntimeFieldInOneIndexAndChildInAnotherDoesNotStopAnExpansionThatDoesNotUseIt() {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | NESTED_EXPAND items | KEEP id");
+            assertThat(index, names(plan.output()), contains("id"));
+        }
+    }
+
+    public void testRuntimeFieldInOneIndexAndChildInAnotherIsKeptAsUnsupported() {
+        for (String index : List.of("ne_rt_mix", "ne_rt_types")) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM " + index + " | NESTED_EXPAND items | KEEP id, items.calc");
+            assertThat(index, names(plan.output()), contains("id", "items.calc"));
+            assertThat(index, types(plan.output()), contains(DataType.KEYWORD, DataType.UNSUPPORTED));
+        }
+    }
+
+    public void testRuntimeFieldInOneIndexAndChildInAnotherIsAnErrorWhenUsed() {
+        for (String query : List.of(
+            "FROM ne_rt_mix | NESTED_EXPAND items | WHERE items.calc > 1 | KEEP id",
+            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s"
+        )) {
+            nestedAnalyzer().error(
+                query,
+                containsString(
+                    "NESTED_EXPAND cannot read [items.calc]: it is a runtime field in some indices and a field of nested [items] in others"
+                )
+            );
+        }
+    }
+
+    public void testRuntimeFieldRenamedOrDroppedBeforeTheExpansionLeavesTheNameToTheChild() {
+        for (String query : List.of(
+            "FROM ne_rt_mix | RENAME items.calc AS saved | NESTED_EXPAND items | KEEP id, saved, items.calc",
+            "FROM ne_rt_mix | DROP items.calc | NESTED_EXPAND items | KEEP id, items.calc"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertThat(query, names(expand(plan).expanded()), hasItem("items.calc"));
+            assertThat(query, types(plan.output()).getLast(), equalTo(DataType.LONG));
+        }
+    }
+
+    public void testLookupJoinColumnNamedLikeARuntimeFieldLeavesTheNameToTheChild() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_rt_mix | LOOKUP JOIN ne_lookup_rt ON id | NESTED_EXPAND items | KEEP id, items.calc"
+        );
+        assertThat(types(plan.output()).getLast(), equalTo(DataType.LONG));
+    }
+
+    public void testNodeThatDoesNotReportRuntimeFieldsStillExpands() {
+        TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
+        assumeTrue("the nested expansion is older than runtime fields in field caps", beforeRuntimeFields.supports(NestedExpand.VERSION));
+        NestedExpand expand = expand(nestedAnalyzer().minimumTransportVersion(beforeRuntimeFields).query("FROM ne | NESTED_EXPAND items"));
+        assertThat(expand.bound(), is(true));
+    }
+
     public void testOlderNode() {
         nestedAnalyzer().minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(NestedExpand.VERSION))
             .error("FROM ne | NESTED_EXPAND items", equalTo("1:25: NESTED_EXPAND requires all nodes to support nested expansion"));
@@ -445,6 +543,132 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 resolution("ne_types", typesIndex("ne_types_a", "integer", "short"), typesIndex("ne_types_b", "keyword", "integer"))
             )
             .addIndex(
+                "ne_rt",
+                resolution(
+                    "ne_rt",
+                    index(
+                        "ne_rt",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_mix",
+                resolution(
+                    "ne_rt_mix",
+                    index(
+                        "ne_rt_mix_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_mix_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.sku", "keyword"),
+                        field("items.calc", "long")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_qty",
+                resolution(
+                    "ne_rt_qty",
+                    index(
+                        "ne_rt_qty",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_qty_mix",
+                resolution(
+                    "ne_rt_qty_mix",
+                    nestedIndex(),
+                    index(
+                        "ne_rt_qty",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_types",
+                resolution(
+                    "ne_rt_types",
+                    index(
+                        "ne_rt_types_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_types_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.calc", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_cross",
+                resolution(
+                    "ne_rt_cross",
+                    index(
+                        "ne_rt_cross_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.a", "long").isRuntimeField(true).build(),
+                        field("items.b", "long")
+                    ),
+                    index(
+                        "ne_rt_cross_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.a", "long"),
+                        new IndexFieldCapabilitiesBuilder("items.b", "long").isRuntimeField(true).build()
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_cast",
+                resolution(
+                    "ne_rt_cast",
+                    index(
+                        "ne_rt_cast_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build()
+                    ),
+                    index(
+                        "ne_rt_cast_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.calc", "keyword")
+                    ),
+                    index("ne_rt_cast_c", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.calc", "long"))
+                )
+            )
+            .addIndex(
                 "ne_price",
                 resolution(
                     "ne_price",
@@ -464,6 +688,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 resolution(
                     "ne_lookup",
                     index("ne_lookup", IndexMode.LOOKUP, field("id", "keyword"), field("items", "nested"), field("items.qty", "long"))
+                )
+            )
+            .addLookupIndex(
+                "ne_lookup_rt",
+                resolution(
+                    "ne_lookup_rt",
+                    index(
+                        "ne_lookup_rt",
+                        IndexMode.LOOKUP,
+                        field("id", "keyword"),
+                        new IndexFieldCapabilitiesBuilder("items.qty", "long").isRuntimeField(true).build(),
+                        field("items.calc", "long")
+                    )
                 )
             )
             .addLookupIndex(
@@ -570,4 +807,5 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     private static List<DataType> types(List<Attribute> attributes) {
         return attributes.stream().map(Attribute::dataType).toList();
     }
+
 }

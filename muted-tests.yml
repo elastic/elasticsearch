@@ -122,6 +122,11 @@ tests:
   - :test:test-clusters:test
   method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
   issue: https://github.com/elastic/elasticsearch/issues/169917
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityTransformMigrationIT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testTransformMigrationFromRcs1ToRcs2AndBack
+  issue: https://github.com/elastic/elasticsearch/issues/169988
 
 # Examples:
 #

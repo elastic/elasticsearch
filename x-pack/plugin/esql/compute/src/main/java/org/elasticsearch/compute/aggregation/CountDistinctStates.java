@@ -367,12 +367,6 @@ final class CountDistinctStates {
             return count;
         }
 
-        private void add(int groupId, int encoded) {
-            final int[] inlinePage = inlinePageForWrite(groupId);
-            final int slot = slot(groupId);
-            add(inlinePage, slot, referenceSlot(inlinePage, slot), encoded);
-        }
-
         private void add(int[] inlinePage, int slot, int reference, int encoded) {
             if (reference >= 0) {
                 addToReference(reference, encoded);
@@ -388,30 +382,36 @@ final class CountDistinctStates {
                     return;
                 }
             }
-            addToReference(moveToTable(inlinePage, slot, slots + 1), encoded);
+            addToReference(moveToTable(inlinePage, slot, MIN_TABLE_LENGTH), encoded);
         }
 
-        private int moveToTable(int[] inlinePage, int slot, int minHashCount) {
+        private int moveToTable(int[] inlinePage, int slot, int tableLength) {
+            ensureReferenceCapacity();
+            reserve(ramOfInts(tableLength));
+            final int reference = referenceCount++;
+            final int[] table = new int[tableLength];
+            int nextSlot = slot;
+            for (; nextSlot < slot + slots; nextSlot++) {
+                final int encoded = inlinePage[nextSlot];
+                if (encoded == 0) {
+                    break;
+                }
+                addEncodedToTable(table, encoded);
+                inlinePage[nextSlot] = 0;
+            }
+            tables[reference] = table;
+            tableSizes[reference] = nextSlot - slot;
+            inlinePage[slot + 1] = reference + 1;
+            return reference;
+        }
+
+        private void ensureReferenceCapacity() {
             if (referenceCount == tables.length) {
                 growTables();
             }
             if (referenceCount == registers.length) {
                 growRegisters();
             }
-            final int count = inlineCount(inlinePage, slot);
-            final int size = Math.min(Math.max(count, minHashCount), threshold);
-            final int tableLen = Math.max(MIN_TABLE_LENGTH, BitUtil.nextHighestPowerOfTwo((int) ((size * 4L + 2) / 3)));
-            reserve(ramOfInts(tableLen));
-            final int reference = referenceCount++;
-            final int[] table = new int[tableLen];
-            for (int i = slot; i < slot + count; i++) {
-                addEncodedToTable(table, inlinePage[i]);
-                inlinePage[i] = 0;
-            }
-            tables[reference] = table;
-            tableSizes[reference] = count;
-            inlinePage[slot + 1] = reference + 1;
-            return reference;
         }
 
         private void growTables() {
@@ -464,28 +464,40 @@ final class CountDistinctStates {
             release(ramOfInts(table.length));
         }
 
-        private int referenceFor(int groupId, int minHashCount) {
-            final int[] inlinePage = inlinePageForWrite(groupId);
-            final int slot = slot(groupId);
-            final int reference = referenceSlot(inlinePage, slot);
-            return reference >= 0 ? reference : moveToTable(inlinePage, slot, minHashCount);
-        }
-
-        private byte[] registersFor(int groupId) {
-            final int reference = referenceFor(groupId, 0);
-            if (registers[reference] == null) {
-                moveToRegisters(reference);
+        private int moveInlineToRegisters(int[] inlinePage, int slot) {
+            ensureReferenceCapacity();
+            final int registerLength = 1 << precision;
+            reserve(ramOfBytes(registerLength));
+            final byte[] groupRegisters = new byte[registerLength];
+            for (int i = slot; i < slot + slots; i++) {
+                final int encoded = inlinePage[i];
+                if (encoded == 0) {
+                    break;
+                }
+                addEncodedToRegisters(groupRegisters, precision, encoded);
+                inlinePage[i] = 0;
             }
-            return registers[reference];
+            final int reference = referenceCount++;
+            registers[reference] = groupRegisters;
+            inlinePage[slot + 1] = reference + 1;
+            return reference;
         }
 
         void merge(int groupId, IntBlock values, BytesRef otherRegisters, int position) {
             if (values.isNull(position)) {
                 return;
             }
+            final int[] inlinePage = inlinePageForWrite(groupId);
+            final int slot = slot(groupId);
+            int reference = referenceSlot(inlinePage, slot);
             if (otherRegisters.length > 0) {
                 assert otherRegisters.length == 1 << precision;
-                final byte[] groupRegisters = registersFor(groupId);
+                if (reference < 0) {
+                    reference = moveInlineToRegisters(inlinePage, slot);
+                } else if (registers[reference] == null) {
+                    moveToRegisters(reference);
+                }
+                final byte[] groupRegisters = registers[reference];
                 for (int i = 0; i < groupRegisters.length; i++) {
                     groupRegisters[i] = (byte) Math.max(groupRegisters[i], otherRegisters.bytes[otherRegisters.offset + i]);
                 }
@@ -495,11 +507,15 @@ final class CountDistinctStates {
             final int count = values.getValueCount(position);
             if (count <= slots) {
                 for (int i = start; i < start + count; i++) {
-                    add(groupId, values.getInt(i));
+                    add(inlinePage, slot, referenceSlot(inlinePage, slot), values.getInt(i));
                 }
                 return;
             }
-            final int reference = referenceFor(groupId, count);
+            if (reference < 0) {
+                final int hashCount = Math.min(count, threshold);
+                final int tableLength = Math.max(MIN_TABLE_LENGTH, BitUtil.nextHighestPowerOfTwo((int) ((hashCount * 4L + 2) / 3)));
+                reference = moveToTable(inlinePage, slot, tableLength);
+            }
             for (int i = start; i < start + count; i++) {
                 addToReference(reference, values.getInt(i));
             }
@@ -515,7 +531,8 @@ final class CountDistinctStates {
             if (reference < 0) {
                 return linearCounting(inlineCount(inlinePage, slot));
             }
-            return registers[reference] != null ? hyperLogLog(registers[reference], precision) : linearCounting(tableSizes[reference]);
+            byte[] groupRegisters = registers[reference];
+            return groupRegisters != null ? hyperLogLog(groupRegisters, precision) : linearCounting(tableSizes[reference]);
         }
 
         void toIntermediate(Block[] blocks, int offset, IntVector selected, DriverContext driverContext) {

@@ -326,6 +326,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         verify(rerouteService, times(1)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
 
         // It stays above the high watermark, but the interval has not elapsed, so the monitor does not retry.
+        long elapsedSinceFirstRerouteMillis = 0;
         try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
@@ -337,7 +338,9 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             );
             final int refreshes = between(1, 3);
             for (int i = 0; i < refreshes; i++) {
-                currentTimeMillis.addAndGet(randomLongBetween(0, (rerouteInterval.millis() - 1) / refreshes));
+                final long deltaMillis = randomLongBetween(1, (rerouteInterval.millis() - 1) / refreshes);
+                elapsedSinceFirstRerouteMillis += deltaMillis;
+                currentTimeMillis.addAndGet(deltaMillis);
                 monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
             }
             mockLog.assertAllExpectationsMatched();
@@ -349,16 +352,35 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
         verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
 
-        // That reroute restarts the interval.
-        currentTimeMillis.addAndGet(randomLongBetween(0, rerouteInterval.millis() - 1));
+        // That reroute restarts the interval: it has now elapsed since the first reroute, but not since the second one.
+        currentTimeMillis.addAndGet(rerouteInterval.millis() - elapsedSinceFirstRerouteMillis);
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
         verifyNoMoreInteractions(rerouteService);
 
         // Once the interval has elapsed since the last reroute, the monitor retries.
-        currentTimeMillis.addAndGet(rerouteInterval.millis());
+        currentTimeMillis.addAndGet(elapsedSinceFirstRerouteMillis);
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
         verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
         verify(rerouteService, times(1)).reroute(eq("estimated heap usages remain above high watermark"), eq(Priority.NORMAL), any());
+        verifyNoMoreInteractions(rerouteService);
+
+        // The second node drops below the low watermark before the interval has elapsed, so the monitor reroutes for it.
+        final long elapsedSinceRetryMillis = randomLongBetween(1, rerouteInterval.millis() - 1);
+        currentTimeMillis.addAndGet(elapsedSinceRetryMillis);
+        usages.putAll(heapMetricsAtPercent(nodeIds.subList(1, 2), () -> between(0, lowWatermarkPercentage - 1)));
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService, times(1)).reroute(eq("estimated heap usages drop below low watermark"), eq(Priority.NORMAL), any());
+        verifyNoMoreInteractions(rerouteService);
+
+        // That reroute restarts the interval, it has now elapsed since the retry, but not since the low watermark reroute.
+        currentTimeMillis.addAndGet(rerouteInterval.millis() - elapsedSinceRetryMillis);
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verifyNoMoreInteractions(rerouteService);
+
+        // Once the interval has elapsed since the low watermark reroute, the monitor retries for the first node.
+        currentTimeMillis.addAndGet(elapsedSinceRetryMillis);
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService, times(2)).reroute(eq("estimated heap usages remain above high watermark"), eq(Priority.NORMAL), any());
         verifyNoMoreInteractions(rerouteService);
     }
 

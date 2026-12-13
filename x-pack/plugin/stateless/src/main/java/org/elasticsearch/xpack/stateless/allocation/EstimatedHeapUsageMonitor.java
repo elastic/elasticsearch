@@ -66,7 +66,8 @@ public class EstimatedHeapUsageMonitor {
     private volatile RatioValue lowWatermark;
     private volatile RatioValue highWatermark;
     private volatile TimeValue minimumRerouteInterval;
-    private volatile long lastRerouteTimeMillis = 0;
+    // Only read and written by onNewInfo, and InternalClusterInfoService serializes refreshes.
+    private long lastRerouteTimeMillis = 0;
     private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingLowWatermark = new AtomicReference<>(Set.of());
     private final AtomicReference<Set<String>> lastKnownNodeIdsExceedingHighWatermark = new AtomicReference<>(Set.of());
 

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
+import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterApi;
@@ -52,6 +53,23 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     public void testEqMatchIsNeitherUseful() {
         BlockMetaData block = dictBlock(5, 5, 0L, 100L, true);
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);
+    }
+
+    public void testEqOnConstantDoubleColumnIsBloomUsefulBecauseMinMaxOmitNaN() {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(5.0, 5.0);
+        stats.setNumNulls(0L);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+        boolean[] dictOut = new boolean[1];
+        boolean[] bloomOut = new boolean[1];
+        FilterLevelUsefulness.fill(
+            FilterApi.eq(FilterApi.doubleColumn(COL), 5.0),
+            List.of(block),
+            new boolean[] { true },
+            dictOut,
+            bloomOut
+        );
+        assertTrue("a hidden NaN row fails the Eq, so the bloom can still drop the group", bloomOut[0]);
     }
 
     public void testEqMissIsNeitherUseful() {

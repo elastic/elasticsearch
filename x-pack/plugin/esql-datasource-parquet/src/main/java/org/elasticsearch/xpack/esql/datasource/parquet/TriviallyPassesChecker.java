@@ -76,40 +76,9 @@ final class TriviallyPassesChecker {
             return columns.get(col.getColumnPath());
         }
 
-        /**
-         * Returns column statistics suitable for reasoning about a comparison whose semantics
-         * fail on null rows (Eq, NotEq, Lt, LtEq, Gt, GtEq, In, NotIn with non-null literals).
-         * The result is non-null only when:
-         * <ul>
-         *   <li>the column exists and stats are populated ({@code !isEmpty} and {@code isNumNullsSet}),</li>
-         *   <li>the stats observed at least one non-null value ({@code hasNonNullValue}),</li>
-         *   <li>the column has no nulls ({@code getNumNulls() == 0}) — a single null row would make
-         *       the predicate return false for that row, breaking the trivial-pass guarantee.</li>
-         * </ul>
-         * The single rawtype suppression here keeps the per-{@code visit} methods clean: callers
-         * use the returned reference to invoke {@link Statistics#compareMinToValue}/{@code compareMaxToValue}
-         * with the operator's typed value.
-         */
-        @SuppressWarnings("rawtypes")
-        private Statistics nonNullableStats(Operators.Column<?> col) {
-            ColumnChunkMetaData chunk = column(col);
-            if (chunk == null) {
-                return null;
-            }
-            Statistics<?> stats = chunk.getStatistics();
-            if (stats == null || stats.isEmpty() || stats.isNumNullsSet() == false) {
-                return null;
-            }
-            if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
-                return null;
-            }
-            return stats;
-        }
-
         // ---------- comparison predicates ----------
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
             T value = eq.getValue();
             if (value == null) {
@@ -117,64 +86,49 @@ final class TriviallyPassesChecker {
                 ColumnChunkMetaData chunk = column(eq.getColumn());
                 return chunk != null && chunk.getValueCount() == numNulls(chunk);
             }
-            Statistics stats = nonNullableStats(eq.getColumn());
-            if (stats == null) {
-                return false;
-            }
-            // min == max == value
-            return stats.compareMinToValue(value) == 0 && stats.compareMaxToValue(value) == 0;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(eq.getColumn()));
+            return rules != null && rules.equal(value);
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.NotEq<T> notEq) {
             T value = notEq.getValue();
+            NonNullableMinMax rules = NonNullableMinMax.of(column(notEq.getColumn()));
             if (value == null) {
                 // NotEq(col, null) == IsNotNull(col): trivially passes iff no nulls.
-                // Intentionally goes through nonNullableStats (which also requires hasNonNullValue)
+                // Intentionally goes through NonNullableMinMax.of (which also requires hasNonNullValue)
                 // so this branch is consistent with the comparison branches: stats with numNulls == 0
                 // but no observed non-null value are too weak to prove "every row is non-null".
-                return nonNullableStats(notEq.getColumn()) != null;
+                return rules != null;
             }
-            Statistics stats = nonNullableStats(notEq.getColumn());
-            if (stats == null) {
-                return false;
-            }
-            // value is strictly outside [min, max]
-            return stats.compareMinToValue(value) > 0 || stats.compareMaxToValue(value) < 0;
+            return rules != null && rules.notEqual(value);
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Lt<T> lt) {
-            Statistics stats = nonNullableStats(lt.getColumn());
-            // max < value
-            return stats != null && stats.compareMaxToValue(lt.getValue()) < 0;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(lt.getColumn()));
+            return rules != null && rules.lessThan(lt.getValue());
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.LtEq<T> ltEq) {
-            Statistics stats = nonNullableStats(ltEq.getColumn());
-            return stats != null && stats.compareMaxToValue(ltEq.getValue()) <= 0;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(ltEq.getColumn()));
+            return rules != null && rules.lessThanOrEqual(ltEq.getValue());
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Gt<T> gt) {
-            Statistics stats = nonNullableStats(gt.getColumn());
-            return stats != null && stats.compareMinToValue(gt.getValue()) > 0;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(gt.getColumn()));
+            return rules != null && rules.greaterThan(gt.getValue());
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.GtEq<T> gtEq) {
-            Statistics stats = nonNullableStats(gtEq.getColumn());
-            return stats != null && stats.compareMinToValue(gtEq.getValue()) >= 0;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(gtEq.getColumn()));
+            return rules != null && rules.greaterThanOrEqual(gtEq.getValue());
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
             Set<T> values = in.getValues();
             if (values == null || values.isEmpty()) {
@@ -182,47 +136,24 @@ final class TriviallyPassesChecker {
             }
             // In(col, set) where the set already includes null is treated like
             // Eq(col, null) || In(col, set\{null}) — handled conservatively here.
-            Statistics stats = nonNullableStats(in.getColumn());
-            if (stats == null) {
-                return false;
-            }
+            NonNullableMinMax rules = NonNullableMinMax.of(column(in.getColumn()));
             // Conservative: trivially passes only if the column has a single distinct value
             // (min == max) and that value is in the set. Stronger conditions exist in theory
             // but are rare in practice and add complexity.
-            for (T candidate : values) {
-                if (candidate == null) {
-                    continue;
-                }
-                if (stats.compareMinToValue(candidate) == 0 && stats.compareMaxToValue(candidate) == 0) {
-                    return true;
-                }
-            }
-            return false;
+            return rules != null && rules.in(values);
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.NotIn<T> notIn) {
             Set<T> values = notIn.getValues();
             if (values == null || values.isEmpty()) {
                 // NotIn(col, {}) is trivially true; but parquet-mr doesn't generate this.
                 return false;
             }
-            Statistics stats = nonNullableStats(notIn.getColumn());
-            if (stats == null) {
-                return false;
-            }
             // Trivially passes when every set value is strictly outside [min, max]: no value in
             // the column can equal any value in the set.
-            for (T candidate : values) {
-                if (candidate == null) {
-                    return false;
-                }
-                if (stats.compareMinToValue(candidate) <= 0 && stats.compareMaxToValue(candidate) >= 0) {
-                    return false;
-                }
-            }
-            return true;
+            NonNullableMinMax rules = NonNullableMinMax.of(column(notIn.getColumn()));
+            return rules != null && rules.notIn(values);
         }
 
         @Override

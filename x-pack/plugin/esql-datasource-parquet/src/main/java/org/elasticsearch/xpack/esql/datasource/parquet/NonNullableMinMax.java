@@ -1,0 +1,126 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.datasource.parquet;
+
+import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.datasources.StatsLeafRules;
+
+import java.util.Set;
+
+/**
+ * Null-safe min/max leaf rules for a Parquet column chunk, shared by {@link TriviallyPassesChecker}
+ * and {@link FilterLevelUsefulness} so the two cannot disagree on when a leaf already matches every row.
+ * The bound comparisons are {@link StatsLeafRules}, which the planner's split classifier also uses.
+ * What Parquet adds here is the proof that the chunk has no nulls, and whether its extrema may omit NaN.
+ */
+final class NonNullableMinMax {
+
+    private final Statistics<?> stats;
+    private final boolean mayHideNaN;
+
+    private NonNullableMinMax(Statistics<?> stats, boolean mayHideNaN) {
+        this.stats = stats;
+        this.mayHideNaN = mayHideNaN;
+    }
+
+    /**
+     * Returns the rules for a chunk only when its statistics can prove a comparison on every row:
+     * populated, at least one observed non-null value, and zero nulls. A single null row fails the
+     * comparison, so any other chunk yields {@code null}.
+     */
+    @Nullable
+    static NonNullableMinMax of(@Nullable ColumnChunkMetaData chunk) {
+        if (chunk == null) {
+            return null;
+        }
+        Statistics<?> stats = chunk.getStatistics();
+        if (stats == null || stats.isEmpty() || stats.isNumNullsSet() == false) {
+            return null;
+        }
+        if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
+            return null;
+        }
+        return new NonNullableMinMax(stats, mayOmitNaN(chunk));
+    }
+
+    /** Float, double, and float16 statistics do not include NaN in min/max. */
+    static boolean mayOmitNaN(ColumnChunkMetaData chunk) {
+        PrimitiveTypeName type = chunk.getPrimitiveType().getPrimitiveTypeName();
+        return type == PrimitiveTypeName.FLOAT
+            || type == PrimitiveTypeName.DOUBLE
+            || chunk.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
+    }
+
+    boolean greaterThan(Comparable<?> value) {
+        return StatsLeafRules.greaterThan(minVs(value), mayHideNaN);
+    }
+
+    boolean greaterThanOrEqual(Comparable<?> value) {
+        return StatsLeafRules.greaterThanOrEqual(minVs(value), mayHideNaN);
+    }
+
+    boolean lessThan(Comparable<?> value) {
+        return StatsLeafRules.lessThan(maxVs(value), mayHideNaN);
+    }
+
+    boolean lessThanOrEqual(Comparable<?> value) {
+        return StatsLeafRules.lessThanOrEqual(maxVs(value), mayHideNaN);
+    }
+
+    boolean equal(Comparable<?> value) {
+        return StatsLeafRules.equal(minVs(value), maxVs(value), mayHideNaN);
+    }
+
+    boolean notEqual(Comparable<?> value) {
+        return StatsLeafRules.notEqual(minVs(value), maxVs(value));
+    }
+
+    /**
+     * {@code col IN (values)} holds for every row only when the column has a single distinct value
+     * and that value is in the set. Null members are ignored.
+     */
+    boolean in(Set<? extends Comparable<?>> values) {
+        for (Comparable<?> candidate : values) {
+            if (candidate != null && equal(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code col NOT IN (values)} holds for every row only when no member can equal a column value.
+     * A null member makes the result unknowable, and a hidden NaN row could equal a NaN member
+     * ({@code IN} compares with {@code Double.compare}), so neither matches.
+     */
+    boolean notIn(Set<? extends Comparable<?>> values) {
+        if (mayHideNaN) {
+            return false;
+        }
+        for (Comparable<?> candidate : values) {
+            if (candidate == null || notEqual(candidate) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private int minVs(Comparable value) {
+        return ((Statistics) stats).compareMinToValue(value);
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private int maxVs(Comparable value) {
+        return ((Statistics) stats).compareMaxToValue(value);
+    }
+}

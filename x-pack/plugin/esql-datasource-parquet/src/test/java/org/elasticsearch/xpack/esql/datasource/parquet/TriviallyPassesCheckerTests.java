@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
@@ -257,6 +258,30 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
         block.addColumn(ccm);
         assertTrue(TriviallyPassesChecker.check(FilterApi.gtEq(FilterApi.longColumn(COL), 50L), block));
         assertFalse(TriviallyPassesChecker.check(FilterApi.gtEq(FilterApi.longColumn(COL), 150L), block));
+    }
+
+    // ----- floating point: min/max omit NaN -----
+
+    public void testDoubleOrderedAndEqComparisonsDoNotTriviallyPassBecauseMinMaxOmitNaN() {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(5.0, 5.0);
+        stats.setNumNulls(0L);
+        BlockMetaData block = blockWithStats(stats, 100L);
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(FilterApi.doubleColumn(COL), 4.0), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.ltEq(FilterApi.doubleColumn(COL), 5.0), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.eq(FilterApi.doubleColumn(COL), 5.0), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0)), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notIn(FilterApi.doubleColumn(COL), Set.of(99.0)), block));
+    }
+
+    public void testDoubleNotEqStillTriviallyPassesOutsideRange() {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(5.0, 9.0);
+        stats.setNumNulls(0L);
+        BlockMetaData block = blockWithStats(stats, 100L);
+        // A hidden NaN row also satisfies NaN != 99.0.
+        assertTrue(TriviallyPassesChecker.check(FilterApi.notEq(FilterApi.doubleColumn(COL), 99.0), block));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notEq(FilterApi.doubleColumn(COL), 6.0), block));
     }
 
     // ----- helpers -----

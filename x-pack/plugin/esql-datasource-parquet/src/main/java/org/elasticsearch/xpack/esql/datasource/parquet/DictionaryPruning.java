@@ -456,8 +456,7 @@ final class DictionaryPruning {
 
         /** Float, double, and float16 statistics do not include NaN in min/max. */
         private static boolean mayOmitNaN(ColumnChunkMetaData meta) {
-            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-            return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
+            return NonNullableMinMax.mayOmitNaN(meta);
         }
 
         private static boolean nanLiteral(ColumnChunkMetaData meta, Object value) {

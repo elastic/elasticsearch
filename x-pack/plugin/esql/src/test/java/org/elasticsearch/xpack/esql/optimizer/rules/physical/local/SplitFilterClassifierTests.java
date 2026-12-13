@@ -141,6 +141,11 @@ public class SplitFilterClassifierTests extends ESTestCase {
         assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_CONST_42));
     }
 
+    public void testNotEqualsMatchWhenLiteralOutsideRange() {
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(99L)), STATS_10_20));
+        assertEquals(MATCH, classify(notEqualsOf(AGE, of(5L)), STATS_10_20));
+    }
+
     public void testNotEqualsMiss() {
         assertEquals(MISS, classify(notEqualsOf(AGE, of(42L)), STATS_CONST_42));
     }

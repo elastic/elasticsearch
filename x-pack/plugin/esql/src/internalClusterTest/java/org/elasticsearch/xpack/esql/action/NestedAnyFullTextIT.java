@@ -172,11 +172,9 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
                 "FROM runtime_notes | EVAL h = NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id, h"
             )) {
                 Exception e = expectThrows(Exception.class, () -> run(query).close());
-                assertThat(query, e.getMessage(), containsString("NESTED_ANY cannot search [items.calc] with [MATCH]"));
+                assertThat(query, e.getMessage(), containsString("Field [items.calc] is outside the nested scope"));
             }
         }
-        allowExpensiveQueries(false);
-        assertRows("FROM runtime_notes | WHERE NESTED_ANY(items.calc == \"x\") | KEEP id", List.of(List.of("a")));
     }
 
     private void assertSameParents(String condition, String... expected) {

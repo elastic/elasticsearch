@@ -8,6 +8,13 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -1388,6 +1395,44 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertFalse(
             support.pushFilters(List.of(new MvLess(Source.EMPTY, attr("flag", DataType.BOOLEAN), boolLit(true)))).hasPushedFilter()
         );
+    }
+
+    public void testCompoundOrWithNestedAndColumnValuedInTranslatesSafely() {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("a")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("b")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("c")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("d")
+            .named("compound_in_schema");
+
+        Attribute kwA = attr("a", DataType.KEYWORD);
+        Attribute kwB = attr("b", DataType.KEYWORD);
+        Attribute kwC = attr("c", DataType.KEYWORD);
+        Attribute kwD = attr("d", DataType.KEYWORD);
+        Expression kwOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new GreaterThan(Source.EMPTY, kwA, keywordLit("10.0.0.1"), null),
+                new In(Source.EMPTY, kwB, List.of(keywordLit("10.0.0.2"), kwC))
+            ),
+            new LessThan(Source.EMPTY, kwD, keywordLit("10.0.0.3"), null)
+        );
+        FilterPushdownSupport.PushdownResult kwResult = support.pushFilters(List.of(kwOr));
+        assertTrue(kwResult.hasPushedFilter());
+        FilterPredicate expected = FilterApi.or(
+            FilterApi.gt(FilterApi.binaryColumn("a"), Binary.fromString("10.0.0.1")),
+            FilterApi.lt(FilterApi.binaryColumn("d"), Binary.fromString("10.0.0.3"))
+        );
+        assertEquals(expected, ((ParquetPushedExpressions) kwResult.pushedFilter()).toFilterPredicate(schema));
     }
 
     // --- helpers ---

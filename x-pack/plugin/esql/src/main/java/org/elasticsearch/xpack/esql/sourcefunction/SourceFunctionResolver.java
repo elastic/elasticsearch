@@ -375,8 +375,8 @@ public class SourceFunctionResolver {
                 + function
                 + "] answered more than one place with the same "
                 + what
-                + ", which cannot stand in both. A call under several FORK branches or LET references is asked"
-                + " once per place, and each place needs its own"
+                + ", which cannot stand in both. Each call in a source list, each FORK branch and each LET reference"
+                + " is asked on its own, and each place needs its own"
         );
     }
 }

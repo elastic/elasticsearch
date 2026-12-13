@@ -895,7 +895,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new Caching(), plan));
 
         assertThat(e.getMessage(), containsString("source function [caching] answered more than one place"));
-        assertThat(e.getMessage(), containsString("FORK branches or LET references"));
+        assertThat(e.getMessage(), containsString("each FORK branch and each LET reference"));
     }
 
     /** The discriminating half: that same cached relation under a single call stands, because it is in one place. */

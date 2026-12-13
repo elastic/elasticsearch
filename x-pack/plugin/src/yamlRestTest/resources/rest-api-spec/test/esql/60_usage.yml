@@ -564,15 +564,16 @@ setup:
   - gt: { esql.fillnull.value.null: $fillnull_null_counter }
   - gt: { esql.fillnull.value.literal: $fillnull_literal_counter }
 
-  # A query the esql.query.max_fillnull_fields cap turns away is counted under fillnull.rejected. The cap is
-  # reset before asserting so a failure here cannot leak the lowered cap into later tests.
+  # A query the esql.query.max_fillnull_fields cap turns away is counted under fillnull.rejected. The lowered cap is
+  # restored immediately after the rejected query, before the assertion below, so a failing assertion can never leak it
+  # into later tests.
   - do:
       cluster.put_settings:
         body:
           persistent:
             esql.query.max_fillnull_fields: 1
   - do:
-      catch: bad_request
+      catch: /FILLNULL would fill .* exceeding/
       esql.query:
         body:
           query: 'from test | fillnull DEFAULT ON *'

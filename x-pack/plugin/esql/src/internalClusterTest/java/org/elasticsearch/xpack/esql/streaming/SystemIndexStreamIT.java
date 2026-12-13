@@ -27,6 +27,7 @@ import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -37,6 +38,8 @@ import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
@@ -55,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.fromSeq;
@@ -372,12 +376,76 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         assertThat(statusOnEachCopy(streamId), contains(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.COMPLETE));
     }
 
+    public void testOnFinishedWaitsForBulksInFlightAfterAFailedRow() throws Exception {
+        PlainActionFuture<Exception> failure = new PlainActionFuture<>();
+        var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        // the final status fails to serialize, after the started metadata was sent
+        List<ColumnInfo> columns = List.of(new ColumnInfo() {
+            private final AtomicInteger calls = new AtomicInteger();
+
+            @Override
+            public XContentBuilder toXContent(XContentBuilder builder, ToXContent.Params params) throws IOException {
+                if (calls.incrementAndGet() > 1) {
+                    throw new IllegalStateException("simulated serialization failure");
+                }
+                return new ColumnInfoImpl("value", "integer", null).toXContent(builder, params);
+            }
+
+            @Override
+            public String name() {
+                return "value";
+            }
+
+            @Override
+            public String outputType() {
+                return "integer";
+            }
+
+            @Override
+            public void writeTo(StreamOutput out) {
+                throw new UnsupportedOperationException();
+            }
+        });
+
+        List<CheckedRunnable<Exception>> held = holdTheNextWriteToTheStreamIndex("[p]");
+        var finished = new SubscribableListener<Void>();
+        String streamId;
+        try {
+            streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, randomZone(), columns, Map.of(), List.of());
+            assertBusy(() -> {
+                synchronized (held) {
+                    assertThat("the bulk of the started metadata is held", held.size(), equalTo(1));
+                }
+            });
+            writer.onFinished(finished);
+            writer.markComplete(false, 10);
+            assertThat(safeGet(failure).getMessage(), containsString("simulated serialization failure"));
+            assertFalse("the bulk of the started metadata is still in flight", finished.isDone());
+        } finally {
+            synchronized (held) {
+                for (CheckedRunnable<Exception> write : held) {
+                    write.run();
+                }
+                held.clear();
+            }
+        }
+        assertThat(safeAwaitFailure(Void.class, finished::addListener), instanceOf(IllegalStateException.class));
+        // the started metadata was stored before the writer reported it writes nothing more
+        assertThat(readMetadata(streamId).status(), equalTo(StreamMetadata.Status.RUNNING));
+    }
+
     private List<CheckedRunnable<Exception>> holdTheNextReplicaWriteToTheStreamIndex() {
+        return holdTheNextWriteToTheStreamIndex("[r]");
+    }
+
+    private List<CheckedRunnable<Exception>> holdTheNextWriteToTheStreamIndex(String phase) {
         List<CheckedRunnable<Exception>> held = new ArrayList<>();
         AtomicBoolean taken = new AtomicBoolean();
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node)
-                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[r]", (handler, request, channel, task) -> {
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + phase, (handler, request, channel, task) -> {
                     boolean toTheStreamIndex = request instanceof TransportReplicationAction.ConcreteShardRequest<?> concrete
                         && concrete.getRequest() instanceof BulkShardRequest bulk
                         && bulk.index().startsWith(INDEX);

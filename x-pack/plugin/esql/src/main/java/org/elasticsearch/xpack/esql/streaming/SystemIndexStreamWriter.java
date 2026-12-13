@@ -196,8 +196,8 @@ public class SystemIndexStreamWriter {
 
     /**
      * Completes the listener once this writer writes nothing more: when the bulk with the final status is acknowledged, so every copy,
-     * primary and replica, has it, or with the failure when the writer fails. A writer that is never terminated and does not fail never
-     * completes it.
+     * primary and replica, has it, or with the failure when the writer fails, once the bulks it sent before have settled. A writer that
+     * is never terminated and does not fail never completes it.
      */
     public void onFinished(ActionListener<Void> listener) {
         finished.addListener(listener);
@@ -221,10 +221,22 @@ public class SystemIndexStreamWriter {
     private void reportFailure() {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
-            // A failed writer writes nothing more, whether or not the stream was terminated.
-            finished.onFailure(failure);
+            finishAfterFailure();
             onFailure.accept(failure);
         }
+    }
+
+    private void finishAfterFailure() {
+        // A failed writer writes nothing more, but a bulk it sent before may still be in flight: finished completes once the bulk
+        // writer is done. A terminated writer has asked for that already.
+        synchronized (this) {
+            if (terminated) {
+                return;
+            }
+            terminated = true;
+            producer.close();
+        }
+        writer.finish(finished);
     }
 
     private void runWaiting(boolean force) {

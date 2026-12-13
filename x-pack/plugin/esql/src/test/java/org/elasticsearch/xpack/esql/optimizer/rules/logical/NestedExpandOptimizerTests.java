@@ -16,12 +16,15 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -213,7 +216,34 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
-        assertThat(fieldNames(local), hasItem("items.small"));
+        Eval eval = local.collect(Eval.class).getFirst();
+        assertTrue(eval.fields().getFirst().child().anyMatch(e -> e instanceof Attribute a && a.name().equals("items.small")));
+    }
+
+    public void testEmptyStringOnAKeywordChildReadsAsNullWhereTheIndexReadsItSo() {
+        LogicalPlan local = localPlan(
+            nestedPlan("FROM ne | NESTED_EXPAND items | WHERE items.sku == \"\"" + KEEP),
+            emptyStringReadsAsNull("items.sku")
+        );
+        var isNull = as(local.collect(Filter.class).getFirst().condition(), IsNull.class);
+        assertThat(Expressions.name(isNull.field()), equalTo("items.sku"));
+    }
+
+    public void testNotEmptyStringOnAKeywordChildReadsAsNotNullWhereTheIndexReadsItSo() {
+        LogicalPlan local = localPlan(
+            nestedPlan("FROM ne | NESTED_EXPAND items | WHERE items.sku != \"\"" + KEEP),
+            emptyStringReadsAsNull("items.sku")
+        );
+        var isNotNull = as(local.collect(Filter.class).getFirst().condition(), IsNotNull.class);
+        assertThat(Expressions.name(isNotNull.field()), equalTo("items.sku"));
+    }
+
+    public void testEmptyStringOnAKeywordChildIsLeftAloneWhereTheIndexKeepsIt() {
+        LogicalPlan local = localPlan(
+            nestedPlan("FROM ne | NESTED_EXPAND items | WHERE items.sku == \"\"" + KEEP),
+            emptyStringReadsAsNull("id")
+        );
+        as(local.collect(Filter.class).getFirst().condition(), Equals.class);
     }
 
     public void testLocalOptimizerKeepsAChildTheExpansionConverts() {
@@ -225,14 +255,32 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     /** A data node's stats count a field of a nested object as not extractable from its parent, so none exists there. */
     private static LogicalPlan localPlan(LogicalPlan plan) {
-        var stats = new EsqlTestUtils.TestSearchStats() {
+        return localPlan(plan, new EsqlTestUtils.TestSearchStats());
+    }
+
+    private static LogicalPlan localPlan(LogicalPlan plan, EsqlTestUtils.TestSearchStats stats) {
+        var childless = new EsqlTestUtils.TestSearchStats() {
             @Override
             public boolean exists(FieldAttribute.FieldName field) {
                 return field.string().startsWith("items.") == false && field.string().startsWith("$$items.") == false;
             }
+
+            @Override
+            public boolean emptyStringReadsAsNull(FieldAttribute.FieldName field) {
+                return stats.emptyStringReadsAsNull(field);
+            }
         };
-        return new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), stats))
+        return new LocalLogicalPlanOptimizer(new LocalLogicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), childless))
             .localOptimize(plan);
+    }
+
+    private static EsqlTestUtils.TestSearchStats emptyStringReadsAsNull(String field) {
+        return new EsqlTestUtils.TestSearchStats() {
+            @Override
+            public boolean emptyStringReadsAsNull(FieldAttribute.FieldName name) {
+                return name.string().equals(field);
+            }
+        };
     }
 
     private static List<String> fieldNames(LogicalPlan plan) {

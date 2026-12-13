@@ -6138,10 +6138,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 if (ImplicitCastAggregateMetricDoubles.hasNativeSupport(aggFunc, isTimeSeries)) {
                     return aggFunc;
                 }
-                if (field instanceof FieldAttribute fa && fa.field().getDataType() == AGGREGATE_METRIC_DOUBLE) {
+                if (field.resolved() && field.dataType() == AGGREGATE_METRIC_DOUBLE) {
                     Expression newField = FromAggregateMetricDouble.withMetric(
-                        fa.source(),
-                        fa,
+                        field.source(),
+                        field,
                         AggregateMetricDoubleBlockBuilder.Metric.DEFAULT
                     );
                     List<Expression> children = new ArrayList<>(aggFunc.children());

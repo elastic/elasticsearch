@@ -1452,12 +1452,8 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [nested_expand]
-        - method: POST
-          path: /_query
-          parameters: []
           capabilities: [nested_expand_fulltext_columns]
-      reason: "NESTED_EXPAND is snapshot-only"
+      reason: "Expanded children are plain columns only on nodes with this behavior"
   - do:
       allowed_warnings:
         - "Parameter [default_metric] is deprecated and will be removed in a future version"
@@ -1506,6 +1502,11 @@ setup:
         body:
           query: 'FROM ne_columns | NESTED_EXPAND items | STATS mx = MAX(items.m) | LIMIT 10'
   - match: { values.0.0: 4.0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_columns | NESTED_EXPAND items | STATS sd = STD_DEV(items.m), md = MEDIAN(items.m) | LIMIT 10'
+  - length: { values: 1 }
   - do:
       esql.query:
         body:
@@ -2017,3 +2018,40 @@ setup:
           query: 'FROM ne_code_leaf, ne_code_object | NESTED_EXPAND items | WHERE items.code == "x" | KEEP items.code, items.code.label | LIMIT 10'
   - length: { values: 1 }
   - match: { values.0: ["x", null] }
+
+---
+"An empty string compared to a keyword child reads as null where the index maps empty strings to null":
+  - do:
+      indices.create:
+        index: ne_empty_tag
+        body:
+          settings:
+            number_of_shards: 1
+            index.mapping.empty_keyword_string_as_null: true
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  tag:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_empty_tag", "_id": "a" } }
+          - { "id": "a", "items": [ { "tag": "" }, { "tag": "t" } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_empty_tag | NESTED_EXPAND items | WHERE items.tag == "" | KEEP id, items.tag | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", null] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_empty_tag | NESTED_EXPAND items | WHERE items.tag != "" | KEEP id, items.tag | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "t"] }

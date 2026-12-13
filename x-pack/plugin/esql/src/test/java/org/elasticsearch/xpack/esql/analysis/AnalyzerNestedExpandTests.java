@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -264,6 +265,13 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     public void testTextExpandedChildWithUnreportedAnalyzerStaysAField() {
         Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
         assertThat(legacy, instanceOf(FieldAttribute.class));
+    }
+
+    public void testNonNativeAggregationOnAnAggregateMetricDoubleChildReadsItsDefaultMetric() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_metric | NESTED_EXPAND items | STATS s = STD_DEV(items.m)");
+        List<FromAggregateMetricDouble> reads = new ArrayList<>();
+        plan.forEachExpressionDown(FromAggregateMetricDouble.class, reads::add);
+        assertThat(reads, hasSize(1));
     }
 
     public void testNumericExpandedChildIsAColumn() {
@@ -577,6 +585,19 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             )
             .addIndex("ne_text", resolution("ne_text", textIndex()))
+            .addIndex(
+                "ne_metric",
+                resolution(
+                    "ne_metric",
+                    index(
+                        "ne_metric",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.m", "aggregate_metric_double")
+                    )
+                )
+            )
             .addIndex("ne_ts", resolution("ne_ts", timeSeriesIndex()))
             .addLookupIndex(
                 "ne_lookup",

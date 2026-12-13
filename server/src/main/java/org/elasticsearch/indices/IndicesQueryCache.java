@@ -312,6 +312,8 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         for (IndexReader.CacheKey coreKey : coreCacheKeys) {
             cache.clearCoreCacheKey(coreKey);
         }
+        // clearCoreCacheKey only marks the keys. cleanUp() removes their entries.
+        cache.cleanUp();
 
         // This cache stores two things: filters, and doc id sets. Calling
         // clear only removes the doc id sets, but if we reach the situation

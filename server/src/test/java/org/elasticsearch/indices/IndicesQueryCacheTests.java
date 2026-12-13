@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -618,6 +619,68 @@ public class IndicesQueryCacheTests extends ESTestCase {
         assertEquals(0L, stats2.getMissCount());
         assertEquals(0L, stats2.getMemorySizeInBytes());
 
+        cache.close(); // this triggers some assertions
+    }
+
+    public void testClearIndexRemovesOnlyThatIndex() throws IOException {
+        Directory dir1 = newDirectory();
+        IndexWriter w1 = new IndexWriter(dir1, newIndexWriterConfig());
+        w1.addDocument(new Document());
+        DirectoryReader r1 = DirectoryReader.open(w1);
+        w1.close();
+        ShardId shard1 = new ShardId("index1", "_na_", 0);
+        r1 = ElasticsearchDirectoryReader.wrap(r1, shard1);
+        IndexSearcher s1 = new IndexSearcher(r1);
+        s1.setQueryCachingPolicy(TrivialQueryCachingPolicy.ALWAYS);
+
+        Directory dir2 = newDirectory();
+        IndexWriter w2 = new IndexWriter(dir2, newIndexWriterConfig());
+        w2.addDocument(new Document());
+        DirectoryReader r2 = DirectoryReader.open(w2);
+        w2.close();
+        ShardId shard2 = new ShardId("index2", "_na_", 0);
+        r2 = ElasticsearchDirectoryReader.wrap(r2, shard2);
+        IndexSearcher s2 = new IndexSearcher(r2);
+        s2.setQueryCachingPolicy(TrivialQueryCachingPolicy.ALWAYS);
+
+        // Both shards cache the same query, so both entries land in one partition. A size of 32 gives 16 partitions of 2 entries each.
+        Settings settings = Settings.builder()
+            .put(IndicesQueryCache.INDICES_CACHE_QUERY_COUNT_SETTING.getKey(), 32)
+            .put(IndicesQueryCache.INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING.getKey(), true)
+            .build();
+        IndicesQueryCache cache = new IndicesQueryCache(settings);
+        s1.setQueryCache(cache);
+        s2.setQueryCache(cache);
+
+        assertEquals(1, s1.count(new DummyQuery(0)));
+        assertEquals(1, s2.count(new DummyQuery(0)));
+        assertEquals(2L, cache.getCache().getCacheSize());
+        assertEquals(1L, cache.getStats(shard1, () -> 0L).getCacheSize());
+        QueryCacheStats stats2 = cache.getStats(shard2, () -> 0L);
+        assertEquals(1L, stats2.getCacheSize());
+        assertThat(stats2.getMemorySizeInBytes(), greaterThan(0L));
+
+        // The clear cache API and closing an index both clear the index this way. Only index1's entry is removed and index2's stays.
+        cache.clearIndex("index1");
+
+        assertEquals(1L, cache.getCache().getCacheSize());
+        QueryCacheStats stats1 = cache.getStats(shard1, () -> 0L);
+        assertEquals(0L, stats1.getCacheSize());
+        assertEquals(0L, stats1.getMemorySizeInBytes());
+        assertEquals(1L, cache.getStats(shard2, () -> 0L).getCacheSize());
+        assertEquals(stats2.getMemorySizeInBytes(), cache.getStats(shard2, () -> 0L).getMemorySizeInBytes());
+
+        // Clearing the last index empties the cache
+        cache.clearIndex("index2");
+
+        assertEquals(0L, cache.getCache().getCacheSize());
+        stats2 = cache.getStats(shard2, () -> 0L);
+        assertEquals(0L, stats2.getCacheSize());
+        assertEquals(0L, stats2.getMemorySizeInBytes());
+
+        IOUtils.close(r1, dir1, r2, dir2);
+        cache.onClose(shard1);
+        cache.onClose(shard2);
         cache.close(); // this triggers some assertions
     }
 

@@ -67,6 +67,11 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertFalse(bloom[0]);
     }
 
+    public void testEqOnConstantColumnWithNullsStaysBloomUseful() {
+        BlockMetaData block = dictBlock(5, 5, 1L, 100L, true);
+        assertTrue(bloomUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block)[0]);
+    }
+
     public void testEqMissIsNeitherUseful() {
         BlockMetaData block = dictBlock(10, 20, 0L, 100L, true);
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);

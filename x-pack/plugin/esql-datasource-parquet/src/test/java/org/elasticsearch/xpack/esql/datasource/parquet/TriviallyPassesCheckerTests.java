@@ -35,7 +35,9 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -174,6 +176,24 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
     public void testInDoesNotTriviallyPassWhenColumnHasNulls() {
         BlockMetaData block = blockWithIntStats(5, 5, 1L, 50L);
         assertFalse(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), Set.of(5, 10)), block));
+    }
+
+    public void testInIgnoresNullMemberWhenAnotherMemberMatchesConstantColumn() {
+        BlockMetaData block = blockWithIntStats(5, 5, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList(5, null));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), values), block));
+    }
+
+    public void testInWithOnlyNullMemberDoesNotTriviallyPass() {
+        BlockMetaData block = blockWithIntStats(5, 5, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList((Integer) null));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), values), block));
+    }
+
+    public void testNotInWithNullMemberDoesNotTriviallyPass() {
+        BlockMetaData block = blockWithIntStats(5, 9, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList(99, null));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notIn(FilterApi.intColumn(COL), values), block));
     }
 
     public void testNotInTriviallyPassesWhenSetEntirelyOutsideRange() {

@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateTests;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -70,6 +71,19 @@ public class NestedPredicateLuceneTests extends ESTestCase {
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
         NestedPredicate predicate = predicate(EQUALS_A);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertIsTheNestedQueryForSkuA(translation.query());
+    }
+
+    public void testAPredicateOverReferenceInputsTranslatesToTheSameNestedQuery() {
+        NestedPredicate predicate = NestedPredicateTests.boundOverReferences(predicate(EQUALS_A));
 
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
             predicate,

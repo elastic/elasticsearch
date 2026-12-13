@@ -57,23 +57,23 @@ import java.util.UUID;
  *
  * <h2>Reuse at merge</h2>
  * With dimensionality reduction, a merge keeps the W of one of its inputs as-is, with its id, if W was learned from a full
- * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: the subspace it spans must retain at least
- * {@code 1 - tolerance} of the energy of the merged training sample, centered by cluster, that a short refinement of it
- * retains (the two multiplications a warm start runs). A rotation within the subspace doesn't change the energy, and the
- * comparison is relative to the merged vectors, so it doesn't depend on their scale or spectrum. Of several such inputs, the
- * W used by the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts,
- * is not refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from
- * scratch does (#160522). The subspace refined from W can stay where W is, though, when the new data's directions are
- * orthogonal to W's subspace, as W's subspace is then nearly invariant under the merged second-moment matrix. So W must also
- * retain at least {@code 1 - retainedEnergyTolerance} of its recorded retained energy (see {@link #retainedEnergy}) on the
- * merged sample, which such a shift brings down.
+ * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: on the merged training sample, centered by
+ * cluster, the subspace it spans must retain at least {@code 1 - retainedEnergyTolerance} (5%, experimental) of its recorded
+ * retained energy (see {@link #retainedEnergy}). A rotation within the subspace doesn't change the energy, and the comparison
+ * is of fractions of each sample's energy, so it doesn't depend on the vectors' scale. Of several such inputs, the W used by
+ * the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts, is not
+ * refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from scratch
+ * does (#160522). A shift between embedding models brings the fraction down (the flush check measured 0.51 of the recorded
+ * value), and so does a shift to directions orthogonal to W's subspace, which a refinement of W would not follow, as W's
+ * subspace is then nearly invariant under the merged second-moment matrix.
+ * <p>
+ * W is not compared with the subspace refined from it on the merged sample. That subspace is fitted to the sample it is
+ * compared on, so it retains more of it than any W learned from other vectors of the same distribution: by more than 2% on
+ * merges of a few thousand vectors, and on msmarco (1024 to 512 dimensions) even on full samples. Such a comparison
+ * rejected W on merges of vectors W fit, each of which then learned its own, leaving a shard with many distinct W.
  * <p>
  * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
  * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
- * <p>
- * The tolerance, 2%, is experimental: on Cohere, GIST and dbpedia, merges of vectors from one distribution retained
- * 0.989-0.997 of the refined energy, and merges across a shift between embedding models 0.867-0.930. As the comparison is
- * with a short refinement rather than the best subspace, a strong shift is caught and a mild one may not be.
  *
  * <h2>Sharing across a shard's segments</h2>
  * The segments of a shard share one W per field, so that a search projects its query once (see
@@ -84,7 +84,7 @@ import java.util.UUID;
  *     (5%, experimental) of its recorded retained energy: 0.986-0.996 on Cohere, GIST and dbpedia, 0.51 after a shift between
  *     embedding models. This costs well under 1% of learning W, as no second-moment matrix is built. A flush too small to
  *     learn W from uses the seeded projection, to store only the seed.</li>
- *     <li>A merge tries the shared W first, with the checks above.</li>
+ *     <li>A merge tries the shared W first, with the check above.</li>
  *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
  *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
  *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a

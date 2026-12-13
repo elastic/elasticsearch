@@ -53,9 +53,6 @@ public class AshPostingsListWriter {
 
     private static final Logger logger = LogManager.getLogger(AshPostingsListWriter.class);
 
-    /** The tolerance of a merge's check that an input W fits the merged vectors, see {@link AshProjectionMatrix}. */
-    static final double REUSE_ENERGY_TOLERANCE = 0.02;
-
     /**
      * The fraction of the energy a W retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) that
      * it may fall short by on a segment's vectors and still be used for the segment, by a flush or a merge.
@@ -204,8 +201,6 @@ public class AshPostingsListWriter {
                 originalDim,
                 centroidGetter,
                 matrix,
-                WARM_START_REFINE_ITERATIONS,
-                REUSE_ENERGY_TOLERANCE,
                 RETAINED_ENERGY_TOLERANCE
             );
             case ProjectionSource.WarmStart(AshProjectionMatrix matrix) -> ashQuantizer.trainWarmStart(

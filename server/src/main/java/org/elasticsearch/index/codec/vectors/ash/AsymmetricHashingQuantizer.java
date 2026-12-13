@@ -462,10 +462,10 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
-     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
-     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
-     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
+     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - retainedEnergyTolerance} of the
+     * fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) on the segment's training
+     * sample, or if there is nothing to check it on: too few vectors, or no variance in them; otherwise a new W learned from
+     * the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -473,38 +473,60 @@ public final class AsymmetricHashingQuantizer {
         int originalDim,
         CheckedIntFunction<float[], IOException> centroids,
         AshProjectionMatrix candidate,
-        int refineIterations,
-        double tolerance,
         double retainedEnergyTolerance
     ) throws IOException {
-        Refinement refinement = refine(vectors, count, originalDim, centroids, candidate, refineIterations);
-        if (refinement == null) {
+        TrainingSample sample = trainingSample(vectors, count, originalDim, centroids, candidate);
+        if (sample == null) {
             return unchangedProjection(candidate);
         }
-        int nDims = nDims(originalDim);
-        double candidateEnergy = refinement.inheritedEnergy();
-        double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
-        double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
-        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
-            && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
+        double retained = retainedFraction(sample.secondMoment(), candidate.wT(), originalDim, nDims(originalDim));
+        boolean fits = retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
         logger.debug(
-            "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
-                + " learned, [{}]",
+            "ASH reuse check: candidate [{}] retains [{}] of what it retained when learned, [{}]",
             candidate.id(),
-            candidateEnergy / refinedEnergy,
             retained / candidate.retainedEnergy(),
             fits ? "reused" : "replaced"
         );
         return fits
             ? unchangedProjection(candidate)
-            : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
+            : learnedFrom(sample.secondMoment(), sample.size(), vectors, count, centroids, originalDim);
     }
 
+    /** The second-moment matrix of a segment's training sample, and the number of vectors sampled. */
+    private record TrainingSample(float[] secondMoment, int size) {}
+
     /**
-     * The second-moment matrix of a segment's training sample, the subspace refined against it from an inherited matrix's,
-     * and the energy of the matrix that the inherited subspace retains.
+     * The second-moment matrix of the segment's training sample, against which an inherited matrix is checked or refined,
+     * or {@code null} if there is nothing to check or refine it with: too few vectors, or no variance in them.
      */
-    private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize) {}
+    private TrainingSample trainingSample(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix inherited
+    ) throws IOException {
+        assert inherited != null : "checking or refining requires a non-null inherited matrix to fall back to";
+        int nDims = nDims(originalDim);
+
+        inherited.requireShape(originalDim, nDims);
+        if (nDims == originalDim && nTrainingIterations == 0) {
+            // the caller checks ESNextDiskASHVectorsWriter#inheritsProjection, so this is a bug rather than input to recover from
+            throw new IllegalArgumentException(
+                "nothing to warm-start: without dimensionality reduction or Procrustes iterations, W is the seeded rotation"
+            );
+        }
+        if (method != Method.LEARNED || count < nDims * 2) {
+            return null;
+        }
+
+        int trainingSize = Math.min(originalDim * trainingFactor, count);
+        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
+        return trace(secondMoment, originalDim) <= 0 ? null : new TrainingSample(secondMoment, trainingSize);
+    }
+
+    /** The second-moment matrix of a segment's training sample, and the subspace refined against it from an inherited one's. */
+    private record Refinement(float[] secondMoment, float[] refinedT, int trainingSize) {}
 
     /**
      * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
@@ -518,28 +540,20 @@ public final class AsymmetricHashingQuantizer {
         AshProjectionMatrix inherited,
         int refineIterations
     ) throws IOException {
-        assert inherited != null : "refining requires a non-null inherited matrix to fall back to";
-        int nDims = nDims(originalDim);
-
-        inherited.requireShape(originalDim, nDims);
-        if (nDims == originalDim && nTrainingIterations == 0) {
-            // the caller checks ESNextDiskASHVectorsWriter#inheritsProjection, so this is a bug rather than input to recover from
-            throw new IllegalArgumentException(
-                "nothing to warm-start: without dimensionality reduction or Procrustes iterations, W is the seeded rotation"
-            );
-        }
-        if (method != Method.LEARNED || count < nDims * 2 || refineIterations <= 0) {
-            return null;
-        }
-
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
-        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-        if (trace(secondMoment, originalDim) <= 0) {
+        TrainingSample sample = trainingSample(vectors, count, originalDim, centroids, inherited);
+        if (sample == null || refineIterations <= 0) {
             return null;
         }
         // refineSubspace overwrites its starting basis, and the inherited matrix stays in use by its segment
-        var refined = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
-        return new Refinement(secondMoment, refined.basisT(), refined.startingEnergy(), trainingSize);
+        var refined = AshUtils.refineSubspace(
+            sample.secondMoment(),
+            originalDim,
+            nDims(originalDim),
+            inherited.wT().clone(),
+            refineIterations,
+            executor
+        );
+        return new Refinement(sample.secondMoment(), refined, sample.size());
     }
 
     /** The warm-started projection: the refined subspace, rotated, as a new matrix. */

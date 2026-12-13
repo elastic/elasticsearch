@@ -305,7 +305,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[] start = AshUtils.randomGaussians(random(), k * n);
         AshUtils.orthonormalizeRows(start, n, k, executor());
 
-        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor()).basisT();
+        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor());
 
         assertOrthonormalRows(refined, k, n, 1e-4f);
     }
@@ -849,14 +849,12 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             }
         }
         assertThat(AshUtils.retainedEnergy(secondMoment, basisT, n, k, executor()), closeTo(expected, 1e-3 * expected));
-        // refining reports the energy of the basis it starts from, before refining it
-        var refined = AshUtils.refineSubspace(secondMoment, n, k, basisT.clone(), randomIntBetween(1, 4), executor());
-        assertThat(refined.startingEnergy(), closeTo(expected, 1e-3 * expected));
     }
 
     /**
-     * {@code reuseIfFits} keeps a W learned from the merged vectors' distribution, and replaces one learned before half of
-     * them shifted to another distribution with the W training learns from them, which captures the new one better.
+     * {@code reuseIfFits} keeps a W learned from the merged vectors' distribution, on a partial or full sample, and replaces
+     * one learned before half of them shifted to another distribution with the W training learns from them, which captures
+     * the new one better.
      */
     public void testReuseIfFitsKeepsProjectionThatFitsAndReplacesOneThatDoesNot() throws IOException {
         int dim = 32;
@@ -871,17 +869,17 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         for (boolean shifted : new boolean[] { false, true }) {
             float[] after = shifted ? VectorTestUtils.plantedSubspace(random(), dim, rank) : before;
-            float[][] merged = new float[400][];
-            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, before), 0, merged, 0, 200);
-            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
+            // from the fewest vectors a merge checks W on to more than a full sample (10 x dim)
+            int half = randomIntBetween(nDims, 200);
+            float[][] merged = new float[2 * half][];
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, half, before), 0, merged, 0, half);
+            System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, half, after), 0, merged, half, half);
             var result = quantizer.reuseIfFits(
                 ord -> merged[ord],
                 merged.length,
                 dim,
                 ord -> centroid,
                 candidate.matrix(),
-                AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-                AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
                 AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
             );
             if (shifted == false) {
@@ -899,19 +897,16 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
     }
 
     /**
-     * A shift to directions orthogonal to W's subspace leaves the subspace refined from W where it is, so comparing with the
-     * refinement alone would reuse W; comparing with what W retained of its own training sample replaces it.
+     * {@code reuseIfFits} replaces a W after a shift to directions orthogonal to its subspace, which brings down what W
+     * retains of the merged vectors.
      */
     public void testReuseIfFitsReplacesProjectionOfOrthogonalShift() throws IOException {
         int dim = 32;
         AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
         int nDims = quantizer.nDims(dim);
-        // energy in every direction of W, as with real embeddings; with a few strong directions only, the refinement would
-        // leave W's weak ones for the new directions
         float[] before = VectorTestUtils.plantedSubspace(random(), dim, nDims);
         float[] centroid = new float[dim];
         float[][] learnedFrom = VectorTestUtils.plantedVectors(random(), dim, nDims, 400, before);
-        // as many new directions, as strong as W's, so that the refinement has no stronger directions to turn to
         int rank = dim - nDims;
         var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
 
@@ -924,27 +919,12 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[][] merged = new float[400][];
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, nDims, 200, before), 0, merged, 0, 200);
         System.arraycopy(VectorTestUtils.plantedVectors(random(), dim, rank, 200, after), 0, merged, 200, 200);
-        CheckedIntFunction<float[], IOException> vectors = ord -> merged[ord];
-
-        var subspaceOnly = quantizer.reuseIfFits(
-            vectors,
-            merged.length,
-            dim,
-            ord -> centroid,
-            candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
-            1
-        );
-        assertThat("the refinement stays where W is", subspaceOnly.matrix(), sameInstance(candidate.matrix()));
         var result = quantizer.reuseIfFits(
-            vectors,
+            ord -> merged[ord],
             merged.length,
             dim,
             ord -> centroid,
             candidate.matrix(),
-            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
-            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
             AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
         );
         assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));

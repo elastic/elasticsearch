@@ -33,12 +33,7 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
@@ -46,6 +41,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsHarvester;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.BufferingPageIterator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -88,11 +84,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class ParallelParsingCoordinatorTests extends ESTestCase {
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new FieldAttribute(Source.EMPTY, "line", new EsField("line", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
-    );
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("line", DataType.KEYWORD, true));
 
     public void testComputeSegmentsSimple() throws IOException {
         String content = "line1\nline2\nline3\nline4\nline5\nline6\n";
@@ -1828,10 +1824,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
             "payload must exceed 2*minimumSegmentSize so sequential fallback cannot open no-arg newStream",
             bytes.length > 2L * reader.minimumSegmentSize()
         );
-        List<Attribute> readSchema = List.of(
-            new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "b", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, "c", DataType.INTEGER)
+        List<DatasetField> readSchema = List.of(
+            datasetColumn("a", DataType.INTEGER, false),
+            datasetColumn("b", DataType.INTEGER, false),
+            datasetColumn("c", DataType.INTEGER, false)
         );
 
         ExecutorService exec = Executors.newFixedThreadPool(4);

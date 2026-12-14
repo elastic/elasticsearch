@@ -29,6 +29,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -1436,11 +1437,15 @@ public abstract class GoldenTestCase extends ESTestCase {
                 }
             } else {
                 for (String index : indexName.split(",")) {
-                    var dataset = CSV_DATASET.get(index);
+                    // A remote index, such as remote:languages, reads its index's dataset, see remoteClusterIndices. The local and
+                    // the remote copy of an index, as in employees,remote:employees, share it.
+                    var dataset = CSV_DATASET.get(RemoteClusterAware.splitIndexName(index).indexExpression());
                     if (dataset == null) {
                         throw new IllegalArgumentException("unknown CSV dataset for table [" + index + "]");
                     }
-                    datasets.add(dataset);
+                    if (datasets.contains(dataset) == false) {
+                        datasets.add(dataset);
+                    }
                 }
             }
             if (datasets.isEmpty() == false) {
@@ -1494,7 +1499,27 @@ public abstract class GoldenTestCase extends ESTestCase {
             .map(ds -> new MappingPerIndex(ds.indexName(), createMappingForIndex(ds)))
             .toList();
         var mergedMappings = mergeMappings(mappings, trackUnmappedFieldIndices);
-        return IndexResolution.valid(new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, Map.of(), Map.of()));
+        Map<String, List<String>> clusterIndices = remoteClusterIndices(datasets.indexPattern());
+        return IndexResolution.valid(
+            new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, clusterIndices, clusterIndices)
+        );
+    }
+
+    /**
+     * The indices of {@code indexPattern} keyed by their cluster, when it names a remote cluster, as in {@code remote:languages}. The
+     * remote index has the data of the local dataset of the same name, so a test can read it from a remote cluster. Empty when every
+     * index is local.
+     */
+    private static Map<String, List<String>> remoteClusterIndices(String indexPattern) {
+        Map<String, List<String>> clusterIndices = new TreeMap<>();
+        boolean remote = false;
+        for (String index : indexPattern.split(",")) {
+            RemoteClusterAware.QualifiedIndexExpression qualified = RemoteClusterAware.splitIndexName(index.strip());
+            remote |= qualified.clusterAlias() != null;
+            clusterIndices.computeIfAbsent(qualified.getClusterGroupingKey(), cluster -> new ArrayList<>())
+                .add(qualified.indexExpression());
+        }
+        return remote ? clusterIndices : Map.of();
     }
 
     private static IndexResolution singleIndex(IndexResolution resolution) {

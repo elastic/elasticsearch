@@ -9,8 +9,16 @@
 
 package org.elasticsearch.index.codec.vectors.ash;
 
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -19,7 +27,10 @@ import java.util.UUID;
  * with its own scale, which is all {@link #projectQuery} uses. A reader keeps this rather than the float W^T, which only
  * writers and merges need, so a segment's projection costs one byte per entry of W on the heap rather than four.
  */
-public final class AshQueryProjection {
+public final class AshQueryProjection implements Accountable {
+
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshQueryProjection.class) + RamUsageEstimator
+        .shallowSizeOfInstance(UUID.class);
 
     private final UUID id;
     private final int originalDim;
@@ -64,6 +75,59 @@ public final class AshQueryProjection {
     @FunctionalInterface
     interface RowReader<E extends Exception> {
         void read(int row, float[] buffer) throws E;
+    }
+
+    @Override
+    public long ramBytesUsed() {
+        return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(values) + RamUsageEstimator.sizeOf(rowScales);
+    }
+
+    /**
+     * Accounts for the projections retained by one reader and its merge instances. Only successful first loads
+     * and reader closes take the shard lock. Collecting stats never opens a projection or waits on its I/O.
+     */
+    public static final class Tracker implements Releasable {
+        private final ShardMemory memory;
+        private final List<AshQueryProjection> loaded = new ArrayList<>();
+
+        /** All readers of a shard find the same counters through the segment's directory. */
+        public Tracker(Directory directory) {
+            memory = ShardCodecStateDirectory.getOrCreate(directory, ShardMemory.class, ShardMemory::new);
+        }
+
+        /** Records a projection when the reader starts retaining it, before publishing it to other searches. */
+        public AshQueryProjection track(AshQueryProjection projection) {
+            synchronized (memory) {
+                loaded.add(projection);
+                memory.references.merge(projection, 1, Integer::sum);
+            }
+            return projection;
+        }
+
+        @Override
+        public void close() {
+            synchronized (memory) {
+                for (AshQueryProjection projection : loaded) {
+                    memory.references.computeIfPresent(projection, (key, count) -> count == 1 ? null : count - 1);
+                }
+                loaded.clear();
+            }
+        }
+    }
+
+    private static final class ShardMemory implements Accountable {
+        // A seeded projection can be the same object across segments. Separately decoded copies of a learned
+        // projection cost memory each, even when their matrix ids match.
+        private final IdentityHashMap<AshQueryProjection, Integer> references = new IdentityHashMap<>();
+
+        @Override
+        public synchronized long ramBytesUsed() {
+            long bytes = 0;
+            for (AshQueryProjection projection : references.keySet()) {
+                bytes += projection.ramBytesUsed();
+            }
+            return bytes;
+        }
     }
 
     /** Returns the identity of W's content, see {@link AshProjectionMatrix}. */

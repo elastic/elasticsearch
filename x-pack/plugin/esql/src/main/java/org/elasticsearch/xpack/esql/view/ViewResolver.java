@@ -572,25 +572,9 @@ public class ViewResolver {
     }
 
     private void rejectViewsInEqlTarget(UnresolvedEqlRelation eql, String projectRouting, ActionListener<LogicalPlan> listener) {
-        boolean cpsEnabled = crossProjectModeDecider.crossProjectEnabled();
-        String[] patterns = Arrays.stream(eql.indexPattern().indexPattern().split(","))
-            .filter(p -> isLocalWildcard(p) == false && (cpsEnabled || RemoteClusterAware.splitIndexName(p).clusterAlias() == null))
-            .toArray(String[]::new);
-        Set<String> named = exactNames(Arrays.stream(patterns).filter(p -> patternIsExclusion(p) == false).toArray(String[]::new));
-        if (named.isEmpty()) {
-            listener.onResponse(eql);
-            return;
-        }
-        var req = new EsqlResolveViewAction.Request(REST_MASTER_TIMEOUT_DEFAULT, cpsEnabled, false);
-        req.setProjectRouting(projectRouting);
-        req.indices(patterns);
-        doEsqlResolveViewsRequest(req, listener.delegateFailureAndWrap((l, response) -> {
-            String views = Arrays.stream(response.views())
-                .map(View::name)
-                .filter(named::contains)
-                .distinct()
-                .collect(Collectors.joining(", "));
-            if (views.isEmpty() == false) {
+        viewsNamedIn(eql.indexPattern().indexPattern().split(","), projectRouting, listener.delegateFailureAndWrap((l, found) -> {
+            if (found.isEmpty() == false) {
+                String views = found.values().stream().distinct().collect(Collectors.joining(", "));
                 throw new VerificationException(
                     List.of(
                         Failure.fail(eql, "Views are not supported in EQL command, found view(s) [{}]; use FROM {} instead", views, views)
@@ -598,6 +582,45 @@ public class ViewResolver {
                 );
             }
             l.onResponse(eql);
+        }));
+    }
+
+    /**
+     * Which of {@code patterns} name a view exactly, each mapped to that view's name. A pattern is read as view resolution reads
+     * one (see {@link #viewExpression}), so {@code v::data} names {@code v}. Only views the user may see are reported: the
+     * lookup goes through the same authorization as resolution, so a view the user cannot read is answered as absent, as it is
+     * everywhere else. For a caller that must refuse a view it cannot expand. Wildcards are left out, since whether one matches
+     * views is the query's choice, and so are exclusions.
+     */
+    public void viewsNamedIn(String[] patterns, String projectRouting, ActionListener<Map<String, String>> listener) {
+        boolean cpsEnabled = crossProjectModeDecider.crossProjectEnabled();
+        String[] candidates = Arrays.stream(patterns)
+            .map(String::trim)
+            .filter(p -> isLocalWildcard(p) == false && (cpsEnabled || RemoteClusterAware.splitIndexName(p).clusterAlias() == null))
+            .toArray(String[]::new);
+        Map<String, String> named = new LinkedHashMap<>();
+        for (String pattern : candidates) {
+            String expression = patternIsExclusion(pattern) ? null : viewExpression(pattern);
+            if (expression != null) {
+                named.put(pattern, expression);
+            }
+        }
+        if (named.isEmpty()) {
+            listener.onResponse(Map.of());
+            return;
+        }
+        var req = new EsqlResolveViewAction.Request(REST_MASTER_TIMEOUT_DEFAULT, cpsEnabled, false);
+        req.setProjectRouting(projectRouting);
+        req.indices(candidates);
+        doEsqlResolveViewsRequest(req, listener.map(response -> {
+            Set<String> views = Arrays.stream(response.views()).map(View::name).collect(Collectors.toSet());
+            Map<String, String> found = new LinkedHashMap<>();
+            named.forEach((pattern, view) -> {
+                if (views.contains(view)) {
+                    found.put(pattern, view);
+                }
+            });
+            return found;
         }));
     }
 

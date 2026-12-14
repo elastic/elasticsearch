@@ -1,0 +1,5 @@
+area: "Infra/Core"
+issues: []
+pr: 168733
+summary: Do not intern field names in x-content parsers
+type: enhancement

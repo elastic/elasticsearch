@@ -38,12 +38,24 @@ class FlowTask extends CancellableTask {
         CONNECTED("Connected");
 
         static final String NAME = "streaming_task_manager_flow_status";
-        static final Reader<FlowStatus> STREAM_READER = in -> FlowStatus.valueOf(in.readString());
+        static final Reader<FlowStatus> STREAM_READER = in -> fromStatus(in.readString());
 
         private final String status;
 
         FlowStatus(String status) {
             this.status = status;
+        }
+
+        /**
+         * Parses the display string ("Connecting"), which is what {@link #writeTo} puts on the wire.
+         */
+        private static FlowStatus fromStatus(String status) {
+            for (FlowStatus flowStatus : values()) {
+                if (flowStatus.status.equals(status)) {
+                    return flowStatus;
+                }
+            }
+            throw new IllegalArgumentException("Unknown flow status [" + status + "]");
         }
 
         @Override

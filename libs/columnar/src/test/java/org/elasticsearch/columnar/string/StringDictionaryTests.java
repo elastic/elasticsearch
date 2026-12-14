@@ -534,6 +534,190 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         );
     }
 
+    /** A dictionary that leaves no value to escape names every value, with no summary to consult. */
+    public void testNamesEveryValueWhenNothingEscapes() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO" };
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(terms[d % terms.length]);
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
+            assertFalse("nothing escaped", dictionaryOf(metadata).hasEscapes());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** Values that escaped the dictionary are still named by the summary's terms, whose counts then add up to every value. */
+    public void testNamesEveryValueWhenEscapedValuesAreInTheSummary() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
+        final BytesRef[] docValues = new BytesRef[between(400, 1200)];
+        for (int d = 0; d < docValues.length; d++) {
+            // Rare enough to escape a dictionary built from what the column repeats.
+            docValues[d] = d % 11 == 5 ? new BytesRef("escaped-" + d) : new BytesRef(terms[d % terms.length]);
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertTrue("expected values to have escaped", dictionaryOf(metadata).hasEscapes());
+            assertTrue("the summary carries the terms the dictionary does not", reader.hasSummaryTerms());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** A plain column's summary holds every term it saw, so its counts add up to every value and prove nothing is missing. */
+    public void testNamesEveryValueWhenThePlainSummaryCountsEveryValue() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("value-" + (d / 2));
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.PLAIN, metadata.layout());
+            assertTrue("the proof reads the summary's terms", reader.hasSummaryTerms());
+            assertTrue(reader.namesEveryValue());
+        });
+    }
+
+    /** Null slots are not values, so a plain column that is mostly nulls is still proven complete by counts over its real values. */
+    public void testNamesEveryValueWhenMostSlotsAreNull() throws IOException {
+        final BytesRef[][] docSlots = new BytesRef[600][];
+        for (int d = 0; d < docSlots.length; d++) {
+            // Every term twice, so the column stays plain and its summary holds them all.
+            docSlots[d] = d % 3 == 0 ? new BytesRef[] { new BytesRef("value-" + (d / 6)) } : new BytesRef[] { null };
+        }
+        withColumn(
+            docSlots,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            new DictionaryPolicy(64, 0.5, 0.2),
+            (metadata, reader) -> {
+                assertTrue("expected null slots", metadata.hasNullSlots());
+                assertTrue("the proof reads the summary's terms", reader.hasSummaryTerms());
+                assertTrue(reader.namesEveryValue());
+            }
+        );
+    }
+
+    /** The dictionary's list is its own terms, in byte order, which is what makes a seek into it by bisection possible. */
+    public void testDictionaryTermsAreTheDictionarysTermsInOrder() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO" };
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(terms[d % terms.length]);
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
+            final ValueStream.Reader list = reader.dictionaryTerms();
+            assertNotNull(list);
+            assertEquals(terms.length, list.numValues());
+            final BytesRef term = new BytesRef();
+            for (int i = 0; i < terms.length; i++) {
+                list.get(i, term);
+                assertEquals(terms[i], term.utf8ToString());
+            }
+        });
+    }
+
+    /** A plain column has no dictionary to list. */
+    public void testDictionaryTermsAreNullOnAPlainColumn() throws IOException {
+        withDictionary(everyTermTwice(300), (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.PLAIN, metadata.layout());
+            assertNull(reader.dictionaryTerms());
+        });
+    }
+
+    /** A plain column keeps its terms only in the summary, in byte order. */
+    public void testSummaryTermsOfAPlainColumnAreItsTermsInOrder() throws IOException {
+        final int distinct = 300;
+        withDictionary(everyTermTwice(distinct), (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.PLAIN, metadata.layout());
+            final ValueStream.Reader list = reader.summaryTerms();
+            assertNotNull(list);
+            final List<String> expected = new ArrayList<>();
+            for (int i = 0; i < distinct; i++) {
+                expected.add("value-" + i);
+            }
+            Collections.sort(expected);
+            assertEquals(expected.size(), list.numValues());
+            final BytesRef term = new BytesRef();
+            for (int i = 0; i < expected.size(); i++) {
+                list.get(i, term);
+                assertEquals(expected.get(i), term.utf8ToString());
+            }
+        });
+    }
+
+    /** A column written under no summary policy has no terms to list. */
+    public void testSummaryTermsAreNullWhenNoSummaryIsKept() throws IOException {
+        withColumn(singleValued(everyTermTwice(300)), optionsFor(ROOMY, SummaryPolicy.NONE), (metadata, reader) -> {
+            assertFalse(reader.hasSummaryTerms());
+            assertNull(reader.summaryTerms());
+        });
+    }
+
+    /** A dictionary that names every value is its own summary, so there is no second list of terms to read. */
+    public void testSummaryTermsAreNullWhenTheDictionaryIsTheSummary() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("term-" + (d % 3));
+        }
+        withDictionary(docValues, (metadata, reader) -> {
+            assertEquals("layout", StringColumnLayout.DICTIONARY, metadata.layout());
+            assertNull(reader.summaryTerms());
+        });
+    }
+
+    /** A summary too small to hold every term leaves counts that fall short of the values, so nothing is proven. */
+    public void testDoesNotNameEveryValueWhenTheSummaryIsTruncated() throws IOException {
+        withColumn(singleValued(everyTermTwice(400)), optionsFor(new DictionaryPolicy(64, 0.5, 0.2), SummaryPolicy.sized(64)), (m, r) -> {
+            assertEquals("layout", StringColumnLayout.PLAIN, m.layout());
+            assertTrue("the summary exists, so a false answer is the counts falling short", r.hasSummaryTerms());
+            assertFalse(r.namesEveryValue());
+        });
+    }
+
+    /** Values escaped the dictionary and no summary names them, so the dictionary alone cannot prove completeness. */
+    public void testDoesNotNameEveryValueWhenValuesEscapedAndThereIsNoSummary() throws IOException {
+        final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = d % 11 == 5 ? new BytesRef("escaped-" + d) : new BytesRef(terms[d % terms.length]);
+        }
+        withColumn(singleValued(docValues), optionsFor(ROOMY, SummaryPolicy.NONE), (metadata, reader) -> {
+            assertTrue("expected values to have escaped", dictionaryOf(metadata).hasEscapes());
+            assertFalse(reader.hasSummaryTerms());
+            assertFalse(reader.namesEveryValue());
+        });
+    }
+
+    /** Past the cap on counts the proof is not attempted, and the safe answer is that nothing is proven. */
+    public void testDoesNotNameEveryValueWhenTheCountsAreLargerThanTheCap() throws IOException {
+        withDictionary(everyTermTwice(300), (metadata, reader) -> {
+            assertTrue("proven under the real cap", reader.namesEveryValue());
+            assertFalse("not attempted under a cap of nothing", reader.namesEveryValue(0));
+        });
+    }
+
+    /** {@code distinct} terms, each held by two documents, so a plain column's summary can count every value. */
+    private static BytesRef[] everyTermTwice(int distinct) {
+        final BytesRef[] docValues = new BytesRef[distinct * 2];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("value-" + (d / 2));
+        }
+        return docValues;
+    }
+
+    private static StringColumnOptions optionsFor(DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy) {
+        return new StringColumnOptions(
+            dictionaryPolicy,
+            summaryPolicy,
+            ChunkCodec.ZSTD,
+            StringColumnOptions.DEFAULT_SIZES,
+            StringColumnOptions.DEFAULT_SINGLE_VALUED,
+            StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        );
+    }
+
     /** What a column recorded of its survey survives the round trip through its metadata. */
     public void testSummaryRoundTrip() throws IOException {
         final BytesRef[] docValues = new BytesRef[800];

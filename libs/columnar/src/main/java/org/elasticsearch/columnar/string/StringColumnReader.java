@@ -339,6 +339,84 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         SummaryFormat.read(summary, inputs, source, size, terms, counts);
     }
 
+    /**
+     * The dictionary's terms in byte order, addressable by position for a seek, or null on a column with no
+     * dictionary. Callers can bisect it and read a prefix's run without touching the column's values, which is
+     * what makes a prefix lookup cheap. It holds the terms the dictionary names and nothing else, so a value
+     * that escaped it is not here.
+     *
+     * <p>The reader is shared with this column's own reads and keeps a decoded block, so it is for one
+     * thread at a time, like the column.
+     */
+    public ValueStream.Reader dictionaryTerms() {
+        return null;
+    }
+
+    /**
+     * The terms the summary stored of its own, in byte order, or null when the column recorded none. A
+     * dictionary column whose summary is its dictionary answers null here; read {@link #dictionaryTerms}
+     * instead. Like the dictionary, the terms are the frequent ones: a rare value may be missing.
+     */
+    public ValueStream.Reader summaryTerms() throws IOException {
+        final StringColumnMetadata.Summary summary = meta.summary();
+        if (summary == null || summary.terms() == null) {
+            return null;
+        }
+        return summary.terms().open(inputs);
+    }
+
+    /**
+     * The most bytes of summary counts {@link #namesEveryValue} will read to prove a column complete. Past this the
+     * proof is not attempted and the column is reported as not proven, which is the safe answer, so a request that
+     * asked for a cheap answer never pays for a long pass over a large summary.
+     */
+    static final long MAX_COUNTS_BYTES_TO_PROVE_COMPLETE = 64 * 1024;
+
+    /**
+     * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value of this column,
+     * so a list of terms built from them leaves nothing out. A false answer means the lists may be missing values,
+     * not that they are.
+     *
+     * <p>Two things prove it. A dictionary that left no value to escape names all of them. Otherwise the summary's
+     * counts, which never exceed how often a term occurs, add up to the number of values it was taken over: then no
+     * occurrence is left unaccounted for, so no term is missing. A merge that dropped rare terms makes the counts
+     * add up to less, and is reported as not proven. A column with no summary, or one too large to read cheaply,
+     * is not proven either.
+     */
+    public boolean namesEveryValue() throws IOException {
+        return namesEveryValue(MAX_COUNTS_BYTES_TO_PROVE_COMPLETE);
+    }
+
+    /** {@link #namesEveryValue()} with the counts cap given, so a test can reach it without writing a summary that large. */
+    boolean namesEveryValue(long maxCountsBytes) throws IOException {
+        if (hasDictionary() && escapeCount() == 0) {
+            return true;
+        }
+        final long nonNullValues = meta.numValues() - meta.numNullSlots();
+        if (nonNullValues == 0) {
+            return true;
+        }
+        final StringColumnMetadata.Summary summary = meta.summary();
+        if (summary == null || summary.hasTerms() == false || summary.countsLength() > maxCountsBytes) {
+            return false;
+        }
+        if (summary.numValues() != nonNullValues) {
+            return false;
+        }
+        // Cloned rather than read in place: the caller's own reads are interleaved with these.
+        final IndexInput in = inputs.data().clone();
+        in.seek(summary.countsOffset());
+        final long end = summary.countsOffset() + summary.countsLength();
+        long counted = 0;
+        while (in.getFilePointer() < end) {
+            counted += in.readVLong();
+            if (counted > nonNullValues) {
+                return false;
+            }
+        }
+        return counted == nonNullValues;
+    }
+
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */
     protected ValueStream.Reader summarisedTerms() {
         return null;

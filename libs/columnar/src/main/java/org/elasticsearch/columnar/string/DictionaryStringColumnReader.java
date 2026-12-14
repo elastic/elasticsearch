@@ -181,6 +181,11 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     }
 
     @Override
+    public ValueStream.Reader dictionaryTerms() {
+        return dictionary;
+    }
+
+    @Override
     protected ValueStream.Reader summarisedTerms() {
         return dictionary;
     }

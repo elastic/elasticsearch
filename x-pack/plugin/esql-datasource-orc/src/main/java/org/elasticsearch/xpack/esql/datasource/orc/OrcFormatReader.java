@@ -643,7 +643,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
-        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, counters);
+        // The attributes carry the file's own types, not the query's, so they cannot say which pairs convert.
+        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, false, counters);
         long stripeCount = reader.getStripes().size();
         int totalColumns = schema.getFieldNames().size();
         if (counters != null) {
@@ -801,14 +802,13 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         Reader reader = OrcFile.createReader(path, orcReaderOptions(fs).orcTail(tail));
         TypeDescription schema = reader.getSchema();
 
-        final List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
-            ? resolvedAttributes
-            : convertOrcSchemaToAttributes(schema);
+        boolean queryTypes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false;
+        final List<DatasetField> attributes = queryTypes ? resolvedAttributes : convertOrcSchemaToAttributes(schema);
 
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
-        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, counters);
+        Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, attributes, queryTypes, counters);
         readOptions.range(rangeStart, rangeEnd - rangeStart);
         long stripesInRange = countStripesInRange(reader, rangeStart, rangeEnd);
         long stripesInFile = reader.getStripes().size();
@@ -1015,13 +1015,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         boolean[] include,
         TypeDescription schema,
         List<DatasetField> attributes,
+        boolean queryTypes,
         @Nullable OrcReaderCounters counters
     ) {
         Reader.Options readOptions = reader.options().rowBatchSize(batchSize);
         if (include != null) {
             readOptions.include(include);
         }
-        SearchArgument resolvedFilter = resolveSearchArgument(schema, attributes);
+        SearchArgument resolvedFilter = resolveSearchArgument(schema, attributes, queryTypes);
         if (resolvedFilter != null) {
             List<PredicateLeaf> leaves = resolvedFilter.getLeaves();
             LinkedHashSet<String> nameSet = new LinkedHashSet<>(leaves.size());
@@ -1056,26 +1057,38 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * Resolves the SearchArgument to use for a given file. If deferred expressions are present,
      * builds the SearchArgument using the actual file schema for correct DATE/DECIMAL mapping.
      */
-    private SearchArgument resolveSearchArgument(TypeDescription schema, List<DatasetField> attributes) {
+    private SearchArgument resolveSearchArgument(TypeDescription schema, List<DatasetField> attributes, boolean queryTypes) {
         if (pushedFilter != null) {
             return pushedFilter;
         }
         if (pushedExpressions != null) {
-            return pushedExpressions.toSearchArgument(schema, conversionCanNull(schema, attributes));
+            return pushedExpressions.toSearchArgument(schema, conversionCanNull(schema, attributes, queryTypes));
         }
         return null;
     }
 
     /**
      * Columns a pushed null check names whose read can turn a stored cell into a null for this file, which makes an
-     * {@code IS NULL} unpushable over them: the stripe statistics count the stored nulls, and the cell is not one. Two
-     * causes: a declared date {@code format}, which parses per value; and a type pair that does not read without
-     * nulling ({@link DeclaredTypeCoercions#readsWithoutNulling}), where a declared narrowing nulls a value out of
-     * range and an undeclared pair that is not a widening nulls the whole column. A column absent from the file has
-     * no stripe statistics to push against, so it is not included. Package-private for tests.
+     * {@code IS NULL} unpushable over them: the stripe statistics count the stored nulls, and the cell is not one.
+     * The causes:
+     * <ul>
+     *     <li>a declared date {@code format}, which parses per value;</li>
+     *     <li>a type pair that does not read without nulling ({@link DeclaredTypeCoercions#readsWithoutNulling}): a
+     *     declared narrowing nulls a value out of range, and an undeclared pair that is not a widening nulls the
+     *     whole column;</li>
+     *     <li>a column that is not a top-level scalar: a list cell that is empty or holds only nulls reads null, and a
+     *     leaf reads null where a struct ancestor is, and neither is in the leaf's stored null count;</li>
+     *     <li>when {@code attributes} carry the file's own types rather than the query's ({@code queryTypes} false),
+     *     every declared column, since the pair is unknown.</li>
+     * </ul>
+     * A column absent from the file has no stripe statistics to push against, so it is not included. Package-private
+     * for tests.
      */
-    Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes) {
+    Set<String> conversionCanNull(TypeDescription schema, List<DatasetField> attributes, boolean queryTypes) {
         Set<String> canNull = new HashSet<>(declaredDateFormats.keySet());
+        if (queryTypes == false) {
+            canNull.addAll(declaredTypeColumns);
+        }
         Set<String> nullChecked = pushedExpressions.nullCheckedColumnNames();
         if (nullChecked.isEmpty()) {
             return canNull;
@@ -1090,8 +1103,10 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             if (path == null) {
                 continue;
             }
-            DataType fileType = convertOrcTypeToEsql(OrcPageIterator.leafTypeForPath(schema, path));
-            if (DeclaredTypeCoercions.readsWithoutNulling(fileType, attr.dataType()) == false) {
+            TypeDescription leaf = OrcPageIterator.leafTypeForPath(schema, path);
+            boolean storedNullCountIsWhole = path.length == 1 && leaf.getCategory().isPrimitive();
+            if (storedNullCountIsWhole == false
+                || DeclaredTypeCoercions.readsWithoutNulling(convertOrcTypeToEsql(leaf), attr.dataType()) == false) {
                 canNull.add(attr.name());
             }
         }

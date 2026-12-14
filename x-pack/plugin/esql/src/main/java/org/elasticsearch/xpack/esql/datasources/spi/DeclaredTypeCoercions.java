@@ -255,6 +255,9 @@ public final class DeclaredTypeCoercions {
      * {@code unsigned_long} is the common type of any signed whole number, yet a negative value cannot be read as one;
      * and {@code NULL} or {@code UNSUPPORTED} is never read. A declared string target renders every source and cannot
      * null, but the same pair over an undeclared column is nulled whole, so this answers no for it.
+     * <p>
+     * It answers about the value types the readers read a column as. For a target no reader produces it can answer
+     * yes ({@code long} to {@code dense_vector}), which no caller asks.
      */
     public static boolean readsWithoutNulling(@Nullable DataType from, @Nullable DataType to) {
         if (from == null || to == null || isDecodable(from) == false || isDecodable(to) == false) {

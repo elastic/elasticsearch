@@ -2538,6 +2538,11 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
         assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.UNSIGNED_LONG));
         assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.KEYWORD, DataType.LONG));
         assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.BOOLEAN));
+        assertTrue(DeclaredTypeCoercions.readsWithoutNulling(DataType.DATETIME, DataType.DATETIME));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.DATETIME, DataType.DATE_NANOS));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.DATE_NANOS, DataType.DATETIME));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.LONG, DataType.DATETIME));
+        assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.INTEGER, DataType.DATE_NANOS));
         assertFalse(DeclaredTypeCoercions.readsWithoutNulling(DataType.NULL, DataType.LONG));
         assertFalse(DeclaredTypeCoercions.readsWithoutNulling(null, DataType.LONG));
     }

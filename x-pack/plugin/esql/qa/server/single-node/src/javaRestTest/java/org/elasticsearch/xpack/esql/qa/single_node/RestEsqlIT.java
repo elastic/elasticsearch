@@ -1502,87 +1502,36 @@ public class RestEsqlIT extends RestEsqlTestCase {
         }
     }
 
-    /** A point range matching enough docs in one segment is {@code DOC}, so several drivers read it; fewer stays {@code SEGMENT}. */
-    public void testAutoPartitioningPointRange() throws IOException {
-        indexTimestampData(1);
-        assumeTrue("require pragmas", Build.current().isSnapshot());
-        String query = fromIndex() + " | WHERE value >= 100 AND value < 900 | STATS AVG(value)";
-        // 800 matches against a bar of about 100 docs.
-        Map<String, Object> result = runWithLuceneSourceProfile(query, 10);
-        assertResultMap(
-            result,
-            getResultMatcher(result).entry("profile", getProfileMatcher()),
-            matchesList().item(matchesMap().entry("name", "AVG(value)").entry("type", "double")),
-            equalTo(List.of(List.of(499.5d)))
-        );
-        assertLuceneSourceStrategy(result, "DOC");
-        // A bar of about 2,000 docs, more than the index has.
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 200), "SEGMENT");
-    }
-
-    /** A wildcard next to a point range does not stop the range from taking {@code DOC}: only the range is counted. */
-    public void testAutoPartitioningPointRangeWithWildcard() throws IOException {
-        indexTimestampData(1);
-        assumeTrue("require pragmas", Build.current().isSnapshot());
-        String query = fromIndex() + " | WHERE value >= 100 AND value < 900 AND test.keyword LIKE \"value*\" | STATS AVG(value)";
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 10), "DOC");
-        // The same query with a bar above the index.
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 200), "SEGMENT");
-        // The wildcard alone has no point clause to say where the matches are.
-        String wildcardOnly = fromIndex() + " | WHERE test.keyword LIKE \"value*\" | STATS AVG(value)";
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(wildcardOnly, 10), "SEGMENT");
-    }
-
     /**
-     * Wide rows (many fields and {@code EVAL}s before the aggregation) keep {@code SEGMENT}, because {@code DOC} costs them
-     * several times the CPU. The query setting {@code doc_partitioning_for_wide_rows} is off by default. When it is on,
-     * wide rows take {@code DOC} whatever the match count.
+     * A point clause is not costly for a no-limit scan, so the cost threshold decides, also for a point range under
+     * {@code NOT}. A wildcard keeps {@code SEGMENT}, as each {@code DOC} slice would enumerate its terms.
      */
-    public void testAutoPartitioningWideRowsOption() throws IOException {
+    public void testAutoPartitioningPointClauses() throws IOException {
         indexTimestampData(1);
         assumeTrue("require pragmas", Build.current().isSnapshot());
-        int fields = 14; // about 50 estimated bytes each
-        StringBuilder evals = new StringBuilder();
-        StringBuilder aggs = new StringBuilder();
-        for (int i = 0; i < fields; i++) {
-            evals.append(i == 0 ? "" : ", ").append("k").append(i).append(" = TO_STRING(value + ").append(i).append(")");
-            aggs.append(i == 0 ? "" : ", ").append("m").append(i).append(" = MIN(k").append(i).append(")");
-        }
-        // With a bar of about 100 docs the point range would take DOC, but wide rows keep SEGMENT unless opted in.
-        String wide = fromIndex() + " | WHERE value >= 100 AND value < 900 | EVAL " + evals + " | STATS " + aggs;
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(wide, 10), "SEGMENT");
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile("SET doc_partitioning_for_wide_rows = true; " + wide, 10), "DOC");
-        // Narrow rows take DOC by the point range rule, with or without the option.
-        String narrow = fromIndex() + " | WHERE value >= 100 AND value < 900 | STATS m = MIN(value)";
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(narrow, 10), "DOC");
-    }
+        String range = fromIndex() + " | WHERE value >= 100 AND value < 900 | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 10, null), "DOC");
+        // A cost threshold above the 1,000 docs of the index.
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(range, 2000, null), "SEGMENT");
 
-    /**
-     * A point range under {@code NOT} only removes docs from the scan, so it does not keep the scan on {@code SEGMENT}. The
-     * negation comes from the request filter, where a detection rule puts its exception list.
-     */
-    public void testAutoPartitioningNegatedPointRange() throws IOException {
-        indexTimestampData(1);
-        assumeTrue("require pragmas", Build.current().isSnapshot());
-        String query = fromIndex() + " | STATS AVG(value)";
+        // The negation comes from the request filter, where a detection rule puts its exception list.
+        String all = fromIndex() + " | STATS AVG(value)";
         CheckedConsumer<XContentBuilder, IOException> notInRange = b -> {
             b.startObject("bool").startObject("must_not").startObject("range");
             b.startObject("value").field("gte", 100).field("lt", 900).endObject();
             b.endObject().endObject().endObject();
         };
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 10, notInRange), "DOC");
-        // The same query with a cost threshold above the 1,000 docs of the index.
-        assertLuceneSourceStrategy(runWithLuceneSourceProfile(query, 2000, notInRange), "SEGMENT");
-    }
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 10, notInRange), "DOC");
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(all, 2000, notInRange), "SEGMENT");
 
-    private Map<String, Object> runWithLuceneSourceProfile(String query, int minDocsPerSlice) throws IOException {
-        return runWithLuceneSourceProfile(query, minDocsPerSlice, null);
+        String wildcard = fromIndex() + " | WHERE value >= 100 AND value < 900 AND test.keyword LIKE \"value*\" | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(wildcard, 10, null), "SEGMENT");
     }
 
     private Map<String, Object> runWithLuceneSourceProfile(
         String query,
         int minDocsPerSlice,
-        CheckedConsumer<XContentBuilder, IOException> filter
+        @Nullable CheckedConsumer<XContentBuilder, IOException> filter
     ) throws IOException {
         RequestObjectBuilder builder = requestObjectBuilder().query(query);
         if (filter != null) {

@@ -125,8 +125,9 @@ public class NdJsonDuplicateFieldParityTests extends ESTestCase {
 
     /**
      * Shapes the random records reach too rarely to rely on: a repeat inside what is left of an array after one of
-     * its values failed and the rest is being drained, directly and through a nested array. Only the lenient modes
-     * get that far: a strict read stops at the value that failed.
+     * its values failed, directly and through a nested array. A strict read stops at the value that failed. The
+     * lenient policy drains the rest of the array and meets the repeat there; the permissive one drops the failed
+     * value, carries on, and meets the repeat in an object it skips.
      */
     public void testRepeatInsideADrainedArrayIsRejectedAsJacksonRejectsIt() throws IOException {
         List<DatasetField> projection = List.of(NdJsonSchemaInferrer.attribute("v", DataType.LONG, true));

@@ -1359,6 +1359,44 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
+     * The other two second faults a repeated name can be reported for. A number over the parser's length limit after
+     * it makes the line a parser-limit failure, which also marks the drop as one the projection may have decided. A
+     * file that ends right after it makes the line incomplete.
+     */
+    public void testRepeatedKeyBeforeAnOverLimitOrMissingValue() throws IOException {
+        String overLimit = "{\"v\":1}\n{\"v\":2,\"v\":" + "9".repeat(1001) + "}\n{\"v\":5}\n";
+        String cutOff = "{\"v\":1}\n{\"v\":5}\n{\"v\":2,\"v\"";
+        for (String ndjson : List.of(overLimit, cutOff)) {
+            boolean limit = ndjson.equals(overLimit);
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                    new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                    null,
+                    List.of(attribute("v", DataType.LONG)),
+                    null,
+                    10,
+                    blockFactory,
+                    ErrorPolicy.PERMISSIVE,
+                    "test://duplicate",
+                    new NdJsonReaderCounters(),
+                    warnings::add
+                );
+                Page page = decoder.decodePage()
+            ) {
+                LongBlock v = page.getBlock(0);
+                assertEquals(2, v.getPositionCount());
+                assertEquals(1L, v.getLong(0));
+                assertEquals(5L, v.getLong(1));
+                assertEquals(limit, decoder.projectionDependentDrop());
+            }
+            String expected = limit ? "row [2]: JSON over a parser limit" : "row [3]: incomplete JSON";
+            assertThat(String.join("\n", warnings), Matchers.containsString(expected));
+            drainWarnings();
+        }
+    }
+
+    /**
      * Names past the per-node slot cap are checked through a fallback set, so a repeat among them is still caught, and
      * it is scoped to one object: the same overflow names on the next record are fine.
      */

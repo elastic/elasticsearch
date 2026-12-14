@@ -31,7 +31,6 @@ import org.apache.lucene.util.IntsRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.lucene.query.LuceneOperator.LuceneScorer;
@@ -119,6 +118,7 @@ final class BatchedTopNCollector implements TopNCollector {
     @Nullable
     private int[] streamDocs;
     private final BatchDocs batchDocs = new BatchDocs();
+    private final KeyBuilder keyBuilder = new KeyBuilder();
     private final LeafCollector leafCollector = new LeafCollector() {
         @Override
         public void setScorer(Scorable scorer) {}
@@ -259,7 +259,22 @@ final class BatchedTopNCollector implements TopNCollector {
             ByteSizeValue.ZERO,
             ByteSizeValue.ZERO
         );
-        this.loaderFactory = new ComputeBlockLoaderFactory(driverContext.blockFactory());
+        this.loaderFactory = new ComputeBlockLoaderFactory(driverContext.blockFactory()) {
+            @Override
+            public BlockLoader.LongBuilder longsFromDocValues(int expectedCount) {
+                return keyBuilder.take() ? keyBuilder : super.longsFromDocValues(expectedCount);
+            }
+
+            @Override
+            public BlockLoader.LongBuilder longs(int expectedCount) {
+                return keyBuilder.take() ? keyBuilder : super.longs(expectedCount);
+            }
+
+            @Override
+            public BlockLoader.SingletonLongBuilder singletonLongs(int expectedCount) {
+                return keyBuilder.take() ? keyBuilder : super.singletonLongs(expectedCount);
+            }
+        };
         int initial = Math.min(limit, BATCH + RANGE);
         charge(longsBytes(limit) + intsBytes(limit) + intsBytes(initial));
         this.keys = new long[limit];
@@ -356,18 +371,27 @@ final class BatchedTopNCollector implements TopNCollector {
         }
         int lastValueCount;
         long lastValue;
-        try (Block block = (Block) reader.read(loaderFactory, batchDocs, 0, false)) {
-            LongBlock values = (LongBlock) block;
-            for (int i = 0; i < batchSize; i++) {
-                long key = key(values, i);
-                if (bounded == false || key <= bound) {
-                    keys[size] = key;
-                    docs[size] = docBase + batch[i];
-                    size++;
+        keyBuilder.arm(bounded, bound, docBase);
+        try (BlockLoader.Block block = reader.read(loaderFactory, batchDocs, 0, false)) {
+            if (block == keyBuilder) {
+                assert keyBuilder.position == batchSize;
+                lastValueCount = keyBuilder.valueCount;
+                lastValue = keyBuilder.value;
+            } else {
+                LongBlock values = (LongBlock) block;
+                for (int i = 0; i < batchSize; i++) {
+                    long key = key(values, i);
+                    if (bounded == false || key <= bound) {
+                        keys[size] = key;
+                        docs[size] = docBase + batch[i];
+                        size++;
+                    }
                 }
+                lastValueCount = values.getValueCount(batchSize - 1);
+                lastValue = lastValueCount == 1 ? values.getLong(values.getFirstValueIndex(batchSize - 1)) : 0;
             }
-            lastValueCount = values.getValueCount(batchSize - 1);
-            lastValue = lastValueCount == 1 ? values.getLong(values.getFirstValueIndex(batchSize - 1)) : 0;
+        } finally {
+            keyBuilder.disarm();
         }
         batchSize = 0;
         if (size >= compactAt || (this.hasBound == false && size >= limit)) {
@@ -764,6 +788,115 @@ final class BatchedTopNCollector implements TopNCollector {
         protected int compare(int i, int j) {
             return BatchedTopNCollector.this.compare(i, j);
         }
+    }
+
+    /**
+     * Keeps the keys of the batch that can beat the bound as the {@link BlockLoader} reads them, instead of building a block.
+     * Serves one read of {@link #flush} at a time; the factory builds blocks for any other read.
+     */
+    private final class KeyBuilder implements BlockLoader.LongBuilder, BlockLoader.SingletonLongBuilder, BlockLoader.Block {
+        private boolean armed;
+        private boolean taken;
+        private boolean bounded;
+        private long bound;
+        private int docBase;
+        /**
+         * The position of the next document of the batch.
+         */
+        private int position;
+        private boolean inEntry;
+        /**
+         * The number of values of the current or last document, and its first value.
+         */
+        private int valueCount;
+        private long value;
+        private long best;
+
+        void arm(boolean bounded, long bound, int docBase) {
+            this.armed = true;
+            this.bounded = bounded;
+            this.bound = bound;
+            this.docBase = docBase;
+        }
+
+        void disarm() {
+            armed = false;
+            taken = false;
+        }
+
+        boolean take() {
+            if (armed == false || taken) {
+                return false;
+            }
+            taken = true;
+            position = 0;
+            inEntry = false;
+            return true;
+        }
+
+        @Override
+        public KeyBuilder appendLong(long v) {
+            if (inEntry) {
+                if (valueCount == 0) {
+                    value = v;
+                    best = v;
+                } else {
+                    best = ascending ? Math.min(best, v) : Math.max(best, v);
+                }
+                valueCount++;
+            } else {
+                valueCount = 1;
+                value = v;
+                add(ascending ? v : ~v);
+            }
+            return this;
+        }
+
+        @Override
+        public KeyBuilder appendLongs(long[] values, int from, int length) {
+            for (int i = from; i < from + length; i++) {
+                appendLong(values[i]);
+            }
+            return this;
+        }
+
+        @Override
+        public KeyBuilder appendNull() {
+            valueCount = 0;
+            add(missingKey);
+            return this;
+        }
+
+        @Override
+        public KeyBuilder beginPositionEntry() {
+            inEntry = true;
+            valueCount = 0;
+            return this;
+        }
+
+        @Override
+        public KeyBuilder endPositionEntry() {
+            inEntry = false;
+            add(ascending ? best : ~best);
+            return this;
+        }
+
+        private void add(long key) {
+            if (bounded == false || key <= bound) {
+                keys[size] = key;
+                docs[size] = docBase + batch[position];
+                size++;
+            }
+            position++;
+        }
+
+        @Override
+        public KeyBuilder build() {
+            return this;
+        }
+
+        @Override
+        public void close() {}
     }
 
     /**

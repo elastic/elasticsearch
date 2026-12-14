@@ -260,6 +260,14 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
     }
 
     /**
+     * Whether the whole object fits inside this adapter's sliding window ({@link #windowSize}), so
+     * a cold sync footer read fetches {@code [0, length)} in one GET rather than a 64 KiB tail.
+     */
+    boolean fitsInWindow() {
+        return length <= windowSize;
+    }
+
+    /**
      * Stores this object in {@link #footerBytes} when it is its own footer ({@link #wholeFileIsFooter}) and the
      * entry is absent. Nothing else on the scan path writes that entry back: the optimized scan only peeks the
      * cache ({@code CoalescedRangeReader.lookupFooterCacheHit}) and the parsed footer it opens with reads no

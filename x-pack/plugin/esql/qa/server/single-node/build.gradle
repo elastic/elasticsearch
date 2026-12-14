@@ -83,9 +83,16 @@ tasks.register('generateParquetFixtures') {
   dependsOn generateParquetTasks
 }
 
-sourceSets.javaRestTest.resources.srcDir file("${buildDir}/parquet-fixtures")
-tasks.named('processJavaRestTestResources').configure {
-  dependsOn generateParquetFixtures
+def generatedParquetFixtures = files(layout.buildDirectory.dir("parquet-fixtures"))
+generatedParquetFixtures.builtBy(tasks.named('generateParquetFixtures'))
+
+// Package the fixtures in the javaRestTestJar consumed by downstream (e.g. serverless) test runners.
+// The REST tests write compressed variants of the csv/ndjson/tsv fixtures into this same directory at runtime
+// (see FixtureUtils#writeCompressedVariantsToFixturesPath), so exclude them to keep the jar deterministic.
+tasks.named('javaRestTestJar') {
+  from(generatedParquetFixtures) {
+    exclude '**/*.gz', '**/*.zst', '**/*.zstd', '**/*.bz2', '**/*.bz'
+  }
 }
 
 tasks.named("forbiddenPatterns").configure {
@@ -142,6 +149,9 @@ restResources {
 }
 
 tasks.named('javaRestTest') {
+  // Prepend (rather than add to the source set) so that precommit tasks don't trigger fixture generation, and so
+  // the filesystem directory wins the first /iceberg-fixtures lookup over the esql test jar.
+  classpath = generatedParquetFixtures + classpath
   usesDefaultDistribution("to be triaged")
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   filter {
@@ -155,7 +165,7 @@ restTests.register('generativeTests') {
   usesDefaultDistribution("to be triaged")
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   testClassesDirs = sourceSets.javaRestTest.output.classesDirs
-  classpath = sourceSets.javaRestTest.runtimeClasspath
+  classpath = generatedParquetFixtures + sourceSets.javaRestTest.runtimeClasspath
   filter {
     includeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT'
   }

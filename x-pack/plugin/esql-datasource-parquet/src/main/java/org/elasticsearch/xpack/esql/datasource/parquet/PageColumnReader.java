@@ -113,6 +113,8 @@ final class PageColumnReader implements Releasable {
     private final ColumnDescriptor descriptor;
     private final ColumnInfo info;
     private final RowRanges rowRanges;
+    /** Set by the latest {@link #readSurvivors}: the bulk arm ran. */
+    private boolean lastReadWasBulk;
     /** Per-value declared-coercion failure sink ({@code null} = strict); see the 6-arg constructor. */
     @Nullable
     private final SkipWarnings coercionWarnings;
@@ -297,36 +299,65 @@ final class PageColumnReader implements Releasable {
 
     /**
      * Filters a block to retain only the positions specified by {@code positions}.
-     * On success the source block is closed and the caller owns the returned block. On failure
-     * ownership stays with the caller — {@code readBatchFiltered} and the late-materialization
-     * call sites rely on this to release the source themselves.
+     * On success the source block is closed and the caller owns the returned block. If allocation
+     * of the replacement fails, ownership of {@code source} stays with the caller; if closing
+     * {@code source} fails after allocation, the replacement is closed and the close failure is
+     * rethrown with {@code source} already released. Callers that hold {@code source} in an owned
+     * array should use {@link #filterBlockKeepSource} and replace the slot before closing
+     * {@code source}.
      *
-     * @param source        the block to filter; ownership transfers on success only — if this method
-     *                       throws, the caller still owns {@code source} and must release it
+     * @param source        the block to filter
      * @param positions     the positions to retain (ascending, no duplicates)
      * @param survivorCount the number of valid entries in {@code positions}
      * @param blockFactory  the factory used to create replacement blocks
      * @return a new block containing only the selected positions
      */
     static Block filterBlock(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
+        Block filtered = filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+        if (filtered != source) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(filtered, source);
+        }
+        return filtered;
+    }
+
+    /**
+     * Allocates and returns a filtered copy of {@code source} without closing {@code source} (or
+     * returns {@code source} itself when all positions survive). Callers that own {@code source} in
+     * an array or local variable record the replacement before closing {@code source}, so a release
+     * failure on {@code source} never re-closes {@code source} or leaks the replacement.
+     */
+    static Block filterBlockKeepSource(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
         if (survivorCount == source.getPositionCount()) {
             return source;
         }
         if (survivorCount == 0) {
-            // Allocate before consuming the source: newConstantNullBlock charges the breaker and can
-            // throw, and if it does the caller must still own source exactly once. Closing first
-            // leaves a released block in the caller's array for its cleanup path to release again.
-            Block empty = blockFactory.newConstantNullBlock(0);
-            source.close();
-            return empty;
+            return blockFactory.newConstantNullBlock(0);
         }
         if (positions.length != survivorCount) {
             positions = Arrays.copyOf(positions, survivorCount);
         }
-        Block filtered = source instanceof OrdinalBytesRefBlock ordinal
+        return source instanceof OrdinalBytesRefBlock ordinal
             ? filterOrdinal(ordinal, positions, blockFactory)
             : source.filter(false, positions);
-        source.close();
+    }
+
+    /**
+     * Filters {@code source}, always taking ownership of {@code source}: on any
+     * {@link RuntimeException} or {@link Error} during filtering, {@code source} is closed with
+     * the failure preserved; if closing {@code source} fails after allocation, the replacement is
+     * closed and the close failure is rethrown without double-closing {@code source}.
+     */
+    static Block filterAndRelease(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
+        Block filtered;
+        try {
+            filtered = filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, source);
+            throw e;
+        }
+        if (filtered != source) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(filtered, source);
+        }
         return filtered;
     }
 
@@ -404,6 +435,54 @@ final class PageColumnReader implements Releasable {
     }
 
     /**
+     * Survivor fraction of a batch at or above which {@link #readSurvivors} bulk-decodes.
+     * Per-run decode is ahead at about 1% survivors; bulk is ahead from about 10% on
+     * (4k-row shuffled pages). Below this, and for a single contiguous run at any density,
+     * per-run stays.
+     */
+    static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
+
+    /**
+     * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
+     * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
+     * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
+     * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
+     *
+     * <p>Bulk is safe only when {@link #rowRanges} is null or {@link RowRanges#isAll()}. A filtered
+     * page store omits gaps, and the positions are source coordinates.
+     */
+    Block readSurvivors(int sourceRows, BlockFactory blockFactory, int[] positions, int count) {
+        lastReadWasBulk = preferBulkDecode(rowRanges == null || rowRanges.isAll(), info, sourceRows, positions, count);
+        if (lastReadWasBulk) {
+            return readBatchFiltered(sourceRows, blockFactory, positions, count);
+        }
+        return readBatchSparse(sourceRows, blockFactory, positions, count);
+    }
+
+    /** Whether the latest {@link #readSurvivors} took the bulk arm. */
+    boolean lastReadWasBulk() {
+        return lastReadWasBulk;
+    }
+
+    /**
+     * Whether {@link #readSurvivors} should bulk-decode this batch. Package-visible so tests can
+     * pin the choice without a reader.
+     */
+    static boolean preferBulkDecode(boolean allPagesPresent, ColumnInfo info, int sourceRows, int[] positions, int count) {
+        if (allPagesPresent == false || positions == null || count <= 1 || sourceRows <= 0) {
+            return false;
+        }
+        if ((long) count * 100 < (long) sourceRows * BULK_DECODE_MIN_SURVIVOR_PERCENT) {
+            return false;
+        }
+        // One run is already a single decode of exactly the survivors.
+        if (positions[count - 1] - positions[0] == count - 1) {
+            return false;
+        }
+        return ParquetColumnDecoding.decodeCanFailOrWarn(info) == false;
+    }
+
+    /**
      * Reads a batch and filters it to retain only the surviving positions.
      * When all rows survive, delegates directly to {@link #readBatch}. When none
      * survive, skips the rows and returns an empty constant null block.
@@ -412,7 +491,8 @@ final class PageColumnReader implements Releasable {
      * then cast, so the cast costs survivors rather than the whole batch and a value the filter
      * rejects is never converted: under a strict policy it does not fail the read, and under a
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
-     * coordinates; the only caller (late materialization) never arms {@link #failedPositionSink}.
+     * coordinates. Callers ({@link #readSurvivors} and late materialization) do not arm
+     * {@link #failedPositionSink}.
      * Columns read without a page reader (LIST columns) do not come through here and are still
      * cast before the filter, as are casts fused into the decode itself (see
      * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).
@@ -436,17 +516,7 @@ final class PageColumnReader implements Releasable {
         boolean castSurvivors = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
         assert castSurvivors == false || failedPositionSink == null : "cast failures would be reported in survivor coordinates";
         Block full = castSurvivors ? decodeBatchAs(fileType, maxRows, blockFactory) : readBatch(maxRows, blockFactory);
-        Block survivors;
-        try {
-            // filterBlock closes `full` on success; on the `source.filter(...)` allocation
-            // failure it does NOT, so we explicitly release the source here to avoid leaking
-            // the full-batch block (and its breaker reservation) back up to the caller, which
-            // never saw the reference.
-            survivors = filterBlock(full, survivorPositions, survivorCount, blockFactory);
-        } catch (RuntimeException e) {
-            ParquetReadFailures.closePreservingCause(e, full);
-            throw e;
-        }
+        Block survivors = filterAndRelease(full, survivorPositions, survivorCount, blockFactory);
         if (castSurvivors == false) {
             return survivors;
         }
@@ -534,7 +604,6 @@ final class PageColumnReader implements Releasable {
         int cursor = 0;
         int runStart = 0;
 
-        Block joined;
         try {
             while (runStart < survivorCount) {
                 int pos = survivorPositions[runStart];
@@ -561,24 +630,26 @@ final class PageColumnReader implements Releasable {
             if (trailing > 0) {
                 skipRows(trailing);
             }
+        } catch (RuntimeException | Error e) {
+            for (Block chunk : chunks) {
+                ParquetReadFailures.closePreservingCause(e, chunk);
+            }
+            throw e;
+        }
 
+        Block joined;
+        try {
             if (chunks.size() == 1) {
                 joined = chunks.get(0);
+                chunks.clear();
             } else {
                 // Exact-count guard: the sparse loop must have decoded exactly survivorCount rows across
                 // the chunks. This caught a real page-skip miscount and stays local to this path because
                 // the gather path in ParquetColumnExtractor has no such fixed 1:1 relationship.
                 assert sumPositions(chunks) == survivorCount : "chunk total " + sumPositions(chunks) + " != expected " + survivorCount;
-                // BlockChunks.concat resolves the element type from the first non-NULL chunk (so a
-                // null-leading run cannot poison a ConstantNullBlock builder) and closes the chunks on
-                // success; on a throw the catch below releases them.
-                joined = BlockChunks.concat(chunks, blockFactory);
+                joined = concatAndRelease(chunks, blockFactory);
             }
-            // The list owns nothing from here: concat closed what it consumed, the single-chunk arm
-            // handed its block over. The coercion below is outside this try so its throw cannot reach
-            // a catch that would close those blocks again.
-            chunks.clear();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             for (Block chunk : chunks) {
                 ParquetReadFailures.closePreservingCause(e, chunk);
             }
@@ -602,6 +673,16 @@ final class PageColumnReader implements Releasable {
         } finally {
             joined.close();
         }
+    }
+
+    static Block concatAndRelease(List<Block> chunks, BlockFactory blockFactory) {
+        Releasable[] consumed = chunks.size() > 1 ? chunks.toArray(Releasable[]::new) : null;
+        Block joined = BlockChunks.concatKeepInputs(chunks, blockFactory);
+        chunks.clear();
+        if (consumed != null) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(joined, consumed);
+        }
+        return joined;
     }
 
     private static int sumPositions(List<Block> chunks) {

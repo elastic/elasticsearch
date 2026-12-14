@@ -1,0 +1,8 @@
+area: Columnar
+issues:
+ - 165521
+ - 167450
+ - 166893
+pr: 168260
+summary: Drop null array elements in strict columnar indices
+type: enhancement

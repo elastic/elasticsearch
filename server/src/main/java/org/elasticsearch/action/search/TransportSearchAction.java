@@ -111,6 +111,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -348,9 +349,6 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Map<Index, IndexMetadata> concreteLocalIndicesMetadata,
         String[] requestedIndices
     ) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return null;
-        }
         final boolean fromSlice = searchRequest.isRoutingFromSlice();
         final String requestedSlice = fromSlice ? searchRequest.searchSlice() : null;
         final boolean anySliceEnabled = concreteLocalIndicesMetadata.values()
@@ -431,11 +429,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest
         );
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
+        // Close before the caller listener. A multi-search starts its next item from that listener.
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseAfter(listener, coordination),
+            ActionListener.releaseBefore(coordination, listener),
             searchCaptureContextBuilder,
             l -> ActionListener.run(
-                l,
+                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
                 inner -> executeRequest(
                     (SearchTask) task,
                     searchRequest,
@@ -446,6 +445,14 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 )
             )
         );
+    }
+
+    /**
+     * Adds the peak of the query on this node, which also counts the shards it searched, to {@code response}.
+     */
+    private static SearchResponse withPeakMemory(SearchResponse response, QueryScheduler.QueryPart coordination) {
+        response.setDirectoryMetrics(response.getDirectoryMetrics().merge(SearchMemoryMetrics.directoryMetricsOf(coordination)));
+        return response;
     }
 
     void executeOpenPit(
@@ -523,7 +530,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 originalListener.delegateFailureAndWrap((delegate, resp) -> {
                     // We set the keep alive to -1 to indicate that we don't need the pit id in the response.
                     // This is needed since we delete the pit prior to sending the response so the id doesn't exist anymore.
-                    source.pointInTimeBuilder(new PointInTimeBuilder(resp.getPointInTimeId()).setKeepAlive(TimeValue.MINUS_ONE));
+                    // The point in time carries the slice of the request to the searches a compound retriever runs on it.
+                    source.pointInTimeBuilder(
+                        new PointInTimeBuilder(resp.getPointInTimeId()).setKeepAlive(TimeValue.MINUS_ONE)
+                            .setSearchSlice(original.isRoutingFromSlice() ? original.searchSlice() : null)
+                    );
                     var pitListener = new ActionListener<SearchResponse>() {
                         @Override
                         public void onResponse(SearchResponse response) {
@@ -552,12 +563,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final boolean allowPartialSearchResults = original.allowPartialSearchResults() != null
             ? original.allowPartialSearchResults()
             : searchService.defaultAllowPartialSearchResults();
+        // A compound retriever reads the slice for its inner searches from the point in time. Unless the point in time already
+        // has the slice of this request, it gets a copy that does, so that the builder of the caller is left alone.
+        final PointInTimeBuilder pointInTime = original.pointInTimeBuilder();
+        final String searchSlice = original.searchSlice();
+        final PointInTimeBuilder rewritePointInTime = pointInTime == null
+            || searchSlice == null
+            || searchSlice.equals(pointInTime.getSearchSlice())
+                ? pointInTime
+                : new PointInTimeBuilder(pointInTime.getEncodedId()).setKeepAlive(pointInTime.getKeepAlive()).setSearchSlice(searchSlice);
         final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
             timeProvider::absoluteStartMillis,
             clusterState.getMinTransportVersion(),
             original.getLocalClusterAlias(),
             resolvedIndices,
-            original.pointInTimeBuilder(),
+            rewritePointInTime,
             shouldMinimizeRoundtrips(original),
             isExplain,
             isProfile,
@@ -1207,6 +1227,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     timeProvider.absoluteStartMillis(),
                     false
                 );
+                // Avoid CB leak in local request
+                ccsLocalSearchRequest.setBufferSubSearchResponseForMultiSearch(false);
                 localSearchConsumer.accept(ccsLocalSearchRequest, ccsListener);
             }
         }
@@ -2079,6 +2101,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.getLocalClusterAlias(),
                 indicesAndAliases,
                 concreteLocalIndices,
+                responseCollectorService,
+                searchTransportService.getPendingSearchRequests(),
                 false
             );
 
@@ -2798,6 +2822,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     /**
      * Create a list of {@link SearchShardIterator}s for the local indices we are searching.
      * This resolves aliases and index expressions.
+     *
+     * @param collector       the statistics that adaptive replica selection ranks the copies of each shard by
+     * @param pendingRequests the requests in flight per node id, a copy that the ranking changes
      */
     List<SearchShardIterator> getLocalShardsIterator(
         ProjectState projectState,
@@ -2805,6 +2832,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         String clusterAlias,
         Set<ResolvedExpression> indicesAndAliases,
         String[] concreteIndices,
+        ResponseCollectorService collector,
+        Map<String, Long> pendingRequests,
         boolean shouldSort
     ) {
         concreteIndices = ignoreBlockedIndices(projectState, concreteIndices);
@@ -2815,15 +2844,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest.indices()
         );
         List<SearchShardRouting> shardRoutings = clusterService.operationRouting()
-            .searchShards(
-                projectState,
-                concreteIndices,
-                routingMap,
-                searchRequest.preference(),
-                responseCollectorService,
-                searchTransportService.getPendingSearchRequests(),
-                shouldSort
-            );
+            .searchShards(projectState, concreteIndices, routingMap, searchRequest.preference(), collector, pendingRequests, shouldSort);
         final Map<String, OriginalIndices> originalIndices = buildPerIndexOriginalIndices(
             projectState,
             indicesAndAliases,

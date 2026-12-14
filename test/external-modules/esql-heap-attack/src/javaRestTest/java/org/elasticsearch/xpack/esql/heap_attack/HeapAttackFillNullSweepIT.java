@@ -68,9 +68,10 @@ public class HeapAttackFillNullSweepIT extends HeapAttackFillNullTestCase {
         int docs = Integer.parseInt(System.getProperty(SWEEP_DOCS, "1000"));
         long maxMillis = Long.parseLong(System.getProperty(SWEEP_MAX_SECONDS, "120")) * 1000;
         int mixedMaxFields = Integer.parseInt(System.getProperty(SWEEP_MIXED_MAX_FIELDS, "8000"));
-        List<Integer> fieldCounts = Arrays.stream(
-            System.getProperty(SWEEP_FIELDS, "10,30,100,250,500,1000,2000,4000,8000,16000").split(",")
-        ).map(s -> Integer.parseInt(s.trim())).toList();
+        // ON * also fills sort_key, so the widest default stays one below the hard maximum of esql.query.max_fillnull_fields
+        List<Integer> fieldCounts = Arrays.stream(System.getProperty(SWEEP_FIELDS, "10,30,100,250,500,1000,2000,4000,8000,9999").split(","))
+            .map(s -> Integer.parseInt(s.trim()))
+            .toList();
         List<Shape> shapes = Arrays.stream(System.getProperty(SWEEP_SHAPES, DEFAULT_SHAPES).split(","))
             .map(s -> Shape.valueOf(s.trim()))
             .toList();

@@ -289,6 +289,47 @@ public class AsyncConnectorSourceOperatorFactoryTests extends ESTestCase {
     }
 
     /**
+     * Units that EOF without a page widen only from unit EOF. Two empty EOFs start every parked producer:
+     * doubling alone would stop at four.
+     */
+    public void testFilteredLimitRampReleasesParkedReadersAfterEmptyUnits() throws Exception {
+        int splitCount = 16;
+        int drivers = 8;
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i < splitCount; i++) {
+            splits.add(new StubSplit("s" + i));
+        }
+        ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        CountDownLatch laterStarted = new CountDownLatch(drivers);
+        CountDownLatch releaseUnits = new CountDownLatch(1);
+        AtomicInteger executeCount = new AtomicInteger();
+        EmptyUnitsConnector connector = new EmptyUnitsConnector(executeCount, firstEntered, proceed, laterStarted, releaseUnits);
+        QueryRequest request = new QueryRequest("target", List.of("col"), List.of(), Map.of(), 100, TEST_BLOCK_FACTORY);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "acsof-empty-units"));
+        try {
+            AsyncConnectorSourceOperatorFactory factory = new AsyncConnectorSourceOperatorFactory(connector, request, 10, pool, sliceQueue);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch done = new CountDownLatch(drivers);
+            List<SourceOperator> operators = startRampOperators(factory, drivers, firstEntered, done);
+            assertThat(factory.filteredLimitParkedCount(), equalTo(drivers - 1));
+            proceed.countDown();
+            assertTrue(laterStarted.await(30, TimeUnit.SECONDS));
+            assertThat(executeCount.get(), equalTo(drivers + EmptyUnitsConnector.EMPTY_UNITS));
+            assertThat(factory.filteredLimitRampCap(), equalTo(Integer.MAX_VALUE));
+            finishHeldOpenOperators(operators, releaseUnits, done);
+            assertThat(executeCount.get(), equalTo(splitCount));
+        } finally {
+            proceed.countDown();
+            releaseUnits.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
      * Two drivers both start (no observed limiter). The first to finish must not close the
      * shared connector while the sibling is still in {@code execute()}.
      */
@@ -886,6 +927,82 @@ public class AsyncConnectorSourceOperatorFactoryTests extends ESTestCase {
                 public void close() {}
             };
         }
+    }
+
+    /**
+     * Every unit is empty. The first execute waits on {@code proceed}; executes past {@link #EMPTY_UNITS} count down
+     * {@code laterStarted} and hold their producer until {@code releaseUnits}, so only the first units EOF.
+     */
+    private static class EmptyUnitsConnector implements Connector {
+        static final int EMPTY_UNITS = 2;
+        private final AtomicInteger executeCount;
+        private final CountDownLatch firstEntered;
+        private final CountDownLatch proceed;
+        private final CountDownLatch laterStarted;
+        private final CountDownLatch releaseUnits;
+
+        EmptyUnitsConnector(
+            AtomicInteger executeCount,
+            CountDownLatch firstEntered,
+            CountDownLatch proceed,
+            CountDownLatch laterStarted,
+            CountDownLatch releaseUnits
+        ) {
+            this.executeCount = executeCount;
+            this.firstEntered = firstEntered;
+            this.proceed = proceed;
+            this.laterStarted = laterStarted;
+            this.releaseUnits = releaseUnits;
+        }
+
+        @Override
+        public ResultCursor execute(QueryRequest request, Split split) {
+            return emptyCursor();
+        }
+
+        @Override
+        public ResultCursor execute(QueryRequest request, ExternalSplit split) {
+            return emptyCursor();
+        }
+
+        private ResultCursor emptyCursor() {
+            int n = executeCount.incrementAndGet();
+            if (n == 1) {
+                firstEntered.countDown();
+                await(proceed);
+            } else if (n > EMPTY_UNITS) {
+                laterStarted.countDown();
+                await(releaseUnits);
+            }
+            return new ResultCursor() {
+                @Override
+                public boolean hasNext() {
+                    return false;
+                }
+
+                @Override
+                public Page next() {
+                    throw new NoSuchElementException();
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+
+        private static void await(CountDownLatch latch) {
+            try {
+                if (latch.await(30, TimeUnit.SECONDS) == false) {
+                    throw new AssertionError("timed out waiting to return empty connector cursor");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static class TwoPageLatchedConnector implements Connector {

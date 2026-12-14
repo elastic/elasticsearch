@@ -465,7 +465,6 @@ public class AnalyzerEqlTests extends ESTestCase {
 
     public void testRemoteEnrichWithUnresolvedPolicyAfterEqlInWhereInSubqueryKeepsPolicyError() {
         assumeTrue("requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         analyzer().addIndex(INDEX, "mapping-eql_test.json")
             .addEnrichError("languages", Enrich.Mode.REMOTE, "cannot find enrich policy [languages]")

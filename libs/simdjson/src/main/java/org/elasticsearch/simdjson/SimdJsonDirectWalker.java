@@ -20,7 +20,6 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.math.BigInteger;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 
 import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStructuralOrWhitespace;
 
@@ -327,16 +326,7 @@ public final class SimdJsonDirectWalker {
                     throw new JsonParsingException("Expected field name in nested object");
                 }
 
-                int keyStart = keyIdx + 1;
-                int keyLen = scalarStringLength(buffer, keyStart);
-                boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
-                String fieldName;
-                if (keyEscaped) {
-                    int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
-                    fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
-                } else {
-                    fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
-                }
+                String fieldName = resolveFieldName(buffer, keyIdx);
 
                 int colonIdx = bi.getAndAdvance();
                 if (buffer[colonIdx] != ':') {
@@ -1080,22 +1070,6 @@ public final class SimdJsonDirectWalker {
             throw new JsonParsingException("Unexpected end of document");
         }
         return new RawJsonUtf8Value(buffer, valIdx, maxLength);
-    }
-
-    private static int scalarStringLength(byte[] buffer, int start) {
-        int i = start;
-        while (buffer[i] != '"') {
-            if (buffer[i] == '\\') i += 2;
-            else i++;
-        }
-        return i - start;
-    }
-
-    private static boolean containsBackslash(byte[] buffer, int off, int len) {
-        for (int i = off; i < off + len; i++) {
-            if (buffer[i] == '\\') return true;
-        }
-        return false;
     }
 
     /**

@@ -2680,6 +2680,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 totalSurvivors += batch.survivorCount;
                 rowsConsumed += rowsToRead;
             }
+            // Predicate readers are exhausted; their per-column dictionary caches are still useful
+            // only if we kept reading predicates, which we don't. Releasing them now frees the
+            // cached dict-vector refs before we hand the projection store to the same field.
+            closePageColumnReaders();
+            dropCurrentDecodeBudget();
+            PrefetchedPageReadStore predicateRowGroup = rowGroup;
+            rowGroup = null;
+            predicateRowGroup.close();
         } catch (Exception | Error e) {
             // Mirror the success path's cleanup so a partially-decoded row group doesn't leak the
             // predicate PageReadStore / PageColumnReaders even if the caller forgets to close()
@@ -2706,14 +2714,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             throw e;
         }
-
-        // Predicate readers are exhausted; their per-column dictionary caches are still useful
-        // only if we kept reading predicates, which we don't. Releasing them now frees the
-        // cached dict-vector refs before we hand the projection store to the same field.
-        closePageColumnReaders();
-        dropCurrentDecodeBudget();
-        rowGroup.close();
-        rowGroup = null;
 
         if (totalSurvivors == 0) {
             twoPhaseRowGroupsAllFiltered++;
@@ -2799,16 +2799,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         boolean excludesAny = false;
         for (String path : projectionOnlyColumnPaths) {
             OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
-            if (oi == null || oi.getPageCount() <= 1) {
+            if (oi == null) {
                 continue;
             }
             if (isValidOffsetIndex(oi, rowGroupRowCount) == false) {
                 return false;
             }
-            if (excludesAny) {
+            int pageCount = oi.getPageCount();
+            if (pageCount <= 1 || excludesAny) {
                 continue;
             }
-            int pageCount = oi.getPageCount();
             for (int p = 0; p < pageCount; p++) {
                 long pageStart = oi.getFirstRowIndex(p);
                 if (pageStart >= rowsConsumed) {
@@ -2828,12 +2828,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return excludesAny;
     }
 
-    private static boolean isValidOffsetIndex(OffsetIndex oi, long rowGroupRowCount) {
+    static boolean isValidOffsetIndex(OffsetIndex oi, long rowGroupRowCount) {
         int pageCount = oi.getPageCount();
-        long prevStart = -1L;
-        for (int p = 0; p < pageCount; p++) {
+        if (pageCount <= 0 || rowGroupRowCount <= 0 || oi.getFirstRowIndex(0) != 0) {
+            return false;
+        }
+        long prevStart = 0L;
+        for (int p = 1; p < pageCount; p++) {
             long pageStart = oi.getFirstRowIndex(p);
-            if (pageStart < 0 || pageStart >= rowGroupRowCount || pageStart < prevStart) {
+            if (pageStart <= prevStart || pageStart >= rowGroupRowCount) {
                 return false;
             }
             prevStart = pageStart;
@@ -2853,17 +2856,20 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             projectionOnlyColumnPaths,
             rowGroupRowCount
         );
+        long decodeBytes = 0L;
         if (currentGroupHold != null) {
+            decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projectionOnlyColumnPaths);
             long clippedPrefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(clippedPageRanges);
-            long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projectionOnlyColumnPaths);
             long clippedAdmitBytes = ParquetDecodeWorkingSet.admitTotal(clippedPrefetchBytes, decodeBytes);
-            if (phase2FetchRanges(clipped, clippedAdmitBytes, currentGroupHold.remaining()) == null && unclipped.shouldDiscard()) {
+            if (phase2FetchRanges(clipped, clippedAdmitBytes, currentGroupHold.remaining()) == null) {
                 return false;
             }
         }
-        List<CoalescedRangeReader.ByteRange> baselineRanges = unclipped.shouldDiscard()
-            ? ColumnChunkPrefetcher.computeColumnChunkRanges(block, projectionOnlyColumnPaths)
-            : ColumnChunkPrefetcher.computeFilteredPageRanges(
+        List<CoalescedRangeReader.ByteRange> baselineRanges;
+        if (unclipped.shouldDiscard()) {
+            baselineRanges = ColumnChunkPrefetcher.computeColumnChunkRanges(block, projectionOnlyColumnPaths);
+        } else {
+            baselineRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
                 block,
                 unclipped,
                 preloadedMetadata,
@@ -2871,6 +2877,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 projectionOnlyColumnPaths,
                 rowGroupRowCount
             );
+            if (currentGroupHold != null) {
+                long unclippedPrefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(baselineRanges);
+                long unclippedAdmitBytes = ParquetDecodeWorkingSet.admitTotal(unclippedPrefetchBytes, decodeBytes);
+                if (phase2FetchRanges(unclipped, unclippedAdmitBytes, currentGroupHold.remaining()) == null) {
+                    return false;
+                }
+            }
+        }
         return ColumnChunkPrefetcher.computeMergedRangeBytes(clippedPageRanges) < ColumnChunkPrefetcher.computeMergedRangeBytes(
             baselineRanges
         );
@@ -5133,11 +5147,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {
-        if (pageColumnReaders == null) {
+        PageColumnReader[] readers = pageColumnReaders;
+        if (readers == null) {
             return;
         }
-        Releasables.close(pageColumnReaders);
         pageColumnReaders = null;
+        Releasables.close(readers);
     }
 
     /**

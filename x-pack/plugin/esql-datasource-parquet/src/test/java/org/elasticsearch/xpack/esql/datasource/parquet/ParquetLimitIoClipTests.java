@@ -717,7 +717,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         String pad = "x".repeat(9000);
         IntPredicate matches = r -> r < 475 && (r >= 110 || r % 11 != 5);
         byte[] validMixed = createMixedIndexDenseFile(matches, pad);
-        byte[] parquetData = withMalformedIdOffsetIndex(validMixed);
+        byte[] parquetData = withMalformedIdOffsetIndex(validMixed, -1L, 400L);
 
         List<String> cols = List.of("id", "k", "payload");
         List<String> oracle = readFiltered(stripOffsetIndex(parquetData), false, cols, 500, 350, null, null, null);
@@ -731,6 +731,226 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         assertEquals(1L, iterRef.get().twoPhaseRowGroupsFullProjectionFetch());
         assertEquals(0L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
         assertEquals(2, iterRef.get().bulkDecodedColumns());
+
+        // Positive first-page start (row 20) with LIMIT 10 (cut=12 < 20) must also fall back to the
+        // unclipped dense path and match unclipped row parity.
+        byte[] positiveFirstData = withMalformedIdOffsetIndex(validMixed, 20L, 400L);
+        AtomicReference<OptimizedParquetColumnIterator> unclippedPosIterRef = new AtomicReference<>();
+        List<String> unclippedPositive = readFiltered(
+            stripOffsetIndex(positiveFirstData),
+            true,
+            cols,
+            500,
+            10,
+            null,
+            null,
+            unclippedPosIterRef
+        );
+        RecordingStorageObject posStorage = new RecordingStorageObject(positiveFirstData, true);
+        AtomicReference<OptimizedParquetColumnIterator> posIterRef = new AtomicReference<>();
+        List<String> actualPositive = readFiltered(positiveFirstData, true, cols, 500, 10, null, posStorage, posIterRef);
+        assertEquals(10, actualPositive.size());
+        assertEquals(unclippedPositive, actualPositive);
+        assertFullChunkGet(posStorage, positiveFirstData, 0, "id");
+        assertFullChunkGet(posStorage, positiveFirstData, 0, "payload");
+        assertEquals(1L, posIterRef.get().twoPhaseRowGroupsFullProjectionFetch());
+        assertEquals(0L, posIterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(unclippedPosIterRef.get().bulkDecodedColumns(), posIterRef.get().bulkDecodedColumns());
+
+        // Single-page malformed id OffsetIndex alongside valid multi-page payload must also be
+        // validated and block clipping rather than being skipped by pageCount <= 1.
+        byte[] validAllMulti = createFilteredLimitFile(500, 100, matches, r -> pad, false);
+        byte[] badSinglePage = withMalformedIdOffsetIndex(validAllMulti, 20L);
+        AtomicReference<OptimizedParquetColumnIterator> unclippedSingleIterRef = new AtomicReference<>();
+        List<String> unclippedSingle = readFiltered(
+            stripOffsetIndex(badSinglePage),
+            true,
+            cols,
+            500,
+            10,
+            null,
+            null,
+            unclippedSingleIterRef
+        );
+        RecordingStorageObject singleStorage = new RecordingStorageObject(badSinglePage, true);
+        AtomicReference<OptimizedParquetColumnIterator> singleIterRef = new AtomicReference<>();
+        List<String> actualSingle = readFiltered(badSinglePage, true, cols, 500, 10, null, singleStorage, singleIterRef);
+        assertEquals(10, actualSingle.size());
+        assertEquals(unclippedSingle, actualSingle);
+        assertFullChunkGet(singleStorage, badSinglePage, 0, "id");
+        assertFullChunkGet(singleStorage, badSinglePage, 0, "payload");
+        assertEquals(1L, singleIterRef.get().twoPhaseRowGroupsFullProjectionFetch());
+        assertEquals(0L, singleIterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(unclippedSingleIterRef.get().bulkDecodedColumns(), singleIterRef.get().bulkDecodedColumns());
+
+        assertFalse(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(), 500L));
+        assertFalse(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(0L, 0L), 500L));
+        assertFalse(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(0L, 500L), 500L));
+        assertFalse(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(20L), 500L));
+        assertTrue(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(0L), 500L));
+        assertTrue(OptimizedParquetColumnIterator.isValidOffsetIndex(offsetIndexOf(0L, 100L), 500L));
+    }
+
+    private static OffsetIndex offsetIndexOf(long... firstRows) {
+        return new OffsetIndex() {
+            @Override
+            public int getPageCount() {
+                return firstRows.length;
+            }
+
+            @Override
+            public long getOffset(int pageIndex) {
+                return pageIndex * 100L;
+            }
+
+            @Override
+            public int getCompressedPageSize(int pageIndex) {
+                return 100;
+            }
+
+            @Override
+            public long getFirstRowIndex(int pageIndex) {
+                return firstRows[pageIndex];
+            }
+        };
+    }
+
+    public void testFilteredLimitTwoPhaseSparseBaselineAdmissionFallbackKeepsBulkAndFullFetch() throws Exception {
+        long regionSize = detectG1RegionSize();
+        assumeTrue(
+            "indexed admission fallback requires G1 region half < MAX_MERGED_RANGE_BYTES",
+            regionSize > 0 && regionSize / 2 < CoalescedRangeReader.MAX_MERGED_RANGE_BYTES
+        );
+        long half = regionSize / 2;
+        long hBytes = Math.min(regionSize / 4, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP - 64 * 1024);
+        long aBytes = Math.max(hBytes + 16 * 1024, half - hBytes + 32 * 1024);
+        long bBytes = 32 * 1024;
+        long gBytes = Math.min(aBytes + bBytes - hBytes, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP) + 32 * 1024;
+        int groups = Math.max(8, (int) (regionSize / (aBytes + hBytes + bBytes + gBytes)) + 4);
+        int rowsPerPage = 10;
+        int totalRows = groups * 40 + 20;
+        int rowLimit = groups * 20;
+
+        IntPredicate matches = r -> {
+            if (r < groups * 40) {
+                int inGroup = r % 40;
+                return inGroup < 10 || (inGroup >= 20 && inGroup < 30);
+            }
+            return r < groups * 40 + 10;
+        };
+        IntFunction<String> padFn = r -> {
+            long bytes;
+            if (r < groups * 40) {
+                int inGroup = r % 40;
+                bytes = inGroup < 10 ? aBytes : (inGroup < 20 ? hBytes : (inGroup < 30 ? bBytes : gBytes));
+            } else {
+                bytes = 1024;
+            }
+            return "x".repeat((int) (bytes / rowsPerPage));
+        };
+        // Payload has 10-row pages (G1 admission fallback), while id has 40-row pages so every id
+        // page overlaps unclipped; clipping removes only id's tail page [groups*40, totalRows).
+        byte[] payloadMulti = createFilteredLimitFile(totalRows, rowsPerPage, matches, padFn, false);
+        byte[] idCoarse = createFilteredLimitFile(totalRows, 40, matches, padFn, false);
+        byte[] parquetData = replaceColumnChunk(payloadMulti, idCoarse, "id", true);
+        assertThat(pageCount(parquetData, 0, "payload"), greaterThan(2));
+        assertEquals(groups + 1, pageCount(parquetData, 0, "id"));
+
+        long fullCharge;
+        long clippedCharge;
+        long unclippedCharge;
+        long clippedMergedBytes;
+        long unclippedMergedBytes;
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(new RecordingStorageObject(parquetData), footerByteCache, blockFactory.breaker()),
+                options
+            );
+            PreloadedRowGroupMetadata meta = PreloadedRowGroupMetadata.preload(
+                reader,
+                new RecordingStorageObject(parquetData),
+                Set.of(),
+                Set.of(),
+                Set.of("id", "payload"),
+                1,
+                blockFactory.breaker()
+            )
+        ) {
+            BlockMetaData block = reader.getRowGroups().get(0);
+            WordMask clippedMask = new WordMask();
+            clippedMask.reset(totalRows);
+            WordMask unclippedMask = new WordMask();
+            unclippedMask.reset(totalRows);
+            for (int r = 0; r < totalRows; r++) {
+                if (matches.test(r)) {
+                    unclippedMask.set(r);
+                    if (r < groups * 40) {
+                        clippedMask.set(r);
+                    }
+                }
+            }
+            RowRanges clippedRanges = WordMaskRowRangesConverter.fromWordMask(clippedMask, totalRows);
+            RowRanges unclippedRanges = WordMaskRowRangesConverter.fromWordMask(unclippedMask, totalRows);
+            assertFalse(clippedRanges.shouldDiscard());
+            assertFalse(unclippedRanges.shouldDiscard());
+            Set<String> projCols = Set.of("id", "payload");
+            fullCharge = ColumnChunkPrefetcher.computePrefetchBytes(block, projCols);
+            List<CoalescedRangeReader.ByteRange> clippedPageRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                clippedRanges,
+                meta,
+                0,
+                projCols,
+                totalRows
+            );
+            List<CoalescedRangeReader.ByteRange> unclippedPageRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                unclippedRanges,
+                meta,
+                0,
+                projCols,
+                totalRows
+            );
+            clippedCharge = ColumnChunkPrefetcher.computePrefetchBytes(clippedPageRanges);
+            unclippedCharge = ColumnChunkPrefetcher.computePrefetchBytes(unclippedPageRanges);
+            clippedMergedBytes = ColumnChunkPrefetcher.computeMergedRangeBytes(clippedPageRanges);
+            unclippedMergedBytes = ColumnChunkPrefetcher.computeMergedRangeBytes(unclippedPageRanges);
+            long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projCols);
+            long fullAdmitBytes = ParquetDecodeWorkingSet.admitTotal(fullCharge, decodeBytes);
+            assertNull(
+                OptimizedParquetColumnIterator.phase2FetchRanges(
+                    clippedRanges,
+                    ParquetDecodeWorkingSet.admitTotal(clippedCharge, decodeBytes),
+                    fullAdmitBytes
+                )
+            );
+            assertNull(
+                OptimizedParquetColumnIterator.phase2FetchRanges(
+                    unclippedRanges,
+                    ParquetDecodeWorkingSet.admitTotal(unclippedCharge, decodeBytes),
+                    fullAdmitBytes
+                )
+            );
+        }
+        assertThat(clippedCharge, greaterThan(fullCharge));
+        assertThat(unclippedCharge, greaterThan(fullCharge));
+        assertThat(unclippedMergedBytes, greaterThan(clippedMergedBytes));
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(Math.max(64L * 1024 * 1024, (long) groups * 2 * regionSize));
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, totalRows, rowLimit, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> actual = readFiltered(parquetData, true, cols, totalRows, rowLimit, watermark, storage, iterRef);
+        assertEquals(rowLimit, actual.size());
+        assertEquals(oracle, actual);
+        assertEquals(0L, watermark.used());
+        assertEquals(1L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(0L, iterRef.get().phase2TrimGrowths());
+        assertFullChunkGet(storage, parquetData, 0, "id");
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+        assertEquals(1, iterRef.get().bulkDecodedColumns());
     }
 
     public void testFilteredLimitAdjacentProjectionChunksPreserveBulkAndGet() throws Exception {
@@ -957,27 +1177,32 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         byte[] multiPage = createFilteredLimitFile(500, 100, matches, r -> pad, false, kFirst);
         byte[] singlePage = createFilteredLimitFile(500, 1000, matches, r -> pad, true, kFirst);
         assertEquals(1, pageCount(singlePage, 0, "payload"));
+        return replaceColumnChunk(multiPage, singlePage, "payload", false);
+    }
+
+    private byte[] replaceColumnChunk(byte[] baseBytes, byte[] donorBytes, String targetColumn, boolean keepDonorIndexes)
+        throws IOException {
         ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        ParquetStorageObjectAdapter multiAdapter = new ParquetStorageObjectAdapter(
-            new RecordingStorageObject(multiPage),
+        ParquetStorageObjectAdapter baseAdapter = new ParquetStorageObjectAdapter(
+            new RecordingStorageObject(baseBytes),
             footerByteCache,
             blockFactory.breaker()
         );
-        ParquetStorageObjectAdapter singleAdapter = new ParquetStorageObjectAdapter(
-            new RecordingStorageObject(singlePage),
+        ParquetStorageObjectAdapter donorAdapter = new ParquetStorageObjectAdapter(
+            new RecordingStorageObject(donorBytes),
             footerByteCache,
             blockFactory.breaker()
         );
         try (
-            ParquetFileReader multiReader = ParquetFileReader.open(multiAdapter, options);
-            ParquetFileReader singleReader = ParquetFileReader.open(singleAdapter, options);
-            SeekableInputStream multiStream = multiAdapter.newStream();
-            SeekableInputStream singleStream = singleAdapter.newStream()
+            ParquetFileReader baseReader = ParquetFileReader.open(baseAdapter, options);
+            ParquetFileReader donorReader = ParquetFileReader.open(donorAdapter, options);
+            SeekableInputStream baseStream = baseAdapter.newStream();
+            SeekableInputStream donorStream = donorAdapter.newStream()
         ) {
-            MessageType schema = multiReader.getFooter().getFileMetaData().getSchema();
-            BlockMetaData multiBlock = multiReader.getRowGroups().get(0);
-            BlockMetaData singleBlock = singleReader.getRowGroups().get(0);
+            MessageType schema = baseReader.getFooter().getFileMetaData().getSchema();
+            BlockMetaData baseBlock = baseReader.getRowGroups().get(0);
+            BlockMetaData donorBlock = donorReader.getRowGroups().get(0);
             ParquetFileWriter writer = new ParquetFileWriter(
                 createOutputFile(out),
                 schema,
@@ -986,26 +1211,26 @@ public class ParquetLimitIoClipTests extends ESTestCase {
                 0
             );
             writer.start();
-            writer.startBlock(multiBlock.getRowCount());
-            for (ColumnChunkMetaData col : multiBlock.getColumns()) {
+            writer.startBlock(baseBlock.getRowCount());
+            for (ColumnChunkMetaData col : baseBlock.getColumns()) {
                 String path = col.getPath().toDotString();
                 ColumnDescriptor desc = schema.getColumnDescription(col.getPath().toArray());
-                if ("payload".equals(path)) {
-                    ColumnChunkMetaData singleCol = singleBlock.getColumns()
+                if (targetColumn.equals(path)) {
+                    ColumnChunkMetaData donorCol = donorBlock.getColumns()
                         .stream()
-                        .filter(c -> "payload".equals(c.getPath().toDotString()))
+                        .filter(c -> targetColumn.equals(c.getPath().toDotString()))
                         .findFirst()
                         .orElseThrow();
-                    writer.appendColumnChunk(desc, singleStream, singleCol, null, null, null);
-                } else {
                     writer.appendColumnChunk(
                         desc,
-                        multiStream,
-                        col,
+                        donorStream,
+                        donorCol,
                         null,
-                        multiReader.readColumnIndex(col),
-                        multiReader.readOffsetIndex(col)
+                        keepDonorIndexes ? donorReader.readColumnIndex(donorCol) : null,
+                        keepDonorIndexes ? donorReader.readOffsetIndex(donorCol) : null
                     );
+                } else {
+                    writer.appendColumnChunk(desc, baseStream, col, null, baseReader.readColumnIndex(col), baseReader.readOffsetIndex(col));
                 }
             }
             writer.endBlock();
@@ -1164,7 +1389,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         return result.toByteArray();
     }
 
-    private static byte[] withMalformedIdOffsetIndex(byte[] parquetBytes) throws IOException {
+    private static byte[] withMalformedIdOffsetIndex(byte[] parquetBytes, long... pageFirstRows) throws IOException {
         int len = parquetBytes.length;
         int footerLen = ByteBuffer.wrap(parquetBytes, len - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
         int footerStart = len - 8 - footerLen;
@@ -1184,9 +1409,11 @@ public class ParquetLimitIoClipTests extends ESTestCase {
             oi = Util.readOffsetIndex(in);
         }
         List<PageLocation> locs = oi.getPage_locations();
-        PageLocation badFirst = locs.get(0).deepCopy().setFirst_row_index(-1L);
-        PageLocation tail = locs.get(locs.size() - 1).deepCopy().setFirst_row_index(400L);
-        oi.setPage_locations(List.of(badFirst, tail));
+        List<PageLocation> malformed = new ArrayList<>(pageFirstRows.length);
+        for (int i = 0; i < pageFirstRows.length; i++) {
+            malformed.add(locs.get(Math.min(i, locs.size() - 1)).deepCopy().setFirst_row_index(pageFirstRows[i]));
+        }
+        oi.setPage_locations(malformed);
         ByteArrayOutputStream newOiBuf = new ByteArrayOutputStream();
         Util.writeOffsetIndex(oi, newOiBuf);
         byte[] newOi = newOiBuf.toByteArray();

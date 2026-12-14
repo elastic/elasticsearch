@@ -10,6 +10,7 @@ package org.elasticsearch.compute.operator.topn;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -44,5 +45,19 @@ public abstract class AbstractUtf8TopNEncoderTests extends AbstractSortableTopNE
 
     protected AbstractUtf8TopNEncoderTests(TestCase<?> testCase) {
         super(testCase);
+    }
+
+    /**
+     * When a row's buffer is already close to the maximum array size, the encoder's
+     * {@code length() + value.length + 1} overflows {@code int}. That must fail with a
+     * clear {@link IllegalArgumentException} rather than an {@link ArrayIndexOutOfBoundsException}
+     * from writing past the end of the array. We fake a near-full buffer with {@code setLength}
+     * so the test doesn't need to allocate 2GB.
+     */
+    public void testEncodeOverflowingLengthFailsCleanly() {
+        BreakingBytesRefBuilder builder = ExtractorTests.nonBreakingBytesRefBuilder();
+        builder.setLength(Integer.MAX_VALUE - between(0, 5));
+        BytesRef value = new BytesRef(randomAlphaOfLength(between(10, 100)));
+        expectThrows(IllegalArgumentException.class, () -> encoder().encodeBytesRef(value, builder));
     }
 }

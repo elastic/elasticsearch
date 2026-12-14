@@ -118,7 +118,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getViews(), arrayContaining("v"));
         assertThat(
             context.getRollupCounters().orElseThrow(),
-            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY, 0))
         );
     }
 
@@ -139,7 +139,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertFalse(context.isSuccess());
         assertThat(
             context.getRollupCounters().orElseThrow(),
-            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 90, 8, SearchLoadMetrics.EMPTY))
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 90, 8, SearchLoadMetrics.EMPTY, 0))
         );
     }
 
@@ -155,6 +155,7 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
             cpuNanos,
             8,
             SearchLoadMetrics.EMPTY,
+            0,
             List.of(),
             List.of(),
             Map.of(),

@@ -275,16 +275,15 @@ FROM logs-*
 
 [`MATCH`](/reference/query-languages/esql/functions-operators/search-functions/match.md) works on `text` and `keyword` fields. Use [`MATCH_PHRASE`](/reference/query-languages/esql/functions-operators/search-functions/match_phrase.md) when the words must appear together in order. For Lucene query syntax with `field:value` and boolean operators, use [`QSTR`](/reference/query-languages/esql/functions-operators/search-functions/qstr.md). For {{kib}} Query Language syntax, use [`KQL`](/reference/query-languages/esql/functions-operators/search-functions/kql.md).
 
-{applies_to}`stack: preview =9.5, ga 9.6+` {applies_to}`serverless: ga`
-`MATCH` can also target expressions that are not backed by an index, such as
-columns produced by [`EVAL`](/reference/query-languages/esql/commands/eval.md) or [`STATS`](/reference/query-languages/esql/commands/stats-by.md).
-When the target is not an indexed field, `MATCH` evaluates by scanning values
+`MATCH` and `MATCH_PHRASE` can also target expressions that are not backed by an index, such as
+columns produced by [`EVAL`](/reference/query-languages/esql/commands/eval.md) or [`STATS`](/reference/query-languages/esql/commands/stats-by.md):
+
+* {applies_to}`stack: preview =9.5, ga 9.6+` {applies_to}`serverless: ga` `MATCH`
+* {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` `MATCH_PHRASE`
+
+This [runtime search](/reference/query-languages/esql/esql-runtime-search.md) scans values
 row by row instead of using the inverted index, which is slower on large
 datasets. For best performance, prefer searching indexed fields when possible.
-
-{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga`
-`MATCH_PHRASE` can target `text` and `keyword` expressions in the same way,
-with the same performance characteristics.
 
 :::{tip}
 To learn more about using {{esql}} for search use cases, refer to [{{esql}} for search](docs-content://solutions/search/esql-for-search.md).
@@ -317,7 +316,7 @@ Common reductions include: bucketing timestamps with [`DATE_TRUNC`](/reference/q
 
 ### Prefer fields backed by doc values
 
-{{esql}} reads field values through a block-loading system that strongly prefers [doc values](/reference/elasticsearch/mapping-reference/doc-values.md). Fields with doc values, such as `keyword`, [numeric](/reference/elasticsearch/mapping-reference/number.md), `date`, `ip`, `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` types, are read in fast columnar batches. Fields without doc values, such as `text` and `match_only_text`, fall back to reading [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), which requires decompressing and parsing the full JSON document per row. This applies to any operation that reads the field value, including filtering, grouping, sorting, and returning fields through [`KEEP`](/reference/query-languages/esql/commands/keep.md).
+{{esql}} reads field values through a block-loading system that strongly prefers [doc values](/reference/elasticsearch/mapping-reference/doc-values.md). Fields with doc values, such as `keyword`, [numeric](/reference/elasticsearch/mapping-reference/number.md), `date`, `ip`, `geo_point`, and `cartesian_point`, are read in fast columnar batches. `geo_point` and `cartesian_point` are read from doc values only when spatial functions or aggregations consume them and the original field is not returned, as described in [Return spatial fields only when you need source precision](#return-spatial-fields-only-when-you-need-source-precision). Fields without doc values, such as `text` and `match_only_text`, fall back to reading [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), which requires decompressing and parsing the full JSON document per row. This applies to any operation that reads the field value, including filtering, grouping, sorting, and returning fields through [`KEEP`](/reference/query-languages/esql/commands/keep.md).
 
 If an exact `.keyword` subfield exists, the query planner automatically rewrites expressions to use it, so `message` and `message.keyword` perform the same in that case. However, if the `text` field has no `keyword` subfield, or if the subfield is not exact (for example, it uses `ignore_above`), the planner cannot rewrite and falls back to reading from `_source`, which is significantly slower. When no exact subfield is available, filter aggressively to limit the number of documents that require `_source` reads.
 
@@ -348,7 +347,9 @@ FROM logs-*
 
 ### Return spatial fields only when you need source precision
 
-The spatial types `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` are maintained at source precision in the original documents, but indexed at reduced precision by Lucene for performance. Reading spatial values from doc values is fast and usually precise enough. Returning the original spatial field preserves source precision, but requires reading from `_source`, which is slower. To prioritize performance, drop original spatial fields from the result unless the query consumer needs the exact original value.
+The spatial types `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` are maintained at source precision in the original documents, but indexed at reduced precision by Lucene for performance. For `geo_point` and `cartesian_point`, reading the value from doc values is fast and usually precise enough. Returning the original field preserves source precision, but requires reading from `_source`, which is slower. To prioritize performance, drop the original point field from the result unless the query needs the exact original value.
+
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` For `geo_shape` and `cartesian_shape` in indices created on 9.7 or later, doc values can reconstruct the geometry as indexed, at index precision. Reading that value is faster than returning the original field, which still comes from `_source`. `ST_SIMPLIFY`, `ST_SIMPLIFYPRESERVETOPOLOGY`, and `ST_BUFFER` read their input from doc values even when the query also returns the original field, which is then read from `_source` separately. In older indices, doc values cannot reconstruct the geometry, so functions that need the full shape read it from `_source`. Functions that only need the shape's bounds, centroid, or grid cells still read from doc values in older indices: `ST_EXTENT_AGG` and `ST_CENTROID_AGG`, and for `geo_shape`, `ST_GEOHASH`, `ST_GEOTILE`, and `ST_GEOHEX`.
 
 To learn more, refer to [Spatial precision](/reference/query-languages/esql/limitations.md#esql-limitations-spatial-precision).
 
@@ -456,6 +457,8 @@ When running an {{esql}} query through the [ES|QL query API](https://www.elastic
 
 {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` An operator that reads values reports `bytes_decoded`, the bytes the values it decoded spell, next to `bytes_read`, the bytes they were read from. The ratio is how far the stored bytes expanded into values, and dividing `bytes_decoded` by that operator's `process_nanos` gives the rate they were read at. Both the field value read and an external dataset read report it.
 
+{applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where the `indices.store.metrics.enabled` node setting is `true`. It's `false` by default, and the bytes that aren't measured are reported as `0`. To get complete totals, enable it on every node that holds the data. This setting applies to all searches on the node, not only profiled queries.
+
 ### Query logging
 
 ```{applies_to}
@@ -479,13 +482,15 @@ serverless: unavailable
 ## Optimize queries for {{esql}} Data Federation
 
 ```{applies_to}
-stack: preview =9.5
+stack: preview 9.6+, experimental =9.5
 serverless: preview
 ```
 
 The advice on this page, particularly adding a [`WHERE`](/reference/query-languages/esql/commands/where.md), a [`KEEP`](/reference/query-languages/esql/commands/keep.md), and a [`LIMIT`](/reference/query-languages/esql/commands/limit.md), applies to [external datasets](/reference/query-languages/esql/esql-data-federation-querying.md) as well as indices. Because datasets read from object storage rather than local disk, every unnecessary column or row translates directly into additional network I/O.
 
 Datasets also have their own performance characteristics, including partition pruning, Parquet row-group skipping, late materialization, and metadata caching. For details, refer to [query external datasets](/reference/query-languages/esql/esql-data-federation-querying.md#how-external-data-is-read).
+
+{applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` To size a cluster for federated queries, refer to [size your {{es}} cluster for {{esql}} Data Federation on Amazon S3](/reference/query-languages/esql/esql-data-federation-sizing-s3.md).
 
 ## Related pages
 

@@ -53,9 +53,11 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
+import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.SelfAccountingIndexInput;
 import org.elasticsearch.index.store.StoreMetrics;
@@ -69,7 +71,9 @@ import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.MockIndexEventListener;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.test.transport.StubbableTransport;
@@ -90,14 +94,13 @@ import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationS
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TestStatelessCommitService;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -155,6 +158,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -171,6 +175,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         plugins.remove(TestUtils.StatelessPluginWithTrialLicense.class);
         plugins.add(StatelessTestPlugin.class);
         plugins.add(MockRepository.Plugin.class);
+        plugins.add(MockIndexEventListener.TestPlugin.class);
         plugins.add(InternalSettingsPlugin.class);
         return List.copyOf(plugins);
     }
@@ -334,6 +339,107 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
         ensureGreen(indexName);
         assertEquals(Set.of(targetNode), internalCluster().nodesInclude(indexName));
+    }
+
+    public void testStalePrewarmRequestIsRejected() throws Exception {
+        startMasterOnlyNode();
+        final var nodeSettings = Settings.builder()
+            .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+            // the source does not wait for the delayed prewarm and moves on to the handoff
+            .put(StatelessPrimaryRelocationSourceService.PREWARM_WAIT_TIMEOUT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
+        final var sourceNode = startIndexNode(nodeSettings);
+        final var targetNode = startIndexNode(nodeSettings);
+
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", sourceNode).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(10, 30));
+        flush(indexName);
+        final var index = resolveIndex(indexName);
+
+        // Hold the first relocation's prewarm request on the target until that relocation has failed and been retried.
+        final var staleAllocationId = new AtomicReference<String>();
+        final var prewarmReceived = new CountDownLatch(1);
+        final var releaseStalePrewarm = new SubscribableListener<Void>();
+        final var stalePrewarmFailure = new PlainActionFuture<Exception>();
+        final var targetTransportService = MockTransportService.getInstance(targetNode);
+        targetTransportService.addRequestHandlingBehavior(PREWARM_RELOCATION_ACTION_NAME, (handler, request, channel, task) -> {
+            final var targetAllocationId = ((TransportStatelessPrimaryRelocationPrewarmAction.Request) request).targetAllocationId();
+            if (staleAllocationId.compareAndSet(null, targetAllocationId) == false) {
+                handler.messageReceived(request, channel, task);
+                return;
+            }
+            prewarmReceived.countDown();
+            releaseStalePrewarm.addListener(ActionListener.running(() -> {
+                final var observingChannel = new TestTransportChannel(ActionListener.wrap(r -> {
+                    stalePrewarmFailure.onFailure(new IllegalStateException("expected stale prewarm to fail, got response: " + r));
+                    channel.sendResponse(r);
+                }, e -> {
+                    stalePrewarmFailure.onResponse(e);
+                    channel.sendResponse(e);
+                }));
+                try {
+                    handler.messageReceived(request, observingChannel, task);
+                } catch (Exception e) {
+                    observingChannel.sendResponse(e);
+                }
+            }));
+        });
+
+        // Drop the connection when the source sends the first relocation's primary context handoff, to cause a relocation failure.
+        final var handoffFailed = new AtomicBoolean();
+        final var sourceTransportService = MockTransportService.getInstance(sourceNode);
+        sourceTransportService.addSendBehavior(targetTransportService, (connection, requestId, action, request, options) -> {
+            if (PRIMARY_CONTEXT_HANDOFF_ACTION_NAME.equals(action) && handoffFailed.compareAndSet(false, true)) {
+                // Only fail the relocation once the target has received its prewarm request, so that the retried
+                // relocation's prewarm request cannot be handled first and be mistaken for the stale one.
+                safeAwait(prewarmReceived);
+                throw new ConnectTransportException(connection.getNode(), "DISCONNECT: failed " + action + " request");
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // Hold the primary context handoff of the retried relocation, so that the replacement shard copy is still
+        // peer-recovering when the stale prewarm request is handled.
+        final var replacementHandoffHeld = new CountDownLatch(1);
+        final var releaseReplacementHandoff = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, targetNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndex().equals(index)
+                    && staleAllocationId.get() != null
+                    && indexShard.routingEntry().allocationId().getId().equals(staleAllocationId.get()) == false) {
+                    replacementHandoffHeld.countDown();
+                    releaseReplacementHandoff.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
+
+        try {
+            updateIndexSettings(Settings.builder().put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", targetNode), indexName);
+            safeAwait(prewarmReceived);
+            safeAwait(replacementHandoffHeld);
+
+            assertTrue(handoffFailed.get());
+            final var replacementShard = findIndexShard(index, 0, targetNode);
+            assertThat(replacementShard.routingEntry().allocationId().getId(), not(equalTo(staleAllocationId.get())));
+            assertThat(replacementShard.state(), equalTo(IndexShardState.RECOVERING));
+
+            releaseStalePrewarm.onResponse(null);
+            final Exception failure = safeGet(stalePrewarmFailure);
+            assertThat(failure, instanceOf(ShardNotFoundException.class));
+            // the stale request was handled while the replacement shard copy was still in place
+            assertThat(findIndexShard(index, 0, targetNode), sameInstance(replacementShard));
+        } finally {
+            sourceTransportService.clearAllRules();
+            targetTransportService.clearAllRules();
+            releaseReplacementHandoff.onResponse(null);
+            releaseStalePrewarm.onResponse(null);
+        }
+        ensureGreen(indexName);
     }
 
     public void testFailedRelocatingIndexShardHasNoCurrentRecoveries() {
@@ -1089,6 +1195,11 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
                 if (notification.getGeneration() == beforeGeneration) {
                     assertThat(notification.getNodeId(), equalTo(getNodeId(indexNodeSource)));
+                    logger.info(
+                        "--> source commit notification received: generation=[{}], uploaded=[{}]",
+                        notification.getGeneration(),
+                        notification.isUploaded()
+                    );
                     // Delayed the uploaded notification to ensure fetching from the indexing node
                     if (notification.isUploaded()) {
                         if (delayActions.get()) {
@@ -1116,14 +1227,23 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
                     if (chunkRequest.getVirtualBatchedCompoundCommitGeneration() == beforeGeneration) {
                         assertThat(chunkRequest.getPreferredNodeId(), equalTo(getNodeId(indexNodeSource)));
+                        logger.info(
+                            "--> source get-chunk request received: generation=[{}]",
+                            chunkRequest.getVirtualBatchedCompoundCommitGeneration()
+                        );
                         sourceGetChunkRequestReceived.countDown();
                     }
                     handler.messageReceived(request, channel, task);
                 }
             );
 
+        logger.info("--> refresh index");
         var refreshFuture = admin().indices().prepareRefresh(indexName).execute();
+
+        logger.info("--> wait for source notification");
         safeAwait(sourceNotificationReceived);
+
+        logger.info("--> wait for chunk request");
         safeAwait(sourceGetChunkRequestReceived);
 
         // check that the target indexing shard sent a new commit notification with the correct generation and node id.
@@ -1305,13 +1425,11 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                protected void warmCache(
+                protected void warmCacheForShardOpen(
                     Type type,
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
-                    WarmingRatioProvider warmingRatioProvider,
-                    @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
                     boolean preWarmForIdLookup,
                     ActionListener<Void> listener
                 ) {
@@ -1319,14 +1437,27 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                     // the number of written regions in cache after the shard is started we are sure no other regions are likely to be
                     // warmed afterward.
                     var subscribableListener = new SubscribableListener<Void>();
-                    super.warmCache(
-                        type,
+                    super.warmCacheForShardOpen(type, indexShard, commit, directory, false, subscribableListener);
+                    safeAwait(subscribableListener);
+                    subscribableListener.addListener(listener);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    WarmingRatioProvider warmingRatioProvider,
+                    @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+                    ActionListener<Void> listener
+                ) {
+                    var subscribableListener = new SubscribableListener<Void>();
+                    super.warmSearchCacheOffline(
                         indexShard,
                         commit,
                         directory,
                         warmingRatioProvider,
                         endTargetsToWarm,
-                        false,
                         subscribableListener
                     );
                     safeAwait(subscribableListener);
@@ -1337,7 +1468,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                 public void warmCacheForBCCHeadersRead(
                     IndexShard indexShard,
                     BlobStoreCacheDirectory directory,
-                    Set<BlobFile> lastCommitBlobs,
+                    Set<BccBlob> lastCommitBlobs,
                     ActionListener<Void> listener
                 ) {
                     if (deferRegion0Prewarm.get()) {
@@ -1356,7 +1487,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
                 }
 
                 @Override
-                public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
+                public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
                     ActionListener.completeWith(listener, () -> null);
                 }
             };
@@ -1420,6 +1551,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         final var hollowNodeSettings = randomHollowIndexNodeSettings();
         var indexNodesSettingsBuilder = Settings.builder()
             .put(hollowNodeSettings)
+            .put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), true)
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), cacheSize)
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize)
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), regionSize)
@@ -1507,10 +1639,10 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         ensureGreen(indexName);
 
         var cacheService = internalCluster().getInstance(StatelessPlugin.SharedBlobCacheServiceSupplier.class, indexNode2).get();
-        // In case of hollow being disabled, we expect to have created one BCC which fits in one region, and thus we expect one cache write.
-        // In case of hollow being enabled, we expect to have 2 BCCs, due to one more being created due to the hollow flush, and only the
-        // 2nd hollow BCC to be read.
-        assertThat(cacheService.getStats().writeCount(), equalTo(1L));
+        // A hollow relocation carries the hollow commit in its handoff, only a non-hollow recovery reads the first region.
+        final boolean hollowEnabled = STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.get(hollowNodeSettings);
+        assertThat(findIndexShard(resolveIndex(indexName), 0).getEngineOrNull() instanceof HollowIndexEngine, equalTo(hollowEnabled));
+        assertThat(cacheService.getStats().writeCount(), equalTo(hollowEnabled ? 0L : 1L));
         // Region 0 prewarming races with the BCC header read to fill region 0, and only the read records a miss.
         assertThat(cacheService.getStats().missCount(), lessThanOrEqualTo(1L));
         assertThat(cacheService.getStats().numberOfRegions(), greaterThan(1));
@@ -1518,10 +1650,20 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
     // test that during relocation of a hollow shard, we do not end up bringing region-0 of a blob back to cache after it has been evicted
     public void testQueuedRegion0WarmingDoesNotRefillCacheOfRelocatedHollowShard() throws Exception {
+        // a source that does not transfer the hollow commit metadata makes the target warm region-0 of the hollow commit blob
+        relocateHollowShardWithDeferredRegion0Prewarm(false);
+    }
+
+    public void testHollowRelocationWithTransferredMetadataDoesNotScheduleRegion0Warming() throws Exception {
+        relocateHollowShardWithDeferredRegion0Prewarm(true);
+    }
+
+    private void relocateHollowShardWithDeferredRegion0Prewarm(boolean transferHollowCommitMetadata) throws Exception {
         startMasterOnlyNode();
         final var indexNodesSettings = Settings.builder()
             .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), true)
             .put(SETTING_HOLLOW_INGESTION_TTL.getKey(), TimeValue.ZERO) // shard becomes immediately hollowable if there's no indexing
+            .put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), true)
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(4L))
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofKb(256L))
             .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofKb(256L))
@@ -1549,6 +1691,28 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         );
         ensureStableCluster(3);
 
+        if (transferHollowCommitMetadata == false && randomBoolean()) {
+            updateClusterSettings(
+                Settings.builder().put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), false)
+            );
+        } else if (transferHollowCommitMetadata == false) {
+            // sends the handoff as a source on a transport version that predates the transfer of hollow commit metadata would
+            final var versionWithoutMetadata = TransportVersionUtils.getPreviousVersion(
+                TransportStatelessPrimaryRelocationHandoffAction.HOLLOW_SHARD_RECOVERY_STATE
+            );
+            MockTransportService.getInstance(indexNodeA).addSendBehavior((connection, requestId, action, request, options) -> {
+                if (TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME.equals(action)) {
+                    request = copyWriteable(
+                        (TransportStatelessPrimaryRelocationHandoffAction.Request) request,
+                        writableRegistry(),
+                        TransportStatelessPrimaryRelocationHandoffAction.Request::new,
+                        versionWithoutMetadata
+                    );
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+        }
+
         // defer region-0 prewarming on the target node so it does not occur during relocation
         final var targetPlugin = findPlugin(indexNodeB, StatelessTestPlugin.class);
         targetPlugin.deferRegion0Prewarm.set(true);
@@ -1573,9 +1737,14 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
             equalTo(0L)
         );
 
+        final var deferredPrewarm = targetPlugin.deferredRegion0Prewarm.getAndSet(null);
+        if (transferHollowCommitMetadata) {
+            assertThat("the target opens the hollow engine from the transferred metadata", deferredPrewarm, nullValue());
+            return;
+        }
+
         // now run the region-0 prewarming: if we didn't have the `RECOVERING` check in `Region0Warmer.isCancelled`
         // this would fetch region 0 again even though it was evicted
-        final var deferredPrewarm = targetPlugin.deferredRegion0Prewarm.getAndSet(null);
         assertThat("expected the recovery to schedule region-0 prewarming", deferredPrewarm, notNullValue());
         final var prewarmFuture = new PlainActionFuture<Void>();
         deferredPrewarm.accept(prewarmFuture);
@@ -1597,7 +1766,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
      * Returns the length of the blob stored in the object store.
      */
     private static long getBlobLength(IndexDirectory indexDirectory, PrimaryTermAndGeneration primaryTermAndGeneration) throws IOException {
-        var blobName = BatchedCompoundCommit.blobNameFromGeneration(primaryTermAndGeneration.generation());
+        var blobName = BccBlob.blobNameFromGeneration(primaryTermAndGeneration.generation());
         var blobs = IndexBlobStoreCacheDirectory.unwrapDirectory(indexDirectory)
             .getBlobContainer(primaryTermAndGeneration.primaryTerm())
             .listBlobsByPrefix(OperationPurpose.INDICES, blobName);

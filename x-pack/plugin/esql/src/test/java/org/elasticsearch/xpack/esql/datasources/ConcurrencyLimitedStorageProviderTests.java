@@ -15,13 +15,16 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider.ListingPage;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Locale;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -56,6 +59,34 @@ public class ConcurrencyLimitedStorageProviderTests extends ESTestCase {
             assertEquals(4, limiter.availablePermits());
         }
         assertEquals(5, limiter.availablePermits());
+    }
+
+    /**
+     * One LIST, fully materialized: the permit brackets the call, like {@code exists} / {@code listChildren},
+     * and is not held after the page returns the way a {@code listObjects} iterator's permit is.
+     */
+    public void testListObjectsPageAcquiresAndReleasesPermit() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(3, false));
+        StorageProvider delegate = mock(StorageProvider.class);
+        ListingPage page = new ListingPage(List.of(), "tok");
+        when(delegate.listObjectsPage(any(), any(), anyBoolean(), nullable(String.class))).thenReturn(page);
+
+        ConcurrencyLimitedStorageProvider provider = new ConcurrencyLimitedStorageProvider(delegate, limiter);
+        assertEquals(3, limiter.availablePermits());
+
+        ListingPage result = provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "part-", true, null);
+        assertEquals("tok", result.nextToken());
+        assertEquals(3, limiter.availablePermits());
+    }
+
+    public void testListObjectsPageReleasesPermitOnException() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(3, false));
+        StorageProvider delegate = mock(StorageProvider.class);
+        when(delegate.listObjectsPage(any(), any(), anyBoolean(), nullable(String.class))).thenThrow(new IOException("network error"));
+
+        ConcurrencyLimitedStorageProvider provider = new ConcurrencyLimitedStorageProvider(delegate, limiter);
+        expectThrows(IOException.class, () -> provider.listObjectsPage(StoragePath.of("s3://bucket/prefix"), "part-", true, null));
+        assertEquals(3, limiter.availablePermits());
     }
 
     public void testExistsAcquiresAndReleasesPermit() throws Exception {

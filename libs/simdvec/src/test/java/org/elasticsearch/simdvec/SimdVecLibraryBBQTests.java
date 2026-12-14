@@ -168,7 +168,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         float[] expectedScores = new float[numVecs];
         ScalarOperations.bulk(function, testData.unpackedQueryVector, testData.unpackedIndexVectors, expectedScores);
 
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         nativeSimilarityBulk(testData.indexSegment, testData.querySegment, testData.indexVectorBytes, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
 
@@ -250,6 +250,37 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         );
     }
 
+    public void testBulkMaskedIgnoresVectorsPastTheBlock() {
+        assumeTrue(notSupportedMsg(), supported());
+
+        final int count = randomIntBetween(0, Integer.SIZE - 1);
+        final int mask = randomInvalidBulkMask(count);
+        // vectors and scores for all the 32 positions a mask can select, so that scoring past the block fails the
+        // assertions instead of accessing unallocated memory
+        final TestData testData = createTestData(Integer.SIZE, size, type);
+
+        float[] expectedScores = unselectedScores(Integer.SIZE);
+        ScalarOperations.bulkMasked(
+            function,
+            testData.unpackedQueryVector,
+            testData.unpackedIndexVectors,
+            mask & BulkMask.all(count),
+            expectedScores
+        );
+
+        var bulkScoresSeg = unselectedScoresSegment(Integer.SIZE);
+        nativeSimilarityBulkMaskedRaw(
+            testData.indexSegment,
+            testData.querySegment,
+            testData.indexVectorBytes,
+            testData.indexVectorBytes,
+            mask,
+            count,
+            bulkScoresSeg
+        );
+        assertScoresEquals(expectedScores, bulkScoresSeg);
+    }
+
     public void testBulkSparse() {
         assumeTrue(notSupportedMsg(), supported());
         assumeTrue("BulkSparse only used in production for D1Q4 (BBQ)", type == SimdVecLibrary.BBQType.D1Q4);
@@ -274,7 +305,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
             );
         }
 
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         nativeSimilarityBulkSparse(addressesSeg, testData.querySegment, testData.indexVectorBytes, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
     }
@@ -317,7 +348,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
             addressesSeg.setAtIndex(ValueLayout.ADDRESS, i, indexSegments[ordinals[i]]);
         }
 
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         nativeSimilarityBulkSparse(addressesSeg, querySegment, indexVectorBytes, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg);
     }
@@ -329,7 +360,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         final int queryVectorBytes = queryBytes(size);
         int count = 3;
         var query = arena.allocate(queryVectorBytes);
-        var scores = arena.allocate((long) count * Float.BYTES);
+        var scores = arena.allocate((long) count * Float.BYTES, Float.BYTES);
 
         var dummyVec = arena.allocate(indexVectorBytes);
         var addresses = arena.allocate(ValueLayout.ADDRESS.byteSize() * count, ValueLayout.ADDRESS.byteAlignment());
@@ -368,7 +399,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         assumeTrue(notSupportedMsg(), supported());
         var segA = arena.allocate((long) size * 3);
         var segB = arena.allocate((long) size * 3);
-        var segS = arena.allocate((long) size * Float.BYTES);
+        var segS = arena.allocate((long) size * Float.BYTES, Float.BYTES);
 
         Exception ex = expectThrows(IOOBE, () -> nativeSimilarityBulk(segA, segB, size, 4, segS));
         assertThat(ex.getMessage(), containsString("out of bounds for length"));
@@ -391,7 +422,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
         final int count = 3;
         var indexSegment = arena.allocate((long) indexVectorBytes * count);
         var query = arena.allocate(queryVectorBytes);
-        var scores = arena.allocate((long) Integer.SIZE * Float.BYTES);
+        var scores = arena.allocate((long) Integer.SIZE * Float.BYTES, Float.BYTES);
 
         // a vector past the end of the block is selected
         Exception ex = expectThrows(
@@ -402,7 +433,7 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
 
         // a block larger than the mask
         var largeIndexSegment = arena.allocate((long) indexVectorBytes * (Integer.SIZE + 1));
-        var largeScores = arena.allocate((long) (Integer.SIZE + 1) * Float.BYTES);
+        var largeScores = arena.allocate((long) (Integer.SIZE + 1) * Float.BYTES, Float.BYTES);
         ex = expectThrows(
             IOOBE,
             () -> nativeSimilarityBulkMasked(largeIndexSegment, query, indexVectorBytes, indexVectorBytes, 1, Integer.SIZE + 1, largeScores)
@@ -483,6 +514,18 @@ public class SimdVecLibraryBBQTests extends SimdVecLibraryTests {
             case D2Q4 -> getVectorDistance().dotProductD2Q4BulkMasked(a, b, dims, pitch, mask, count, result);
             case D4Q4 -> getVectorDistance().dotProductD4Q4BulkMasked(a, b, dims, pitch, mask, count, result);
             case D2Q4_PACKED -> getVectorDistance().dotProductD2Q4PackedBulkMasked(a, b, dims, pitch, mask, count, result);
+        }
+    }
+
+    /** Like {@link #nativeSimilarityBulkMasked}, but skipping the mask validation of the public bindings. */
+    void nativeSimilarityBulkMaskedRaw(MemorySegment a, MemorySegment b, int dims, int pitch, int mask, int count, MemorySegment result) {
+        switch (type) {
+            case D1Q1 -> getVectorDistance().dotProductD1Q1BulkMasked_raw(a, b, dims, pitch, mask, count, result);
+            case D1Q4 -> getVectorDistance().dotProductD1Q4BulkMasked_raw(a, b, dims, pitch, mask, count, result);
+            case D2Q2 -> getVectorDistance().dotProductD2Q2BulkMasked_raw(a, b, dims, pitch, mask, count, result);
+            case D2Q4 -> getVectorDistance().dotProductD2Q4BulkMasked_raw(a, b, dims, pitch, mask, count, result);
+            case D4Q4 -> getVectorDistance().dotProductD4Q4BulkMasked_raw(a, b, dims, pitch, mask, count, result);
+            case D2Q4_PACKED -> getVectorDistance().dotProductD2Q4PackedBulkMasked_raw(a, b, dims, pitch, mask, count, result);
         }
     }
 

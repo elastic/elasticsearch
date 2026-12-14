@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.parser;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -38,7 +37,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
-import org.junit.Before;
 
 import java.util.List;
 import java.util.Map;
@@ -53,19 +51,6 @@ import static org.hamcrest.Matchers.containsString;
  */
 public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
 
-    @Before
-    public void requireSubqueryWithRowCommand() {
-        assumeTrue("Requires subquery with row command support", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
-    }
-
-    private static void requireSubqueryInFromCommand() {
-        assumeTrue("Requires subquery in from command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireWhereInSubquery() {
-        assumeTrue("Requires where in subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-    }
-
     /**
      * Single ROW subquery alongside an index pattern in the main FROM:
      *
@@ -75,7 +60,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[1[INTEGER] AS x]]
      */
     public void testIndexPatternWithRowSubquery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = 1)
@@ -104,7 +88,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[1[INTEGER] AS a, 2[INTEGER] AS b, hello[KEYWORD] AS c]]
      */
     public void testIndexPatternWithRowSubqueryMultipleFields() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW a = 1, b = 2, c = "hello")
@@ -139,7 +122,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *     \_UnresolvedRelation[]
      */
     public void testIndexPatternWithRowAndFromSubqueries() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -185,7 +167,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *         \_Row[[1[INTEGER] AS x]]
      */
     public void testRowSubqueryWithProcessingCommandsInSubquery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = 1
@@ -221,7 +202,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *       \_Row[[1[INTEGER] AS x]]
      */
     public void testRowSubqueryWithProcessingCommandsInMainQuery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = 1)
@@ -256,7 +236,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *         \_Row[[1[INTEGER] AS x]]
      */
     public void testRowSubqueryWithProcessingCommandsInSubqueryAndMainQuery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = 1 | EVAL y = x + 1)
@@ -288,7 +267,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * Row[[1[INTEGER] AS x]]
      */
     public void testRowSubqueryOnly() {
-        requireSubqueryInFromCommand();
         String query = "FROM (ROW x = 1)";
         LogicalPlan plan = query(query);
         Row row = as(plan, Row.class);
@@ -308,7 +286,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[3[INTEGER] AS c]]
      */
     public void testMultipleRowSubqueriesOnly() {
-        requireSubqueryInFromCommand();
         String query = "FROM (ROW a = 1), (ROW b = 2), (ROW c = 3)";
 
         LogicalPlan plan = query(query);
@@ -336,7 +313,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_UnresolvedRelation[]
      */
     public void testRowAndFromSubqueriesOnly() {
-        requireSubqueryInFromCommand();
         var subqueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM (ROW x = 1), (FROM {})
@@ -367,7 +343,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *       \_Row[[1[INTEGER] AS x]]
      */
     public void testRowSubqueryNestedInsideFromSubquery() {
-        requireSubqueryInFromCommand();
         var outerIndexPattern = randomIndexPatterns();
         var innerIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -401,7 +376,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * tree is asserted only at a high level since the goal is to ensure no parse errors occur.
      */
     public void testRowSubqueryEndsWithProcessingCommandsInDifferentMode() {
-        requireSubqueryInFromCommand();
         List<String> processingCommandInDifferentMode = List.of(
             "INLINE STATS max_x = MAX(x) BY x",
             "DISSECT y \"%{a} %{b}\"",
@@ -441,7 +415,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[[1, 2, 3][INTEGER] AS x]]
      */
     public void testIndexPatternWithMultivalueIntRowSubquery() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = [1, 2, 3])
@@ -472,7 +445,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *           [true, false, true][BOOLEAN] AS c, [cat, dog][KEYWORD] AS d]]
      */
     public void testMultivalueRowSubqueryMultipleFields() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW a = [1, 2], b = [1.5, -2.5], c = [true, false, true], d = ["cat", "dog"])
@@ -507,7 +479,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *           [cat, dog][KEYWORD] AS d, true[BOOLEAN] AS e, [1.5, -2.5][DOUBLE] AS f]]
      */
     public void testRowSubqueryWithMixedScalarAndMultivalueFields() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW a = 1, b = [10, 20, 30], c = "hello", d = ["cat", "dog"], e = true, f = [1.5, -2.5])
@@ -545,7 +516,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[[2147483648, 1][LONG] AS c]]
      */
     public void testMultivalueRowSubqueryWithWideningType() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW c = [2147483648, 1])
@@ -575,7 +545,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *       \_Row[[[1, 2, 3][INTEGER] AS x]]
      */
     public void testMultivalueRowSubqueryWithProcessingCommands() {
-        requireSubqueryInFromCommand();
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
             FROM {}, (ROW x = [1, 2, 3]
@@ -613,7 +582,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      *   \_Row[[[10, 20, 30][INTEGER] AS x]]
      */
     public void testMixedScalarAndMultivalueRowSubqueries() {
-        requireSubqueryInFromCommand();
         String query = "FROM (ROW x = 1), (ROW x = [10, 20, 30])";
 
         LogicalPlan plan = query(query);
@@ -636,7 +604,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * Row[[[cat, dog][KEYWORD] AS animals]]
      */
     public void testMultivalueRowSubqueryOnly() {
-        requireSubqueryInFromCommand();
         String query = "FROM (ROW animals = [\"cat\", \"dog\"])";
         LogicalPlan plan = query(query);
         Row row = as(plan, Row.class);
@@ -653,7 +620,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSource() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (ROW x = 1)";
 
         LogicalPlan plan = query(query);
@@ -676,7 +642,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereNotInSubqueryWithRowSource() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x NOT IN (ROW x = 1)";
 
         LogicalPlan plan = query(query);
@@ -701,7 +666,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSourceAndWhereInside() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (ROW x = 1 | WHERE x > 0)";
 
         LogicalPlan plan = query(query);
@@ -734,7 +698,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSourceAndMultipleProcessingCommands() {
-        requireWhereInSubquery();
         String query = """
             FROM main_index
             | WHERE x IN (ROW x = 1
@@ -773,7 +736,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMultivalueRowSource() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (ROW x = [1, 2, 3])";
 
         LogicalPlan plan = query(query);
@@ -797,7 +759,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMultivalueRowSourceAndMvExpand() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (ROW x = [1, 2, 3] | MV_EXPAND x)";
 
         LogicalPlan plan = query(query);
@@ -821,7 +782,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSourceAndOtherConditions() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE a > 5 AND x IN (ROW x = 1 | WHERE x > 0)";
 
         LogicalPlan plan = query(query);
@@ -850,7 +810,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSourceMultipleFieldsAndKeep() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (ROW x = 1, y = 2 | KEEP x)";
 
         LogicalPlan plan = query(query);
@@ -882,7 +841,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithRowSourceEndsWithProcessingCommandsInDifferentMode() {
-        requireWhereInSubquery();
         Map<String, Class<? extends LogicalPlan>> processingCommands = Map.ofEntries(
             Map.entry("INLINE STATS max_x = MAX(x) BY x", InlineStats.class),
             Map.entry("DISSECT y \"%{a} %{b}\"", Dissect.class),
@@ -927,7 +885,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMultipleRowCommands() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (FROM (ROW a = 1), (ROW a = 2), (ROW a = 3))";
 
         LogicalPlan plan = query(query);
@@ -959,7 +916,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithIndexPatternAndRowCommand() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (FROM sub_index, (ROW x = 1))";
 
         LogicalPlan plan = query(query);
@@ -991,7 +947,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMixedIndexPatternFromSubqueryAndRowCommand() {
-        requireWhereInSubquery();
         String query = "FROM main_index | WHERE x IN (FROM sub_index, (FROM another_index), (ROW x = 1))";
 
         LogicalPlan plan = query(query);
@@ -1026,7 +981,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMixedSourcesAndProcessingCommands() {
-        requireWhereInSubquery();
         String query = """
             FROM main_index
             | WHERE x IN (FROM sub_index, (ROW x = 1)
@@ -1065,7 +1019,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * \_UnresolvedRelation[main_index]
      */
     public void testWhereInSubqueryWithMultipleRowCommandsAndProcessingCommandsEach() {
-        requireWhereInSubquery();
         String query = """
             FROM main_index
             | WHERE x IN (FROM (ROW x = 1 | WHERE x > 0),
@@ -1100,7 +1053,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
     }
 
     public void testRowSubqueryInReleaseBuild() {
-        requireSubqueryInFromCommand();
         assumeFalse("only relevant for non-snapshot builds", Build.current().isSnapshot());
         var mainQueryIndexPattern = randomIndexPatterns();
         String query = LoggerMessageFormat.format(null, """
@@ -1123,7 +1075,6 @@ public class SubqueryWithRowCommandTests extends AbstractStatementParserTests {
      * The TS source command does not allow subqueries, regardless of whether the subquery uses FROM or ROW.
      */
     public void testTimeSeriesWithRowSubquery() {
-        requireSubqueryInFromCommand();
         String query = "TS index1, (ROW x = 1)";
         expectThrows(ParsingException.class, containsString("line 1:1: Subqueries are not supported in TS command"), () -> query(query));
     }

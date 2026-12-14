@@ -3,20 +3,19 @@
  * Not part of 'check'. Release-branch runs start at 9.5.
  *
  * Set before applying:
- *   - generativeTestsConfig: configures a StandaloneRestIntegTestTask
+ *   - generativeTestsConfig: configures a REST test task
  */
 
 import org.elasticsearch.gradle.Version
 import org.elasticsearch.gradle.VersionProperties
 import org.elasticsearch.gradle.internal.InternalBwcGitPlugin
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 import org.gradle.process.ExecOperations
 
 import java.nio.charset.StandardCharsets
 
 def generativeTestsConfig = ext.generativeTestsConfig
 
-tasks.register('generativeTests', StandaloneRestIntegTestTask) {
+restTests.register('generativeTests') {
   usesDefaultDistribution("to be triaged")
   generativeTestsConfig(it)
 }
@@ -90,7 +89,7 @@ buildParams.bwcVersions.unreleasedWireCompatible
       })
       into layout.buildDirectory.dir("bwc-esql-functions/${bwcVersion}")
     }
-    tasks.register("v${bwcVersion}#generativeTests", StandaloneRestIntegTestTask) {
+    restTests.register("v${bwcVersion}#generativeTests") {
       usesBwcDistribution(bwcVersion)
       systemProperty("tests.old_cluster_version", bwcVersion)
       inputs.files(functionDefinitions)

@@ -83,6 +83,64 @@ public class StreamingTaskManagerTests extends ESTestCase {
 
         verify(downstream, times(1)).onComplete();
         verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testCancelBeforeDownstreamSubscribesUnregistersTask() {
+        var task = captureRegisteredTask();
+
+        Flow.Subscription upstream = mock();
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        processor.onSubscribe(upstream);
+
+        TaskCancelHelper.cancel(task.get(), "for testing");
+
+        verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testStreamEndingAfterCancelDoesNotUnregisterTwice() {
+        var task = captureRegisteredTask();
+
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        establishFlow(processor);
+
+        TaskCancelHelper.cancel(task.get(), "for testing");
+        if (randomBoolean()) {
+            processor.onComplete();
+        } else {
+            processor.onError(new IllegalStateException("upstream closed"));
+        }
+
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    public void testDownstreamCancelUnregistersTask() {
+        var task = captureRegisteredTask();
+
+        Flow.Subscription upstream = mock();
+        var processor = streamingTaskManager.create(taskType, taskAction);
+        processor.onSubscribe(upstream);
+        Flow.Subscriber<Object> downstream = mock();
+        processor.subscribe(downstream);
+
+        var subscription = ArgumentCaptor.forClass(Flow.Subscription.class);
+        verify(downstream, times(1)).onSubscribe(subscription.capture());
+        subscription.getValue().cancel();
+
+        verify(upstream, times(1)).cancel();
+        verify(taskManager, times(1)).unregister(same(task.get()));
+    }
+
+    private AtomicReference<CancellableTask> captureRegisteredTask() {
+        var task = new AtomicReference<CancellableTask>();
+        doAnswer(ans -> {
+            TaskAwareRequest taskAwareRequest = ans.getArgument(2);
+            var registeredTask = (CancellableTask) taskAwareRequest.createTask(1L, taskType, taskAction, TaskId.EMPTY_TASK_ID, Map.of());
+            task.set(registeredTask);
+            return registeredTask;
+        }).when(taskManager).register(any(), any(), any(), eq(false));
+        return task;
     }
 
     public void testRequestBeforeOnSubscribe() {

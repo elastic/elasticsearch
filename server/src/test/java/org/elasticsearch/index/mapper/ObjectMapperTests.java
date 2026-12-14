@@ -19,9 +19,12 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
+import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -135,7 +138,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         DocumentMapper mapper = mapperService.documentMapper();
         assertNull(mapper.mapping().getRoot().dynamic());
         CompressedXContent mergeWith = new CompressedXContent(BytesReference.bytes(topMapping(b -> b.field("dynamic", "strict"))));
-        Mapping merged = mapperService.mergeMappings(mergeWith, reason, Long.MAX_VALUE);
+        Mapping merged = mapperService.mergeMappings(mergeWith, reason, Long.MAX_VALUE).mapping();
         assertEquals(Dynamic.STRICT, merged.getRoot().dynamic());
     }
 
@@ -335,7 +338,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         assertEquals("mapper [obj.my.field] cannot be changed from type [keyword] to [long]", exception.getMessage());
 
         // Passes on template merging.
-        Mapping merged = mapperService.mergeMappings(mergeWith, MergeReason.INDEX_TEMPLATE, Long.MAX_VALUE);
+        Mapping merged = mapperService.mergeMappings(mergeWith, MergeReason.INDEX_TEMPLATE, Long.MAX_VALUE).mapping();
         assertThat(((ObjectMapper) merged.getRoot().getMapper("obj")).getMapper("my.field"), instanceOf(NumberFieldMapper.class));
     }
 
@@ -449,7 +452,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     public void testExplicitDefaultSubobjects() throws Exception {
         MapperService mapperService = createMapperService(topMapping(b -> b.field("subobjects", true)));
-        assertEquals("{\"_doc\":{\"subobjects\":true}}", Strings.toString(mapperService.mappingLookup().getMapping()));
+        assertEquals("{\"_doc\":{\"subobjects\":true}}", mapperService.documentMapper().mappingSource().string());
     }
 
     public void testSubobjectsFalseRootWithInnerObject() throws IOException {
@@ -902,6 +905,20 @@ public class ObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /**
+     * Without the feature flag, as in release builds, {@code dynamic: flattened} is parsed as a boolean like any other unknown value, so
+     * the error doesn't name it, even on a strict columnar index.
+     */
+    public void testDynamicFlattenedIsNotBooleanWithoutFeatureFlag() {
+        assumeFalse("flattened_unmapped_fields must be disabled", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> createMapperService(settings, topMapping(b -> b.field("dynamic", "flattened")))
+        );
+        assertThat(e.getMessage(), containsString("Could not convert [dynamic.dynamic] to boolean"));
+    }
+
     public void testColumnarModesRejectSyntheticSourceKeepOnObject() {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             for (String value : List.of("all", "arrays", "none")) {
@@ -1050,7 +1067,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                     {
                         b.startObject("meta");
                         {
-                            b.field("dynamic", "false");
+                            b.field("dynamic", "strict");
                             b.startObject("properties");
                             b.startObject("x").field("type", "keyword").endObject();
                             b.endObject();
@@ -1306,8 +1323,17 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     private void assertNestedLeafArrayRoundTrip(String leafType, CheckedConsumer<XContentBuilder, IOException> doc, String expected)
         throws IOException {
+        assertNestedLeafArrayRoundTrip(IndexVersion.current(), leafType, doc, expected);
+    }
+
+    private void assertNestedLeafArrayRoundTrip(
+        IndexVersion version,
+        String leafType,
+        CheckedConsumer<XContentBuilder, IOException> doc,
+        String expected
+    ) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> {
             b.startObject("comments");
             {
                 b.field("type", "nested");
@@ -1331,6 +1357,15 @@ public class ObjectMapperTests extends MapperServiceTestCase {
 
     public void testStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
         assertNestedLeafArrayRoundTrip("long", b -> {
+            b.startArray("comments");
+            b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
+            b.endArray();
+        }, """
+            {"comments":{"v":[50,30]}}""");
+    }
+
+    public void testLegacyStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
+        assertNestedLeafArrayRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), "long", b -> {
             b.startArray("comments");
             b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
             b.endArray();
@@ -1389,11 +1424,11 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     public void testStrictColumnarModesAllowHeterogeneousDynamic() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Root dynamic=true, attributes dynamic=false, resource dynamic=strict
+            // Root dynamic=true, attributes dynamic=true, resource dynamic=strict
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -1416,7 +1451,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
             assertNotNull(mapperService.fieldType("resource.service"));
             // Prefix→dynamic map is populated
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -1424,11 +1459,11 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     public void testStrictColumnarModesHeterogeneousDynamicNestedPrefixes() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // foo dynamic=false, foo.bar dynamic=true (overrides parent)
+            // foo dynamic=strict, foo.bar dynamic=true (overrides parent)
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("foo");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "strict");
                     b.startObject("properties");
                     b.startObject("bar");
                     {
@@ -1443,7 +1478,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
                 b.endObject();
             }));
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("foo").dynamic());
+            assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("foo").dynamic());
             assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("foo.bar").dynamic());
         }
     }

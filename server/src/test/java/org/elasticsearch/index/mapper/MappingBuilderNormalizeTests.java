@@ -99,7 +99,8 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
     }
 
     private static String built(MappingBuilder mappingBuilder) {
-        return mappingBuilder.build(MergeReason.MAPPING_UPDATE).toCompressedXContent().string();
+        mappingBuilder.build(MergeReason.MAPPING_UPDATE);
+        return mappingBuilder.toCompressedXContent().string();
     }
 
     public void testNormalizeMergesDuplicateChildren() throws IOException {
@@ -216,12 +217,21 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
             }
             """;
 
-        Exception e = expectThrows(Exception.class, () -> built(parse(duplicateInsideDissolvedObject)));
+        Exception e = expectThrows(Exception.class, () -> parse(duplicateInsideDissolvedObject).normalize(MergeReason.MAPPING_UPDATE));
         assertThat(e.getMessage(), containsString("cannot be changed from type [keyword] to [text]"));
 
-        String template = parse(duplicateInsideDissolvedObject).build(MergeReason.INDEX_TEMPLATE).toCompressedXContent().string();
+        MappingBuilder normalizedAsTemplate = parse(duplicateInsideDissolvedObject);
+        normalizedAsTemplate.normalize(MergeReason.INDEX_TEMPLATE);
+        String template = normalizedAsTemplate.toCompressedXContent().string();
         assertThat(template, containsString("\"text\""));
         assertThat(template, not(containsString("keyword")));
+
+        // serializing an unnormalized tree assumes MAPPING_UPDATE, so a template has to be normalized under its own reason first
+        Exception unnormalized = expectThrows(Exception.class, () -> parse(duplicateInsideDissolvedObject).toCompressedXContent());
+        assertThat(unnormalized.getCause().getMessage(), containsString("cannot be changed from type [keyword] to [text]"));
+        MappingBuilder normalizedTemplate = parse(duplicateInsideDissolvedObject);
+        normalizedTemplate.normalize(MergeReason.INDEX_TEMPLATE);
+        assertThat(normalizedTemplate.toCompressedXContent().string(), equalTo(template));
     }
 
     /**
@@ -251,7 +261,7 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
             }
             """;
 
-        Exception e = expectThrows(Exception.class, () -> built(parse(nestedInsideDissolvedObject)));
+        Exception e = expectThrows(Exception.class, () -> parse(nestedInsideDissolvedObject).normalize(MergeReason.MAPPING_UPDATE));
         assertThat(e.getMessage(), containsString("mapper [m.n.b.x] cannot be changed from type [keyword] to [text]"));
     }
 
@@ -298,7 +308,7 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
               "_doc": {
                 "properties": {
                   "foo": {
-                    "dynamic": "false", "subobjects": false,
+                    "dynamic": "strict", "subobjects": false,
                     "properties": {
                       "bar": { "dynamic": "true", "properties": { "x": { "type": "keyword" } } }
                     }
@@ -312,7 +322,7 @@ public class MappingBuilderNormalizeTests extends MapperServiceTestCase {
             .build(MergeReason.MAPPING_UPDATE)
             .getRoot();
 
-        assertThat(root.getPrefixProperties().get("foo").dynamic(), equalTo(ObjectMapper.Dynamic.FALSE));
+        assertThat(root.getPrefixProperties().get("foo").dynamic(), equalTo(ObjectMapper.Dynamic.STRICT));
         assertThat(root.getPrefixProperties().get("foo.bar").dynamic(), equalTo(ObjectMapper.Dynamic.TRUE));
     }
 

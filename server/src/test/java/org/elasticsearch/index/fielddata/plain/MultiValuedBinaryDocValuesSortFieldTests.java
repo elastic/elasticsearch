@@ -29,7 +29,10 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
@@ -547,6 +550,7 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
      * feed in - and it has to be the same key either way, for every shape a document takes.
      */
     public void testColumnarColumnAgreesWithThePayload() throws IOException {
+        final boolean nulls = randomBoolean();
         final String[][] docs = new String[between(200, 600)][];
         for (int d = 0; d < docs.length; d++) {
             docs[d] = switch (d % 7) {
@@ -554,13 +558,16 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
                 case 1 -> new String[] { "term-" + (d % 5), "term-" + ((d + 3) % 5) };
                 // A value the dictionary will not name, so the extreme is decided by bytes rather than by ordinal.
                 case 2 -> new String[] { "escaped-" + d, "term-1" };
-                case 3 -> new String[] { null, "term-2" };
-                case 4 -> new String[] { null };
+                case 3 -> nulls ? new String[] { null, "term-2" } : new String[] { "term-2" };
+                case 4 -> nulls ? new String[] { null } : null;
                 case 5 -> new String[0];
                 default -> null;
             };
         }
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec()))) {
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec(nulls)))
+        ) {
             for (String[] slots : docs) {
                 final LuceneDocument doc = new LuceneDocument();
                 if (slots != null) {
@@ -618,14 +625,22 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
         return best;
     }
 
-    private static Codec columnarCodec() {
+    private static Codec columnarCodec(boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
         // The type is injected rather than read from a field attribute: these documents are built through
-        // ColumnarBinaryDocValuesField, which is the mapper's field and carries no codec attribute.
+        // ColumnarBinaryDocValuesField, which is the mapper's field and carries no codec attribute. Written in
+        // VERSION_VALUES_LENGTH, the last version with null slots, where the documents hold some.
         final DocValuesFormat columnar = new ColumNARDocValuesFormat(
             (fieldName, fieldType) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
-            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(
+                StringColumnOptions.DEFAULT.withPolicies(
+                    ColumNARDocValuesFormat.DEFAULT_DICTIONARY_POLICY,
+                    ColumNARDocValuesFormat.DEFAULT_SUMMARY_POLICY
+                )
+            ),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
         );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
@@ -646,6 +661,114 @@ public class MultiValuedBinaryDocValuesSortFieldTests extends ESTestCase {
         return new MultiValuedBinaryDocValuesSortField("name", false, SortField.STRING_LAST, maxMode, COLUMNAR_PAYLOAD).getSortKeyDocValues(
             leaf
         );
+    }
+
+    // =========================================================================
+    // isMaybeMultiValued — whether the segment's order by this field is the order of every value it holds
+    // =========================================================================
+
+    public void testIsMaybeMultiValued_separateCount() throws IOException {
+        final MultiValuedBinaryDocValuesSortField sortField = new MultiValuedBinaryDocValuesSortField(
+            "name",
+            false,
+            SortField.STRING_LAST,
+            false,
+            SEPARATE_COUNT
+        );
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null))) {
+            w.addDocument(new LuceneDocument());
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertFalse("no document holds the field", sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+            addSingleValueDoc(w, "alice");
+            addSingleValueDoc(w, "bob");
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertFalse(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+            LuceneDocument multiValueDoc = new LuceneDocument();
+            MultiValuedBinaryDocValuesField.addToBinaryFieldInDoc(multiValueDoc, "name", new BytesRef("zebra"));
+            MultiValuedBinaryDocValuesField.addToBinaryFieldInDoc(multiValueDoc, "name", new BytesRef("carol"));
+            w.addDocument(multiValueDoc);
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertTrue(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+        }
+    }
+
+    public void testIsMaybeMultiValued_arrayOrderInlineNull() throws IOException {
+        final MultiValuedBinaryDocValuesSortField sortField = new MultiValuedBinaryDocValuesSortField(
+            "name",
+            false,
+            SortField.STRING_LAST,
+            false,
+            ARRAY_ORDER_INLINE_NULL
+        );
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null))) {
+            addArrayOrderDoc(w, "alice");
+            addArrayOrderDoc(w, "bob");
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertFalse(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+            addArrayOrderDoc(w, "zebra", "carol");
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertTrue(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+        }
+    }
+
+    public void testIsMaybeMultiValued_columnarPayload() throws IOException {
+        final MultiValuedBinaryDocValuesSortField sortField = new MultiValuedBinaryDocValuesSortField(
+            "name",
+            false,
+            SortField.STRING_LAST,
+            false,
+            COLUMNAR_PAYLOAD
+        );
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null).setCodec(columnarCodec(false)))
+        ) {
+            w.addDocument(new LuceneDocument());
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertFalse("no document holds the field", sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+            for (String value : new String[] { "alice", "bob" }) {
+                LuceneDocument doc = new LuceneDocument();
+                ColumnarBinaryDocValuesField.recordSingleValue(doc, "name", new BytesRef(value), ValueOrdering.UNSORTED);
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertFalse(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+            LuceneDocument multiValueDoc = new LuceneDocument();
+            ColumnarBinaryDocValuesField.recordValue(multiValueDoc, "name", new BytesRef("zebra"), ValueOrdering.UNSORTED);
+            ColumnarBinaryDocValuesField.recordValue(multiValueDoc, "name", new BytesRef("carol"), ValueOrdering.UNSORTED);
+            w.addDocument(multiValueDoc);
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertTrue(sortField.isMaybeMultiValued(getOnlyLeafReader(reader)));
+            }
+        }
+    }
+
+    /** Payloads that are not a column, such as those of the default codec, say nothing of the segment, so it may be multi-valued. */
+    public void testIsMaybeMultiValued_columnarPayloadWithoutAColumn() throws IOException {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, new IndexWriterConfig(null))) {
+            LuceneDocument doc = new LuceneDocument();
+            ColumnarBinaryDocValuesField.recordSingleValue(doc, "name", new BytesRef("alice"), ValueOrdering.UNSORTED);
+            w.addDocument(doc);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertTrue(
+                    new MultiValuedBinaryDocValuesSortField("name", false, SortField.STRING_LAST, false, COLUMNAR_PAYLOAD)
+                        .isMaybeMultiValued(getOnlyLeafReader(reader))
+                );
+            }
+        }
     }
 
     public void testEqualsIsReflexive() {

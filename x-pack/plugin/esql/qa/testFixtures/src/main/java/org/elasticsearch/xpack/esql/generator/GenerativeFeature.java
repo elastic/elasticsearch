@@ -52,6 +52,12 @@ public enum GenerativeFeature {
     PROMQL(Cap.PROMQL_COMMAND_V0),
 
     /**
+     * Start generated pipelines from an {@code EQL} source command over a sampled index. Snapshot-only: the run is skipped without the
+     * EQL command capability, and the generator falls back to a plain {@code FROM} when no sampled index suits an EQL query.
+     */
+    EQL(Cap.EQL_COMMAND),
+
+    /**
      * Generate {@code FROM <dataset>} queries against external parquet datasets registered via
      * {@code PUT /_query/dataset/} using an in-process S3 fixture.
      */

@@ -19,12 +19,15 @@ import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -58,8 +61,38 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_PROFILE = TransportVersion.fromName("esql_external_source_profile");
     private static final TransportVersion ESQL_READ_CPU_NANOS = TransportVersion.fromName("esql_read_cpu_nanos");
     private static final TransportVersion ESQL_APPROXIMATION_APPLIED = TransportVersion.fromName("esql_approximation_applied");
+    private static final TransportVersion SEARCH_LOAD_REPORT = TransportVersion.fromName("search_load_report");
+    private static final TransportVersion SEARCH_PEAK_MEMORY = TransportVersion.fromName("search_peak_memory");
 
     public static final String DROP_NULL_COLUMNS_OPTION = "drop_null_columns";
+
+    /** Schema and chunked writer for the value of the response's {@code profile} field. */
+    public static final ProfileSchema<ProfileValue> PROFILE_SCHEMA = ProfileSchema.chunked(
+        ProfileValue.class,
+        (value, params) -> Iterators.concat(ChunkedToXContentHelper.startObject(), Iterators.single((builder, chunkParams) -> {
+            if (value.queryProfile() != null) {
+                EsqlQueryProfile.PROFILE_SCHEMA.write(builder, value.queryProfile(), chunkParams);
+            }
+            return builder;
+        }),
+            ChunkedToXContentHelper.array("drivers", value.profile().drivers().iterator(), params),
+            ChunkedToXContentHelper.array("plans", value.profile().plans().iterator()),
+            Iterators.single((builder, chunkParams) -> {
+                TransportVersion minimumVersion = value.profile().minimumVersion();
+                builder.field("minimumTransportVersion", minimumVersion == null ? null : minimumVersion.id());
+                return builder;
+            }),
+            ChunkedToXContentHelper.endObject()
+        )
+    )
+        .include(EsqlQueryProfile.PROFILE_SCHEMA)
+        .required("drivers", ProfileSchema.array(ProfileSchema.ref("DriverProfile")))
+        .required("plans", ProfileSchema.array(ProfileSchema.ref("PlanProfile")))
+        .required("minimumTransportVersion", ProfileSchema.nullable(ProfileSchema.integer()))
+        .build();
+
+    /** Values needed to render the flattened {@code profile} response object. */
+    public record ProfileValue(Profile profile, @Nullable EsqlQueryProfile queryProfile) {}
 
     private final List<ColumnInfoImpl> columns;
     private final List<Page> pages;
@@ -71,6 +104,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
     private final long readCpuNanos;
     private final long cpuNanos;
     private final long driverNanos;
+    private final SearchLoadMetrics searchLoad;
+    private final long peakMemoryBytes;
     private final Profile profile;
     private final boolean columnar;
     private final String asyncExecutionId;
@@ -101,6 +136,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
         long readCpuNanos,
         long cpuNanos,
         long driverNanos,
+        SearchLoadMetrics searchLoad,
+        long peakMemoryBytes,
         @Nullable Profile profile,
         boolean columnar,
         @Nullable String asyncExecutionId,
@@ -123,6 +160,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
         this.readCpuNanos = readCpuNanos;
         this.cpuNanos = cpuNanos;
         this.driverNanos = driverNanos;
+        this.searchLoad = searchLoad;
+        this.peakMemoryBytes = peakMemoryBytes;
         this.profile = profile;
         this.columnar = columnar;
         this.asyncExecutionId = asyncExecutionId;
@@ -159,6 +198,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             0L,
             0L,
             0L,
+            0L,
+            SearchLoadMetrics.EMPTY,
             0L,
             profile,
             columnar,
@@ -254,8 +295,18 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             }
 
             EsqlExecutionInfo executionInfo = in.readOptionalWriteable(EsqlExecutionInfo::new);
+            if (executionInfo != null
+                && profile != null
+                && in.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED) == false) {
+                executionInfo.queryProfile().bytesScanned(DriverCompletionInfo.externalBytesReadFromProfiles(profile.drivers()));
+            }
             Boolean approximationApplied = in.getTransportVersion().supports(ESQL_APPROXIMATION_APPLIED) ? in.readOptionalBoolean() : null;
             long driverNanos = in.getTransportVersion().supports(ESQL_DRIVER_NANOS) ? in.readVLong() : 0;
+            SearchLoadMetrics searchLoad = SearchLoadMetrics.EMPTY;
+            if (in.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
+                searchLoad = new SearchLoadMetrics(in.readVLong(), in.readVLong(), in.readVLong());
+            }
+            long peakMemoryBytes = in.getTransportVersion().supports(SEARCH_PEAK_MEMORY) ? in.readVLong() : 0;
             EsqlQueryResponse response = new EsqlQueryResponse(
                 columns,
                 pages,
@@ -267,6 +318,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
                 readCpuNanos,
                 cpuNanos,
                 driverNanos,
+                searchLoad,
+                peakMemoryBytes,
                 profile,
                 columnar,
                 asyncExecutionId,
@@ -325,6 +378,14 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
         }
         if (out.getTransportVersion().supports(ESQL_DRIVER_NANOS)) {
             out.writeVLong(driverNanos);
+        }
+        if (out.getTransportVersion().supports(SEARCH_LOAD_REPORT)) {
+            out.writeVLong(searchLoad.loadNanos());
+            out.writeVLong(searchLoad.cpuNanos());
+            out.writeVLong(searchLoad.waitingNanos());
+        }
+        if (out.getTransportVersion().supports(SEARCH_PEAK_MEMORY)) {
+            out.writeVLong(peakMemoryBytes);
         }
     }
 
@@ -387,6 +448,21 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
      */
     public long driverNanos() {
         return driverNanos;
+    }
+
+    /**
+     * Nanos the query was charged on the shards it searched, from the tasks that ran for it, the part of it the threads spent
+     * on CPU, and the nanos the query waited with tasks queued and none running, summed over nodes.
+     */
+    public SearchLoadMetrics searchLoad() {
+        return searchLoad;
+    }
+
+    /**
+     * The most memory the query held at once on one of its nodes.
+     */
+    public long peakMemoryBytes() {
+        return peakMemoryBytes;
     }
 
     public long documentsFound() {
@@ -484,7 +560,11 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
                 .field("read_nanos", readNanos)
                 .field("read_cpu_nanos", readCpuNanos)
                 .field("cpu_nanos", cpuNanos)
-                .field("driver_nanos", driverNanos);
+                .field("driver_nanos", driverNanos)
+                .field("search_load_nanos", searchLoad.loadNanos())
+                .field("search_cpu_nanos", searchLoad.cpuNanos())
+                .field("search_waiting_nanos", searchLoad.waitingNanos())
+                .field("search_peak_memory_bytes", peakMemoryBytes);
 
             if (startTimeMillis != 0L) {
                 builder.timestampFieldsFromUnixEpochMillis("start_time_in_millis", "start_time", startTimeMillis);
@@ -554,6 +634,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             && readCpuNanos == that.readCpuNanos
             && cpuNanos == that.cpuNanos
             && driverNanos == that.driverNanos
+            && Objects.equals(searchLoad, that.searchLoad)
+            && peakMemoryBytes == that.peakMemoryBytes
             && Objects.equals(profile, that.profile)
             && Objects.equals(executionInfo, that.executionInfo);
     }
@@ -575,6 +657,8 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             readCpuNanos,
             cpuNanos,
             driverNanos,
+            searchLoad,
+            peakMemoryBytes,
             profile,
             executionInfo
         );
@@ -638,20 +722,9 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
     }
 
     public static ChunkedToXContent profileXContent(Profile profile, @Nullable EsqlExecutionInfo executionInfo) {
-        return params -> Iterators.concat(ChunkedToXContentHelper.startObject("profile"), Iterators.single((b, p) -> {
-            if (executionInfo != null) {
-                executionInfo.queryProfile().toXContent(b, p);
-            }
-            return b;
-        }),
-            ChunkedToXContentHelper.array("drivers", profile.drivers.iterator(), params),
-            ChunkedToXContentHelper.array("plans", profile.plans.iterator()),
-            Iterators.single((b, p) -> {
-                TransportVersion minimumVersion = profile.minimumVersion();
-                b.field("minimumTransportVersion", minimumVersion == null ? null : minimumVersion.id());
-                return b;
-            }),
-            ChunkedToXContentHelper.endObject()
+        return params -> Iterators.concat(
+            ChunkedToXContentHelper.chunk((builder, chunkParams) -> builder.field("profile")),
+            PROFILE_SCHEMA.toXContentChunked(new ProfileValue(profile, executionInfo == null ? null : executionInfo.queryProfile()), params)
         );
     }
 

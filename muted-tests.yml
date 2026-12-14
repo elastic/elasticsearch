@@ -173,10 +173,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testMixedOperationsDuringSplit
   issue: https://github.com/elastic/elasticsearch/issues/157847
-- class: org.elasticsearch.xpack.inference.integration.AuthorizationTaskExecutorIT
-  tasks:
-  - :x-pack:plugin:inference:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/158224
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:generativeTests
@@ -403,11 +399,6 @@ tests:
   issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
   issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.action.search.QueryPhaseTopHitsLeakIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTopHitsReleasedAfterSuccessfulHighlight
-  issue: https://github.com/elastic/elasticsearch/issues/166292
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -636,11 +627,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testLeftHashJoinBuildSideIsNotFoldable
   issue: https://github.com/elastic/elasticsearch/issues/169870
-- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
-  tasks:
-  - :x-pack:plugin:esql:qa:testFixtures:test
-  method: testCsvTestsDataLoaderExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169903
 - class: org.elasticsearch.xpack.ilm.CCRIndexLifecycleIT
   tasks:
   - :x-pack:plugin:ilm:javaRestTest
@@ -705,3 +691,13 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
   issue: https://github.com/elastic/elasticsearch/issues/170050
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testZeroSplitPageOneStillRefills
+  issue: https://github.com/elastic/elasticsearch/issues/170136
+- class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testAsyncStopWhileParkedCompletesGracefullyWithout429
+  issue: https://github.com/elastic/elasticsearch/issues/170158

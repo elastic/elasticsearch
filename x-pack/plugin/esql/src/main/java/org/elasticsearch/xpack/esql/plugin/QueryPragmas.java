@@ -136,6 +136,21 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Integer> ROUNDTO_PUSHDOWN_THRESHOLD = Setting.intSetting("roundto_pushdown_threshold", -1, -1);
 
     /**
+     * Count {@code STATS COUNT(*) BY keyword | SORT count DESC | LIMIT n} by hash when a single shard supplies every row, see
+     * {@code HashCountTopNOperator}. Also enabled by the cluster setting {@link PlannerSettings#HASH_COUNT_TOP_N_ENABLED}.
+     */
+    public static final Setting<Boolean> HASH_COUNT_PUSHDOWN = Setting.boolSetting("hash_count_pushdown", false);
+
+    /**
+     * Internal. Set by the coordinator to the {@code LIMIT} it found when the query has the shape above. The code that sends a request
+     * to a data node reads it: only a query that reads one shard on one node can count by hash.
+     */
+    public static final Setting<Integer> HASH_COUNT_HINT = Setting.intSetting("hash_count_hint", 0, 0);
+
+    /** Internal. Set on a request to a data node: a value above 0 counts by hash and keeps only that many groups. */
+    public static final Setting<Integer> HASH_COUNT_TOP_N = Setting.intSetting("hash_count_top_n", 0, 0);
+
+    /**
      * Query-level override for the maximum number of keyword sort fields allowed when pushing TopN to Lucene.
      * Defaults to {@code -1}, meaning the cluster-level setting {@link PlannerSettings#MAX_KEYWORD_SORT_FIELDS} is used.
      * When set to a value {@code >= 0}, it overrides the cluster-level threshold for this query only.
@@ -316,6 +331,9 @@ public final class QueryPragmas implements Writeable {
         FOLD_LIMIT,
         FIELD_EXTRACT_PREFERENCE,
         ROUNDTO_PUSHDOWN_THRESHOLD,
+        HASH_COUNT_PUSHDOWN,
+        HASH_COUNT_HINT,
+        HASH_COUNT_TOP_N,
         MAX_KEYWORD_SORT_FIELDS,
         EXTERNAL_DISTRIBUTION,
         EXTERNAL_PAGED_REDUCERS,
@@ -520,6 +538,25 @@ public final class QueryPragmas implements Writeable {
 
     public int roundToPushDownThreshold() {
         return ROUNDTO_PUSHDOWN_THRESHOLD.get(settings);
+    }
+
+    public boolean hashCountPushdown() {
+        return HASH_COUNT_PUSHDOWN.get(settings);
+    }
+
+    public int hashCountHint() {
+        return HASH_COUNT_HINT.get(settings);
+    }
+
+    public int hashCountTopN() {
+        return HASH_COUNT_TOP_N.get(settings);
+    }
+
+    /** These pragmas plus the internal ones that make a hash count: the {@code hint} of the coordinator, the {@code topN} of a data node. */
+    public QueryPragmas withHashCount(int hint, int topN) {
+        return new QueryPragmas(
+            Settings.builder().put(settings).put(HASH_COUNT_HINT.getKey(), hint).put(HASH_COUNT_TOP_N.getKey(), topN).build()
+        );
     }
 
     public int maxKeywordSortFields() {

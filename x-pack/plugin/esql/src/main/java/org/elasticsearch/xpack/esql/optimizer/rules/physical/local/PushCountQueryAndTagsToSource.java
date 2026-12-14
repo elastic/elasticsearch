@@ -212,7 +212,7 @@ public class PushCountQueryAndTagsToSource extends PhysicalOptimizerRules.Optimi
         return new ProjectExec(aggregateExec.source(), new EvalExec(pushed.source(), pushed, keyCountStates), output);
     }
 
-    static boolean isPushableGroupedCount(List<? extends NamedExpression> aggregates, List<? extends Expression> groupings) {
+    public static boolean isPushableGroupedCount(List<? extends NamedExpression> aggregates, List<? extends Expression> groupings) {
         return (aggregates.size() == 1
             // The second "aggregate" must be the grouping itself.
             // Sometimes CombineProjections or other rules may remove it, so we check for both 1 and 2 aggs

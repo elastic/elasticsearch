@@ -620,6 +620,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
         Set<Setting<?>> registered = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         registered.add(EsqlPlugin.GROK_WATCHDOG_MAX_EXECUTION_TIME);
         registered.add(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT);
+        registered.add(PlannerSettings.HASH_COUNT_TOP_N_ENABLED);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, registered);
         ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getSettings()).thenReturn(Settings.EMPTY);

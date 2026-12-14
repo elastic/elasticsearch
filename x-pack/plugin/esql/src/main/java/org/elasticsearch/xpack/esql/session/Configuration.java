@@ -479,6 +479,11 @@ public class Configuration implements Writeable {
         return flattenedKeys && minimumVersion.supports(ESQL_FLATTENED_KEYS);
     }
 
+    /** Returns a new Configuration with other pragmas. */
+    public Configuration withPragmas(QueryPragmas pragmas) {
+        return new ConfigurationBuilder(this).pragmas(pragmas).build();
+    }
+
     /**
      * Returns a new Configuration that reads the keys of {@code flattened} fields or not.
      */

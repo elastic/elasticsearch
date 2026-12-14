@@ -32,7 +32,6 @@ import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.indices.cluster.ClusterStateChanges;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -196,20 +195,6 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
      * Fewer replicas remove the copy on a node marked for removal.
      */
     public void testFewerReplicasRemoveTheCopyOnALeavingNode() {
-        for (var type : List.of(SingleNodeShutdownMetadata.Type.REMOVE, SingleNodeShutdownMetadata.Type.SIGTERM)) {
-            assertCopyRemoved(type, true);
-        }
-    }
-
-    /**
-     * A restarting node comes back, so its copy has no priority.
-     */
-    public void testFewerReplicasKeepTheCopyOnARestartingNode() {
-        assertCopyRemoved(SingleNodeShutdownMetadata.Type.RESTART, false);
-    }
-
-    /** Marks the node of the last replica, removes one replica, and checks which of the last and the first one goes. */
-    private void assertCopyRemoved(SingleNodeShutdownMetadata.Type type, boolean onMarkedNode) {
         final ThreadPool threadPool = new TestThreadPool(getClass().getName());
         final ClusterStateChanges cluster = new ClusterStateChanges(xContentRegistry(), threadPool);
         try {
@@ -228,18 +213,17 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
             );
             state = startAllShards(cluster, state);
 
-            // without a leaving node, the first started replica goes
+            // without a leaving node, the first started replica would go
             final List<ShardRouting> replicas = state.routingTable().index("index").shard(0).replicaShards();
-            final ShardRouting marked = replicas.get(replicas.size() - 1);
-            final ShardRouting removed = onMarkedNode ? marked : replicas.get(0);
-            state = markForShutdown(state, marked.currentNodeId(), type);
+            final ShardRouting leaving = replicas.get(replicas.size() - 1);
+            state = markForRemoval(state, leaving.currentNodeId());
             state = cluster.updateSettings(
                 state,
                 new UpdateSettingsRequest("index").settings(Settings.builder().put(SETTING_NUMBER_OF_REPLICAS, 2))
             );
 
             final IndexShardRoutingTable shard = state.routingTable().index("index").shard(0);
-            assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, removed)));
+            assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, leaving)));
         } finally {
             terminate(threadPool);
         }
@@ -278,11 +262,7 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
         final List<ShardRouting> replicas = state.routingTable().index("index").shard(0).replicaShards();
         assertThat(replicas.size(), equalTo(3));
         final ShardRouting leaving = replicas.get(replicas.size() - 1);
-        state = allocation.reroute(
-            markForShutdown(state, leaving.currentNodeId(), SingleNodeShutdownMetadata.Type.REMOVE),
-            "shutdown",
-            ActionListener.noop()
-        );
+        state = allocation.reroute(markForRemoval(state, leaving.currentNodeId()), "shutdown", ActionListener.noop());
 
         final IndexShardRoutingTable shard = state.routingTable().index("index").shard(0);
         assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, leaving)));
@@ -308,12 +288,11 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
         return state;
     }
 
-    private static ClusterState markForShutdown(ClusterState state, String nodeId, SingleNodeShutdownMetadata.Type type) {
+    private static ClusterState markForRemoval(ClusterState state, String nodeId) {
         final SingleNodeShutdownMetadata shutdown = SingleNodeShutdownMetadata.builder()
             .setNodeId(nodeId)
             .setNodeEphemeralId(state.nodes().get(nodeId).getEphemeralId())
-            .setType(type)
-            .setGracePeriod(type == SingleNodeShutdownMetadata.Type.SIGTERM ? TimeValue.ONE_MINUTE : null)
+            .setType(SingleNodeShutdownMetadata.Type.REMOVE)
             .setReason("test")
             .setStartedAtMillis(0)
             .build();

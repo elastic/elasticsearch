@@ -679,7 +679,6 @@ public class RoutingTableTests extends ESAllocationTestCase {
         }
     }
 
-    /** Search-only copies go before the ones that can become primary, and those on a leaving node go first. */
     public void testRemoveSearchOnlyReplicasOnLeavingNodesFirst() {
         final Index index = new Index("index", "uuid");
         final ShardId shardId = new ShardId(index, 0);
@@ -694,7 +693,6 @@ public class RoutingTableTests extends ESAllocationTestCase {
         assertThat(replicaNodesAfterOneRemoval(index, shards, "leaving"), equalTo(Set.of("search1")));
     }
 
-    /** The nodes of the replicas left after removing one. Without a preference, the first one in {@code shards} goes. */
     private static Set<String> replicaNodesAfterOneRemoval(Index index, List<ShardRouting> shards, String leaving) {
         final IndexRoutingTable.Builder builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, index);
         shards.forEach(builder::addShard);

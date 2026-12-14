@@ -392,7 +392,7 @@ public class AllocationService {
                 entry.getValue(),
                 clusterState.routingTable(projectId),
                 allocationSupplier,
-                clusterState.metadata().nodeShutdowns()::isNodeMarkedForRemoval
+                clusterState.metadata().nodeShutdowns()::isNodeRemovedWithoutReplacement
             );
             if (tuple != null) {
                 if (metadataBuilder == null) {

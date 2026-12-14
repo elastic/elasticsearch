@@ -15,6 +15,7 @@ import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 
 import java.io.IOException;
 
@@ -42,6 +43,7 @@ public record NumericColumnMetadata(
     byte terminalId,
     byte[] transformIds,
     long valuesOffset,
+    long valuesLength,
     long blockOffsetsDataOffset,
     long blockOffsetsDataLength,
     byte[] blockOffsetsMeta,
@@ -117,6 +119,7 @@ public record NumericColumnMetadata(
             0,
             0,
             0,
+            0,
             NONE,
             0,
             0,
@@ -136,6 +139,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,
@@ -146,13 +150,30 @@ public record NumericColumnMetadata(
         );
     }
 
-    /** True when at least one document has more than one value. */
-    public boolean multiValued() {
-        return numValues > numDocsWithField;
+    /**
+     * True when the column tables where each document's values begin. A caller that reads the column by
+     * value address does not need that table, and asks for none however many values a document has.
+     */
+    public boolean hasValueAddresses() {
+        return valueAddressesMeta != null && valueAddressesMeta.length > 0;
     }
 
     @Override
-    public void writeTo(DataOutput out) throws IOException {
+    public void addSpans(DiskSpans spans) {
+        iterator.addSpans(spans);
+        if (numDocsWithField == 0) {
+            return;
+        }
+        spans.add(DiskSpans.File.DATA, valuesOffset, valuesLength);
+        spans.add(DiskSpans.File.NAVIGATION, blockOffsetsDataOffset, blockOffsetsDataLength);
+        spans.add(DiskSpans.File.ADDRESSING, valueAddressesDataOffset, valueAddressesDataLength);
+        if (skipper != null) {
+            spans.add(DiskSpans.File.SKIP, skipper.dataOffset(), skipper.dataLength());
+        }
+    }
+
+    @Override
+    public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         iterator.writeTo(out);
         out.writeVInt(numDocsWithField);
         if (numDocsWithField == 0) {
@@ -165,11 +186,15 @@ public record NumericColumnMetadata(
         out.writeVInt(transformIds.length);
         out.writeBytes(transformIds, 0, transformIds.length);
         out.writeVLong(valuesOffset);
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+            out.writeVLong(valuesLength);
+        }
         writeTable(out, blockOffsetsDataOffset, blockOffsetsDataLength, blockOffsetsMeta);
-        if (multiValued()) {
+        writePresence(out, hasValueAddresses());
+        if (hasValueAddresses()) {
             writeTable(out, valueAddressesDataOffset, valueAddressesDataLength, valueAddressesMeta);
         }
-        out.writeByte((byte) (skipper != null ? 1 : 0));
+        writePresence(out, skipper != null);
         if (skipper != null) {
             skipper.writeTo(out);
         }
@@ -204,18 +229,19 @@ public record NumericColumnMetadata(
         byte terminalId = in.readByte();
         byte[] transformIds = readBytes(in);
         long valuesOffset = in.readVLong();
+        long valuesLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH) ? in.readVLong() : FormatVersion.UNKNOWN_LENGTH;
         long blockOffsetsDataOffset = in.readVLong();
         long blockOffsetsDataLength = in.readVLong();
         byte[] blockOffsetsMeta = readBytes(in);
         long valueAddressesDataOffset = 0;
         long valueAddressesDataLength = 0;
         byte[] valueAddressesMeta = NONE;
-        if (numValues > numDocsWithField) {
+        if (readPresence(in)) {
             valueAddressesDataOffset = in.readVLong();
             valueAddressesDataLength = in.readVLong();
             valueAddressesMeta = readBytes(in);
         }
-        Skipper skipper = in.readByte() == 1 ? Skipper.readFrom(in) : null;
+        Skipper skipper = readPresence(in) ? Skipper.readFrom(in) : null;
         return new NumericColumnMetadata(
             iterator,
             numDocsWithField,
@@ -225,6 +251,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,
@@ -233,6 +260,15 @@ public record NumericColumnMetadata(
             valueAddressesMeta,
             skipper
         );
+    }
+
+    /** Whether the optional part that follows was written, so the two sides name the flag rather than spell it. */
+    private static void writePresence(DataOutput out, boolean present) throws IOException {
+        out.writeByte((byte) (present ? 1 : 0));
+    }
+
+    private static boolean readPresence(DataInput in) throws IOException {
+        return in.readByte() == 1;
     }
 
     private static void writeTable(DataOutput out, long dataOffset, long dataLength, byte[] meta) throws IOException {

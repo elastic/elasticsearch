@@ -26,11 +26,13 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueArrayOrderInlineNullBinaryDocValuesReader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueSeparateCountBinaryDocValuesReader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -47,15 +49,28 @@ abstract class AbstractBinaryDocValuesQuery extends Query {
     AbstractBinaryDocValuesQuery(String fieldName, Predicate<BytesRef> matcher, BinaryDocValuesFormat binaryFormat) {
         this.fieldName = Objects.requireNonNull(fieldName);
         this.matcher = Objects.requireNonNull(matcher);
-        this.binaryFormat = Objects.requireNonNull(binaryFormat);
+        this.binaryFormat = rejectColumnar(binaryFormat, fieldName);
+    }
+
+    /**
+     * A columnar field, in either of the framings the column answers, is answered by its column, through the queries
+     * in the columnar library, so one reaching a
+     * scanning query is a caller that routed it wrongly - see BinaryDocValuesQueries, which is what chooses between
+     * the two. Refused here rather than where the scan would run, so it fails when the query is built.
+     */
+    static BinaryDocValuesFormat rejectColumnar(BinaryDocValuesFormat binaryFormat, String fieldName) {
+        return switch (Objects.requireNonNull(binaryFormat)) {
+            case COLUMNAR_PAYLOAD, PLAIN -> throw new IllegalArgumentException(
+                "field [" + fieldName + "] is a column and is not answered by scanning"
+            );
+            case SEPARATE_COUNT, ARRAY_ORDER_INLINE_NULL -> binaryFormat;
+        };
     }
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. These are full-column scans, so every surviving decoder actually
-        // decodes and allocates its buffer - the circuit breaker is the primary guard here.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -72,10 +87,7 @@ abstract class AbstractBinaryDocValuesQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        // Checkpoint before opening: the probe is 0-byte heap sampling, so
-                        // checking before the allocation skips it entirely when under pressure.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
-                        final DocIdSetIterator disi = getDocIdSetIterator(context, matchCost);
+                        final DocIdSetIterator disi = getDocIdSetIterator(context, matchCost, charger);
                         if (disi == null) {
                             return DocIdSetIterator.empty();
                         }
@@ -91,22 +103,43 @@ abstract class AbstractBinaryDocValuesQuery extends Query {
         };
     }
 
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    /**
+     * Opens the field's doc values and reserves their decode buffer with {@code charger} before
+     * anything is decoded. Returns {@code null} if the segment has no values for the field.
+     */
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
-        final NumericDocValues counts = context.reader().getNumericDocValues(fieldName + COUNT_FIELD_SUFFIX);
+        charger.charge(
+            context,
+            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+        );
+        return scanIterator(context, values, matchCost);
+    }
+
+    /**
+     * Scans {@code values}, a reader opened and already charged by {@link #getDocIdSetIterator}.
+     */
+    protected final DocIdSetIterator scanIterator(LeafReaderContext context, BinaryDocValues values, float matchCost) throws IOException {
         return switch (binaryFormat) {
+            // Refused by the constructor, so a query holding this format does not exist.
+            case COLUMNAR_PAYLOAD, PLAIN -> throw new AssertionError("columnar field [" + fieldName + "]");
             case ARRAY_ORDER_INLINE_NULL -> {
                 // ArrayOrderInlineNull always writes the .counts field (even for an all-null or empty array, which writes no blob), so
                 // the counts column drives iteration and count==1 is handled inside the inline-null reader as the raw case.
+                final NumericDocValues counts = context.reader().getNumericDocValues(fieldName + COUNT_FIELD_SUFFIX);
                 assert counts != null : "ArrayOrderInlineNull field [" + fieldName + "] must have a " + COUNT_FIELD_SUFFIX + " companion";
                 yield arrayOrderInlineNullIterator(values, counts, matcher, matchCost);
             }
-            case SEPARATE_COUNT -> counts != null
-                ? multiValuedIterator(values, counts, matcher, matchCost)
-                : singleValuedIterator(values, matcher, matchCost);
+            case SEPARATE_COUNT -> {
+                final NumericDocValues counts = context.reader().getNumericDocValues(fieldName + COUNT_FIELD_SUFFIX);
+                yield counts != null
+                    ? multiValuedIterator(values, counts, matcher, matchCost)
+                    : singleValuedIterator(values, matcher, matchCost);
+            }
         };
     }
 

@@ -95,6 +95,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSimplif
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSimplifyPreserveTopology;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StSymDifference;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StUnion;
+import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StUnionUnary;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StX;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StXMax;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StXMin;
@@ -111,10 +112,12 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippet
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Trim;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLikeList;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLikeList;
 import org.elasticsearch.xpack.esql.expression.function.scalar.util.Delay;
 import org.elasticsearch.xpack.esql.expression.function.vector.VectorWritables;
+import org.elasticsearch.xpack.esql.expression.predicate.TsidPrefixInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -143,6 +146,7 @@ public class ExpressionWritables {
 
         entries.addAll(allExpressions());
         entries.add(UnmappedFieldsPattern.ENTRY);
+        entries.add(TsidPrefixInRange.ENTRY);
         entries.addAll(aggregates());
         entries.addAll(scalars());
         entries.addAll(spatials());
@@ -228,6 +232,7 @@ public class ExpressionWritables {
         entries.add(Random.ENTRY);
         entries.add(RLike.ENTRY);
         entries.add(RLikeList.ENTRY);
+        entries.add(Re2Like.ENTRY);
         entries.add(RTrim.ENTRY);
         entries.add(Scalb.ENTRY);
         entries.add(Signum.ENTRY);
@@ -311,7 +316,8 @@ public class ExpressionWritables {
             StSimplify.ENTRY,
             StSimplifyPreserveTopology.ENTRY,
             StSymDifference.ENTRY,
-            StUnion.ENTRY
+            StUnion.ENTRY,
+            StUnionUnary.ENTRY
         );
     }
 

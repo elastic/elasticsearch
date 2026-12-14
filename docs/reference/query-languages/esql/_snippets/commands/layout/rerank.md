@@ -1,17 +1,17 @@
 
 ```yaml {applies_to}
 serverless: ga
-stack: preview 9.2-9.3, ga 9.4.0+
+stack: ga 9.4+, preview 9.2-9.3
 ```
 
 The `RERANK` command uses an inference model to compute a new relevance score
 for an initial set of documents, directly within your ES|QL queries.
 
-::::{tab-set}
+::::{applies-switch}
 
-:::{tab-item} 9.3.0+
+:::{applies-item} { "stack": "ga 9.4+, preview =9.3", "serverless": "ga" }
 
-Starting in version 9.3.0, `RERANK` automatically limits processing to **1000
+`RERANK` automatically limits processing to **1000
 rows by default** to prevent accidental high consumption. This limit is applied
 before the `RERANK` command executes.
 
@@ -36,7 +36,7 @@ PUT _cluster/settings
 ```
 :::
 
-:::{tab-item} 9.2.x
+:::{applies-item} stack: preview =9.2
 
 No automatic row limit is applied. **You should always use `LIMIT` before or after `RERANK` to control the number of documents processed**, to avoid accidentally reranking large datasets which can result in high latency and increased costs.
 
@@ -64,7 +64,7 @@ RERANK [column =] query ON field [, field, ...] [WITH { "inference_id" : "my_inf
 
 :::
 
-:::{applies-item} {"stack": "preview 9.2-9.3, ga 9.4.0+"}
+:::{applies-item} stack: ga =9.4, preview 9.2-9.3
 
 ```esql
 RERANK [column =] query ON field [, field, ...] [WITH { "inference_id" : "my_inference_endpoint" }]
@@ -98,7 +98,7 @@ The inference endpoint must be configured with the `rerank` task type.
 If not specified, defaults to the preconfigured `.rerank-v1-elasticsearch`
 endpoint.
 
-`timeout` {applies_to}`stack: ga 9.4.1+` {applies_to}`serverless: ga`
+`timeout` {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga`
 :   (Optional) Timeout for the inference request (for example, `"30s"`, `"1m"`).
     If not specified, the default search timeout applies. Use this to set a
     per-call timeout independent of the cluster-wide search timeout.
@@ -112,6 +112,10 @@ retrieve an initial set of documents. This set is often sorted by `_score` and
 reduced to the top results (for example, 100) using `LIMIT`. The `RERANK`
 command then processes this smaller, refined subset, which is a good balance
 between performance and accuracy.
+
+`RERANK` writes the new scores but doesn't sort the rows by them. To get the
+rows in reranked order, add a [`SORT`](/reference/query-languages/esql/commands/sort.md)
+on the score column, descending, after `RERANK`.
 
 When using `RERANK` with a multivalue column, each value is ranked individually.
 The score column is then assigned the maximum score resulting from ranking the
@@ -132,6 +136,11 @@ available by default.
 For improved relevance, you can use the preconfigured
 `.jina-reranker-v3` endpoint, powered by the
 [Elastic Inference Service (EIS)](docs-content://explore-analyze/elastic-inference/eis.md).
+`.jina-reranker-v3` is a listwise model, which scores documents relative to the other
+documents in the same request. `RERANK` sends each value of each `ON` field as a separate
+document, about 10 per request, so even a few rows can span several requests. Because of a
+[known issue](https://github.com/elastic/elasticsearch/issues/164149), scores from different
+requests can't currently be compared, so sorting by them doesn't give a reliable ranking.
 To use a different model, create a `rerank` inference endpoint and specify
 its ID in the `WITH` clause. Refer to
 [semantic reranking](docs-content://solutions/search/ranking/semantic-reranking.md)
@@ -147,7 +156,7 @@ the documents come from a remote.
 queries. The default timeout is 30 seconds.
 
 
-You can set per-call timeout using the `"timeout"` option in the `WITH` clause: {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga`
+{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` You can set a per-call timeout using the `"timeout"` option in the `WITH` clause:
 ```esql
 RERANK "search query" ON title WITH { "inference_id": "my_inference_endpoint", "timeout": "1m" }
 ```

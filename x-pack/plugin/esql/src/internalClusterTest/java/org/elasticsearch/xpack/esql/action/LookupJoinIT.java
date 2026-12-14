@@ -16,6 +16,7 @@ import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.ArrayUtils;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.index.store.Store;
@@ -50,6 +51,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -60,7 +62,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.SUITE;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -69,7 +74,9 @@ import static org.hamcrest.Matchers.startsWith;
 
 @ClusterScope(scope = SUITE, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
 @TestLogging(
-    value = "org.elasticsearch.xpack.esql:TRACE,org.elasticsearch.compute:TRACE",
+    // The JSON plan logger is under org.elasticsearch.xpack.esql, so TRACE there would also dump every plan of the 100 lookup chains as
+    // JSON
+    value = "org.elasticsearch.xpack.esql:TRACE,org.elasticsearch.compute:TRACE,org.elasticsearch.xpack.esql.plan.json:INFO",
     reason = "debug lookup join expression resolution"
 )
 
@@ -155,6 +162,7 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
         return Settings.builder()
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
             // Disable security to avoid security context issues with enrich policy actions
             .put(XPackSettings.SECURITY_ENABLED.getKey(), false)
             .build();
@@ -186,7 +194,7 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
                 ESRestTestCase.createIndex(restClient, indexName, indexSettings, dataset.loadMappings(), null);
 
                 // Load CSV data if available
-                if (dataset.dataFileName() != null) {
+                if (dataset.hasData()) {
                     CsvTestsDataLoader.loadCsvData(restClient, indexName, dataset.streamData(), dataset.allowSubFields());
                 }
 
@@ -411,6 +419,48 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * The non-streaming lookup decides by itself whether an expression join can seek its keys in the terms dictionary,
+     * which finds nothing for a {@code keyword} with {@code index: false}.
+     */
+    public void testExpressionJoinOnKeyWithoutTermsStreamingDisabled() {
+        assertExpressionJoinStreamingDisabled("ip", "ip", "type=keyword,index=false");
+    }
+
+    public void testExpressionJoinOnAliasKeyStreamingDisabled() {
+        // without doc values term queries find nothing, so only seeking the terms of the alias's target passes
+        assertExpressionJoinStreamingDisabled("ip_real", "ip_real", "type=keyword,doc_values=false", "ip", "type=alias,path=ip_real");
+    }
+
+    private void assertExpressionJoinStreamingDisabled(String indexedAs, String... keyMapping) {
+        assertAcked(prepareCreate("firewall").setMapping("ip", "type=keyword"));
+        assertAcked(
+            prepareCreate("threats").setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping(ArrayUtils.concat(keyMapping, new String[] { "threat_level", "type=keyword" }))
+        );
+        indexRandom(
+            true,
+            prepareIndex("firewall").setSource("ip", "192.0.2.1"),
+            prepareIndex("firewall").setSource("ip", "203.0.113.5"),
+            prepareIndex("threats").setSource(indexedAs, "203.0.113.5", "threat_level", "high")
+        );
+
+        String query = """
+            FROM firewall
+            | RENAME ip AS left_ip
+            | LOOKUP JOIN threats ON left_ip == ip
+            | KEEP left_ip, threat_level
+            | SORT left_ip
+            """;
+        updateClusterSettings(Settings.builder().put(EsqlPlugin.LOOKUP_JOIN_STREAMING.getKey(), false));
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query).profile(true))) {
+            assertLookupOperator(response, false);
+            assertThat(getValuesList(response), equalTo(List.of(Arrays.asList("192.0.2.1", null), List.of("203.0.113.5", "high"))));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(EsqlPlugin.LOOKUP_JOIN_STREAMING.getKey()));
+        }
+    }
+
     private static void assertLookupOperator(EsqlQueryResponse response, boolean expectStreaming) {
         assertNotNull("profile should be present", response.profile());
         List<String> allOperators = response.profile()
@@ -437,10 +487,6 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
      * those bytes are reflected in the top-level response {@code bytesRead}.
      */
     public void testBytesReadAccountedForLookupJoin() throws IOException {
-        assumeTrue(
-            "directory_metrics feature flag must be enabled to record store bytes",
-            Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled()
-        );
         ensureIndices(List.of(SAMPLE_DATA_INDEX, MESSAGE_TYPES_LOOKUP_INDEX));
 
         String query = String.format(Locale.ROOT, """
@@ -469,6 +515,58 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
             long lookupBytesRead = lookupOperatorStatuses.stream().mapToLong(OperatorStatus::bytesRead).sum();
             assertThat("lookup operator(s) should attribute bytes read from the lookup index", lookupBytesRead, greaterThan(0L));
             assertThat(resp.bytesRead(), greaterThanOrEqualTo(lookupBytesRead));
+        }
+    }
+
+    public void testLookupChainLongerThanTheRuleExecutionLimit() throws IOException {
+        assertLookupChain(110, false);
+    }
+
+    public void testLookupChainWithSortAndLimit() throws IOException {
+        assertLookupChain(99, true);
+    }
+
+    private void assertLookupChain(int blocks, boolean sortAndLimit) throws IOException {
+        ensureIndices(List.of(EMPLOYEES_INDEX, LANGUAGES_LOOKUP_INDEX));
+
+        StringBuilder chain = new StringBuilder("FROM ").append(EMPLOYEES_INDEX);
+        for (int i = 0; i < blocks; i++) {
+            chain.append(String.format(Locale.ROOT, """
+
+                | EVAL language_code = languages
+                | LOOKUP JOIN %s ON language_code
+                | RENAME language_name AS lang%d""", LANGUAGES_LOOKUP_INDEX, i));
+            if (sortAndLimit) {
+                chain.append("\n| SORT lang").append(i).append(", emp_no\n| LIMIT 1000");
+            } else {
+                chain.append("\n| DROP language_code");
+            }
+        }
+        String singleBlock = String.format(Locale.ROOT, """
+            FROM %s
+            | EVAL language_code = languages
+            | LOOKUP JOIN %s ON language_code
+            | RENAME language_name AS lang
+            """, EMPLOYEES_INDEX, LANGUAGES_LOOKUP_INDEX);
+        if (sortAndLimit) {
+            singleBlock += "\n| SORT lang, emp_no\n| LIMIT 1000";
+        }
+        String last = "lang" + (blocks - 1);
+
+        String stats = "\n| STATS c = COUNT(*) BY %s\n| SORT %s";
+        try (
+            EsqlQueryResponse expected = runQuery(singleBlock + String.format(Locale.ROOT, stats, "lang", "lang"));
+            EsqlQueryResponse actual = runQuery(chain + String.format(Locale.ROOT, stats, last, last))
+        ) {
+            assertThat(getValuesList(actual), equalTo(getValuesList(expected)));
+        }
+
+        String limit = "\n| KEEP emp_no, %s\n| SORT emp_no\n| LIMIT 20";
+        try (
+            EsqlQueryResponse expected = runQuery(singleBlock + String.format(Locale.ROOT, limit, "lang"));
+            EsqlQueryResponse actual = runQuery(chain + String.format(Locale.ROOT, limit, last))
+        ) {
+            assertThat(getValuesList(actual), equalTo(getValuesList(expected)));
         }
     }
 

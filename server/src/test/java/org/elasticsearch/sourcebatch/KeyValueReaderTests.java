@@ -14,9 +14,11 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 public class KeyValueReaderTests extends ESTestCase {
 
@@ -47,13 +49,25 @@ public class KeyValueReaderTests extends ESTestCase {
         assertFalse(kv.next());
     }
 
-    public void testSingleFloatEntry() throws IOException {
-        // 1.5 is exactly representable as float so the encoder chooses FLOAT over DOUBLE
+    public void testJsonFloatingPointLiteralEncodesAsDouble() throws IOException {
+        // JSON floating-point literals are parsed as DOUBLE; width is preserved from the parser.
         KeyValueReader kv = new KeyValueReader(kvPayload("{\"pi\": 1.5}"));
         assertTrue(kv.next());
         assertEquals("pi", kv.key());
+        assertEquals(SourceValueType.DOUBLE, kv.type());
+        assertEquals(1.5, kv.doubleValue(), 0.0);
+        assertFalse(kv.next());
+    }
+
+    public void testSingleFloatEntry() {
+        KeyValueWriter writer = KeyValueWriter.forObjectPayload();
+        writer.writeFloatField("f", 3.14f);
+
+        KeyValueReader kv = new KeyValueReader(writer.toBytes());
+        assertTrue(kv.next());
+        assertEquals("f", kv.key());
         assertEquals(SourceValueType.FLOAT, kv.type());
-        assertEquals(1.5f, kv.floatValue(), 0.0f);
+        assertEquals(3.14f, kv.floatValue(), 0.0f);
         assertFalse(kv.next());
     }
 
@@ -68,7 +82,6 @@ public class KeyValueReaderTests extends ESTestCase {
     }
 
     public void testSingleDoubleEntry() throws IOException {
-        // 3.14 is not exactly representable as float so the encoder chooses DOUBLE
         KeyValueReader kv = new KeyValueReader(kvPayload("{\"d\": 3.14}"));
         assertTrue(kv.next());
         assertEquals("d", kv.key());
@@ -213,5 +226,33 @@ public class KeyValueReaderTests extends ESTestCase {
         assertEquals("after", kv.key());
         assertEquals(2, kv.intValue());
         assertFalse(kv.next());
+    }
+
+    public void testUtf8ValueIsAViewOfThePackedBytes() throws IOException {
+        KeyValueReader kv = new KeyValueReader(kvPayload("{\"a\": \"h\u00e9llo\", \"b\": \"x\"}"));
+        assertTrue(kv.next());
+        assertEquals("h\u00e9llo", utf8(kv.utf8Value()));
+        assertEquals(kv.stringValue(), utf8(kv.utf8Value()));
+        assertTrue(kv.next());
+        assertEquals("x", utf8(kv.utf8Value()));
+    }
+
+    public void testValueBytesOfAnArrayCanBeReadAgainAsAnArray() throws IOException {
+        KeyValueReader kv = new KeyValueReader(kvPayload("{\"skip\": 1, \"tags\": [\"a\", \"bc\"]}"));
+        assertTrue(kv.next());
+        assertTrue(kv.next());
+        assertEquals("tags", kv.key());
+        final byte[] packed = kv.valueBytes();
+        assertEquals(kv.valueLength(), packed.length);
+        final InlineArrayReader array = new InlineArrayReader(packed, kv.type() == SourceValueType.FIXED_ARRAY);
+        assertTrue(array.next());
+        assertEquals("a", array.stringValue());
+        assertTrue(array.next());
+        assertEquals("bc", array.stringValue());
+        assertFalse(array.next());
+    }
+
+    private static String utf8(XContentString.UTF8Bytes bytes) {
+        return new String(bytes.bytes(), bytes.offset(), bytes.length(), StandardCharsets.UTF_8);
     }
 }

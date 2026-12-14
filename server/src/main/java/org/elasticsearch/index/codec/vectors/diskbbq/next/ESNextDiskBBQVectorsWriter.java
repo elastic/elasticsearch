@@ -26,12 +26,11 @@ import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.Sort;
-import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.IORunnable;
 import org.apache.lucene.util.hnsw.IntToIntFunction;
 import org.apache.lucene.util.packed.PackedInts;
 import org.apache.lucene.util.packed.PackedLongValues;
@@ -115,6 +114,7 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         SegmentWriteState state,
         String rawVectorFormatName,
         boolean useDirectIOReads,
+        boolean onDiskMerge,
         FlatVectorsWriter rawVectorDelegate,
         CentroidIndexFormat centroidIndexFormat,
         QuantEncoding encoding,
@@ -140,7 +140,9 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             ESNextDiskBBQVectorsFormat.CENTROID_EXTENSION,
             ESNextDiskBBQVectorsFormat.CLUSTER_EXTENSION,
             true,
-            flatVectorThreshold
+            flatVectorThreshold,
+            onDiskMerge,
+            true
         );
         this.vectorPerCluster = vectorPerCluster;
         this.centroidIndexFormat = centroidIndexFormat;
@@ -153,19 +155,6 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         this.sliceField = sliceField;
         this.flushConfigSource = flushConfigSource != null ? flushConfigSource : IvfFlushConfigSource.empty();
         this.mergeConfigResolver = mergeConfigResolver != null ? mergeConfigResolver : IvfMergeConfigResolver.useCodecDefault();
-        if (sliceField != null) {
-            Sort sort = state.segmentInfo.getIndexSort();
-            if (sort == null || sort.getSort().length == 0) {
-                throw new IllegalStateException("sliceField requires index sort");
-            }
-            SortField primary = sort.getSort()[0];
-            if (sliceField.equals(primary.getField()) == false) {
-                throw new IllegalStateException("sliceField must be primary index sort");
-            }
-            if (primary.getType() != SortField.Type.STRING) {
-                throw new IllegalStateException("sliceField requires primary index sort");
-            }
-        }
     }
 
     @Override
@@ -512,6 +501,7 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             final int[] clusterOrds = new int[maxPostingListSize];
             DocIdsWriter idsWriter = new DocIdsWriter();
             for (int c = 0; c < centroidSupplier.size(); c++) {
+                mergeState.checkAborted();
                 int[] cluster = assignmentsByCluster[c];
                 int[] vectorCentroidIdx = overspillVectorIdx[c];
                 long offset = postingsOutput.alignFilePointer(Float.BYTES) - fileOffset;
@@ -595,24 +585,30 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     @Override
-    public CentroidSupplier createCentroidSupplier(IndexInput centroidsInput, CentroidAssignments centroidAssignments, FieldInfo fieldInfo)
-        throws IOException {
+    public CentroidSupplier createCentroidSupplier(
+        IndexInput centroidsInput,
+        CentroidAssignments centroidAssignments,
+        FieldInfo fieldInfo,
+        MergeState mergeState
+    ) throws IOException {
         int numCentroids = centroidAssignments.numCentroids();
         float[] globalCentroid = centroidAssignments.globalCentroid();
         CentroidSlices centroidSlices = centroidAssignments.centroidSlices();
+        IORunnable abortCheck = mergeState::checkAborted;
 
         CentroidSupplier centroidSupplier = new OffHeapCentroidSupplier(
             centroidsInput,
             numCentroids,
             fieldInfo,
             KMeansResult.singleCluster(globalCentroid, numCentroids),
-            centroidSlices
+            centroidSlices,
+            abortCheck
         );
         if (centroidSupplier.size() > centroidsPerParentCluster * centroidsPerParentCluster) {
             ClusteringFloatVectorValues floatVectorValues = centroidSupplier.asKmeansFloatVectorValues();
             if (centroidSlices == null) {
                 KMeansResult<float[]> centroidClusters = buildSecondLevelClusters(fieldInfo, floatVectorValues, true);
-                return new OffHeapCentroidSupplier(centroidsInput, numCentroids, fieldInfo, centroidClusters, null);
+                return new OffHeapCentroidSupplier(centroidsInput, numCentroids, fieldInfo, centroidClusters, null, abortCheck);
             } else {
                 List<KMeansResult<float[]>> centroidClusters = new ArrayList<>(centroidSlices.sliceOffsets().length);
                 int start = 0;
@@ -631,7 +627,7 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
                 }
                 KMeansResult<float[]> result = KMeansResult.merge(centroidClusters, CentroidOps.FLOAT);
                 assert CentroidSlices.assertSliceOffsets(centroidSlices.sliceOffsets(), result.centroids().length);
-                return new OffHeapCentroidSupplier(centroidsInput, numCentroids, fieldInfo, result, centroidSlices);
+                return new OffHeapCentroidSupplier(centroidsInput, numCentroids, fieldInfo, result, centroidSlices, abortCheck);
             }
         }
         return centroidSupplier;
@@ -1140,6 +1136,7 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         private final KMeansResult<float[]> clusters;
         private final CentroidSlices centroidSlices;
         private final VectorEncoding encoding;
+        private final IORunnable abortCheck;
         private int currOrd = -1;
 
         OffHeapCentroidSupplier(
@@ -1147,7 +1144,8 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             int numCentroids,
             FieldInfo info,
             KMeansResult<float[]> clusters,
-            CentroidSlices centroidSlices
+            CentroidSlices centroidSlices,
+            IORunnable abortCheck
         ) {
             this.centroidsInput = centroidsInput;
             this.numCentroids = numCentroids;
@@ -1157,6 +1155,7 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             this.byteScratch = encoding == VectorEncoding.BYTE ? new byte[dimension] : null;
             this.clusters = clusters;
             this.centroidSlices = centroidSlices;
+            this.abortCheck = abortCheck;
         }
 
         @Override
@@ -1220,9 +1219,9 @@ public class ESNextDiskBBQVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
                     }
                     floatCentroids.add(fc);
                 }
-                return KMeansFloatVectorValues.build(floatCentroids, null, dimension);
+                return KMeansFloatVectorValues.build(floatCentroids, null, dimension, abortCheck);
             }
-            return KMeansFloatVectorValues.build(centroidsInput, null, numCentroids, dimension);
+            return KMeansFloatVectorValues.build(centroidsInput, null, numCentroids, dimension, abortCheck);
         }
     }
 

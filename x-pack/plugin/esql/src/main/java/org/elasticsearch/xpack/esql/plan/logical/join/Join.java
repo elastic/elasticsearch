@@ -65,11 +65,13 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.SOURCE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TDIGEST;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TIME_DURATION;
+import static org.elasticsearch.xpack.esql.core.type.DataType.TIME_SERIES_METADATA_DATA_TYPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TSID_DATA_TYPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputExpressions;
+import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.INNER;
 import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 
@@ -99,6 +101,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         TIME_DURATION,
         DOC_DATA_TYPE,
         TSID_DATA_TYPE,
+        TIME_SERIES_METADATA_DATA_TYPE,
         AGGREGATE_METRIC_DOUBLE,
         EXPONENTIAL_HISTOGRAM,
         TDIGEST,
@@ -109,7 +112,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         PARTIAL_AGG };
 
     private final JoinConfig config;
-    private List<Attribute> lazyOutput;
+    private volatile List<Attribute> lazyOutput;
     // Where this join executes — relevant only on the coordinating node, thus transient.
     private final transient ExecuteLocation mode;
 
@@ -235,9 +238,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         JoinType joinType = config.type();
         List<NamedExpression> output;
         // TODO: make the other side nullable
-        if (LEFT.equals(joinType)) {
+        // An INNER join has the same columns as a LEFT one; it only drops the rows that match nothing.
+        if (LEFT.equals(joinType) || INNER.equals(joinType)) {
             if (config.joinOnConditions() == null) {
-                // right side becomes nullable and overrides left except for join keys, which we preserve from the left
+                // right side overrides left except for join keys, which we preserve from the left; for a LEFT join it becomes nullable
                 AttributeSet rightKeys = AttributeSet.of(config.rightFields());
                 List<? extends NamedExpression> rightOutputWithoutMatchFields = rightOutput.stream()
                     .filter(ne -> rightKeys.contains(ne.toAttribute()) == false)
@@ -373,7 +377,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     }
 
     private void checkForRemoteJoinBlockers(LogicalPlan plan, Failures failures) {
-        if (plan instanceof AbstractSubqueryJoin subqueryJoin) {
+        if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
             // The right side is an independent subquery; do not traverse into it.
             checkForRemoteJoinBlockers(subqueryJoin.left(), failures);
         } else {
@@ -383,6 +387,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     // We check LIMITs in LookupJoin pre-optimization so they are still not allowed there
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
+                        String reason = plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()
+                            ? "; this JOIN on a subquery runs on the coordinating cluster; "
+                                + "move LOOKUP JOIN before the join or use [_coordinator:]"
+                            : "";
                         failures.add(
                             fail(
                                 this,
@@ -390,12 +398,15 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                                     + plan.source().text()
                                     + "]"
                                     + plan.source().source()
+                                    + reason
                             )
                         );
                     }
                 }
             }
-            for (LogicalPlan child : plan.children()) {
+            // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
+            // join itself blocks this one when it runs on the coordinator, as it does when its left side reads a remote cluster.
+            for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
                 checkForRemoteJoinBlockers(child, failures);
             }
         }

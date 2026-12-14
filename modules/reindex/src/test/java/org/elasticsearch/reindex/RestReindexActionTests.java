@@ -13,7 +13,6 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexFeatures;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.AbstractBulkByPaginatedSearchRequest;
 import org.elasticsearch.index.reindex.ReindexRequest;
 import org.elasticsearch.rest.RestRequest;
@@ -32,7 +31,6 @@ import java.util.Map;
 import static java.util.Collections.singletonMap;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
 import static org.hamcrest.Matchers.aMapWithSize;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasKey;
@@ -48,7 +46,7 @@ public class RestReindexActionTests extends RestActionTestCase {
     public void setUpAction() {
         action = new RestReindexAction(
             nf -> (nf.equals(ReindexPlugin.RELOCATE_ON_SHUTDOWN_NODE_FEATURE) && relocateOnShutdownFeatureEnabled)
-                || (nf.equals(IndexFeatures.SLICE_INDEXING) && SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()),
+                || nf.equals(IndexFeatures.SLICE_INDEXING),
             CrossProjectModeDecider.NOOP
         );
         controller().registerHandler(action);
@@ -73,8 +71,7 @@ public class RestReindexActionTests extends RestActionTestCase {
         assertEquals("10m", request.getScrollTime().toString());
     }
 
-    public void testDestSliceParsedWhenFeatureFlagEnabled() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+    public void testDestSliceParsed() throws IOException {
         ReindexRequest request = action.buildRequest(buildRequestWithBody("""
             {
               "source": {
@@ -82,7 +79,7 @@ public class RestReindexActionTests extends RestActionTestCase {
               },
               "dest": {
                 "index": "dest",
-                "slice": "s1"
+                "_slice": "s1"
               }
             }
             """));
@@ -90,22 +87,20 @@ public class RestReindexActionTests extends RestActionTestCase {
         assertTrue(request.getDestination().isRoutingFromSlice());
     }
 
-    public void testDestSliceRejectedWhenFeatureFlagDisabled() throws IOException {
-        assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> action.buildRequest(buildRequestWithBody("""
+    public void testSourceSliceParsed() throws IOException {
+        ReindexRequest request = action.buildRequest(buildRequestWithBody("""
             {
               "source": {
-                "index": "source"
+                "index": "source",
+                "_slice": "tenant-a"
               },
               "dest": {
-                "index": "dest",
-                "slice": "s1"
+                "index": "dest"
               }
             }
-            """)));
-        assertThat(e.getMessage(), containsString("failed to parse field"));
-        assertThat(e.getCause().getMessage(), containsString("failed to parse field"));
-        assertThat(e.getCause().getCause().getMessage(), equalTo("request does not support [" + SliceIndexing.PARAM_NAME + "]"));
+            """));
+        assertEquals("tenant-a", request.getSearchRequest().searchSlice());
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
     }
 
     public void testFilterSource() throws IOException {

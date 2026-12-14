@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.azure;
 
+import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractDataSourceValidatorTests;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
@@ -75,6 +76,11 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
         assertTrue(result.get("key").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return AzureConfiguration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(org.elasticsearch.common.ValidationException.class, () -> validator.validateDatasource(Map.of("container", "x")));
     }
@@ -84,6 +90,21 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
             org.elasticsearch.common.ValidationException.class,
             () -> validator.validateDatasource(Map.of("auth", "managed_identity"))
         );
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenConnectionStringCarriedForward() {
+        assertTrue(validator.validateDatasource(Map.of(), Set.of("connection_string")).isEmpty());
+    }
+
+    public void testValidateDatasourceEmptyRejectedWhenOnlyAccountKeyCarriedForward() {
+        expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of(), Set.of("key")));
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
+        assertFalse(result.get("auth").secret());
     }
 
     public void testValidateDatasourceAnonymousConflictConnectionString() {
@@ -223,10 +244,21 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
     }
 
     public void testValidateDatasetErrorBudget() {
+        // A bare budget without error_mode is refused — the mode is the user's decision.
+        expectThrows(
+            org.elasticsearch.common.ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "wasbs://c@a.blob.core.windows.net/p", Map.of("max_errors", "100"))
+        );
+        // Budget with an explicit mode is accepted.
         assertEquals(
             "100",
-            validator.validateDataset(Map.of(), "wasbs://c@a.blob.core.windows.net/p", Map.of("max_errors", "100")).get("max_errors")
+            validator.validateDataset(
+                Map.of(),
+                "wasbs://c@a.blob.core.windows.net/p",
+                Map.of("max_errors", "100", "error_mode", "skip_row")
+            ).get("max_errors")
         );
+        // fail_fast combined with a budget is still refused.
         expectThrows(
             org.elasticsearch.common.ValidationException.class,
             () -> validator.validateDataset(

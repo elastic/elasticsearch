@@ -32,6 +32,9 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
                 "org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase",
                 "org.elasticsearch.test.AbstractMultiClustersTestCase"
         )
+        repository.generateInheritedAnnotations('org.apache.lucene', 'tests.util', "1.0",
+                "org.apache.lucene.tests.util.LuceneTestCase\$SuppressReproduceLine"
+        )
         repository.generateJar('org.junit', 'junit', "4.42",
                 "org.junit.Assert", "org.junit.Test"
         )
@@ -112,9 +115,9 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         )
 
         and: "problems report contains testing-conventions violations"
-        assertProblemsReportContains("testing-conventions")
-        assertProblemsReportContainsProblem("missing-base-class")
-        assertProblemsReportSeverity("missing-base-class", "ERROR")
+        assertProblemsReportContains("Testing Conventions")
+        assertProblemsReportContainsProblem("Missing test base class")
+        assertProblemsReportSeverity("Missing test base class", "ERROR")
         def diagnostics = problemsReportDiagnostics()
         diagnostics.any { it.contextualLabel?.contains("org.acme.InvalidTests") }
     }
@@ -155,8 +158,8 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         )
 
         and: "problems report contains invalid-suffix violations"
-        assertProblemsReportContains("testing-conventions")
-        assertProblemsReportContainsProblem("invalid-suffix")
+        assertProblemsReportContains("Testing Conventions")
+        assertProblemsReportContainsProblem("Invalid test class suffix")
     }
 
     def "provided base classes do not need match naming convention"() {
@@ -182,49 +185,99 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
     }
 
-    def "applies conventions on yaml-rest-test tests"() {
+    def "test classes must not run with the plain randomized runner"() {
         given:
-        buildApiRestrictionsDisabled = true
-        clazz(dir('src/yamlRestTest/java'), "org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase")
-        buildFile << """
-        apply plugin:'elasticsearch.legacy-yaml-rest-test'
+        simpleJavaBuild()
+        runnerClasses()
+        runWithClazz("org.acme.valid.SomeTests", "org.elasticsearch.test.junit.runner.ESRandomizedRunner")
+        // @RunWith is inherited, the subclass of a class with the right runner is fine as well
+        file("src/test/java/org/acme/valid/InheritingTests.java").text = """
+            package org.acme.valid;
+            public class InheritingTests extends SomeTests {}
+        """.stripIndent()
 
-        dependencies {
-            yamlRestTestImplementation "org.apache.lucene:tests.util:1.0"
-            yamlRestTestImplementation "org.junit:junit:4.42"
+        when:
+        def result = gradleRunner("precommit").build()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
+
+        when:
+        runWithClazz("org.acme.PlainTests", "com.carrotsearch.randomizedtesting.RandomizedRunner")
+        file("src/test/java/org/acme/InheritingPlainTests.java").text = """
+            package org.acme;
+            public class InheritingPlainTests extends PlainTests {}
+        """.stripIndent()
+        result = gradleRunner("precommit").buildAndFail()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.FAILED
+        result.output.contains("Following test classes run with the plain RandomizedRunner, use ESRandomizedRunner instead:")
+        result.output.contains("org.acme.PlainTests")
+        result.output.contains("org.acme.InheritingPlainTests")
+        assertProblemsReportContainsProblem("Plain randomized runner")
+
+        when: "the project opts out"
+        buildFile << """
+        tasks.named('testTestingConventions').configure {
+            allowPlainRandomizedRunner = true
+        }
+        """
+        result = gradleRunner("precommit").build()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
+    }
+
+    def "test classes run by ESRandomizedRunner must suppress the reproduce line of Lucene"() {
+        given:
+        simpleJavaBuild()
+        runnerClasses()
+        runWithClazz("org.acme.valid.SomeTests", "org.elasticsearch.test.junit.runner.ESRandomizedRunner")
+        // the annotation is inherited, the subclass of an annotated class is fine as well
+        file("src/test/java/org/acme/valid/InheritingTests.java").text = """
+            package org.acme.valid;
+            public class InheritingTests extends SomeTests {}
+        """.stripIndent()
+        // the rule is about the runner of the Elasticsearch tests, which is the one that prints the line itself
+        runWithClazz("org.acme.valid.PlainRunnerTests", "com.carrotsearch.randomizedtesting.RandomizedRunner", false)
+        // and about the classes that have Lucene print one as well, which are the ones that extend LuceneTestCase. This one is not a test
+        // of the conventions, so it can be left without a base class
+        file("src/test/java/org/acme/valid/NotLuceneHelper.java").text = """
+            package org.acme.valid;
+            @org.junit.runner.RunWith(org.elasticsearch.test.junit.runner.ESRandomizedRunner.class)
+            public class NotLuceneHelper {}
+        """.stripIndent()
+        buildFile << """
+        tasks.named('testTestingConventions').configure {
+            allowPlainRandomizedRunner = true
         }
         """
 
-        clazz(dir("src/yamlRestTest/java"), "org.acme.valid.SomeMatchingIT", "org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase") {
-            """
-            public void testMe() {
-            }
-            """
-        }
-        clazz(dir("src/yamlRestTest/java"), "org.acme.valid.SomeOtherMatchingIT", null) {
-            """
-            public void testMe() {
-            }
-            """
-        }
+        when:
+        def result = gradleRunner("precommit").build()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
 
         when:
-        def result = gradleRunner("testingConventions").buildAndFail()
+        runWithClazz("org.acme.UnsuppressedTests", "org.elasticsearch.test.junit.runner.ESRandomizedRunner", false)
+        file("src/test/java/org/acme/InheritingUnsuppressedTests.java").text = """
+            package org.acme;
+            public class InheritingUnsuppressedTests extends UnsuppressedTests {}
+        """.stripIndent()
+        result = gradleRunner("precommit").buildAndFail()
         then:
-        result.task(":yamlRestTestTestingConventions").outcome == TaskOutcome.FAILED
-        assertOutputContains(result.getOutput(), """\
-            * What went wrong:
-            Execution failed for task ':yamlRestTestTestingConventions' (registered by plugin class 'org.elasticsearch.gradle.internal.precommit.TestingConventionsPrecommitPlugin').
-            > A failure occurred while executing org.elasticsearch.gradle.internal.precommit.TestingConventionsCheckTask\$TestingConventionsCheckWorkAction
-               > Following test classes do not extend any supported base class:
-                 \torg.acme.valid.SomeOtherMatchingIT""".stripIndent()
-        )
+        result.task(":testTestingConventions").outcome == TaskOutcome.FAILED
+        result.output.contains("Following test classes run with ESRandomizedRunner")
+        result.output.contains("must be annotated with @LuceneTestCase.SuppressReproduceLine")
+        result.output.contains("org.acme.UnsuppressedTests")
+        result.output.contains("org.acme.InheritingUnsuppressedTests")
+        result.output.contains("org.acme.valid.SomeTests") == false
+        result.output.contains("org.acme.valid.PlainRunnerTests") == false
+        result.output.contains("org.acme.valid.NotLuceneHelper") == false
+        assertProblemsReportContainsProblem("Lucene reproduce line")
     }
 
     @Unroll
     def "applies conventions on #sourceSetName tests"() {
         given:
-        buildApiRestrictionsDisabled = pluginName.contains('legacy')
         clazz(dir("src/${sourceSetName}/java"), "org.elasticsearch.test.ESIntegTestCase")
         clazz(dir("src/${sourceSetName}/java"), "org.elasticsearch.test.rest.ESRestTestCase")
         buildFile << """
@@ -266,9 +319,45 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         )
 
         where:
-        pluginName                              | taskName                                 | sourceSetName
-        "elasticsearch.legacy-java-rest-test"   | ":javaRestTestTestingConventions"        | "javaRestTest"
-        "elasticsearch.internal-cluster-test"   | ":internalClusterTestTestingConventions" | "internalClusterTest"
+        pluginName                            | taskName                                 | sourceSetName
+        "elasticsearch.internal-cluster-test" | ":internalClusterTestTestingConventions" | "internalClusterTest"
+    }
+
+    /** Stand-ins for the runner annotation and the runners, which the check looks up by name. */
+    private void runnerClasses() {
+        file("src/test/java/org/junit/runner/RunWith.java").text = """
+            package org.junit.runner;
+            import java.lang.annotation.*;
+            @Retention(RetentionPolicy.RUNTIME)
+            @Inherited
+            public @interface RunWith {
+                Class<?> value();
+            }
+        """.stripIndent()
+        file("src/test/java/com/carrotsearch/randomizedtesting/RandomizedRunner.java").text = """
+            package com.carrotsearch.randomizedtesting;
+            public class RandomizedRunner {}
+        """.stripIndent()
+        file("src/test/java/org/elasticsearch/test/junit/runner/ESRandomizedRunner.java").text = """
+            package org.elasticsearch.test.junit.runner;
+            public class ESRandomizedRunner {}
+        """.stripIndent()
+    }
+
+    private void runWithClazz(String className, String runner, boolean suppressReproduceLine = true) {
+        int lastDot = className.lastIndexOf('.')
+        File clazzFile = file("src/test/java/${className.replace('.', '/')}.java")
+        clazzFile.parentFile.mkdirs()
+        // The nested annotation of the generated LuceneTestCase is referred to by its binary name, see LocalRepositoryFixture
+        String suppress = suppressReproduceLine ? "@org.apache.lucene.tests.util.LuceneTestCase\$SuppressReproduceLine" : ""
+        clazzFile.text = """
+            package ${className.substring(0, lastDot)};
+            ${suppress}
+            @org.junit.runner.RunWith(${runner}.class)
+            public class ${className.substring(lastDot + 1)} extends org.apache.lucene.tests.util.LuceneTestCase {
+                public void testMe() {}
+            }
+        """.stripIndent()
     }
 
     private void simpleJavaBuild() {

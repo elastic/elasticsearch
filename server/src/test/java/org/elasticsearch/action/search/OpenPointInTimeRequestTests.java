@@ -36,6 +36,8 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
             request.preference(randomAlphaOfLength(10));
         }
         if (randomBoolean()) {
+            request.searchSlice(randomAlphaOfLength(10));
+        } else if (randomBoolean()) {
             request.routing(randomAlphaOfLength(10));
         }
         return request;
@@ -43,13 +45,13 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
 
     @Override
     protected OpenPointInTimeRequest mutateInstance(OpenPointInTimeRequest in) throws IOException {
-        return switch (between(0, 4)) {
+        return switch (between(0, 5)) {
             case 0 -> {
                 OpenPointInTimeRequest request = new OpenPointInTimeRequest("new-index");
                 request.maxConcurrentShardRequests(in.maxConcurrentShardRequests());
                 request.keepAlive(in.keepAlive());
                 request.preference(in.preference());
-                request.routing(in.routing());
+                copyRoutingOrSlice(in, request);
                 yield request;
             }
             case 1 -> {
@@ -57,7 +59,7 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
                 request.maxConcurrentShardRequests(in.maxConcurrentShardRequests() + between(1, 10));
                 request.keepAlive(in.keepAlive());
                 request.preference(in.preference());
-                request.routing(in.routing());
+                copyRoutingOrSlice(in, request);
                 yield request;
             }
             case 2 -> {
@@ -65,7 +67,7 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
                 request.maxConcurrentShardRequests(in.maxConcurrentShardRequests());
                 request.keepAlive(TimeValue.timeValueSeconds(between(2000, 5000)));
                 request.preference(in.preference());
-                request.routing(in.routing());
+                copyRoutingOrSlice(in, request);
                 yield request;
             }
             case 3 -> {
@@ -73,7 +75,7 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
                 request.maxConcurrentShardRequests(in.maxConcurrentShardRequests());
                 request.keepAlive(in.keepAlive());
                 request.preference(randomAlphaOfLength(5));
-                request.routing(in.routing());
+                copyRoutingOrSlice(in, request);
                 yield request;
             }
             case 4 -> {
@@ -84,7 +86,41 @@ public class OpenPointInTimeRequestTests extends AbstractWireSerializingTestCase
                 request.routing(randomAlphaOfLength(5));
                 yield request;
             }
+            case 5 -> {
+                OpenPointInTimeRequest request = new OpenPointInTimeRequest(in.indices());
+                request.maxConcurrentShardRequests(in.maxConcurrentShardRequests());
+                request.keepAlive(in.keepAlive());
+                request.preference(in.preference());
+                if (in.searchSlice() == null) {
+                    request.searchSlice(randomAlphaOfLength(5));
+                } else {
+                    request.routing(randomAlphaOfLength(5));
+                }
+                yield request;
+            }
             default -> throw new AssertionError("Unknown option");
         };
+    }
+
+    private static void copyRoutingOrSlice(OpenPointInTimeRequest from, OpenPointInTimeRequest to) {
+        to.routing(from.routing()).setRoutingFromSlice(from.isRoutingFromSlice());
+    }
+
+    public void testSearchSliceSetsRoutingAndProvenance() {
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").searchSlice("s1");
+        assertEquals("s1", request.routing());
+        assertEquals("s1", request.searchSlice());
+        assertTrue(request.isRoutingFromSlice());
+
+        request.setRoutingFromSlice(false);
+        assertNull(request.searchSlice());
+    }
+
+    public void testSearchSliceRejectsNull() {
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx");
+        expectThrows(NullPointerException.class, () -> request.searchSlice(null));
+        assertNull(request.searchSlice());
+        assertFalse(request.isRoutingFromSlice());
+        assertNull(request.routing());
     }
 }

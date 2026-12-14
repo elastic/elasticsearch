@@ -22,16 +22,25 @@ import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
+import org.elasticsearch.index.mapper.SeqNoFieldMapper;
+import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
@@ -42,6 +51,7 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceProvider;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.rank.vectors.LocalStateRankVectors;
 import org.junit.AssumptionViolatedException;
@@ -51,9 +61,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -64,6 +76,7 @@ import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapperTests
 import static org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapperTests.convertToList;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -103,6 +116,41 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
         if (elementType != ElementType.FLOAT) {
             b.field("element_type", elementType.toString());
         }
+    }
+
+    /**
+     * In {@code columnar_stored} mode the source blob materialized at index time leaves out {@code rank_vectors} fields, at
+     * the root and inside a {@code nested} object alike: the vectors are already held in binary doc values, and are patched
+     * back into {@code _source} on read.
+     */
+    public void testColumnarStoredExcludesVectorsFromSourceBlob() throws IOException {
+        Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
+            .put(IndexSettings.SEQ_NO_INDEX_OPTIONS_SETTING.getKey(), SeqNoFieldMapper.SeqNoIndexOptions.DOC_VALUES_ONLY)
+            .put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true)
+            .build();
+        MapperService mapperService = createMapperService(settings, mapping(b -> {
+            b.startObject("kwd").field("type", "keyword").endObject();
+            b.startObject("vec").field("type", "rank_vectors").field("dims", 3).endObject();
+            b.startObject("nested").field("type", "nested").startObject("properties");
+            b.startObject("kwd").field("type", "keyword").endObject();
+            b.startObject("vec").field("type", "rank_vectors").field("dims", 3).endObject();
+            b.endObject().endObject();
+        }));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> {
+            b.field("kwd", "a");
+            b.field("vec", new float[][] { { 1.5f, 2.5f, 3.5f }, { 4.5f, 5.5f, 6.5f } });
+            b.startArray("nested");
+            b.startObject().field("kwd", "b").field("vec", new float[][] { { 7.5f, 8.5f, 9.5f } }).endObject();
+            b.startObject().field("kwd", "c").endObject();
+            b.endArray();
+        }));
+
+        BytesRef blob = doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME).binaryValue();
+        String encoded = new BytesArray(blob).utf8ToString();
+        assertThat(encoded.substring(encoded.indexOf('{')), equalTo("{\"kwd\":\"a\",\"nested\":[{\"kwd\":\"b\"},{\"kwd\":\"c\"}]}"));
     }
 
     @Override
@@ -188,6 +236,149 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
     @Override
     public void testAggregatableConsistency() {}
 
+    /**
+     * A field that a dynamic template creates has no dimensions either, and learns them from the document that creates it, which is
+     * before the field is part of the stored mapping.
+     */
+    public void testDimensionsOfAFieldFromADynamicTemplate() throws IOException {
+        MapperService mapperService = createMapperService(topMapping(b -> {
+            b.startArray("dynamic_templates");
+            b.startObject().startObject("vectors");
+            b.field("match", "vec*");
+            b.startObject("mapping").field("type", "rank_vectors").endObject();
+            b.endObject().endObject();
+            b.endArray();
+        }));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> {
+            b.startArray("vec");
+            b.startArray().value(1.0f).value(2.0f).value(3.0f).endArray();
+            b.endArray();
+        }));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+
+        assertThat(mapperService.documentMapper().mappingSource().string(), containsString("\"dims\":3"));
+    }
+
+    /**
+     * Each vector of a document tells the field its dimensions, and they must agree before any of them is fixed in the mapping.
+     */
+    public void testVectorsOfDifferentLengthsInNestedObjectsAreRejected() throws IOException {
+        MapperService mapperService = createMapperService(mapping(b -> {
+            b.startObject("n").field("type", "nested").startObject("properties");
+            b.startObject("vec").field("type", "rank_vectors").endObject();
+            b.endObject().endObject();
+        }));
+
+        Exception e = expectThrows(DocumentParsingException.class, () -> mapperService.documentMapper().parse(source(b -> {
+            b.startArray("n");
+            b.startObject().startArray("vec").startArray().value(1.0f).value(2.0f).endArray().endArray().endObject();
+            b.startObject().startArray("vec").startArray().value(1.0f).value(2.0f).value(3.0f).endArray().endArray().endObject();
+            b.endArray();
+        })));
+        assertThat(e.getCause().getMessage(), containsString("different dimensions"));
+    }
+
+    /**
+     * The byte length of an encoded vector doesn't determine its dimensions, e.g. a float field accepts both float32 and
+     * bfloat16 encodings and a byte field both hex and base64, so a field without dimensions rejects a document with any
+     * encoded vector rather than guessing them.
+     */
+    public void testEncodedVectorWithoutDimensionsIsRejected() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+        String encoded = randomEncodedVector();
+        // getSampleValueForDocument returns a list of vectors, each a list of numbers
+        List<?> arrayVectors = (List<?>) getSampleValueForDocument();
+        // a vector given as an array of numbers before the encoded one doesn't make it acceptable
+        boolean arrayFirst = randomBoolean();
+
+        Exception e = expectThrows(DocumentParsingException.class, () -> mapperService.documentMapper().parse(source(b -> {
+            b.startArray("field");
+            if (arrayFirst) {
+                b.value(arrayVectors.getFirst());
+            }
+            b.value(encoded);
+            b.endArray();
+        })));
+        assertThat(
+            e.getCause().getMessage(),
+            containsString("Field [field] of type [rank_vectors] has no [dims] and cannot infer them from an encoded vector")
+        );
+    }
+
+    /**
+     * Indices created before encoded vectors required dimensions keep inferring them from the decoded byte length.
+     */
+    public void testEncodedVectorInfersDimensionsOnOlderIndices() throws IOException {
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS);
+        MapperService mapperService = createMapperService(version, fieldMapping(this::dimensionlessMapping));
+        String encoded = switch (elementType) {
+            // older indices infer the dimensions of float and bfloat16 fields assuming float32 values
+            case FLOAT, BFLOAT16 -> encodeFloat32(randomNormalizedVector(dims));
+            case BYTE, BIT -> Base64.getEncoder().encodeToString(randomByteArrayOfLength(elementType.vectorLength(dims)));
+        };
+
+        ParsedDocument doc = mapperService.documentMapper()
+            .parse(source(b -> b.startArray("field").value(encoded).value(encoded).endArray()));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+
+        assertThat(((RankVectorsFieldMapper.RankVectorsFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+    }
+
+    /**
+     * Indexing arrays of numbers first, as the error for an encoded vector suggests, lets later documents use encoded vectors.
+     */
+    public void testEncodedVectorIsAcceptedOnceDimensionsAreInferredFromArrays() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::dimensionlessMapping));
+
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.field("field", getSampleValueForDocument(false))));
+        assertNotNull(doc.dynamicMappingsUpdate());
+        merge(mapperService, MapperService.MergeReason.MAPPING_AUTO_UPDATE, doc.dynamicMappingsUpdate().string());
+        assertThat(((RankVectorsFieldMapper.RankVectorsFieldType) mapperService.fieldType("field")).getVectorDimensions(), equalTo(dims));
+
+        String encoded = randomEncodedVector();
+        doc = mapperService.documentMapper().parse(source(b -> b.startArray("field").value(encoded).value(encoded).endArray()));
+        assertNull(doc.dynamicMappingsUpdate());
+        assertThat(doc.rootDoc().getFields("field"), hasSize(1));
+    }
+
+    /**
+     * A vector of {@link #dims} in any encoding the element type accepts: float and bfloat16 fields take both float32 and bfloat16
+     * values, byte and bit fields both base64 and hex.
+     */
+    private String randomEncodedVector() {
+        return switch (elementType) {
+            case FLOAT, BFLOAT16 -> randomBoolean()
+                ? encodeFloat32(randomNormalizedVector(dims))
+                : encodeBFloat16(randomNormalizedVector(dims));
+            case BYTE, BIT -> {
+                byte[] bytes = randomByteArrayOfLength(elementType.vectorLength(dims));
+                yield randomBoolean() ? Base64.getEncoder().encodeToString(bytes) : HexFormat.of().formatHex(bytes);
+            }
+        };
+    }
+
+    private void dimensionlessMapping(XContentBuilder b) throws IOException {
+        b.field("type", "rank_vectors");
+        if (elementType != ElementType.FLOAT) {
+            b.field("element_type", elementType.toString());
+        }
+    }
+
+    private static String encodeFloat32(float[] vector) {
+        ByteBuffer buffer = ByteBuffer.allocate(Float.BYTES * vector.length);
+        buffer.asFloatBuffer().put(vector);
+        return Base64.getEncoder().encodeToString(buffer.array());
+    }
+
+    private static String encodeBFloat16(float[] vector) {
+        byte[] bytes = new byte[BFloat16.BYTES * vector.length];
+        BFloat16.floatToBFloat16(vector, 0, bytes, 0, vector.length, ByteOrder.BIG_ENDIAN);
+        return Base64.getEncoder().encodeToString(bytes);
+    }
+
     public void testDims() {
         {
             Exception e = expectThrows(MapperParsingException.class, () -> createMapperService(fieldMapping(b -> {
@@ -238,6 +429,45 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
             b.field("dims", 1024 * Byte.SIZE);
             b.field("element_type", ElementType.BIT.toString());
         }));
+    }
+
+    public void testEmptyVectorArrayIsRejected() throws Exception {
+        // covers both the static-dims path and the dynamic-dims path (dims inferred from the first document)
+        XContentBuilder mapping = randomBoolean()
+            ? fieldMapping(b -> b.field("type", "rank_vectors").field("dims", 3))
+            : fieldMapping(b -> b.field("type", "rank_vectors"));
+        DocumentMapper mapper = createDocumentMapper(mapping);
+        DocumentParsingException e = expectThrows(
+            DocumentParsingException.class,
+            () -> mapper.parse(source(b -> b.startArray("field").endArray()))
+        );
+        assertThat(
+            e.getCause().getMessage(),
+            containsString("Field [field] of type [rank_vectors] requires at least one vector; use null to indicate a missing value")
+        );
+    }
+
+    public void testTooManyVectorsIsRejected() throws Exception {
+        // covers both the static-dims path and the dynamic-dims path (dims inferred from the first document)
+        XContentBuilder mapping = randomBoolean()
+            ? fieldMapping(b -> b.field("type", "rank_vectors").field("dims", 3))
+            : fieldMapping(b -> b.field("type", "rank_vectors"));
+        DocumentMapper mapper = createDocumentMapper(mapping);
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> {
+            b.startArray("field");
+            for (int i = 0; i < RankVectorsFieldMapper.MAX_VECTORS + 1; i++) {
+                b.startArray().value(1.0f).value(2.0f).value(3.0f).endArray();
+            }
+            b.endArray();
+        })));
+        assertThat(
+            e.getCause().getMessage(),
+            containsString(
+                "Field [field] of type [rank_vectors] cannot be indexed with more than ["
+                    + RankVectorsFieldMapper.MAX_VECTORS
+                    + "] vectors in a single document"
+            )
+        );
     }
 
     public void testNonIndexedVector() throws Exception {
@@ -396,9 +626,18 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assertThat(e3.getCause().getMessage(), containsString("has a different number of dimensions [2] than defined in the mapping [3]"));
     }
 
+    /**
+     * A {@code rank_vectors} field already holds many vectors in a single value, so there is no "many values" shape to fetch.
+     * Instead of skipping, assert that the extra level of nesting the base class builds is rejected at parse time.
+     */
     @Override
-    protected void assertFetchMany(MapperService mapperService, String field, Object value, String format, int count) throws IOException {
-        assumeFalse("Dense vectors currently don't support multiple values in the same field", false);
+    protected void assertFetchMany(MapperService mapperService, String field, Object value, String format, int count) {
+        MappedFieldType ft = mapperService.fieldType(field);
+        DocumentParsingException e = expectThrows(
+            DocumentParsingException.class,
+            () -> mapperService.documentMapper().parse(source(b -> b.field(ft.name(), value)))
+        );
+        assertThat(e.getMessage(), containsString("failed to parse"));
     }
 
     /**
@@ -428,55 +667,46 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
             ).getSource(ir.leaves().get(0), 0);
             nativeFetcher.setNextReader(ir.leaves().get(0));
             List<Object> fromNative = nativeFetcher.fetchValues(s, 0, new ArrayList<>());
-            RankVectorsFieldMapper.RankVectorsFieldType denseVectorFieldType = (RankVectorsFieldMapper.RankVectorsFieldType) ft;
-            switch (denseVectorFieldType.getElementType()) {
-                case BYTE -> assumeFalse("byte element type testing not currently added", false);
-                case FLOAT -> {
-                    float[][] fetchedFloats = new float[fromNative.size()][];
-                    for (int i = 0; i < fromNative.size(); i++) {
-                        fetchedFloats[i] = (float[]) fromNative.get(i);
-                    }
-                    assertThat("fetching " + value, fetchedFloats, equalTo(value));
-                }
+            float[][] fetchedFloats = new float[fromNative.size()][];
+            for (int i = 0; i < fromNative.size(); i++) {
+                fetchedFloats[i] = (float[]) fromNative.get(i);
             }
+            assertThat("fetching " + value, fetchedFloats, equalTo(value));
         });
     }
 
     @Override
     protected void randomFetchTestFieldConfig(XContentBuilder b) throws IOException {
-        b.field("type", "rank_vectors").field("dims", randomIntBetween(2, 4096)).field("element_type", "float");
+        ElementType fetchElementType = randomFrom(ElementType.values());
+        int fetchDims = fetchElementType == ElementType.BIT ? randomIntBetween(1, 512) * Byte.SIZE : randomIntBetween(2, 4096);
+        b.field("type", "rank_vectors").field("dims", fetchDims).field("element_type", fetchElementType.toString());
     }
 
+    /**
+     * Values are generated as {@code float[][]} for every element type so that they can be compared directly against what
+     * {@link #assertFetch} reads back: the value fetcher always hands out one {@code float[]} per vector.
+     */
     @Override
     protected Object generateRandomInputValue(MappedFieldType ft) {
         RankVectorsFieldMapper.RankVectorsFieldType vectorFieldType = (RankVectorsFieldMapper.RankVectorsFieldType) ft;
         int numVectors = randomIntBetween(1, 16);
-        return switch (vectorFieldType.getElementType()) {
-            case BYTE -> {
-                byte[][] vectors = new byte[numVectors][vectorFieldType.getVectorDimensions()];
-                for (int i = 0; i < numVectors; i++) {
-                    vectors[i] = randomByteArrayOfLength(vectorFieldType.getVectorDimensions());
-                }
-                yield vectors;
+        ElementType elementType = vectorFieldType.getElementType();
+        // bit vectors are provided as one signed byte per 8 dimensions
+        int valuesPerVector = elementType == ElementType.BIT
+            ? vectorFieldType.getVectorDimensions() / Byte.SIZE
+            : vectorFieldType.getVectorDimensions();
+        float[][] vectors = new float[numVectors][valuesPerVector];
+        for (int i = 0; i < numVectors; i++) {
+            for (int j = 0; j < valuesPerVector; j++) {
+                vectors[i][j] = switch (elementType) {
+                    case FLOAT -> randomFloat();
+                    // bfloat16 storage is lossy, so only values that survive a round trip can be compared against the fetched ones
+                    case BFLOAT16 -> BFloat16.truncateToBFloat16(randomFloat());
+                    case BYTE, BIT -> randomByte();
+                };
             }
-            case FLOAT -> {
-                float[][] vectors = new float[numVectors][vectorFieldType.getVectorDimensions()];
-                for (int i = 0; i < numVectors; i++) {
-                    for (int j = 0; j < vectorFieldType.getVectorDimensions(); j++) {
-                        vectors[i][j] = randomFloat();
-                    }
-                }
-                yield vectors;
-            }
-            case BIT -> {
-                byte[][] vectors = new byte[numVectors][vectorFieldType.getVectorDimensions() / 8];
-                for (int i = 0; i < numVectors; i++) {
-                    vectors[i] = randomByteArrayOfLength(vectorFieldType.getVectorDimensions() / 8);
-                }
-                yield vectors;
-            }
-            case BFLOAT16 -> throw new AssertionError();
-        };
+        }
+        return vectors;
     }
 
     public void testCannotBeUsedInMultifields() {
@@ -509,21 +739,26 @@ public class RankVectorsFieldMapperTests extends SyntheticVectorsMapperTestCase 
     private static class DenseVectorSyntheticSourceSupport implements SyntheticSourceSupport {
         private final int dims = between(5, 1000);
         private final int numVecs = between(1, 16);
-        private final ElementType elementType = randomFrom(ElementType.BYTE, ElementType.FLOAT, ElementType.BIT);
+        private final ElementType elementType = randomFrom(ElementType.BYTE, ElementType.FLOAT, ElementType.BFLOAT16, ElementType.BIT);
 
         @Override
         public SyntheticSourceExample example(int maxValues) {
             Object value = switch (elementType) {
                 case BYTE, BIT -> randomList(numVecs, numVecs, () -> randomList(dims, dims, ESTestCase::randomByte));
                 case FLOAT -> randomList(numVecs, numVecs, () -> randomList(dims, dims, ESTestCase::randomFloat));
-                case BFLOAT16 -> throw new AssertionError();
+                // bfloat16 storage is lossy, so only values that survive a round trip can be compared against the synthetic source
+                case BFLOAT16 -> randomList(
+                    numVecs,
+                    numVecs,
+                    () -> randomList(dims, dims, () -> BFloat16.truncateToBFloat16(randomFloat()))
+                );
             };
             return new SyntheticSourceExample(value, value, this::mapping);
         }
 
         private void mapping(XContentBuilder b) throws IOException {
             b.field("type", "rank_vectors");
-            if (elementType == ElementType.BYTE || elementType == ElementType.BIT || randomBoolean()) {
+            if (elementType != ElementType.FLOAT || randomBoolean()) {
                 b.field("element_type", elementType.toString());
             }
             b.field("dims", elementType == ElementType.BIT ? dims * Byte.SIZE : dims);

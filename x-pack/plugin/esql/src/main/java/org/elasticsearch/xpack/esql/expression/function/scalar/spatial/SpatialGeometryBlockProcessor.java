@@ -10,9 +10,12 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.spatial;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.xpack.esql.core.util.SpatialCoordinateTypes;
 import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.CoordinateFilter;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.io.ParseException;
@@ -50,8 +53,34 @@ class SpatialGeometryBlockProcessor {
     }
 
     BytesRef processSingleGeometry(Geometry jtsGeometry, double parameter) {
-        Geometry result = operation.apply(jtsGeometry, parameter);
+        return processQuantizedGeometry(quantize(jtsGeometry), parameter);
+    }
+
+    private BytesRef processQuantizedGeometry(Geometry jtsGeometry, double parameter) {
+        Geometry result = applyOperation(jtsGeometry, parameter);
         return UNSPECIFIED.jtsGeometryToWkb(result);
+    }
+
+    /**
+     * Creates transformers that apply the operation to geometries reconstructed from shape doc values, for functions that
+     * are fused into loading those doc values. The coordinates are copied straight into JTS, without an intermediate
+     * WKB encoding, and a geometry that cannot be transformed registers a warning and becomes null, as in the evaluators.
+     * Doc-values coordinates are already on the Lucene grid, so they are not quantized again.
+     */
+    BlockLoaderFunctionConfig.GeometryTransformerFactory transformers(double parameter) {
+        return warnings -> {
+            JtsGeometryConverter converter = new JtsGeometryConverter(geometryFactory);
+            return geometry -> {
+                try {
+                    return processQuantizedGeometry(converter.toJts(geometry), parameter);
+                } catch (IllegalArgumentException e) {
+                    if (warnings != null) {
+                        warnings.registerException(IllegalArgumentException.class, e.getMessage());
+                    }
+                    return null;
+                }
+            };
+        };
     }
 
     void processPoints(BytesRefBlock.Builder builder, int p, LongBlock left, double parameter) throws IOException {
@@ -59,7 +88,7 @@ class SpatialGeometryBlockProcessor {
             builder.appendNull();
         } else {
             final Geometry jtsGeometry = asJtsMultiPoint(left, p, spatialCoordinateType::longAsPoint);
-            Geometry result = operation.apply(jtsGeometry, parameter);
+            Geometry result = applyOperation(jtsGeometry, parameter);
             builder.appendBytesRef(UNSPECIFIED.jtsGeometryToWkb(result));
         }
     }
@@ -68,9 +97,55 @@ class SpatialGeometryBlockProcessor {
         if (left.isNull(p)) {
             builder.appendNull();
         } else {
-            final Geometry jtsGeometry = asJtsGeometry(left, p);
-            Geometry result = operation.apply(jtsGeometry, parameter);
-            builder.appendBytesRef(UNSPECIFIED.jtsGeometryToWkb(result));
+            builder.appendBytesRef(processSingleGeometry(asJtsGeometry(left, p), parameter));
+        }
+    }
+
+    /**
+     * Snap coordinates to the Lucene encoding grid in place, so results match whether the input came from source or
+     * from (already quantized) doc-values. A no-op for {@link SpatialCoordinateTypes#UNSPECIFIED}.
+     * <p>
+     * Source can hold coordinates the grid cannot encode, such as the longitude 190 of a line that crosses the dateline,
+     * which the indexer splits at the dateline. Those coordinates are left as they are, since the doc-values form of such
+     * a shape differs anyway, and failing would turn a valid shape into a null.
+     */
+    Geometry quantize(Geometry jtsGeometry) {
+        if (spatialCoordinateType != UNSPECIFIED) {
+            jtsGeometry.apply((CoordinateFilter) coord -> {
+                long encoded;
+                try {
+                    encoded = spatialCoordinateType.pointAsLong(coord.x, coord.y);
+                } catch (IllegalArgumentException e) {
+                    return;
+                }
+                coord.x = spatialCoordinateType.decodeX(encoded);
+                coord.y = spatialCoordinateType.decodeY(encoded);
+            });
+            jtsGeometry.geometryChanged();
+        }
+        return jtsGeometry;
+    }
+
+    @SuppressForbidden(reason = "TODO: port JTS TaggedLineStringSimplifier to iterative form; recursion depth cannot be tracked from here")
+    private Geometry applyOperation(Geometry jtsGeometry, double parameter) {
+        try {
+            return operation.apply(jtsGeometry, parameter);
+        } catch (StackOverflowError e) {
+            // TODO: port JTS's TaggedLineStringSimplifier to an iterative form and remove this catch.
+            // This catch exists only for ST_SIMPLIFYPRESERVETOPOLOGY, whose JTS implementation
+            // (TopologyPreservingSimplifier -> TaggedLineStringSimplifier) uses call-stack recursion
+            // proportional to vertex count. ST_SIMPLIFY already avoids this via the heap-allocated
+            // IterativeDouglasPeuckerSimplifier, but doing the same for the topology-preserving variant
+            // means reimplementing ~500 lines of topology-aware JTS internals, so it has been deferred.
+            // Until then, this is the safety net: after the stack unwinds we cannot be certain all JTS
+            // invariants still hold, but the partially-built result is discarded and nothing else shares
+            // state with the operation, so converting to a user-facing error is safe here.
+            throw new IllegalArgumentException(
+                "geometry processing failed due to excessive recursion depth; the geometry has "
+                    + jtsGeometry.getNumPoints()
+                    + " vertices which may be too complex for the given parameter value. "
+                    + "Consider reducing the number of vertices or using a larger tolerance."
+            );
         }
     }
 
@@ -99,7 +174,7 @@ class SpatialGeometryBlockProcessor {
             }
             final Geometry[] geometries = new Geometry[valueCount];
             for (int i = 0; i < valueCount; i++) {
-                geometries[i] = UNSPECIFIED.wkbToJtsGeometry(valueBlock.getBytesRef(firstValueIndex, scratch));
+                geometries[i] = UNSPECIFIED.wkbToJtsGeometry(valueBlock.getBytesRef(firstValueIndex + i, scratch));
             }
             return geometryFactory.createGeometryCollection(geometries);
         } catch (ParseException e) {

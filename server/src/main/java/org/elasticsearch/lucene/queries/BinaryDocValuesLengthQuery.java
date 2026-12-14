@@ -26,10 +26,12 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -47,15 +49,13 @@ final class BinaryDocValuesLengthQuery extends Query {
     BinaryDocValuesLengthQuery(String fieldName, int length, BinaryDocValuesFormat binaryFormat) {
         this.fieldName = Objects.requireNonNull(fieldName);
         this.length = length;
-        this.binaryFormat = Objects.requireNonNull(binaryFormat);
+        this.binaryFormat = AbstractBinaryDocValuesQuery.rejectColumnar(binaryFormat, fieldName);
     }
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. This query is reached via rewrite() so it gets its own weight and
-        // must establish the breaker itself.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -72,31 +72,43 @@ final class BinaryDocValuesLengthQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        // Checkpoint before opening: the probe is 0-byte heap sampling, so
-                        // checking before the allocation skips it entirely when under pressure.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
                         final BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
                         if (values == null) {
                             return DocIdSetIterator.empty();
                         }
+                        charger.charge(
+                            context,
+                            values instanceof BytesChargeable chargeable ? chargeable : TrackingBinaryDocValues.ESTIMATE,
+                            TrackingBinaryDocValues.DECODE_BREAKER_LABEL
+                        );
 
-                        String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
-                        final NumericDocValues counts = context.reader().getNumericDocValues(countsFieldName);
-                        DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);
-                        if ((countsSkipper == null || countsSkipper.maxValue() == 1)
-                            && values instanceof BlockLoader.OptionalLengthReader direct) {
-                            // tryLengthIterator returns a TwoPhaseIterator-backed iterator (see the contract on
-                            // BlockLoader.OptionalLengthReader), so sub-segment slicing scales with cores.
-                            return direct.tryLengthIterator(length);
-                        }
                         Predicate<BytesRef> lengthPredicate = bytes -> bytes.length == length;
-                        if (binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL) {
-                            return AbstractBinaryDocValuesQuery.arrayOrderInlineNullIterator(values, counts, lengthPredicate, matchCost);
-                        } else if (countsSkipper != null) {
-                            return AbstractBinaryDocValuesQuery.multiValuedIterator(values, counts, lengthPredicate, matchCost);
-                        } else {
-                            return AbstractBinaryDocValuesQuery.singleValuedIterator(values, lengthPredicate, matchCost);
-                        }
+                        String countsFieldName = fieldName + COUNT_FIELD_SUFFIX;
+                        return switch (binaryFormat) {
+                            // Refused by the constructor, so a query holding this format does not exist.
+                            case COLUMNAR_PAYLOAD, PLAIN -> throw new AssertionError("columnar field [" + fieldName + "]");
+                            case ARRAY_ORDER_INLINE_NULL, SEPARATE_COUNT -> {
+                                final NumericDocValues counts = context.reader().getNumericDocValues(countsFieldName);
+                                DocValuesSkipper countsSkipper = context.reader().getDocValuesSkipper(countsFieldName);
+                                if ((countsSkipper == null || countsSkipper.maxValue() == 1)
+                                    && values instanceof BlockLoader.OptionalLengthReader direct) {
+                                    // tryLengthIterator returns a TwoPhaseIterator-backed iterator (see the contract on
+                                    // BlockLoader.OptionalLengthReader), so sub-segment slicing scales with cores.
+                                    yield direct.tryLengthIterator(length);
+                                }
+                                if (binaryFormat == BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL) {
+                                    yield AbstractBinaryDocValuesQuery.arrayOrderInlineNullIterator(
+                                        values,
+                                        counts,
+                                        lengthPredicate,
+                                        matchCost
+                                    );
+                                }
+                                yield countsSkipper != null
+                                    ? AbstractBinaryDocValuesQuery.multiValuedIterator(values, counts, lengthPredicate, matchCost)
+                                    : AbstractBinaryDocValuesQuery.singleValuedIterator(values, lengthPredicate, matchCost);
+                            }
+                        };
                     }
                 };
             }

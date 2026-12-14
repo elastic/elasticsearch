@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,18 +18,25 @@ import java.util.Optional;
  */
 public final class SimpleSourceMetadata implements SourceMetadata {
 
-    private final List<Attribute> schema;
+    private final List<DatasetField> schema;
     private final String sourceType;
     private final String location;
     private final SourceStatistics statistics;
     private final List<String> partitionColumns;
     private final Map<String, Object> sourceMetadata;
     private final Map<String, Object> config;
+    /**
+     * See {@link SourceMetadata#warnings()}. Not part of equals/hashCode: two metadata that differ only in their
+     * warnings describe the same source; the warnings only say how the description was obtained.
+     */
+    private final List<String> warnings;
+    /** See {@link SourceMetadata#widenedColumns()}. Not part of equals/hashCode, for the same reason as {@link #warnings}. */
+    private final List<WidenedColumn> widenedColumns;
 
     /**
      * Creates a SimpleSourceMetadata with required fields only.
      */
-    public SimpleSourceMetadata(List<Attribute> schema, String sourceType, String location) {
+    public SimpleSourceMetadata(List<DatasetField> schema, String sourceType, String location) {
         this(schema, sourceType, location, null, null, null, null);
     }
 
@@ -39,7 +44,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Creates a SimpleSourceMetadata with statistics and partition columns.
      */
     public SimpleSourceMetadata(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         SourceStatistics statistics,
@@ -52,13 +57,27 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Creates a SimpleSourceMetadata with all fields including opaque metadata and config.
      */
     public SimpleSourceMetadata(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         SourceStatistics statistics,
         List<String> partitionColumns,
         Map<String, Object> sourceMetadata,
         Map<String, Object> config
+    ) {
+        this(schema, sourceType, location, statistics, partitionColumns, sourceMetadata, config, List.of(), List.of());
+    }
+
+    private SimpleSourceMetadata(
+        List<DatasetField> schema,
+        String sourceType,
+        String location,
+        SourceStatistics statistics,
+        List<String> partitionColumns,
+        Map<String, Object> sourceMetadata,
+        Map<String, Object> config,
+        List<String> warnings,
+        List<WidenedColumn> widenedColumns
     ) {
         if (schema == null) {
             throw new IllegalArgumentException("schema must not be null");
@@ -76,10 +95,42 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         this.partitionColumns = partitionColumns;
         this.sourceMetadata = sourceMetadata != null ? Map.copyOf(sourceMetadata) : Map.of();
         this.config = config != null ? Map.copyOf(config) : Map.of();
+        this.warnings = warnings != null ? List.copyOf(warnings) : List.of();
+        this.widenedColumns = widenedColumns != null ? List.copyOf(widenedColumns) : List.of();
+    }
+
+    /** A copy of this metadata carrying {@code warnings}; see {@link SourceMetadata#warnings()}. */
+    public SimpleSourceMetadata withWarnings(List<String> warnings) {
+        return new SimpleSourceMetadata(
+            schema,
+            sourceType,
+            location,
+            statistics,
+            partitionColumns,
+            sourceMetadata,
+            config,
+            warnings,
+            widenedColumns
+        );
+    }
+
+    /** A copy of this metadata carrying {@code widenedColumns}; see {@link SourceMetadata#widenedColumns()}. */
+    public SimpleSourceMetadata withWidenedColumns(List<WidenedColumn> widenedColumns) {
+        return new SimpleSourceMetadata(
+            schema,
+            sourceType,
+            location,
+            statistics,
+            partitionColumns,
+            sourceMetadata,
+            config,
+            warnings,
+            widenedColumns
+        );
     }
 
     @Override
-    public List<Attribute> schema() {
+    public List<DatasetField> schema() {
         return schema;
     }
 
@@ -111,6 +162,16 @@ public final class SimpleSourceMetadata implements SourceMetadata {
     @Override
     public Map<String, Object> config() {
         return config;
+    }
+
+    @Override
+    public List<String> warnings() {
+        return warnings;
+    }
+
+    @Override
+    public List<WidenedColumn> widenedColumns() {
+        return widenedColumns;
     }
 
     @Override
@@ -152,7 +213,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
      * Builder for SimpleSourceMetadata.
      */
     public static class Builder {
-        private List<Attribute> schema;
+        private List<DatasetField> schema;
         private String sourceType;
         private String location;
         private SourceStatistics statistics;
@@ -160,7 +221,7 @@ public final class SimpleSourceMetadata implements SourceMetadata {
         private Map<String, Object> sourceMetadata;
         private Map<String, Object> config;
 
-        public Builder schema(List<Attribute> schema) {
+        public Builder schema(List<DatasetField> schema) {
             this.schema = schema;
             return this;
         }

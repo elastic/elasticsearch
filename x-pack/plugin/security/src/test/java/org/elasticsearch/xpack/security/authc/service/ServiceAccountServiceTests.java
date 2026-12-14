@@ -21,6 +21,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -33,10 +34,14 @@ import org.elasticsearch.xpack.core.security.action.service.GetServiceAccountCre
 import org.elasticsearch.xpack.core.security.action.service.GetServiceAccountCredentialsRequest;
 import org.elasticsearch.xpack.core.security.action.service.GetServiceAccountCredentialsResponse;
 import org.elasticsearch.xpack.core.security.action.service.GetServiceAccountNodesCredentialsAction;
+import org.elasticsearch.xpack.core.security.action.service.QueryServiceAccountResponse;
+import org.elasticsearch.xpack.core.security.action.service.ServiceAccountAuthor;
+import org.elasticsearch.xpack.core.security.action.service.ServiceAccountInfo;
 import org.elasticsearch.xpack.core.security.action.service.TokenInfo;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccount.ServiceAccountId;
+import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountSettings;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountToken;
 import org.elasticsearch.xpack.core.security.authc.service.ServiceAccountTokenStore;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
@@ -50,6 +55,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
@@ -57,14 +63,18 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
@@ -85,6 +95,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
     private FileServiceAccountTokenStore fileServiceAccountTokenStore;
     private IndexServiceAccountTokenStore indexServiceAccountTokenStore;
     private UserManagedServiceAccountStore userManagedServiceAccountStore;
+    private Authentication authentication;
     private ServiceAccountService serviceAccountService;
 
     @Before
@@ -94,9 +105,11 @@ public class ServiceAccountServiceTests extends ESTestCase {
         fileServiceAccountTokenStore = mock(FileServiceAccountTokenStore.class);
         indexServiceAccountTokenStore = mock(IndexServiceAccountTokenStore.class);
         userManagedServiceAccountStore = mock(UserManagedServiceAccountStore.class);
+        authentication = AuthenticationTestHelper.builder().realm().build(false);
         when(fileServiceAccountTokenStore.getTokenSource()).thenReturn(TokenInfo.TokenSource.FILE);
         when(indexServiceAccountTokenStore.getTokenSource()).thenReturn(TokenInfo.TokenSource.INDEX);
         stubNoUserManagedAccounts();
+        stubListAccounts(List.of());
         stubTokenAuthentication(fileServiceAccountTokenStore, false);
         stubTokenAuthentication(indexServiceAccountTokenStore, false);
         stubHasTokensFor(false);
@@ -675,7 +688,10 @@ public class ServiceAccountServiceTests extends ESTestCase {
         final UserManagedServiceAccount account = new UserManagedServiceAccount(
             USER_MANAGED_ACCOUNT_ID,
             List.of("deploy_bot_role_a", "deploy_bot_role_b"),
-            true
+            true,
+            "Deploys things",
+            null,
+            null
         );
         stubUserManagedAccount(account);
         stubIndexTokenAuthentication(true);
@@ -696,6 +712,43 @@ public class ServiceAccountServiceTests extends ESTestCase {
         verify(fileServiceAccountTokenStore, never()).authenticate(any(), any());
     }
 
+    /**
+     * The account authenticates under its full name. The
+     * principal is still the identity.
+     */
+    public void testUserManagedAccountAuthenticatesUnderItsFullName() {
+        stubUserManagedAccount(
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, "Deploys things", "Deploy Bot", "DB")
+        );
+        stubIndexTokenAuthentication(true);
+
+        final PlainActionFuture<Authentication> future = new PlainActionFuture<>();
+        serviceAccountService.authenticateToken(newTokenFor(USER_MANAGED_ACCOUNT_ID), randomAlphaOfLengthBetween(3, 8), future);
+
+        final User user = future.actionGet().getEffectiveSubject().getUser();
+        assertThat(user.principal(), equalTo(USER_MANAGED_ACCOUNT_ID.asPrincipal()));
+        assertThat(user.fullName(), equalTo("Deploy Bot"));
+        // The initials and description only describe the account record, so the user carries neither.
+        assertThat(user.metadata(), equalTo(Map.of(ServiceAccountSettings.USER_MANAGED_SERVICE_ACCOUNT_FIELD, true)));
+        assertThat(user.email(), nullValue());
+    }
+
+    /**
+     * An account without a full name keeps the name accounts have always had, so that nothing reading it sees a change.
+     */
+    public void testUserManagedAccountWithoutAFullNameAuthenticatesUnderTheFixedName() {
+        stubUserManagedAccount(
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, "DB")
+        );
+        stubIndexTokenAuthentication(true);
+
+        final PlainActionFuture<Authentication> future = new PlainActionFuture<>();
+        serviceAccountService.authenticateToken(newTokenFor(USER_MANAGED_ACCOUNT_ID), randomAlphaOfLengthBetween(3, 8), future);
+
+        final User user = future.actionGet().getEffectiveSubject().getUser();
+        assertThat(user.fullName(), equalTo("User-managed service account - engineering/deploy_bot"));
+    }
+
     public void testUserManagedTokenIsRejectedWhenTheCredentialDoesNotVerify() {
         stubUserManagedAccount(enabledAccount());
         stubIndexTokenAuthentication(false);
@@ -711,7 +764,9 @@ public class ServiceAccountServiceTests extends ESTestCase {
      * effect immediately, rather than once the token cache expires.
      */
     public void testDisablingAnAccountDeniesItsTokensWithoutConsultingTheTokenStore() {
-        stubUserManagedAccount(new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), false));
+        stubUserManagedAccount(
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), false, null, null, null)
+        );
 
         final PlainActionFuture<Authentication> future = new PlainActionFuture<>();
         serviceAccountService.authenticateToken(newTokenFor(USER_MANAGED_ACCOUNT_ID), randomAlphaOfLengthBetween(3, 8), future);
@@ -753,20 +808,38 @@ public class ServiceAccountServiceTests extends ESTestCase {
         verify(indexServiceAccountTokenStore, never()).authenticate(any(), any());
     }
 
-    public void testCreateIndexTokenWillDelegate() {
+    public void testCreateBuiltInTokenWillDelegate() {
         final Authentication authentication = AuthenticationTestHelper.builder().serviceAccount().build();
         final CreateServiceAccountTokenRequest request = newCreateTokenRequest(BUILT_IN_ACCOUNT_ID);
         final ActionListener<CreateServiceAccountTokenResponse> future = new PlainActionFuture<>();
-        serviceAccountService.createIndexToken(authentication, request, future);
+        serviceAccountService.createBuiltInToken(authentication, request, future);
         verify(indexServiceAccountTokenStore).createBuiltInToken(eq(authentication), eq(request), eq(future));
         verify(userManagedServiceAccountStore, never()).getByPrincipal(any(), any());
     }
 
-    public void testDeleteIndexTokenWillDelegate() {
+    public void testDeleteBuiltInTokenWillDelegate() {
         final DeleteServiceAccountTokenRequest request = newDeleteTokenRequest(BUILT_IN_ACCOUNT_ID);
         final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-        serviceAccountService.deleteIndexToken(request, future);
+        serviceAccountService.deleteBuiltInToken(request, future);
         verify(indexServiceAccountTokenStore).deleteBuiltInToken(eq(request), eq(future));
+    }
+
+    public void testTheBuiltInTokenPathsDoNotReachAUserManagedAccount() {
+        final CreateServiceAccountTokenRequest createRequest = newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID);
+        serviceAccountService.createBuiltInToken(
+            AuthenticationTestHelper.builder().serviceAccount().build(),
+            createRequest,
+            new PlainActionFuture<>()
+        );
+        verify(indexServiceAccountTokenStore).createBuiltInToken(any(), eq(createRequest), any());
+        verify(indexServiceAccountTokenStore, never()).createUserManagedToken(any(), any(), any());
+
+        final DeleteServiceAccountTokenRequest deleteRequest = newDeleteTokenRequest(USER_MANAGED_ACCOUNT_ID);
+        serviceAccountService.deleteBuiltInToken(deleteRequest, new PlainActionFuture<>());
+        verify(indexServiceAccountTokenStore).deleteBuiltInToken(eq(deleteRequest), any());
+        verify(indexServiceAccountTokenStore, never()).deleteUserManagedToken(any(), any());
+
+        verify(userManagedServiceAccountStore, never()).getByPrincipal(any(), any());
     }
 
     /**
@@ -776,7 +849,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
     public void testCreatingATokenRequiresTheUserManagedAccountToExist() {
         final Authentication authentication = AuthenticationTestHelper.builder().serviceAccount().build();
         final PlainActionFuture<CreateServiceAccountTokenResponse> future = new PlainActionFuture<>();
-        serviceAccountService.createIndexToken(authentication, newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID), future);
+        serviceAccountService.createUserManagedToken(authentication, newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID), future);
 
         final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
         assertThat(e.getMessage(), equalTo("service account [" + USER_MANAGED_ACCOUNT_ID + "] does not exist"));
@@ -790,13 +863,14 @@ public class ServiceAccountServiceTests extends ESTestCase {
     public void testCreatingATokenIgnoresWhetherTheUserManagedAccountIsEnabled() {
         for (boolean enabled : List.of(true, false)) {
             clearInvocations(indexServiceAccountTokenStore);
-            stubUserManagedAccount(new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), enabled));
+            stubUserManagedAccount(
+                new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), enabled, null, null, null)
+            );
 
             final Authentication authentication = AuthenticationTestHelper.builder().serviceAccount().build();
             final CreateServiceAccountTokenRequest request = newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID);
-            serviceAccountService.createIndexToken(authentication, request, new PlainActionFuture<>());
+            serviceAccountService.createUserManagedToken(authentication, request, new PlainActionFuture<>());
             verify(indexServiceAccountTokenStore).createUserManagedToken(eq(authentication), eq(request), any());
-            verify(indexServiceAccountTokenStore, never()).createBuiltInToken(any(), any(), any());
         }
     }
 
@@ -809,7 +883,7 @@ public class ServiceAccountServiceTests extends ESTestCase {
     public void testCreatingATokenWhereTheAccountStoreIsNotConfiguredReportsTheAccountAsMissing() {
         final ServiceAccountService service = newServiceAccountService(null);
         final PlainActionFuture<CreateServiceAccountTokenResponse> future = new PlainActionFuture<>();
-        service.createIndexToken(
+        service.createUserManagedToken(
             AuthenticationTestHelper.builder().serviceAccount().build(),
             newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID),
             future
@@ -827,39 +901,135 @@ public class ServiceAccountServiceTests extends ESTestCase {
     public void testDeletingATokenDoesNotRequireTheUserManagedAccountToExist() {
         final DeleteServiceAccountTokenRequest request = newDeleteTokenRequest(USER_MANAGED_ACCOUNT_ID);
         final PlainActionFuture<Boolean> future = new PlainActionFuture<>();
-        serviceAccountService.deleteIndexToken(request, future);
+        serviceAccountService.deleteUserManagedToken(request, future);
         verify(indexServiceAccountTokenStore).deleteUserManagedToken(eq(request), eq(future));
         verify(userManagedServiceAccountStore, never()).getByPrincipal(any(), any());
-        verify(indexServiceAccountTokenStore, never()).deleteBuiltInToken(any(), any());
     }
 
-    public void testPutUserManagedAccountDelegatesToTheAccountStore() {
+    public void testPutUserManagedAccountDelegatesToTheAccountStoreWhenCreatingWithNoLeftoverTokens() {
+        stubHasTokensFor(false);
         final List<String> roles = randomList(1, 3, () -> randomAlphaOfLengthBetween(3, 8));
         final boolean enabled = randomBoolean();
+        final String description = randomOptionalText();
+        final String fullName = randomOptionalText();
+        final String initials = randomOptionalInitials();
         final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
-        final UserManagedServiceAccountStore.PutResult result = randomFrom(UserManagedServiceAccountStore.PutResult.values());
-        doAnswer(invocation -> {
-            @SuppressWarnings("unchecked")
-            final ActionListener<UserManagedServiceAccountStore.PutResult> listener = (ActionListener<
-                UserManagedServiceAccountStore.PutResult>) invocation.getArguments()[4];
-            listener.onResponse(result);
-            return null;
-        }).when(userManagedServiceAccountStore).putAccount(any(), any(), anyBoolean(), any(), any());
+        stubPutAccount(UserManagedServiceAccountStore.PutResult.CREATED);
 
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        serviceAccountService.putUserManagedAccount(USER_MANAGED_ACCOUNT_ID, roles, enabled, refreshPolicy, future);
-        assertThat(future.actionGet(), is(result));
-        verify(userManagedServiceAccountStore).putAccount(eq(USER_MANAGED_ACCOUNT_ID), eq(roles), eq(enabled), eq(refreshPolicy), any());
+        serviceAccountService.putUserManagedAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            roles,
+            enabled,
+            description,
+            fullName,
+            initials,
+            authentication,
+            refreshPolicy,
+            future
+        );
+        assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.CREATED));
+        verify(indexServiceAccountTokenStore).hasTokensFor(eq(USER_MANAGED_ACCOUNT_ID), any());
+        verify(userManagedServiceAccountStore).putAccount(
+            eq(USER_MANAGED_ACCOUNT_ID),
+            eq(roles),
+            eq(enabled),
+            eq(description),
+            eq(fullName),
+            eq(initials),
+            eq(authentication),
+            eq(refreshPolicy),
+            any()
+        );
+    }
+
+    public void testPutUserManagedAccountDelegatesToTheAccountStoreWhenReplacingAnExistingAccount() {
+        stubUserManagedAccount(
+            new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("old_role"), true, "old description", "Old Name", "ON")
+        );
+        stubHasTokensFor(true);
+        final List<String> roles = randomList(1, 3, () -> randomAlphaOfLengthBetween(3, 8));
+        final boolean enabled = randomBoolean();
+        // A replacement carries whatever details the caller gave, including none: the old ones are not kept.
+        final String description = randomOptionalText();
+        final String fullName = randomOptionalText();
+        final String initials = randomOptionalInitials();
+        final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
+        stubPutAccount(UserManagedServiceAccountStore.PutResult.UPDATED);
+
+        final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
+        serviceAccountService.putUserManagedAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            roles,
+            enabled,
+            description,
+            fullName,
+            initials,
+            authentication,
+            refreshPolicy,
+            future
+        );
+        assertThat(future.actionGet(), is(UserManagedServiceAccountStore.PutResult.UPDATED));
+        verify(indexServiceAccountTokenStore, never()).hasTokensFor(any(), any());
+        verify(userManagedServiceAccountStore).putAccount(
+            eq(USER_MANAGED_ACCOUNT_ID),
+            eq(roles),
+            eq(enabled),
+            eq(description),
+            eq(fullName),
+            eq(initials),
+            eq(authentication),
+            eq(refreshPolicy),
+            any()
+        );
+    }
+
+    public void testPutUserManagedAccountIsRefusedWhenLeftoverTokensExist() {
+        stubHasTokensFor(true);
+
+        final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
+        serviceAccountService.putUserManagedAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            List.of("a_role"),
+            true,
+            null,
+            null,
+            null,
+            authentication,
+            RefreshPolicy.NONE,
+            future
+        );
+
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, future::actionGet);
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "cannot create service account ["
+                    + USER_MANAGED_ACCOUNT_ID
+                    + "] because it has leftover service tokens; delete the tokens first"
+            )
+        );
+        verify(userManagedServiceAccountStore, never()).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
     }
 
     public void testPutUserManagedAccountFailsWhereTheAccountStoreIsNotConfigured() {
         final ServiceAccountService service = newServiceAccountService(null);
         final PlainActionFuture<UserManagedServiceAccountStore.PutResult> future = new PlainActionFuture<>();
-        service.putUserManagedAccount(USER_MANAGED_ACCOUNT_ID, List.of("a_role"), true, RefreshPolicy.NONE, future);
+        service.putUserManagedAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            List.of("a_role"),
+            true,
+            null,
+            null,
+            null,
+            authentication,
+            RefreshPolicy.NONE,
+            future
+        );
 
         final IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
         assertThat(e.getMessage(), equalTo("user-managed service accounts are not available in this cluster configuration"));
-        verify(userManagedServiceAccountStore, never()).putAccount(any(), any(), anyBoolean(), any(), any());
+        verify(userManagedServiceAccountStore, never()).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
     }
 
     /**
@@ -916,6 +1086,146 @@ public class ServiceAccountServiceTests extends ESTestCase {
         verify(indexServiceAccountTokenStore, never()).hasTokensFor(any(), any());
     }
 
+    public void testGetUserManagedAccountInfosReportsWhatTheStoreHolds() {
+        final ServiceAccountAuthor createdBy = new ServiceAccountAuthor("alice", "Alice", null, "native1", "native", null);
+        final ServiceAccountAuthor updatedBy = new ServiceAccountAuthor("bob", null, "bob@example.com", "ldap1", "ldap", null);
+        final Instant createdAt = Instant.ofEpochMilli(1_700_000_000_000L);
+        final Instant updatedAt = Instant.ofEpochMilli(1_700_000_001_000L);
+        final UserManagedServiceAccount enabled = new UserManagedServiceAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            List.of("role_a", "role_b"),
+            true,
+            "Deploys things",
+            "Deploy Bot",
+            "DB",
+            createdBy,
+            createdAt,
+            updatedBy,
+            updatedAt
+        );
+        final UserManagedServiceAccount disabled = new UserManagedServiceAccount(
+            new ServiceAccountId("engineering", "audit_bot"),
+            List.of(),
+            false,
+            null,
+            null,
+            null
+        );
+        stubListAccounts(List.of(enabled, disabled));
+
+        final PlainActionFuture<List<ServiceAccountInfo>> future = new PlainActionFuture<>();
+        serviceAccountService.getUserManagedAccountInfos("engineering", "deploy_bot", future);
+
+        assertThat(
+            future.actionGet(),
+            contains(
+                new ServiceAccountInfo.UserManaged(
+                    "engineering/deploy_bot",
+                    List.of("role_a", "role_b"),
+                    true,
+                    "Deploys things",
+                    "Deploy Bot",
+                    "DB",
+                    createdBy,
+                    createdAt,
+                    updatedBy,
+                    updatedAt
+                ),
+                new ServiceAccountInfo.UserManaged("engineering/audit_bot", List.of(), false, null)
+            )
+        );
+        verify(userManagedServiceAccountStore).listAccounts(eq("engineering"), eq("deploy_bot"), any());
+    }
+
+    /**
+     * Unlike writing an account, reading one is reachable through an API that also reports built-in accounts, so a
+     * node that cannot hold user-managed accounts reports that it holds none rather than failing the whole read.
+     */
+    public void testGetUserManagedAccountInfosIsEmptyWhereTheAccountStoreIsNotConfigured() {
+        final ServiceAccountService service = newServiceAccountService(null);
+        final PlainActionFuture<List<ServiceAccountInfo>> future = new PlainActionFuture<>();
+        service.getUserManagedAccountInfos(randomFrom("engineering", null), randomFrom("deploy_bot", null), future);
+        assertThat(future.actionGet(), empty());
+        verify(userManagedServiceAccountStore, never()).listAccounts(any(), any(), any());
+    }
+
+    public void testQueryUserManagedAccountsReportsThePageTheStoreFoundWithItsSortValues() {
+        final UserManagedServiceAccount enabled = new UserManagedServiceAccount(
+            USER_MANAGED_ACCOUNT_ID,
+            List.of("role_a", "role_b"),
+            true,
+            "Deploys things",
+            "Deploy Bot",
+            "DB"
+        );
+        final UserManagedServiceAccount disabled = new UserManagedServiceAccount(
+            new ServiceAccountId("engineering", "audit_bot"),
+            List.of(),
+            false,
+            null,
+            null,
+            null
+        );
+        final SearchSourceBuilder searchSource = SearchSourceBuilder.searchSource().size(2).sort("username");
+        doAnswer(invocation -> {
+            assertThat(invocation.getArguments()[0], is(searchSource));
+            @SuppressWarnings("unchecked")
+            final ActionListener<UserManagedServiceAccountStore.QueryResult> listener = (ActionListener<
+                UserManagedServiceAccountStore.QueryResult>) invocation.getArguments()[1];
+            listener.onResponse(
+                new UserManagedServiceAccountStore.QueryResult(
+                    List.of(
+                        new UserManagedServiceAccountStore.QueryResult.Item(enabled, new Object[] { "engineering/deploy_bot" }),
+                        new UserManagedServiceAccountStore.QueryResult.Item(disabled, new Object[] { "engineering/audit_bot" })
+                    ),
+                    5
+                )
+            );
+            return null;
+        }).when(userManagedServiceAccountStore).queryAccounts(any(), any());
+
+        final PlainActionFuture<QueryServiceAccountResponse> future = new PlainActionFuture<>();
+        serviceAccountService.queryUserManagedAccounts(searchSource, future);
+
+        assertThat(
+            future.actionGet(),
+            equalTo(
+                new QueryServiceAccountResponse(
+                    5,
+                    List.of(
+                        new QueryServiceAccountResponse.Item(
+                            new ServiceAccountInfo.UserManaged(
+                                "engineering/deploy_bot",
+                                List.of("role_a", "role_b"),
+                                true,
+                                "Deploys things",
+                                "Deploy Bot",
+                                "DB",
+                                null,
+                                null,
+                                null,
+                                null
+                            ),
+                            new Object[] { "engineering/deploy_bot" }
+                        ),
+                        new QueryServiceAccountResponse.Item(
+                            new ServiceAccountInfo.UserManaged("engineering/audit_bot", List.of(), false, null),
+                            new Object[] { "engineering/audit_bot" }
+                        )
+                    )
+                )
+            )
+        );
+    }
+
+    public void testQueryUserManagedAccountsIsEmptyWhereTheAccountStoreIsNotConfigured() {
+        final ServiceAccountService service = newServiceAccountService(null);
+        final PlainActionFuture<QueryServiceAccountResponse> future = new PlainActionFuture<>();
+        service.queryUserManagedAccounts(SearchSourceBuilder.searchSource(), future);
+        assertThat(future.actionGet(), is(QueryServiceAccountResponse.EMPTY));
+        verify(userManagedServiceAccountStore, never()).queryAccounts(any(), any());
+    }
+
     public void testFindTokensFor() {
         final String namespace = randomAlphaOfLengthBetween(3, 8);
         final String serviceName = randomAlphaOfLengthBetween(3, 8);
@@ -953,8 +1263,58 @@ public class ServiceAccountServiceTests extends ESTestCase {
         assertThat(response.getIndexTokenInfos(), equalTo(indexTokenInfos));
     }
 
+    /**
+     * A security extension that brings its own token store leaves the service without an index-backed one, and the
+     * token APIs stay wired to it. Each has to report that through its listener: a caller that invoked one from
+     * inside another callback would never hear a throw, and would wait on a listener nothing completes.
+     */
+    public void testTheTokenPathsFailWhereTheIndexTokenStoreIsNotConfigured() {
+        final ServiceAccountService service = new ServiceAccountService(client, fileServiceAccountTokenStore);
+        final Authentication authentication = AuthenticationTestHelper.builder().serviceAccount().build();
+
+        assertTokenStoreUnavailable(
+            (ActionListener<CreateServiceAccountTokenResponse> listener) -> service.createBuiltInToken(
+                authentication,
+                newCreateTokenRequest(BUILT_IN_ACCOUNT_ID),
+                listener
+            ),
+            "Can't create token because index service account token store not configured"
+        );
+        assertTokenStoreUnavailable(
+            (ActionListener<CreateServiceAccountTokenResponse> listener) -> service.createUserManagedToken(
+                authentication,
+                newCreateTokenRequest(USER_MANAGED_ACCOUNT_ID),
+                listener
+            ),
+            "Can't create token because index service account token store not configured"
+        );
+        assertTokenStoreUnavailable(
+            (ActionListener<Boolean> listener) -> service.deleteBuiltInToken(newDeleteTokenRequest(BUILT_IN_ACCOUNT_ID), listener),
+            "Can't delete token because index service account token store not configured"
+        );
+        assertTokenStoreUnavailable(
+            (ActionListener<Boolean> listener) -> service.deleteUserManagedToken(newDeleteTokenRequest(USER_MANAGED_ACCOUNT_ID), listener),
+            "Can't delete token because index service account token store not configured"
+        );
+        final ServiceAccountId accountId = randomFrom(BUILT_IN_ACCOUNT_ID, USER_MANAGED_ACCOUNT_ID);
+        assertTokenStoreUnavailable(
+            (ActionListener<GetServiceAccountCredentialsResponse> listener) -> service.findTokensFor(
+                new GetServiceAccountCredentialsRequest(accountId.namespace(), accountId.serviceName()),
+                listener
+            ),
+            "Can't find tokens because index service account token store not configured"
+        );
+    }
+
+    private static <T> void assertTokenStoreUnavailable(Consumer<ActionListener<T>> call, String message) {
+        final PlainActionFuture<T> future = new PlainActionFuture<>();
+        call.accept(future);
+        final IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
+        assertThat(e.getMessage(), equalTo(message));
+    }
+
     private UserManagedServiceAccount enabledAccount() {
-        return new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true);
+        return new UserManagedServiceAccount(USER_MANAGED_ACCOUNT_ID, List.of("deploy_bot_role_a"), true, null, null, null);
     }
 
     private ServiceAccountToken newTokenFor(ServiceAccountId accountId) {
@@ -991,6 +1351,16 @@ public class ServiceAccountServiceTests extends ESTestCase {
             listener.onResponse(account);
             return null;
         }).when(userManagedServiceAccountStore).getByPrincipal(eq(account.id().asPrincipal()), any());
+    }
+
+    private void stubListAccounts(List<UserManagedServiceAccount> accounts) {
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            final ActionListener<List<UserManagedServiceAccount>> listener = (ActionListener<List<UserManagedServiceAccount>>) invocation
+                .getArguments()[2];
+            listener.onResponse(accounts);
+            return null;
+        }).when(userManagedServiceAccountStore).listAccounts(any(), any(), any());
     }
 
     private void stubIndexTokenAuthentication(boolean success) {
@@ -1044,6 +1414,24 @@ public class ServiceAccountServiceTests extends ESTestCase {
             listener.onResponse(hasTokens);
             return null;
         }).when(indexServiceAccountTokenStore).hasTokensFor(any(), any());
+    }
+
+    private void stubPutAccount(UserManagedServiceAccountStore.PutResult result) {
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            final ActionListener<UserManagedServiceAccountStore.PutResult> listener = (ActionListener<
+                UserManagedServiceAccountStore.PutResult>) invocation.getArguments()[8];
+            listener.onResponse(result);
+            return null;
+        }).when(userManagedServiceAccountStore).putAccount(any(), any(), anyBoolean(), any(), any(), any(), any(), any(), any());
+    }
+
+    private static String randomOptionalText() {
+        return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20);
+    }
+
+    private static String randomOptionalInitials() {
+        return randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2);
     }
 
     private void stubDeleteAccount(boolean found) {

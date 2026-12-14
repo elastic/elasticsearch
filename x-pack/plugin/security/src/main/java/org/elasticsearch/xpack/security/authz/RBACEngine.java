@@ -24,6 +24,7 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
@@ -51,6 +52,7 @@ import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.xpack.core.async.TransportDeleteAsyncResultAction;
 import org.elasticsearch.xpack.core.eql.EqlAsyncActionNames;
 import org.elasticsearch.xpack.core.esql.EsqlAsyncActionNames;
+import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 import org.elasticsearch.xpack.core.search.action.GetAsyncSearchAction;
 import org.elasticsearch.xpack.core.search.action.GetAsyncStatusAction;
 import org.elasticsearch.xpack.core.search.action.SubmitAsyncSearchAction;
@@ -148,7 +150,8 @@ public class RBACEngine implements AuthorizationEngine {
         SearchTransportService.FREE_CONTEXT_SCROLL_ACTION_NAME,
         TransportClearScrollAction.NAME,
         "indices:data/read/sql/close_cursor",
-        SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME
+        SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
+        SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME
     );
 
     private final Settings settings;
@@ -304,6 +307,7 @@ public class RBACEngine implements AuthorizationEngine {
             case "indices:data/read/sql":
             case "indices:data/read/sql/translate":
             case "indices:data/read/esql":
+            case "indices:data/read/esql/stream":
             case "indices:data/read/esql/compute":
                 if (request instanceof BulkShardRequest) {
                     return false;
@@ -395,15 +399,24 @@ public class RBACEngine implements AuthorizationEngine {
                     // the same as the user that submitted the original request so no additional checks are needed here.
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
+            } else if (EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME.equals(action)) {
+                // The stream delete action has no owner check yet, so no caller may use it. Adding the check has to enable it here.
+                return SubscribableListener.newSucceeded(IndexAuthorizationResult.DENIED);
+            } else if (isStreamRelatedAction(action)) {
+                // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
+                // other ES|QL actions; that it owns the stream is checked by the transport action.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
             } else if (action.equals(TransportClosePointInTimeAction.TYPE.name())) {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {
                 assert false
-                    : "only scroll and async-search related requests are known indices api that don't "
+                    : "only scroll, async-search and ES|QL stream related requests are known indices api that don't "
                         + "support retrieving the indices they relate to";
                 return SubscribableListener.newFailed(
                     new IllegalStateException(
-                        "only scroll and async-search related requests are known indices "
+                        "only scroll, async-search and ES|QL stream related requests are known indices "
                             + "api that don't support retrieving the indices they relate to"
                     )
                 );
@@ -444,7 +457,8 @@ public class RBACEngine implements AuthorizationEngine {
                         && request instanceof IndicesRequest.RemoteClusterShardRequest shardsRequest
                         && shardsRequest.shards() != null) {
                         for (ShardId shardId : shardsRequest.shards()) {
-                            if (shardId != null && shardIdAuthorized(shardsRequest, shardId, result.getIndicesAccessControl()) == false) {
+                            if (shardId != null
+                                && shardIdAuthorized(shardsRequest, shardId, result.getIndicesAccessControl(), metadata) == false) {
                                 listener.onResponse(IndexAuthorizationResult.DENIED);
                                 return;
                             }
@@ -459,28 +473,49 @@ public class RBACEngine implements AuthorizationEngine {
         }
     }
 
-    private static boolean shardIdAuthorized(IndicesRequest request, ShardId shardId, IndicesAccessControl accessControl) {
+    private static boolean shardIdAuthorized(
+        IndicesRequest request,
+        ShardId shardId,
+        IndicesAccessControl accessControl,
+        ProjectMetadata metadata
+    ) {
         var shardIdAccessPermissions = accessControl.getIndexPermissions(shardId.getIndexName());
-        if (shardIdAccessPermissions != null) {
-            return true;
+        if (shardIdAccessPermissions == null) {
+            logger.warn(
+                Strings.format(
+                    "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
+                        + "ID %s is not authorized",
+                    request.getClass().getCanonicalName(),
+                    request.indices(),
+                    shardId
+                )
+            );
+            return false;
         }
 
-        logger.warn(
-            Strings.format(
-                "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
-                    + "ID %s is not authorized",
-                request.getClass().getCanonicalName(),
-                request.indices(),
-                shardId
-            )
-        );
-        return false;
+        if (metadata.hasIndex(shardId.getIndex()) == false) {
+            logger.warn(
+                Strings.format(
+                    "bad request of type [%s], request's stated indices %s are authorized but specified internal shard "
+                        + "ID %s does not match the authorized index in the cluster metadata",
+                    request.getClass().getCanonicalName(),
+                    request.indices(),
+                    shardId
+                )
+            );
+            return false;
+        }
+
+        return true;
     }
 
     private static boolean allowsRemoteIndices(TransportRequest transportRequest) {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
+        } else if (transportRequest instanceof RenewPointInTimeRequest) {
+            // like a search on the point in time
+            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }
@@ -1145,6 +1180,10 @@ public class RBACEngine implements AuthorizationEngine {
             || action.equals(EsqlAsyncActionNames.ESQL_ASYNC_GET_RESULT_ACTION_NAME)
             || action.equals(EsqlAsyncActionNames.ESQL_ASYNC_STOP_ACTION_NAME)
             || action.equals(SqlAsyncActionNames.SQL_ASYNC_GET_RESULT_ACTION_NAME);
+    }
+
+    private static boolean isStreamRelatedAction(String action) {
+        return action.equals(EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
     }
 
     static final class AuthorizedIndices implements AuthorizationEngine.AuthorizedIndices {

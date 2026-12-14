@@ -28,12 +28,15 @@ import static org.hamcrest.Matchers.notNullValue;
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
 public class EsqlPlannerBytesReadIT extends AbstractEsqlIntegTestCase {
 
-    public void testAggregateBytesReadIncludesPlannerAndOperatorContributions() {
-        assumeTrue(
-            "directory_metrics feature flag must be enabled to record store bytes",
-            Store.DIRECTORY_METRICS_FEATURE_FLAG.isEnabled()
-        );
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true)
+            .build();
+    }
 
+    public void testAggregateBytesReadIncludesPlannerAndOperatorContributions() {
         String idx = "esql_planner_bytes";
         assertAcked(
             prepareCreate(idx).setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))

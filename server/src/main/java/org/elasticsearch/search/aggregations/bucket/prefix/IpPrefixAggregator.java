@@ -16,7 +16,8 @@ import org.elasticsearch.common.util.IntArray;
 import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.fielddata.FieldData;
-import org.elasticsearch.index.fielddata.SortedBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.ValueDeduplicator;
 import org.elasticsearch.search.aggregations.AggregationErrors;
 import org.elasticsearch.search.aggregations.AggregationExecutionContext;
 import org.elasticsearch.search.aggregations.Aggregator;
@@ -102,26 +103,31 @@ public final class IpPrefixAggregator extends BucketsAggregator {
 
     @Override
     protected LeafBucketCollector getLeafCollector(AggregationExecutionContext aggCtx, LeafBucketCollector sub) throws IOException {
-        final SortedBinaryDocValues values = config.getValuesSource().bytesValues(aggCtx.getLeafReaderContext());
+        final SortableBinaryDocValues values = config.getValuesSource().bytesValues(aggCtx.getLeafReaderContext());
         final BinaryDocValues singleton = FieldData.unwrapSingleton(values);
         return singleton != null ? getLeafCollector(singleton, sub) : getLeafCollector(values, sub);
     }
 
-    private LeafBucketCollector getLeafCollector(SortedBinaryDocValues values, LeafBucketCollector sub) {
-
+    private LeafBucketCollector getLeafCollector(SortableBinaryDocValues values, LeafBucketCollector sub) {
+        final ValueDeduplicator deduplicator = new ValueDeduplicator(values);
+        final BytesRef subnet = new BytesRef(new byte[ipPrefix.netmask.length]);
         return new LeafBucketCollectorBase(sub, values) {
             @Override
             public void collect(int doc, long owningBucketOrd) throws IOException {
                 if (values.advanceExact(doc)) {
-                    BytesRef previousSubnet = null;
-                    for (int i = 0; i < values.docValueCount(); ++i) {
-                        final BytesRef subnet = new BytesRef(new byte[ipPrefix.netmask.length]);
+                    final int count = values.docValueCount();
+                    if (count == 1) {
+                        // One value cannot repeat.
                         maskIpAddress(values.nextValue(), ipPrefix.netmask, subnet);
-                        if (previousSubnet != null && subnet.bytesEquals(previousSubnet)) {
-                            continue;
-                        }
                         addBucketOrd(bucketOrds.add(owningBucketOrd, subnet), doc, sub);
-                        previousSubnet = subnet;
+                        return;
+                    }
+                    deduplicator.reset(count);
+                    for (int i = 0; i < count; ++i) {
+                        maskIpAddress(values.nextValue(), ipPrefix.netmask, subnet);
+                        if (deduplicator.seen(subnet) == false) {
+                            addBucketOrd(bucketOrds.add(owningBucketOrd, subnet), doc, sub);
+                        }
                     }
                 }
             }
@@ -157,7 +163,7 @@ public final class IpPrefixAggregator extends BucketsAggregator {
         // if the subnet mask is just a 4-bytes subnet mask.
         int offset = subnetMask.length == 4 ? 12 : 0;
         for (int i = 0; i < subnetMask.length; ++i) {
-            subnet.bytes[i] = (byte) (ipAddress.bytes[i + offset] & subnetMask.bytes[i]);
+            subnet.bytes[i] = (byte) (ipAddress.bytes[ipAddress.offset + i + offset] & subnetMask.bytes[i]);
         }
     }
 

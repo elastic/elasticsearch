@@ -1,5 +1,3 @@
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'java'
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
@@ -37,6 +35,7 @@ dependencies {
   clusterPlugins project(xpackModule('esql-datasource-http'))
   clusterPlugins project(xpackModule('esql-datasource-s3'))
   clusterPlugins project(xpackModule('esql-datasource-parquet'))
+  clusterPlugins project(xpackModule('esql-datasource-orc'))
 }
 
 // Generate Parquet fixtures at build time from CSV — mirrors the multi-node build exactly.
@@ -44,7 +43,7 @@ ext.serverProject = project(xpackModule('esql:qa:server'))
 ext.parquetFixtureOutputDir = file("${buildDir}/parquet-fixtures/iceberg-fixtures")
 ext.testFixturesProject = project(xpackModule('esql:qa:testFixtures'))
 ext.testFixturesDataDir = ext.testFixturesProject.file('src/main/resources/data')
-ext.csvToParquetFixtures = ['employees', 'web_logs', 'books', 'employees_no_mv']
+ext.csvToParquetFixtures = ['employees', 'web_logs', 'books', 'employees_no_mv', 'wide_schema']
 // Capture into locals so task configuration closures can reference them without going through ext.
 def serverProj = ext.serverProject
 def testFixturesProj = ext.testFixturesProject
@@ -84,22 +83,60 @@ tasks.register('generateParquetFixtures') {
   dependsOn generateParquetTasks
 }
 
-sourceSets.javaRestTest.resources.srcDir file("${buildDir}/parquet-fixtures")
-tasks.named('processJavaRestTestResources').configure {
-  dependsOn generateParquetFixtures
+def generatedParquetFixtures = files(layout.buildDirectory.dir("parquet-fixtures"))
+generatedParquetFixtures.builtBy(tasks.named('generateParquetFixtures'))
+
+// Package the fixtures in the javaRestTestJar consumed by downstream (e.g. serverless) test runners.
+// The REST tests write compressed variants of the csv/ndjson/tsv fixtures into this same directory at runtime
+// (see FixtureUtils#writeCompressedVariantsToFixturesPath), so exclude them to keep the jar deterministic.
+tasks.named('javaRestTestJar') {
+  from(generatedParquetFixtures) {
+    exclude '**/*.gz', '**/*.zst', '**/*.zstd', '**/*.bz2', '**/*.bz'
+  }
 }
 
 tasks.named("forbiddenPatterns").configure {
   exclude '**/*.parquet'
+  exclude '**/*.orc'
+}
+
+// Generate ORC fixture for DataSourceCrudAcceptCombinationsIT.
+// Parquet is already on the javaRestTest classpath as iceberg-fixtures/standalone/employees.parquet,
+// produced by the generateParquetFixtures task above — no separate generation needed.
+def crudComboFixtureDir = file("${buildDir}/crud-combo-fixtures")
+
+tasks.register('generateCrudComboOrc', JavaExec) {
+  dependsOn serverProj.tasks.named('compileOrcFixtureGeneratorJava')
+  dependsOn testFixturesProj.tasks.named('processResources')
+  classpath = serverProj.configurations.orcFixtureGenerator + serverProj.sourceSets.orcFixtureGenerator.output
+  mainClass = 'org.elasticsearch.xpack.esql.datasources.OrcFixtureGenerator'
+  def orcOut = file("${crudComboFixtureDir}/simple.orc")
+  def csvIn = new File(testFixturesDataDir, "employees.csv")
+  args = [csvIn.path, orcOut.path]
+  inputs.file(csvIn)
+  outputs.file(orcOut)
+  systemProperty 'slf4j.provider', 'org.slf4j.nop.NOPServiceProvider'
+  systemProperty 'slf4j.internal.verbosity', 'WARN'
+}
+
+// The orc_noext extensionless variant is created at test runtime by copying simple.orc in the temp
+// fixture directory — no separate Gradle copy task is needed.
+
+sourceSets.javaRestTest.resources.srcDir crudComboFixtureDir
+tasks.named('processJavaRestTestResources').configure {
+  dependsOn 'generateCrudComboOrc'
 }
 
 esqlCsvSpecTests {
     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
     packageName = 'org.elasticsearch.xpack.esql.qa.single_node'
     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
+    // A class for every spec file, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
+    variant 'EsqlSpecLoadAll', 'AbstractEsqlSpecLoadAllIT'
     variant 'EsqlSpecApproximation', 'AbstractEsqlSpecApproximationIT'
     variant 'EsqlSpecForceStoredLoading', 'AbstractEsqlSpecForceStoredLoadingIT'
     variant 'EsqlSpecFork', 'AbstractEsqlSpecForkIT'
+    variant 'EsqlSpecExemplarsSmoke', 'AbstractEsqlSpecExemplarsSmokeIT'
 }
 
 restResources {
@@ -112,11 +149,29 @@ restResources {
 }
 
 tasks.named('javaRestTest') {
+  // Prepend (rather than add to the source set) so that precommit tasks don't trigger fixture generation, and so
+  // the filesystem directory wins the first /iceberg-fixtures lookup over the esql test jar.
+  classpath = generatedParquetFixtures + classpath
   usesDefaultDistribution("to be triaged")
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
+  filter {
+    // Runs on a schedule instead, via the generativeTests task below.
+    excludeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT'
+  }
 }
 
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+// Not wired into 'check': .buildkite/pipelines/periodic-esql-generative.yml invokes this by name.
+restTests.register('generativeTests') {
+  usesDefaultDistribution("to be triaged")
+  jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = generatedParquetFixtures + sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT'
+  }
+}
+
+def csvSpecTests = restTests.register('csvSpecTests') {
   usesDefaultDistribution("to be triaged")
   // AbstractEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
   maxParallelForks = 1
@@ -131,7 +186,7 @@ tasks.named('check').configure { dependsOn csvSpecTests }
 // the REST client authenticated as a superuser. The cluster reads the tests.cluster.security.enabled
 // system property (see Clusters.java); ESRestTestCase.restClientSettings() reads the two auth
 // system properties. No test classes are modified.
-tasks.register('javaRestTestSecure', StandaloneRestIntegTestTask) {
+restTests.register('javaRestTestSecure') {
   usesDefaultDistribution("to be triaged")
   // Runs the csvSpecTest source set, whose cluster is shared(true)
   maxParallelForks = 1

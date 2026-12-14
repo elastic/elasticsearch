@@ -11,7 +11,7 @@ package org.elasticsearch.columnar.substrate;
 
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
-import org.apache.lucene.store.IndexInput;
+import org.elasticsearch.columnar.FormatVersion;
 
 import java.io.IOException;
 
@@ -24,6 +24,7 @@ public record ChunkIndexMetadata(
     int numChunks,
     long uncompressedLength,
     long dataOffset,
+    long dataLength,
     long startsDataOffset,
     long startsDataLength,
     byte[] startsMeta,
@@ -39,6 +40,7 @@ public record ChunkIndexMetadata(
             chunks.numChunks(),
             chunks.uncompressedLength(),
             chunks.dataOffset(),
+            chunks.dataLength(),
             chunks.starts().dataOffset(),
             chunks.starts().dataLength(),
             chunks.starts().meta(),
@@ -49,10 +51,10 @@ public record ChunkIndexMetadata(
     }
 
     public static ChunkIndexMetadata empty() {
-        return new ChunkIndexMetadata(ChunkCodec.IDENTITY.id(), 0, 0, 0, 0, 0, NONE, 0, 0, NONE);
+        return new ChunkIndexMetadata(ChunkCodec.IDENTITY.id(), 0, 0, 0, 0, 0, 0, NONE, 0, 0, NONE);
     }
 
-    public void writeTo(DataOutput out) throws IOException {
+    public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         out.writeByte(codecId);
         out.writeVInt(numChunks);
         if (numChunks == 0) {
@@ -60,11 +62,14 @@ public record ChunkIndexMetadata(
         }
         out.writeVLong(uncompressedLength);
         out.writeVLong(dataOffset);
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+            out.writeVLong(dataLength);
+        }
         writeTable(out, startsDataOffset, startsDataLength, startsMeta);
         writeTable(out, fileOffsetsDataOffset, fileOffsetsDataLength, fileOffsetsMeta);
     }
 
-    public static ChunkIndexMetadata readFrom(DataInput in) throws IOException {
+    public static ChunkIndexMetadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
         final byte codecId = in.readByte();
         final int numChunks = in.readVInt();
         if (numChunks == 0) {
@@ -72,6 +77,9 @@ public record ChunkIndexMetadata(
         }
         final long uncompressedLength = in.readVLong();
         final long dataOffset = in.readVLong();
+        final long dataLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)
+            ? in.readVLong()
+            : FormatVersion.UNKNOWN_LENGTH;
         final long startsOffset = in.readVLong();
         final long startsLength = in.readVLong();
         final byte[] startsMeta = readBytes(in);
@@ -83,6 +91,7 @@ public record ChunkIndexMetadata(
             numChunks,
             uncompressedLength,
             dataOffset,
+            dataLength,
             startsOffset,
             startsLength,
             startsMeta,
@@ -92,18 +101,28 @@ public record ChunkIndexMetadata(
         );
     }
 
-    /** Opens the byte stream this describes over {@code data}. */
-    public ChunkedBytesReader open(IndexInput data) throws IOException {
+    /** Adds the stream to {@code spans}: the chunks in the data file, and the two tables that locate them in the navigation file. */
+    public void addSpans(DiskSpans spans) {
+        if (numChunks == 0) {
+            return;
+        }
+        spans.add(DiskSpans.File.DATA, dataOffset, dataLength);
+        spans.add(DiskSpans.File.NAVIGATION, startsDataOffset, startsDataLength);
+        spans.add(DiskSpans.File.NAVIGATION, fileOffsetsDataOffset, fileOffsetsDataLength);
+    }
+
+    /** Opens the byte stream this describes: the chunks in the data, located by the index in the navigation. */
+    public ChunkedBytesReader open(ColumnInputs inputs) throws IOException {
         if (numChunks == 0) {
             // No bytes were written, so there is no index to open; only zero-length reads can follow.
-            return new ChunkedBytesReader(data, ChunkCodec.forId(codecId), 0, null, null, 0);
+            return new ChunkedBytesReader(inputs.data(), ChunkCodec.forId(codecId), 0, null, null, 0);
         }
         return new ChunkedBytesReader(
-            data,
+            inputs.data(),
             ChunkCodec.forId(codecId),
             dataOffset,
-            MonotonicReader.open(data, startsMeta, numChunks + 1L, startsDataOffset, startsDataLength),
-            MonotonicReader.open(data, fileOffsetsMeta, numChunks + 1L, fileOffsetsDataOffset, fileOffsetsDataLength),
+            MonotonicReader.open(inputs.navigation(), startsMeta, numChunks + 1L, startsDataOffset, startsDataLength),
+            MonotonicReader.open(inputs.navigation(), fileOffsetsMeta, numChunks + 1L, fileOffsetsDataOffset, fileOffsetsDataLength),
             numChunks
         );
     }

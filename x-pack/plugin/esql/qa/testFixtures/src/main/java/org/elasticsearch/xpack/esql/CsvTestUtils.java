@@ -204,8 +204,13 @@ public final class CsvTestUtils {
         ConcurrentHashMap<String, String> cache = new ConcurrentHashMap<>();
         return templateName -> {
             CsvTestsDataLoader.TestDataset dataset = CsvTestsDataLoader.CSV_DATASET.get(templateName);
-            if (dataset == null || dataset.dataFileName() == null) {
+            if (dataset == null) {
                 throw new IllegalArgumentException("Failed to resolve CSV path for dataset [" + templateName + "]");
+            }
+            if (dataset.dataFileName() == null) {
+                throw new IllegalArgumentException(
+                    "Dataset [" + templateName + "] has no CSV file to be a {{template}} source: its data is generated, or it has none"
+                );
             }
             return cache.computeIfAbsent(templateName, k -> {
                 try {
@@ -430,7 +435,7 @@ public final class CsvTestUtils {
 
         CsvColumn[] columns = null;
 
-        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        var blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         try (BufferedReader reader = reader(source)) {
             String line;
             int lineNumber = 1;
@@ -588,7 +593,7 @@ public final class CsvTestUtils {
         return mvCompressedEntries.toArray(String[]::new);
     }
 
-    public record ExpectedResults(List<String> columnNames, List<Type> columnTypes, List<List<Object>> values) {}
+    public record TestResults(List<String> columnNames, List<Type> columnTypes, List<List<Object>> values) {}
 
     /**
      * The method loads a section of a .csv-spec file representing the results of executing the query of that section.
@@ -599,7 +604,7 @@ public final class CsvTestUtils {
      * @param csv a string representing the header and row values of a single query execution result
      * @return data structure with column names, their types and values
      */
-    public static ExpectedResults loadCsvSpecValues(String csv) {
+    public static TestResults loadCsvSpecValues(String csv) {
         List<String> columnNames;
         List<Type> columnTypes;
 
@@ -682,7 +687,7 @@ public final class CsvTestUtils {
                 values.add(rowValues);
             }
 
-            return new ExpectedResults(columnNames, columnTypes, values);
+            return new TestResults(columnNames, columnTypes, values);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -763,6 +768,7 @@ public final class CsvTestUtils {
         TDIGEST(CsvTestUtils::parseTDigest, TDigestHolder.class),
         HISTOGRAM(CsvTestUtils::parseHistogram, BytesRef.class),
         FLATTENED(s -> s, String.class),
+        SOURCE(s -> s, String.class),
         UNSUPPORTED(Type::convertUnsupported, Void.class);
 
         private static Void convertUnsupported(String s) {
@@ -807,6 +813,8 @@ public final class CsvTestUtils {
             LOOKUP.put("V", VERSION);
 
             LOOKUP.put("DENSE_VECTOR", DENSE_VECTOR);
+
+            LOOKUP.put("_SOURCE", SOURCE);
         }
 
         private final Function<String, Object> converter;
@@ -876,6 +884,7 @@ public final class CsvTestUtils {
                 case GEO_POINT, CARTESIAN_POINT, GEO_SHAPE, CARTESIAN_SHAPE -> actualType;
                 case HISTOGRAM -> HISTOGRAM;
                 case FLATTENED -> FLATTENED;
+                case SOURCE -> SOURCE;
                 default -> KEYWORD;
             };
         }

@@ -48,6 +48,11 @@ public class GenerativeIT extends PerFeatureGenerativeRestTest {
         // encryption must be enabled or the registration returns 503.
         spec.keystore("cluster.state.encryption.password.test", "esql-generative-encryption-password");
         spec.keystore("cluster.state.encryption.active_password_id", "test");
+        spec.setting("esql.query.settings.wildcards_match_datasets", randomFrom("false", "true"));
+        spec.setting("esql.query.settings.wildcards_match_views", randomFrom("false", "true"));
+        // PROMQL generation finds the metrics with METRICS_INFO and TS_INFO, which read the most recent day by default.
+        // The test data is older than that, so they would find nothing.
+        spec.setting("esql.query.metrics_info_max_time_range", "-1");
     });
 
     @BeforeClass

@@ -11,7 +11,9 @@ package org.elasticsearch.ingest.attachment;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.lucene.util.SetOnce;
+import org.apache.tika.langdetect.tika.LanguageIdentifier;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
@@ -45,6 +47,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -361,7 +364,7 @@ public class AttachmentProcessorTests extends ESTestCase {
         processor.execute(ingestDocument);
 
         @SuppressWarnings("unchecked")
-        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSourceAndMetadata().get("target_field");
+        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSource().get("target_field");
 
         assertThat(attachmentData.keySet(), containsInAnyOrder("language", "content", "content_type", "content_length"));
         assertThat(attachmentData.get("language"), is("en"));
@@ -494,7 +497,7 @@ public class AttachmentProcessorTests extends ESTestCase {
         attachmentProcessor.execute(ingestDocument);
 
         @SuppressWarnings("unchecked")
-        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSourceAndMetadata().get("target_field");
+        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSource().get("target_field");
         return attachmentData;
     }
 
@@ -702,6 +705,78 @@ public class AttachmentProcessorTests extends ESTestCase {
         assertThat(ex.getMessage(), containsString("attachment field size"));
         assertThat(ex.getMessage(), containsString("exceeding the maximum allowed"));
         assertThat(ex.getMessage(), containsString("source_field"));
+    }
+
+    public void testMaxAttachmentFieldSizeEnforcedOnByteArray() {
+        processor = new AttachmentProcessor(
+            randomAlphaOfLength(10),
+            null,
+            "source_field",
+            "target_field",
+            EnumSet.of(AttachmentProcessor.Property.CONTENT),
+            10000,
+            false,
+            null,
+            null,
+            true,
+            100,
+            new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
+            "",
+            new SetOnce<>()
+        );
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", new byte[101]);
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        ElasticsearchParseException ex = expectThrows(ElasticsearchParseException.class, () -> processor.execute(ingestDocument));
+        assertThat(ex.getMessage(), containsString("exceeding the maximum allowed"));
+        assertThat(ex.getMessage(), containsString("source_field"));
+    }
+
+    /**
+     * The size of a string field is its length, as it is received (one base64 character is one byte), not the length that it decodes to.
+     */
+    public void testMaxAttachmentFieldSizeIsTheLengthOfAStringField() throws Exception {
+        processor = new AttachmentProcessor(
+            randomAlphaOfLength(10),
+            null,
+            "source_field",
+            "target_field",
+            EnumSet.of(AttachmentProcessor.Property.CONTENT),
+            10000,
+            false,
+            null,
+            null,
+            true,
+            8,
+            new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
+            "",
+            new SetOnce<>()
+        );
+        // 8 characters is exactly at the limit (and decodes to just 6 bytes)
+        Map<String, Object> atLimit = new HashMap<>();
+        atLimit.put("source_field", "QUJDREVG");
+        processor.execute(RandomDocumentPicks.randomIngestDocument(random(), atLimit));
+
+        // 12 characters is over the limit, even though it decodes to just 8 bytes, which is not over it
+        Map<String, Object> overLimit = new HashMap<>();
+        overLimit.put("source_field", "QUJDREVGR0g=");
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), overLimit);
+        ElasticsearchParseException ex = expectThrows(ElasticsearchParseException.class, () -> processor.execute(ingestDocument));
+        assertThat(ex.getMessage(), containsString("exceeding the maximum allowed"));
+    }
+
+    public void testSourceFieldOfInvalidType() {
+        Object randomObject = randomFrom(new ArrayList<>(), new HashMap<>(), 12, 12.34);
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", randomObject);
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> processor.execute(ingestDocument));
+        assertThat(
+            e.getMessage(),
+            containsString(
+                "Content field [source_field] of unknown type [" + randomObject.getClass().getName() + "], must be string or byte array"
+            )
+        );
     }
 
     public void testMaxFieldBytesNotViolated() throws Exception {
@@ -1058,7 +1133,7 @@ public class AttachmentProcessorTests extends ESTestCase {
         document.put("source_field", str.getBytes(StandardCharsets.US_ASCII));
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
         processor.execute(ingestDocument);
-        return ingestDocument.getSourceAndMetadata().get("target_field");
+        return ingestDocument.getSource().get("target_field");
     }
 
     private Object getAsBinaryOrBase64(String filename) throws Exception {
@@ -1072,5 +1147,90 @@ public class AttachmentProcessorTests extends ESTestCase {
                 return Base64.getEncoder().encodeToString(bytes);
             }
         }
+    }
+
+    /**
+     * Pipelines are stored, so a malformed path in one has to be accepted when the processor is created, with the failure only coming
+     * when a document is run through it.
+     */
+    public void testMalformedTargetFieldFailsAtExecutionTime() throws Exception {
+        Processor processor = new AttachmentProcessor(
+            randomAlphaOfLength(10),
+            null,
+            "source_field",
+            "a..b",
+            EnumSet.allOf(AttachmentProcessor.Property.class),
+            10000,
+            false,
+            null,
+            null,
+            false,
+            -1,
+            new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
+            "",
+            new SetOnce<>()
+        );
+
+        // the source is fine, so it is the target that causes the failure
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", getAsBinaryOrBase64("text-in-english.txt"));
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> processor.execute(ingestDocument));
+        assertThat(e.getMessage(), equalTo("path [a..b] is not valid"));
+    }
+
+    /** Tika passes an {@code indexed_chars} below -1 on as a negative length, which the writer rejects. */
+    public void testIndexedCharsBelowMinusOneFails() {
+        int indexedChars = between(-100, -2);
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), indexedChars);
+        ElasticsearchParseException e = expectThrows(
+            ElasticsearchParseException.class,
+            () -> parseDocument("text-in-english.txt", processor)
+        );
+        assertThat(ExceptionsHelper.unwrap(e, IndexOutOfBoundsException.class), instanceOf(IndexOutOfBoundsException.class));
+    }
+
+    /** With the default {@code indexed_chars}, the language is detected from exactly the 100000 extracted chars, untrimmed. */
+    public void testLanguageOfLargeDocumentIsDetectedFromExtractedChars() throws Exception {
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 100000);
+        String english = "God Save the Queen, alternatively God Save the King. ";
+        // ASCII only, so that Tika does not have to guess the charset
+        String french = "Allons enfants de la Patrie, le jour de gloire est arrive. Contre nous de la tyrannie. ";
+        String text = english.repeat(100_000 / english.length() - 10) + french.repeat(1000);
+        Map<String, Object> attachmentData = parseText(text, processor);
+
+        String extracted = text.substring(0, 100000);
+        assertThat(attachmentData.get("content_length"), is(100000L));
+        assertThat(attachmentData.get("content"), is(extracted.trim()));
+        assertThat(attachmentData.get("language"), is(new LanguageIdentifier(extracted).getLanguage()));
+    }
+
+    private Map<String, Object> parseText(String text, Processor processor) throws Exception {
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8)));
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        processor.execute(ingestDocument);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> attachmentData = (Map<String, Object>) ingestDocument.getSource().get("target_field");
+        return attachmentData;
+    }
+
+    private static Processor newProcessor(String targetField, Set<AttachmentProcessor.Property> properties, int indexedChars) {
+        return new AttachmentProcessor(
+            randomAlphaOfLength(10),
+            null,
+            "source_field",
+            targetField,
+            properties,
+            indexedChars,
+            false,
+            null,
+            null,
+            false,
+            -1,
+            new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
+            "",
+            new SetOnce<>()
+        );
     }
 }

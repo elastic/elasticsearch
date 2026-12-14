@@ -58,4 +58,26 @@ public class RestOpenPointInTimeActionTests extends RestActionTestCase {
             assertThat(transportRequest.maxConcurrentShardRequests(), equalTo(maxConcurrentRequests));
         }
     }
+
+    public void testSliceParameter() {
+        RestOpenPointInTimeAction action = new RestOpenPointInTimeAction(CrossProjectModeDecider.NOOP);
+        controller().registerHandler(action);
+        Queue<OpenPointInTimeRequest> transportRequests = ConcurrentCollections.newQueue();
+        verifyingClient.setExecuteVerifier(((actionType, transportRequest) -> {
+            assertThat(transportRequest, instanceOf(OpenPointInTimeRequest.class));
+            transportRequests.add((OpenPointInTimeRequest) transportRequest);
+            return new OpenPointInTimeResponse(new BytesArray("n/a"), 1, 1, 0, 0, SearchResponse.Clusters.EMPTY);
+        }));
+
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
+            .withPath("/slice-index/_pit")
+            .withParams(Map.of("_slice", "tenant-a", "keep_alive", "5m"))
+            .build();
+        dispatchRequest(request);
+        assertThat(transportRequests, hasSize(1));
+        OpenPointInTimeRequest transportRequest = transportRequests.remove();
+        assertThat(transportRequest.searchSlice(), equalTo("tenant-a"));
+        assertThat(transportRequest.routing(), equalTo("tenant-a"));
+        assertThat(transportRequest.isRoutingFromSlice(), equalTo(true));
+    }
 }

@@ -6,14 +6,18 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-refs.html
 ---
 
-# Connectors references [es-connectors-refs]
+# Content crawlers references [es-connectors-refs]
 
-The following pages contain the reference documentation for each individual connector:
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
+The following pages contain the reference documentation for each individual content crawler:
 
 * [Azure Blob Storage](/reference/search-connectors/es-connectors-azure-blob.md)
 * [Box](/reference/search-connectors/es-connectors-box.md)
 * [Confluence](/reference/search-connectors/es-connectors-confluence.md)
 * [Dropbox](/reference/search-connectors/es-connectors-dropbox.md)
+* [Exchange Server](/reference/search-connectors/es-connectors-exchange-server.md)
 * [GitHub](/reference/search-connectors/es-connectors-github.md)
 * [Gmail](/reference/search-connectors/es-connectors-gmail.md)
 * [Google Cloud Storage](/reference/search-connectors/es-connectors-google-cloud.md)

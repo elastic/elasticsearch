@@ -58,6 +58,7 @@ public class Repeat extends EsqlScalarFunction implements OptionalArgument, AnyN
         returnType = "keyword",
         briefSummary = "Returns a string repeated a specified number of times.",
         description = "Returns a string constructed by concatenating `string` with itself the specified `number` of times.",
+        note = "If the result is longer than 1MB, `REPEAT` returns `null` and emits a warning.",
         examples = @Example(file = "string", tag = "repeat")
     )
     public Repeat(
@@ -166,16 +167,19 @@ public class Repeat extends EsqlScalarFunction implements OptionalArgument, AnyN
         ExpressionEvaluator.Factory strExpr = toEvaluator.apply(str);
 
         if (number.foldable()) {
-            int num = (int) number.fold(toEvaluator.foldCtx());
-            if (num < 0) {
-                throw new IllegalArgumentException("Number parameter cannot be negative, found [" + number + "]");
+            // instanceof is null-safe: falls through to the row-level evaluator when fold() returns null
+            // (e.g. a missing field resolved to null in a per-shard plan).
+            if (number.fold(toEvaluator.foldCtx()) instanceof Integer num) {
+                if (num < 0) {
+                    throw new IllegalArgumentException("Number parameter cannot be negative, found [" + number + "]");
+                }
+                return new RepeatConstantEvaluator.Factory(
+                    source(),
+                    context -> new BreakingBytesRefBuilder(context.breaker(), "repeat"),
+                    strExpr,
+                    num
+                );
             }
-            return new RepeatConstantEvaluator.Factory(
-                source(),
-                context -> new BreakingBytesRefBuilder(context.breaker(), "repeat"),
-                strExpr,
-                num
-            );
         }
 
         ExpressionEvaluator.Factory numberExpr = toEvaluator.apply(number);

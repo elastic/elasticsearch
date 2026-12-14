@@ -27,6 +27,9 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -43,19 +46,25 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalCredentialsExpiredException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
+import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIoAffinity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
-import org.elasticsearch.xpack.esql.datasources.spi.ThreadCpuTimer;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -75,6 +84,10 @@ import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
@@ -98,12 +111,20 @@ import java.util.function.IntConsumer;
  * <p><b>Memory:</b> Prefetched bytes live on the heap and are charged to the REQUEST circuit
  * breaker via {@link BlockFactory#breaker()}; the charge is released when the chunks'
  * {@link Releasable} is closed at row-group rollover. If the breaker check fails during a
- * prefetch, the iterator drains speculative reservations and retries that row group through
- * the same breaker-accounted chunk machinery using synchronous I/O. The fallback can therefore
- * also be refused when the row group's chunks do not fit. {@link #fillPrefetchQueue} admits
- * unread queued groups under {@link #MAX_QUEUED_PREFETCH_BYTES}; {@link #prefetchDepth} is a
- * count wish, not the memory bound. An empty queue always starts the next group so the scan
- * cannot stall.
+ * prefetch, async storage re-tickets once and fails the query on a second miss; local disk
+ * still drains speculative reservations and retries that row group through synchronous I/O.
+ * The local fallback can therefore also be refused when the row group's chunks do not fit.
+ * {@link #fillPrefetchQueue} admits
+ * unread queued groups under {@link #MAX_QUEUED_PREFETCH_BYTES} (I/O-sized) and the node-wide
+ * {@link ParquetIoWatermark} (I/O plus footer decode working-set; dest/dict shortfalls
+ * {@code forceAdd} and never wait). {@link #prefetchDepth} is a count wish, not the memory bound.
+ * A required group (first group or empty queue) uses {@code admitAsync} ({@code GROUP_HOLD})
+ * and parks {@link #waitForReady} until the ticket grants. Phase 2 never takes a second ticket
+ * (#161464 folded decode into the phase inputs; this iterator holds {@code max} of the two
+ * phases). Look-ahead refill from
+ * {@link #triggerNextRowGroupPrefetch} uses {@code tryAdmit} and refuses once
+ * {@code used + next} would exceed the cap — an empty queue there is the next group, not
+ * the current one.
  *
  * <p><b>Trivially-passes guard:</b> when late materialization is enabled and row-group
  * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}),
@@ -115,23 +136,25 @@ import java.util.function.IntConsumer;
 final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, ColumnExtractorProducer {
 
     private static final Logger logger = LogManager.getLogger(OptimizedParquetColumnIterator.class);
+    private static final AtomicBoolean PHASE2_SHORTFALL_WARNED = new AtomicBoolean();
 
     private final ParquetFileReader reader;
     private final MessageType projectedSchema;
-    private final List<Attribute> attributes;
+    private final List<DatasetField> attributes;
     private final int batchSize;
     private final BlockFactory blockFactory;
     private final String createdBy;
     private final String fileLocation;
     /** See {@link #coercionWarnings()}. */
     private SkipWarnings coercionWarnings;
+    private final ParquetColumnDecoding.ListCorruptionHandler listCorruptionHandler;
     /** See {@link #nullListElementWarnings()}. */
     private SkipWarnings nullListElementWarnings;
     /**
-     * Relay for this eager read's per-value coercion warnings, or {@code null} to fall back to
-     * emitting directly via {@code HeaderWarning}. This iterator
-     * runs on a background reader thread under the async source, so a non-null sink (the source
-     * buffer relay) is required for the warnings to reach the response; see {@link #coercionWarnings()}.
+     * Relay for this eager read's informational warnings, or {@code null} to fall back to emitting directly via
+     * {@code HeaderWarning}. This iterator runs on a background reader thread under the async source, so a non-null
+     * sink (the source buffer relay) is required for the warnings to reach the response; see
+     * {@link #coercionWarnings()}.
      */
     @Nullable
     private final Consumer<String> warningSink;
@@ -147,7 +170,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final ColumnInfo[] columnInfos;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;
+    private final ParquetStorageObjectAdapter adapter;
     private final Set<String> projectedColumnPaths;
+    private final Set<String> listColumnPaths;
     private final Set<String> predicateColumnPaths;
     private final Set<String> projectionOnlyColumnPaths;
     private final CircuitBreaker breaker;
@@ -211,7 +236,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Whether the sort column's own parquet annotation makes decode scale relative to the raw statistics
      * (TIMESTAMP/TIME(MICROS), DATE, DECIMAL) even when the ES|QL type is a plain LONG — e.g. a declared {@code long}
-     * over a TIMESTAMP(MICROS) column, or an inferred TIME(MICROS). Without this the raw stat would be compared
+     * over a TIMESTAMP(MICROS) column, or over a TIME(MICROS) one. Without this the raw stat would be compared
      * against a decoded-unit bound and skip the wrong groups. Consulted alongside the declared relation; this is the
      * same authority the pushdown side uses ({@code ParquetColumnDecoding.integralDecodeScalesRelativeToRawStats}).
      */
@@ -281,14 +306,40 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * {@code DirectReadBuffer.close()}.
      */
     private Releasable currentChunksReleasable;
+    /**
+     * Lease of the row group whose buffers currently live in {@link #currentChunksReleasable}.
+     * Finished when that group is dropped, not when phase-1 bytes are released mid-group.
+     */
+    private RowGroupIo heldLease;
+    /**
+     * Group reservation covering {@code max(phase1, phase2)} (or the stacked trivial-fallback
+     * total). Dropped at group release or when no rows match. I/O leftover of the current
+     * phase is {@link ParquetIoWatermark.AdmitHold#dropIoRemainder dropped} when that GET
+     * settles; two-phase phase-1 keeps the reservation until {@link ParquetIoWatermark.AdmitHold#retarget}.
+     */
+    private ParquetIoWatermark.AdmitHold currentGroupHold;
+    /** Original group ticket ({@code max} of the two phases). Used to assert phase-2 retarget. */
+    private long currentGroupReservation;
+    /** Times phase-2 filtered size grew past remaining reservation (rounding). */
+    private long phase2TrimGrowths;
+    /** Times the consume-time trivially-passes fallback ran (expected unreachable). */
+    private long trivialFallbackForced;
+    /** Shortfall tracker for dest/dict charges that exceed the current phase decode estimate. */
+    private ParquetDecodeBudget currentDecodeBudget;
+    /** One lease per ordinal, created on first use and bound once. */
+    private RowGroupIo[] rowGroupLeases;
 
     private PrefetchedPageReadStore rowGroup;
     private ColumnReader[] columnReaders;
+    private ParquetColumnDecoding.ListColumnReader[] listColumnReaders;
     private PageColumnReader[] pageColumnReaders;
+    private boolean validateListExhaustion;
     /** Mirrors the sink installed on {@link #pageColumnReaders} by {@link #applyDropHelperSinks}; passed to list-column reads. */
     @Nullable
     private IntConsumer listColumnSink;
     private long rowsRemainingInGroup;
+    private long rowsBeforeCurrentGroup;
+    private long currentGroupRowsForBudget;
     private boolean exhausted = false;
     private int rowGroupOrdinal = -1;
     private int pageBatchIndexInRowGroup = 0;
@@ -331,6 +382,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final boolean useTwoPhase;
     private final boolean[] isPredicateColumn;
     private final ParquetPushedExpressions pushedExpressions;
+    private final List<EvalStage> evalStages;
+    private final boolean stagedPredicateEval;
     /**
      * The parquet-mr {@link FilterPredicate} resolved by {@code ParquetFormatReader} for this scan,
      * passed through unchanged so the trivially-passes check sees the same predicate that drove
@@ -347,9 +400,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
      * every pushed leaf predicate, so the predicate is evaluated against the dictionary
-     * once per row group rather than once per batch. The underlying {@code BytesRefArray}
-     * is fixed for the lifetime of a row group (see {@code PageColumnReader#ensureCachedDictArray}),
-     * which is what makes the entries valid across batches.
+     * once per row group rather than once per batch. Parquet dictionary ids are fixed for a
+     * row group; this map does not hold the ordinal-path dict vector. Validity is the stamp
+     * wipe in {@link #dictionaryBitmapsForCurrentRowGroup}.
      *
      * <p>Lifecycle by stamp, not by callback: {@link #dictionaryBitmapsForCurrentRowGroup}
      * compares the cached row-group ordinal with the current one and wipes the map on a
@@ -393,14 +446,70 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private long twoPhaseRowGroupsFullProjectionFetch;
     /** Diagnostic counter: number of row groups skipped entirely because no row survived the filter. */
     private long twoPhaseRowGroupsAllFiltered;
+    /** Projection columns whose two-phase batch took the bulk decode. Tests pin the arm. */
+    private int bulkDecodedColumns;
 
     /** Reader-level counters shared with the owning {@link ParquetFormatReader}. */
+    @Nullable
     private final ParquetReaderCounters counters;
+
+    /**
+     * Async readiness for {@link #waitForReady()} / {@link #tryAdvance()}. OPEN_PENDING is the
+     * first-group ticket; later groups use GROUP_TICKET_PENDING. I/O states wait on a prefetch
+     * future. DECODING means a page (or EOF) can be produced without parking the caller.
+     */
+    enum ReadinessPhase {
+        OPEN_PENDING,
+        GROUP_TICKET_PENDING,
+        GROUP_IO_PENDING,
+        DECODING,
+        PHASE2_IO_PENDING,
+        DONE
+    }
+
+    /**
+     * Outcome of re-issuing I/O for the current required row group.
+     * {@link #FAIL} is a real miss — never used to hide a GET that produced nothing.
+     */
+    private enum ReticketOutcome {
+        /** Ticket, grant, or GET is outstanding. */
+        WORK,
+        /** Current group is dominated, or {@code noFurtherCandidates}/{@code budgetExhausted}. */
+        SKIP,
+        /** Real miss: the group is still required and nothing is outstanding. */
+        FAIL
+    }
+
+    private volatile ReadinessPhase readinessPhase = ReadinessPhase.DECODING;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicReference<SubscribableListener<Void>> pendingReady = new AtomicReference<>();
+    private volatile Exception pendingFailure;
+    /** Ticket in flight for a required group; cancelled from {@link #close()}. Phase 2 never tickets. */
+    private volatile SubscribableListener<ParquetIoWatermark.AdmitHold> pendingTicket;
+    /**
+     * Hold published by a ticket grant. The grant callback only stores this and {@link #signalReady()};
+     * {@link #consumeGrantedIo()} on the consumer thread starts the GET.
+     */
+    private volatile GrantedIo grantedIo;
+    private final AtomicBoolean ticketAbandoned = new AtomicBoolean();
+    /** True when {@link #waitForReady()} parked; consumed by {@link #prefetchSucceeded} as a stall. */
+    private boolean ioParked;
+    /** Phase-2 prefetch started after predicate decode; completed on {@link #waitForReady()}. */
+    @Nullable
+    private CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> phase2Future;
+    @Nullable
+    private Phase2Pending phase2Pending;
+    /** One async re-ticket per row group; a second transient miss surfaces instead of looping. */
+    private boolean groupPrefetchRetried;
+    /** One Phase-2 ungated retry per group; a second miss surfaces instead of looping. */
+    private boolean phase2Retried;
+    /** Executor for contended ticket grants; the callback must only publish the hold and signal. */
+    private static final Executor TICKET_GRANT_EXECUTOR = Runnable::run;
 
     OptimizedParquetColumnIterator(
         ParquetFileReader reader,
         MessageType projectedSchema,
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         int batchSize,
         BlockFactory blockFactory,
         int rowLimit,
@@ -409,6 +518,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         ColumnInfo[] columnInfos,
         PreloadedRowGroupMetadata preloadedMetadata,
         StorageObject storageObject,
+        ParquetStorageObjectAdapter adapter,
         RowRanges[] allRowRanges,
         boolean[] survivingRowGroups,
         long[] rowGroupFirstRowGlobalOverride,
@@ -419,12 +529,20 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         ParquetMetadata fullFooter,
         DynamicThreshold dynamicThreshold,
         ColumnDescriptor sortColumnDescriptor,
-        ParquetReaderCounters counters,
+        @Nullable ParquetReaderCounters counters,
         ErrorPolicy errorPolicy,
-        @Nullable Consumer<String> warningSink
+        @Nullable Consumer<String> warningSink,
+        @Nullable SharedErrorBudget sharedErrorBudget
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
+        this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
+            errorPolicy,
+            fileLocation,
+            warningSink,
+            false,
+            sharedErrorBudget
+        );
         this.reader = reader;
         this.projectedSchema = projectedSchema;
         this.attributes = attributes;
@@ -436,6 +554,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.columnInfos = columnInfos;
         this.preloadedMetadata = preloadedMetadata;
         this.storageObject = storageObject;
+        this.adapter = adapter;
         this.breaker = blockFactory.breaker();
         this.allRowRanges = allRowRanges;
         this.survivingRowGroups = survivingRowGroups;
@@ -451,9 +570,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.fullFooter = fullFooter;
         this.dynamicThreshold = dynamicThreshold;
         this.sortColumnDescriptor = sortColumnDescriptor;
-        this.sortColumnPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
-        this.sortColumnPrimitiveType = sortColumnDescriptor == null ? null : sortColumnDescriptor.getPrimitiveType();
-        ColumnInfo sortInfo = findSortColumnInfo(sortColumnPath, columnInfos);
+        String resolvedSortPath = sortColumnDescriptor == null ? null : String.join(".", sortColumnDescriptor.getPath());
+        ColumnInfo sortInfo = findSortColumnInfo(resolvedSortPath, columnInfos);
+        // When the sort column has no ColumnInfo (e.g. unreadable due to a divergent physical type
+        // under first_file_wins, so the iterator emits nulls instead of decoding it), its on-disk
+        // statistics do not reflect the emitted values and must not drive threshold pruning.
+        this.sortColumnPath = sortInfo == null ? null : resolvedSortPath;
+        this.sortColumnPrimitiveType = sortInfo == null ? null : sortColumnDescriptor.getPrimitiveType();
         DataType sortType = sortInfo == null ? null : sortInfo.esqlType();
         this.sortColumnIsTemporal = sortType == DataType.DATETIME || sortType == DataType.DATE_NANOS;
         this.sortColumnAnnotationScales = sortColumnPrimitiveType != null
@@ -467,7 +590,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions);
         this.lateMaterialization = pushedExpressions != null;
         // Built before unfilteredLimit below, which has to know whether this read can drop rows.
-        this.rowDropHelper = ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
+        this.rowDropHelper = sharedErrorBudget != null
+            ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
+            : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
+        // Staged scalar casts report failures in compacted survivor coordinates.
+        // Keep staging disabled for skip_row, which needs failed positions in source coordinates.
+        if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1) {
+            this.evalStages = buildEvalStages(attributes, columnInfos, isPredicateColumn, pushedExpressions);
+        } else {
+            this.evalStages = List.of();
+        }
+        this.stagedPredicateEval = evalStages.size() > 1;
         this.unfilteredLimit = ParquetFormatReader.unfilteredLimit(
             rowBudget,
             survivingRowGroups != null,
@@ -483,6 +616,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
+        this.listColumnPaths = buildListColumnPaths(columnInfos);
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
         this.useTwoPhase = shouldUseTwoPhase(
@@ -505,10 +639,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Seeds the prefetch queue at construction time so that the first {@link #advanceRowGroup()}
-     * call finds ready data instead of falling through to synchronous I/O.
+     * call finds ready data instead of falling through to synchronous I/O. Storage without
+     * {@link StorageObject#supportsNativeAsync()} stays on that sync path. The first group
+     * {@link NodeByteBudget#tryAdmit}s, then {@link NodeByteBudget#admitAsync} if refused, and
+     * this method returns without waiting — {@link #waitForReady()} parks until the ticket and
+     * GET complete.
      */
     private void prefetchFirstRowGroup() {
-        if (storageObject == null) {
+        if (storageObject == null || storageObject.supportsNativeAsync() == false) {
             return;
         }
         if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
@@ -518,27 +656,38 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         int startOrdinal = nextSurvivingRowGroupOrdinal(0);
-        fillPrefetchQueue(startOrdinal);
+        fillPrefetchQueue(startOrdinal, true);
     }
 
     /**
      * Fills the prefetch queue starting from ordinal {@code fromOrdinal}. Admission requires
      * both {@code size < prefetchDepth} (count wish) and, when the queue is non-empty,
-     * {@code queuedPrefetchBytes + next <= prefetchByteBudget}. An empty queue always
-     * dispatches the next surviving group, even when that group exceeds the byte cap, so the
-     * scan cannot stall. Stops early when no more surviving row groups remain. Breaker
-     * accounting for the prefetched bytes happens inside {@code readBytesAsync} via
-     * {@code DirectBufferFactory.forBreaker}; if a prefetch trips the breaker it surfaces as
-     * a failed future and {@link #takePendingPrefetch} falls back to breaker-accounted sync I/O
-     * for that row group.
+     * {@code queuedPrefetchBytes + nextI/O <= prefetchByteBudget} (queue depth is I/O-sized;
+     * the node byte budget holds the full reservation). The node-wide
+     * {@link ParquetIoWatermark} is a second gate: look-ahead is refused when {@code used + next}
+     * would exceed {@code heap / 8}. A required empty-queue group (constructor first group or a
+     * re-ticket) uses {@link ParquetIoWatermark#admitAsync} instead of parking this thread. Refills
+     * from {@link #triggerNextRowGroupPrefetch} always
+     * use non-blocking {@code tryAdmit}, including when the queue is empty — that empty queue is the
+     * next group, not the current one; {@link #waitForReady()} parks until a later re-ticket grants.
+     * Breaker
+     * accounting for the prefetched bytes happens inside {@code readBytesAsync}. Actual
+     * {@code DirectReadBuffer} sizes are charged to the watermark at alloc; each alloc drops
+     * that many leftover {@link ParquetIoWatermark.AdmitHold} estimate bytes so sibling in-flight
+     * GETs stay charged. Leftover I/O estimate is dropped when the future settles; decode
+     * working-set stays on the hold until the group releases. If a prefetch trips the breaker it
+     * surfaces as a failed future. Async storage re-tickets once; a second miss fails the query.
+     * Local disk still falls back to breaker-accounted sync I/O for that row group.
      */
     private void fillPrefetchQueue(int fromOrdinal) {
+        fillPrefetchQueue(fromOrdinal, false);
+    }
+
+    private void fillPrefetchQueue(int fromOrdinal, boolean firstGroupMayBlock) {
+        if (storageObject == null || storageObject.supportsNativeAsync() == false) {
+            return;
+        }
         List<BlockMetaData> rowGroups = reader.getRowGroups();
-        // Under two-phase, the queued (Phase 1) prefetch only covers predicate columns; the
-        // projection columns are fetched synchronously in advanceRowGroup once the survivor mask
-        // is known. We therefore size the I/O ranges and the column set against the same,
-        // smaller column subset.
-        Set<String> phaseColumns = useTwoPhase ? predicateColumnPaths : projectedColumnPaths;
         int nextOrdinal = fromOrdinal;
         while (pendingPrefetches.size() < prefetchDepth && nextOrdinal < rowGroups.size()) {
             if (budgetExhausted()) {
@@ -555,18 +704,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
                 continue;
             }
-            long prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(nextBlock, phaseColumns);
-            if (prefetchBytes <= 0) {
-                nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
-                continue;
-            }
-            // Remaining capacity, not a sum: a huge footer length cannot wrap a long add and
-            // admit a group we already know cannot fit. When queued already exceeds the cap
-            // (empty-queue overrun), the right-hand side is negative and any positive
-            // prefetchBytes fails the check.
-            if (pendingPrefetches.isEmpty() == false && prefetchBytes > prefetchByteBudget - queuedPrefetchBytes) {
-                break;
-            }
+            // Trivially-passes groups fetch every projected column on one ticket so peak is
+            // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
+            boolean trivialFull = triviallyPassesPredicate != null && TriviallyPassesChecker.check(triviallyPassesPredicate, nextBlock);
+            Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
+            boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
                 RowRanges nextRowRanges = allRowRanges != null && nextOrdinal < allRowRanges.length ? allRowRanges[nextOrdinal] : null;
                 RowRanges thresholdRanges = thresholdRowRanges(nextOrdinal, nextBlock);
@@ -587,29 +729,599 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (limitRanges != null) {
                     nextRowRanges = nextRowRanges == null ? limitRanges : nextRowRanges.intersect(limitRanges);
                 }
-                CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future;
+                if (nextRowRanges != null && canSynchronizeListRows(nextOrdinal) == false) {
+                    nextRowRanges = null;
+                }
+                if (nextRowRanges != null && nextRowRanges.isEmpty()) {
+                    // Column-index eliminated this group: no rows, no GET. Skipping it leaves
+                    // later matching groups queued. Do not enqueueEmptyPrefetch here — that path
+                    // is for groups that still have rows (unsupported-only KEEP).
+                    nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
+                    continue;
+                }
+                long prefetchBytes;
                 if (nextRowRanges != null) {
-                    future = ColumnChunkPrefetcher.prefetchAsync(
-                        storageObject,
+                    prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(
+                        ColumnChunkPrefetcher.computeFilteredPageRanges(
+                            nextBlock,
+                            nextRowRanges,
+                            preloadedMetadata,
+                            nextOrdinal,
+                            phaseColumns,
+                            nextBlock.getRowCount()
+                        )
+                    );
+                } else {
+                    prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(nextBlock, phaseColumns);
+                }
+                long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(nextBlock, phaseColumns);
+                boolean twoPhaseGroup = useTwoPhase && trivialFull == false;
+                GroupAdmitBytes sizes = groupAdmitBytes(prefetchBytes, decodeBytes, nextBlock, twoPhaseGroup);
+                if (prefetchBytes <= 0) {
+                    // Zero-byte groups still have rows (unsupported-only KEEP). Queue a completed
+                    // empty map so takePendingPrefetch sees success, not a miss that re-tickets
+                    // and drainForFallback twice (AssertionError on esql_worker).
+                    enqueueEmptyPrefetch(nextOrdinal);
+                    nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
+                    continue;
+                }
+                // Queue depth is I/O-sized (max of the two phase I/O sizes); the node byte
+                // budget holds the full reservation. Remaining capacity, not a sum: a huge
+                // footer length cannot wrap a long add and admit a group we already know cannot
+                // fit. When queued already exceeds the cap (empty-queue overrun), the
+                // right-hand side is negative and any positive size fails the check.
+                if (pendingPrefetches.isEmpty() == false && sizes.queueBytes() > prefetchByteBudget - queuedPrefetchBytes) {
+                    break;
+                }
+                boolean required = firstGroupMayBlock && pendingPrefetches.isEmpty();
+                ParquetIoWatermark watermark = formatReader.ioWatermark();
+                ParquetIoWatermark.AdmitHold admitHold = null;
+                ParquetIoWatermark.ByteGate byteGate;
+                if (watermark != null) {
+                    admitHold = watermark.tryAdmit(sizes.reservation());
+                    if (admitHold == null) {
+                        if (required) {
+                            startRequiredGroupTicket(
+                                nextOrdinal,
+                                nextBlock,
+                                phaseColumns,
+                                nextRowRanges,
+                                decodeBytes,
+                                sizes.reservation(),
+                                sizes.queueBytes(),
+                                twoPhaseGroup
+                            );
+                            return;
+                        }
+                        break;
+                    }
+                    byteGate = ParquetIoWatermark.ByteGate.GROUP_HOLD;
+                } else {
+                    byteGate = ParquetIoWatermark.ByteGate.UNGATED;
+                }
+                boolean reserved = admitHold != null;
+                RowGroupIo lease = null;
+                boolean queued = false;
+                try {
+                    lease = leaseFor(nextOrdinal);
+                    CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future = startPrefetchIo(
+                        nextOrdinal,
                         nextBlock,
                         phaseColumns,
                         nextRowRanges,
-                        preloadedMetadata,
-                        nextOrdinal,
-                        nextBlock.getRowCount(),
-                        breaker
+                        lease,
+                        watermark,
+                        admitHold,
+                        byteGate
                     );
-                } else {
-                    future = ColumnChunkPrefetcher.prefetchAsync(storageObject, nextBlock, phaseColumns, breaker);
+                    if (admitHold != null && twoPhaseGroup == false) {
+                        attachHoldToFuture(future, admitHold, decodeBytes);
+                    }
+                    enqueuePrefetch(
+                        nextOrdinal,
+                        future,
+                        sizes.queueBytes(),
+                        lease,
+                        watermark,
+                        required,
+                        fullProjection,
+                        decodeBytes,
+                        admitHold
+                    );
+                    queued = true;
+                    reserved = false;
+                } finally {
+                    if (reserved) {
+                        admitHold.drop();
+                    }
+                    if (queued == false && lease != null && lease.isFinished() == false) {
+                        lease.finish();
+                        if (watermark != null) {
+                            watermark.clearOwner(lease);
+                        }
+                        if (rowGroupLeases != null && rowGroupLeases[nextOrdinal] == lease) {
+                            rowGroupLeases[nextOrdinal] = null;
+                        }
+                    }
                 }
-                pendingPrefetches.addLast(new PendingPrefetch(nextOrdinal, future, prefetchBytes));
-                queuedPrefetchBytes += prefetchBytes;
             } catch (Exception e) {
+                if (firstGroupMayBlock && pendingPrefetches.isEmpty()) {
+                    throw e instanceof RuntimeException runtime ? runtime : new ElasticsearchException(e);
+                }
                 logger.debug("Failed to initiate prefetch for row group [{}] in [{}]: {}", nextOrdinal, fileLocation, e.getMessage());
                 break;
             }
             nextOrdinal = nextSurvivingRowGroupOrdinal(nextOrdinal + 1);
         }
+    }
+
+    private void startRequiredGroupTicket(
+        int ordinal,
+        BlockMetaData block,
+        Set<String> columns,
+        @Nullable RowRanges rowRanges,
+        long decodeBytes,
+        long reservation,
+        long queueBytes,
+        boolean retainHold
+    ) {
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        RowGroupIo lease = leaseFor(ordinal);
+        boolean first = rowGroupOrdinal < 0 && pendingPrefetches.isEmpty();
+        setPhase(first ? ReadinessPhase.OPEN_PENDING : ReadinessPhase.GROUP_TICKET_PENDING);
+        ticketAbandoned.set(false);
+        // I/O starts in consumeGrantedIo after grant. This lease holds no force-added bytes while waiting.
+        SubscribableListener<ParquetIoWatermark.AdmitHold> ticket = watermark.admitAsync(
+            reservation,
+            lease,
+            ticketCancel(lease),
+            TICKET_GRANT_EXECUTOR
+        );
+        pendingTicket = ticket;
+        ticket.addListener(ActionListener.wrap(hold -> {
+            publishGrantedIo(
+                new GrantedIo(hold, ordinal, block, columns, rowRanges, lease, watermark, queueBytes, decodeBytes, retainHold)
+            );
+        }, this::failReady));
+    }
+
+    /**
+     * Starts the GET for a published ticket hold. Must run on the iterator consumer
+     * ({@code esql_worker} / {@code hasNext}), never on the budget releaser thread.
+     */
+    private void consumeGrantedIo() {
+        GrantedIo granted = grantedIo;
+        if (granted == null) {
+            return;
+        }
+        grantedIo = null;
+        if (closed.get() || ticketAbandoned.get() || exhausted) {
+            discardUnusedGrant(granted);
+            signalReady();
+            return;
+        }
+        if (rowGroupDominatedByThreshold(granted.block)) {
+            discardUnusedGrant(granted);
+            if (closed.get() || ticketAbandoned.get() || exhausted) {
+                // close() already published DONE; setPhase(DECODING) would overwrite it.
+                signalReady();
+                return;
+            }
+            // Unpark waiters so advanceRowGroup can skip this group. Bare signalReady() leaves
+            // GROUP_TICKET_PENDING / OPEN_PENDING and waitForReady parks with nothing outstanding.
+            setPhase(ReadinessPhase.DECODING);
+            return;
+        }
+        boolean reserved = true;
+        try {
+            CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future = startPrefetchIo(
+                granted.ordinal,
+                granted.block,
+                granted.columns,
+                granted.rowRanges,
+                granted.lease,
+                granted.watermark,
+                granted.hold,
+                ParquetIoWatermark.ByteGate.GROUP_HOLD
+            );
+            if (granted.retainHold == false) {
+                attachHoldToFuture(future, granted.hold, granted.decodeBytes);
+            }
+            enqueuePrefetch(
+                granted.ordinal,
+                future,
+                granted.queueBytes,
+                granted.lease,
+                granted.watermark,
+                true,
+                granted.columns == projectedColumnPaths || granted.columns.equals(projectedColumnPaths),
+                granted.decodeBytes,
+                granted.hold
+            );
+            reserved = false;
+            if (closed.get() || ticketAbandoned.get()) {
+                cancelPendingPrefetch();
+                signalReady();
+            }
+        } catch (Exception e) {
+            if (reserved) {
+                discardUnusedGrant(granted);
+            }
+            failReady(e);
+        }
+    }
+
+    /**
+     * Ends the scan once LIMIT is filled or a TopN threshold rules out every remaining group. No further row group can
+     * add rows, so a granted ticket must not start its GET, and a still-pending ticket must be cancelled so its
+     * reservation is released rather than held until {@link #close()}. Marking the ticket abandoned is what the ticket
+     * and prefetch cancellation predicates observe.
+     */
+    // Visible for testing: a pending or granted ticket cannot be staged deterministically through tryAdvance().
+    void endScan() {
+        exhausted = true;
+        ticketAbandoned.set(true);
+        boolean hadPendingTicket = pendingTicket != null;
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (hadPendingTicket && watermark != null) {
+            // Only a queued ticket needs the node-wide wait queue to notice its cancellation; scanning it for
+            // unrelated waiters would be wasted work.
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        setPhase(ReadinessPhase.DONE);
+        releaseHeldIo();
+        signalReady();
+    }
+
+    private void publishGrantedIo(GrantedIo granted) {
+        grantedIo = granted;
+        pendingTicket = null;
+        if (closed.get() || ticketAbandoned.get()) {
+            dropGrantedIo();
+        }
+        signalReady();
+    }
+
+    private void dropGrantedIo() {
+        GrantedIo granted = grantedIo;
+        grantedIo = null;
+        if (granted != null) {
+            discardUnusedGrant(granted);
+        }
+    }
+
+    /**
+     * Drops a hold that never started a GET and finishes its lease so the node-wide overshoot
+     * slot is not pinned until {@link #close()}.
+     */
+    private void discardUnusedGrant(GrantedIo granted) {
+        granted.hold.drop();
+        RowGroupIo lease = granted.lease;
+        if (lease == null || lease.isFinished()) {
+            return;
+        }
+        lease.finish();
+        if (granted.watermark != null) {
+            granted.watermark.clearOwner(lease);
+        }
+        if (rowGroupLeases != null
+            && granted.ordinal >= 0
+            && granted.ordinal < rowGroupLeases.length
+            && rowGroupLeases[granted.ordinal] == lease) {
+            rowGroupLeases[granted.ordinal] = null;
+        }
+    }
+
+    private CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> startPrefetchIo(
+        int ordinal,
+        BlockMetaData block,
+        Set<String> columns,
+        @Nullable RowRanges rowRanges,
+        RowGroupIo lease,
+        ParquetIoWatermark watermark,
+        @Nullable ParquetIoWatermark.AdmitHold admitHold,
+        ParquetIoWatermark.ByteGate byteGate
+    ) {
+        if (rowRanges != null) {
+            try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
+                return ColumnChunkPrefetcher.prefetchAsync(
+                    storageObject,
+                    block,
+                    columns,
+                    rowRanges,
+                    preloadedMetadata,
+                    ordinal,
+                    block.getRowCount(),
+                    breaker,
+                    watermark,
+                    admitHold,
+                    formatReader.footerBytes(),
+                    byteGate
+                );
+            }
+        }
+        try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, true)) {
+            return ColumnChunkPrefetcher.prefetchAsync(
+                storageObject,
+                block,
+                columns,
+                breaker,
+                watermark,
+                admitHold,
+                formatReader.footerBytes(),
+                byteGate
+            );
+        }
+    }
+
+    private void enqueuePrefetch(
+        int ordinal,
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        long prefetchBytes,
+        RowGroupIo lease,
+        ParquetIoWatermark watermark,
+        boolean required,
+        boolean fullProjection
+    ) {
+        enqueuePrefetch(ordinal, future, prefetchBytes, lease, watermark, required, fullProjection, 0L, null);
+    }
+
+    private void enqueuePrefetch(
+        int ordinal,
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        long prefetchBytes,
+        RowGroupIo lease,
+        ParquetIoWatermark watermark,
+        boolean required,
+        boolean fullProjection,
+        long decodeBytes,
+        @Nullable ParquetIoWatermark.AdmitHold hold
+    ) {
+        pendingPrefetches.addLast(new PendingPrefetch(ordinal, future, prefetchBytes, lease, watermark, fullProjection, decodeBytes, hold));
+        queuedPrefetchBytes += prefetchBytes;
+        watchPrefetch(future);
+        if (required && future.isDone() == false) {
+            setPhase(ReadinessPhase.GROUP_IO_PENDING);
+        }
+    }
+
+    private void attachHoldToFuture(
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        ParquetIoWatermark.AdmitHold hold,
+        long decodeBytes
+    ) {
+        attachHoldToFuture(future, hold, decodeBytes, true);
+    }
+
+    private void attachHoldToFuture(
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        ParquetIoWatermark.AdmitHold hold,
+        long decodeBytes,
+        boolean dropOnError
+    ) {
+        attachHoldToFuture(future, hold, decodeBytes, dropOnError, () -> closed.get() || ticketAbandoned.get());
+    }
+
+    private static void attachHoldToFuture(
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        ParquetIoWatermark.AdmitHold hold,
+        long decodeBytes,
+        boolean dropOnError,
+        BooleanSupplier abandoned
+    ) {
+        future.whenComplete((chunks, error) -> {
+            if (abandoned.getAsBoolean()) {
+                // Close/abandon always drops; dropOnError=false is only for a live Phase-2 retry.
+                // Do not release chunks here — DirectReadBuffer.close() is not idempotent.
+                hold.drop();
+                return;
+            }
+            if (error != null || chunks == null) {
+                if (dropOnError) {
+                    hold.drop();
+                }
+            } else {
+                hold.dropIoRemainder(decodeBytes);
+            }
+        });
+    }
+
+    private void enqueueEmptyPrefetch(int ordinal) {
+        enqueuePrefetch(
+            ordinal,
+            CompletableFuture.completedFuture(new ColumnChunkPrefetcher.PrefetchedChunks(new TreeMap<>(), () -> {})),
+            0L,
+            null,
+            null,
+            false,
+            true
+        );
+    }
+
+    private void watchPrefetch(CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future) {
+        future.whenComplete((ignored, error) -> signalReady());
+    }
+
+    private BooleanSupplier ticketCancel(RowGroupIo lease) {
+        BooleanSupplier ambient = StorageRetryCancellation.current();
+        BooleanSupplier captured = ambient == null ? () -> false : ambient;
+        return () -> closed.get() || ticketAbandoned.get() || captured.getAsBoolean() || (lease != null && lease.isCancelled());
+    }
+
+    private void setPhase(ReadinessPhase phase) {
+        this.readinessPhase = phase;
+        if (phase == ReadinessPhase.DECODING || phase == ReadinessPhase.DONE) {
+            signalReady();
+        }
+    }
+
+    ReadinessPhase readinessPhase() {
+        return readinessPhase;
+    }
+
+    private boolean isReadyNow() {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
+            return true;
+        }
+        if (hasBufferedRows()) {
+            return true;
+        }
+        if (grantedIo != null) {
+            return true;
+        }
+        if (phase2Future != null) {
+            return phase2Future.isDone();
+        }
+        SubscribableListener<ParquetIoWatermark.AdmitHold> ticket = pendingTicket;
+        if (ticket != null && ticket.isDone() == false) {
+            return false;
+        }
+        int needed = neededRowGroupOrdinal();
+        for (PendingPrefetch pending : pendingPrefetches) {
+            if (pending.ordinal() == needed) {
+                return pending.future().isDone();
+            }
+        }
+        PendingPrefetch head = pendingPrefetches.peekFirst();
+        if (head != null && head.ordinal() != needed) {
+            // Stale prefix (ordinal < needed) or empty current (ordinal > needed): takePendingPrefetch
+            // can dequeue/skip without parking on the wrong group's future.
+            return true;
+        }
+        return switch (readinessPhase) {
+            case OPEN_PENDING, GROUP_TICKET_PENDING, GROUP_IO_PENDING, PHASE2_IO_PENDING -> false;
+            case DECODING, DONE -> true;
+        };
+    }
+
+    private void signalReady() {
+        SubscribableListener<Void> listener = pendingReady.getAndSet(null);
+        if (listener == null) {
+            return;
+        }
+        Exception failure = pendingFailure;
+        if (failure != null) {
+            listener.onFailure(failure);
+        } else {
+            listener.onResponse(null);
+        }
+    }
+
+    private void failReady(Exception e) {
+        dropGrantedIo();
+        closePhase2Pending();
+        if (closed.get() || ticketAbandoned.get()) {
+            // A ticket abandoned by close() or by LIMIT EOF is cancelled on purpose; that is not a read failure.
+            signalReady();
+            return;
+        }
+        pendingFailure = e;
+        readinessPhase = ReadinessPhase.DONE;
+        SubscribableListener<Void> listener = pendingReady.getAndSet(null);
+        if (listener != null) {
+            listener.onFailure(e);
+        }
+    }
+
+    private void throwIfFailed() {
+        Exception failure = pendingFailure;
+        if (failure == null) {
+            return;
+        }
+        if (failure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        throw new ElasticsearchException(failure);
+    }
+
+    private void awaitReady() {
+        throwIfFailed();
+        SubscribableListener<Void> ready = waitForReady();
+        if (ready.isDone()) {
+            throwIfFailed();
+            return;
+        }
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        ready.addListener(ActionListener.wrap(v -> future.complete(null), future::completeExceptionally));
+        StorageRetryCancellation.getWithCancellationChecks(future);
+        throwIfFailed();
+    }
+
+    @Override
+    public SubscribableListener<Void> waitForReady() {
+        throwIfFailed();
+        if (isReadyNow()) {
+            return SubscribableListener.newSucceeded(null);
+        }
+        ioParked = true;
+        SubscribableListener<Void> existing = pendingReady.get();
+        if (existing != null) {
+            return existing;
+        }
+        SubscribableListener<Void> fresh = new SubscribableListener<>();
+        if (pendingReady.compareAndSet(null, fresh) == false) {
+            return pendingReady.get();
+        }
+        if (isReadyNow()) {
+            signalReady();
+            return SubscribableListener.newSucceeded(null);
+        }
+        return fresh;
+    }
+
+    /**
+     * M1: drop look-ahead only. The current group's reservation and overshoot owner stay until
+     * that group releases. The reservation is never revoked here. Clearing the owner while
+     * those bytes remain charged would admit a second overshoot. {@code waitForSpace} is the
+     * driver, not a byte-gate waiter, so this is not a deadlock. The next group's later
+     * re-request does not spend that group's GET retry.
+     */
+    @Override
+    public void revokeOvershootOnPark() {
+        cancelPendingPrefetch();
+    }
+
+    @Override
+    public Page tryAdvance() {
+        throwIfFailed();
+        if (closed.get() || exhausted) {
+            consumeGrantedIo();
+            return null;
+        }
+        if (budgetExhausted()) {
+            endScan();
+            return null;
+        }
+        consumeGrantedIo();
+        if (hasBufferedRows() == false) {
+            if (isReadyNow() == false) {
+                return null;
+            }
+            try {
+                if (advanceRowGroup() == false) {
+                    return null;
+                }
+            } catch (IOException | IllegalArgumentException e) {
+                throw ParquetReadFailures.wrap(
+                    e,
+                    "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
+                );
+            }
+            if (hasBufferedRows() == false) {
+                return null;
+            }
+        }
+        return emitReadyPage();
+    }
+
+    @Override
+    public boolean isExhausted() {
+        throwIfFailed();
+        return closed.get() || exhausted || budgetExhausted();
     }
 
     private boolean budgetExhausted() {
@@ -682,6 +1394,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
         }
         return true;
+    }
+
+    /**
+     * Filtered repeated-column readers need page row indexes so parquet-mr can synchronize
+     * columns whose pages have different row boundaries. Without an OffsetIndex for every list
+     * column, fall back to full chunks and let the downstream RECHECK filter select rows.
+     */
+    private boolean canSynchronizeListRows(int ordinal) {
+        return listColumnPaths.isEmpty() || hasAllOffsetIndexes(ordinal, listColumnPaths);
     }
 
     private boolean rowGroupDominatedByThreshold(BlockMetaData block) {
@@ -810,20 +1531,35 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 // A plain long sort column has no relation and its raw value is its decoded value. A rescaled temporal
                 // one must be mapped into the decoded domain the threshold bound lives in, or the comparison skips the
-                // wrong groups. A null relation on a temporal column (TIME/DECIMAL/unsigned) declines the skip — safe.
+                // wrong groups. A null relation on a temporal column (DECIMAL/unsigned, or TIME under a declared
+                // type the relation does not cover) declines the skip — safe.
                 if (sortDecodeRelation == null) {
                     // Decline the skip when decode scales relative to the raw stats but no exact relation was
-                    // resolved: a temporal column with no relation (TIME/DECIMAL/unsigned), OR a plain LONG whose
-                    // annotation still scales (declared long over TIMESTAMP(MICROS), inferred TIME(MICROS)) — the
+                    // resolved: a temporal column with no relation (DECIMAL/unsigned, or TIME where the declared
+                    // type is not date_nanos), OR a plain LONG whose annotation still scales (declared long over
+                    // TIMESTAMP(MICROS) or over TIME(MICROS); an INFERRED TIME(MICROS) is date_nanos now, not a
+                    // long, and resolves a ScaleUp relation rather than arriving here) — the
                     // comparison would otherwise skip the wrong groups. Only a genuinely non-scaling long passes its
                     // raw value through.
                     yield (sortColumnIsTemporal || sortColumnAnnotationScales) ? null : raw;
                 }
                 yield DeclaredTypeCoercions.rawStatToDecoded(sortDecodeRelation, raw);
             }
-            case INT -> sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32
-                ? (long) ((Number) value).intValue()
-                : null;
+            case INT -> {
+                if (sortColumnPrimitiveType.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT32) {
+                    yield null;
+                }
+                // Decline when the annotation rescales: the raw stat lives in a different unit than the decoded bound.
+                // Mirrors the same gate in the LONG arm; rawDecodeRelation returns nothing for INT32, so no mapping
+                // is ever resolvable and declining is the only correct answer.
+                if (sortColumnAnnotationScales) {
+                    yield null;
+                }
+                int raw = ((Number) value).intValue();
+                // UINT_32 footer statistics are ordered unsigned, so sign-extension would produce a negative long for
+                // values above Integer.MAX_VALUE. Widen unsigned to match normalizeStatValue's treatment.
+                yield ParquetColumnDecoding.isUnsignedInt32(sortColumnPrimitiveType) ? Integer.toUnsignedLong(raw) : (long) raw;
+            }
             case DOUBLE -> {
                 if (sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.DOUBLE
                     || sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.FLOAT) {
@@ -863,9 +1599,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 yield DeclaredTypeCoercions.rawStatToDecoded(sortDecodeRelation, raw);
             }
-            case INT -> sortColumnPrimitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32
-                ? (long) ordered.getInt()
-                : null;
+            case INT -> {
+                // Same rescale-decline and unsigned-widening gates as rawValueFromStats.
+                if (sortColumnPrimitiveType.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT32) {
+                    yield null;
+                }
+                if (sortColumnAnnotationScales) {
+                    yield null;
+                }
+                int raw = ordered.getInt();
+                yield ParquetColumnDecoding.isUnsignedInt32(sortColumnPrimitiveType) ? Integer.toUnsignedLong(raw) : (long) raw;
+            }
             case DOUBLE -> switch (sortColumnPrimitiveType.getPrimitiveTypeName()) {
                 case FLOAT -> {
                     float f = ordered.getFloat();
@@ -897,10 +1641,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /** Projected-size threshold that raises the initial count floor to 3. Not a memory cap; see {@link #MAX_QUEUED_PREFETCH_BYTES}. */
     private static final long DEEPER_PREFETCH_BYTES = 32_000_000L;
     /**
-     * Cap on unread queued prefetch bytes per iterator. Distinct from {@link #DEEPER_PREFETCH_BYTES},
-     * which only sizes the initial count floor. An empty queue always admits one row group even
-     * when that group exceeds this cap, so the scan cannot stall waiting for a group that never
-     * starts.
+     * Cap on unread queued prefetch bytes per iterator. Queue depth is I/O-sized
+     * ({@code max} of the two phase I/O sizes); the node byte budget holds the full reservation.
+     * Distinct from {@link #DEEPER_PREFETCH_BYTES}, which only sizes the initial count floor.
+     * An empty queue always admits one row group even when that group exceeds this cap, so the
+     * scan cannot stall waiting for a group that never starts.
      */
     static final long MAX_QUEUED_PREFETCH_BYTES = 32_000_000L;
     private static final long SHALLOW_PREFETCH_BYTES = 8_000_000L;
@@ -960,7 +1705,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         for (ColumnInfo info : columnInfos) {
-            if (info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
+            if (info != null && info.descriptor() != null && String.join(".", info.descriptor().getPath()).equals(sortColumnPath)) {
                 return info;
             }
         }
@@ -996,6 +1741,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // sets feed the prefetcher and column-reader-store wiring, both of which only deal
             // with real on-disk columns. {@link #buildRowPositionBlock} fills its slot directly.
             if (info != null && info.isRowPosition() == false) {
+                paths.add(String.join(".", info.descriptor().getPath()));
+            }
+        }
+        return paths;
+    }
+
+    private static Set<String> buildListColumnPaths(ColumnInfo[] columnInfos) {
+        Set<String> paths = new HashSet<>();
+        for (ColumnInfo info : columnInfos) {
+            if (info != null && info.isRowPosition() == false && info.maxRepLevel() > 0) {
                 paths.add(String.join(".", info.descriptor().getPath()));
             }
         }
@@ -1114,7 +1869,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private static boolean[] classifyPredicateColumns(
-        List<Attribute> attributes,
+        List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
         ParquetPushedExpressions pushed
     ) {
@@ -1131,6 +1886,180 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return predicate;
     }
 
+    private record EvalStage(List<Expression> expressions, int[] newColumns, int[] requiredColumns) {}
+
+    private record StagedPredicateResult(int[] finalPositions, int finalCount) {}
+
+    private record ExprCols(Expression expr, int[] cols) {}
+
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
+
+    private static boolean needsCastOrWarn(ColumnInfo info) {
+        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+            || ParquetColumnDecoding.decodeCanFailOrWarn(info);
+    }
+
+    /**
+     * Partitions pushed conjuncts into ordered evaluation stages so non-cast predicates run first
+     * and each deferred scalar cast predicate column narrows survivors before the next cast column
+     * (with {@code DataType.IP} placed last). {@code LIST} predicate columns ({@code maxRepLevel() > 0})
+     * are placed in the eager decode set before the first filter mask so their casts remain
+     * deterministic across batch boundaries.
+     *
+     * <p>Note on standalone mixed {@code OR} (e.g. {@code (keep == 1 AND src_ip == ...) OR tag == "ok"}):
+     * {@code ParquetFilterPushdownSupport} pushes the whole {@code OR} as one top-level conjunct,
+     * and {@link ParquetPushedExpressions#columnNamesOf} collects every arm, so such standalone
+     * {@code OR}s are already evaluated in a single cast stage as on {@code main}; do not alter
+     * {@code columnNamesOf} without preserving that contract.
+     */
+    private static List<EvalStage> buildEvalStages(
+        List<DatasetField> attributes,
+        ColumnInfo[] columnInfos,
+        boolean[] isPredicateColumn,
+        ParquetPushedExpressions pushed
+    ) {
+        boolean anyDeferredScalarCast = false;
+        for (int col = 0; col < columnInfos.length; col++) {
+            ColumnInfo info = columnInfos[col];
+            if (isPredicateColumn[col] && info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
+                anyDeferredScalarCast = true;
+                break;
+            }
+        }
+        if (anyDeferredScalarCast == false) {
+            return List.of();
+        }
+
+        Map<String, Integer> predNameToCol = new HashMap<>();
+        boolean[] eagerCol = new boolean[columnInfos.length];
+        for (int col = 0; col < columnInfos.length; col++) {
+            if (isPredicateColumn[col] == false) {
+                continue;
+            }
+            predNameToCol.put(attributes.get(col).name(), col);
+            if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
+                eagerCol[col] = true;
+            }
+        }
+
+        List<Expression> stage0Exprs = new ArrayList<>();
+        List<Integer> stage0ReqCols = new ArrayList<>();
+        List<ExprCols> nonIpCast = new ArrayList<>();
+        List<ExprCols> ipCast = new ArrayList<>();
+        for (Expression expr : pushed.expressions()) {
+            Set<String> names = ParquetPushedExpressions.columnNamesOf(expr);
+            int[] cols = new int[names.size()];
+            int count = 0;
+            boolean touchesScalarCast = false;
+            boolean touchesIp = false;
+            for (String name : names) {
+                Integer col = predNameToCol.get(name);
+                if (col == null) {
+                    continue;
+                }
+                cols[count++] = col;
+                ColumnInfo info = columnInfos[col];
+                if (info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
+                    touchesScalarCast = true;
+                    if (info.esqlType() == DataType.IP) {
+                        touchesIp = true;
+                    }
+                }
+            }
+            if (count < cols.length) {
+                cols = Arrays.copyOf(cols, count);
+            }
+            if (touchesScalarCast == false) {
+                stage0Exprs.add(expr);
+                for (int col : cols) {
+                    eagerCol[col] = true;
+                    stage0ReqCols.add(col);
+                }
+            } else if (touchesIp == false) {
+                nonIpCast.add(new ExprCols(expr, cols));
+            } else {
+                ipCast.add(new ExprCols(expr, cols));
+            }
+        }
+
+        boolean[] decoded = new boolean[columnInfos.length];
+        List<Integer> eagerCols = new ArrayList<>();
+        for (int col = 0; col < eagerCol.length; col++) {
+            if (eagerCol[col]) {
+                decoded[col] = true;
+                eagerCols.add(col);
+            }
+        }
+
+        List<EvalStage> stages = new ArrayList<>();
+        if (stage0Exprs.isEmpty() == false) {
+            stages.add(new EvalStage(List.copyOf(stage0Exprs), toSortedUniqueIntArray(eagerCols), toSortedUniqueIntArray(stage0ReqCols)));
+            eagerCols.clear();
+        }
+
+        List<ExprCols> orderedCast = new ArrayList<>(nonIpCast.size() + ipCast.size());
+        orderedCast.addAll(nonIpCast);
+        orderedCast.addAll(ipCast);
+        boolean[] assigned = new boolean[orderedCast.size()];
+        for (int i = 0; i < orderedCast.size(); i++) {
+            if (assigned[i]) {
+                continue;
+            }
+            assigned[i] = true;
+            ExprCols entry = orderedCast.get(i);
+            List<Expression> stageExprs = new ArrayList<>();
+            stageExprs.add(entry.expr());
+            List<Integer> newCols = new ArrayList<>(eagerCols);
+            eagerCols.clear();
+            List<Integer> reqCols = new ArrayList<>();
+            for (int col : entry.cols()) {
+                reqCols.add(col);
+                if (decoded[col] == false) {
+                    decoded[col] = true;
+                    newCols.add(col);
+                }
+            }
+            for (int j = i + 1; j < orderedCast.size(); j++) {
+                if (assigned[j] == false && allColsDecoded(orderedCast.get(j).cols(), decoded)) {
+                    assigned[j] = true;
+                    stageExprs.add(orderedCast.get(j).expr());
+                    for (int col : orderedCast.get(j).cols()) {
+                        reqCols.add(col);
+                    }
+                }
+            }
+            stages.add(new EvalStage(List.copyOf(stageExprs), toSortedUniqueIntArray(newCols), toSortedUniqueIntArray(reqCols)));
+        }
+        return stages;
+    }
+
+    private static boolean allColsDecoded(int[] cols, boolean[] decoded) {
+        for (int col : cols) {
+            if (decoded[col] == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int[] toSortedUniqueIntArray(List<Integer> cols) {
+        if (cols.isEmpty()) {
+            return EMPTY_INT_ARRAY;
+        }
+        int[] arr = new int[cols.size()];
+        for (int i = 0; i < cols.size(); i++) {
+            arr[i] = cols.get(i);
+        }
+        Arrays.sort(arr);
+        int unique = 1;
+        for (int i = 1; i < arr.length; i++) {
+            if (arr[i] != arr[unique - 1]) {
+                arr[unique++] = arr[i];
+            }
+        }
+        return unique == arr.length ? arr : Arrays.copyOf(arr, unique);
+    }
+
     private static boolean hasProjectionOnlyColumns(boolean[] isPredicateColumn, ColumnInfo[] columnInfos) {
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && isPredicateColumn[i] == false) {
@@ -1142,30 +2071,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     @Override
     public boolean hasNext() {
-        if (exhausted) {
+        throwIfFailed();
+        if (closed.get() || exhausted) {
+            consumeGrantedIo();
             return false;
         }
         if (budgetExhausted()) {
-            exhausted = true;
-            releaseHeldIo();
+            endScan();
             return false;
-        }
-        // Under two-phase, drain leading fully-filtered batches before deciding: the source-row
-        // counter would otherwise claim there is data when every remaining batch is empty.
-        if (twoPhase != null) {
-            long startNanos = System.nanoTime();
-            long startCpuNanos = ThreadCpuTimer.currentNanos();
-            try {
-                drainEmptyTwoPhaseBatches();
-            } finally {
-                counters.addTotalReadNanos(System.nanoTime() - startNanos);
-                if (startCpuNanos >= 0) {
-                    counters.addTotalReadCpuNanos(ThreadCpuTimer.elapsedNanos(startCpuNanos));
-                }
-            }
-            if (twoPhase != null && twoPhase.hasMoreBatches() == false) {
-                rowsRemainingInGroup = 0;
-            }
         }
         // Serve rows already materialized for the current row group before consulting the
         // early-termination side channel. dynamicThreshold.noFurtherCandidates() is a volatile flag
@@ -1176,22 +2089,67 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // Early termination still takes effect below, where it stops us from advancing to (and
         // prefetching) any further row groups; the only extra work is draining the already-decoded,
         // in-memory current group, which the TopN simply discards.
-        if (rowsRemainingInGroup > 0) {
+        if (hasBufferedRows()) {
             return true;
         }
         if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
-            exhausted = true;
-            releaseHeldIo();
+            endScan();
             return false;
         }
         try {
-            return advanceRowGroup();
-        } catch (IOException e) {
+            while (true) {
+                awaitReady();
+                throwIfFailed();
+                consumeGrantedIo();
+                if (closed.get() || exhausted) {
+                    return false;
+                }
+                if (hasBufferedRows()) {
+                    return true;
+                }
+                if (advanceRowGroup()) {
+                    return true;
+                }
+                if (exhausted || closed.get()) {
+                    return false;
+                }
+                int needed = neededRowGroupOrdinal();
+                if (pendingTicket != null
+                    || grantedIo != null
+                    || currentPrefetchInFlight(needed)
+                    || queuedPrefetchFor(needed)
+                    || phase2Pending != null) {
+                    continue;
+                }
+                return false;
+            }
+        } catch (IOException | IllegalArgumentException e) {
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
             );
         }
+    }
+
+    /**
+     * Whether the current row group already has an emit-ready batch. Drains leading fully-filtered
+     * two-phase batches and zeros {@link #rowsRemainingInGroup} when no batches remain, so a leftover
+     * source-row count (LIMIT-truncated two-phase) cannot look like data. Mutates the two-phase
+     * cursor. Must not read {@link DynamicThreshold#noFurtherCandidates()}: that volatile flag can
+     * flip between a caller's {@link #hasNext()} and {@link #next()}, and buffered rows must still
+     * be served.
+     */
+    private boolean hasBufferedRows() {
+        if (exhausted) {
+            return false;
+        }
+        if (twoPhase != null) {
+            drainEmptyTwoPhaseBatches();
+            if (twoPhase != null && twoPhase.hasMoreBatches() == false) {
+                rowsRemainingInGroup = 0;
+            }
+        }
+        return rowsRemainingInGroup > 0;
     }
 
     /**
@@ -1236,112 +2194,219 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * the row group after that.
      */
     private boolean advanceRowGroup() throws IOException {
-        long startNanos = System.nanoTime();
-        long startCpuNanos = ThreadCpuTimer.currentNanos();
-        try {
-            closeTwoPhaseState();
-            if (rowGroup != null) {
-                rowGroup.close();
-                rowGroup = null;
-            }
+        consumeGrantedIo();
+        closeTwoPhaseState();
+        if (rowGroup != null) {
+            rowsBeforeCurrentGroup += currentGroupRowsForBudget;
+            currentGroupRowsForBudget = 0;
+            rowGroup.close();
+            rowGroup = null;
+        }
 
-            // Loop is for the two-phase "all rows filtered out" case, where the current row group
-            // contributes zero rows and we must immediately attempt the next surviving ordinal.
-            // Single-phase always returns within the first iteration via the standard return below.
-            // No cache wipe needed here: dictionaryBitmapsForCurrentRowGroup() self-invalidates on
-            // a row-group ordinal mismatch, so any retry through this loop with a different
-            // rowGroupOrdinal will see a fresh map at the next evaluateFilter call.
-            while (true) {
-                int nextOrdinal = nextSurvivingRowGroupOrdinal(rowGroupOrdinal + 1);
-                if (nextOrdinal >= reader.getRowGroups().size()) {
-                    exhausted = true;
-                    releaseHeldIo();
-                    logIteratorDiagnostics();
+        // Loop is for the two-phase "all rows filtered out" case, where the current row group
+        // contributes zero rows and we must immediately attempt the next surviving ordinal.
+        // Single-phase always returns within the first iteration via the standard return below.
+        // No cache wipe needed here: dictionaryBitmapsForCurrentRowGroup() self-invalidates on
+        // a row-group ordinal mismatch, so any retry through this loop with a different
+        // rowGroupOrdinal will see a fresh map at the next evaluateFilter call.
+        while (true) {
+            if (phase2Pending != null) {
+                if (pendingTicket != null || grantedIo != null || phase2Future == null || phase2Future.isDone() == false) {
                     return false;
                 }
-                rowGroupOrdinal = nextOrdinal;
-                pageBatchIndexInRowGroup = 0;
-
-                BlockMetaData block = reader.getRowGroups().get(rowGroupOrdinal);
-                if (rowGroupDominatedByThreshold(block)) {
+                if (completePhase2() == false) {
+                    if (phase2Pending != null) {
+                        return false;
+                    }
+                    triggerNextRowGroupPrefetch();
                     continue;
                 }
-                // Per-row-group trivially-passes check: when stats prove every row matches the
-                // filter, the late-materialization machinery (decode predicate columns → evaluate
-                // filter → compact survivors) is pure overhead. Switching to the standard path
-                // eliminates filter evaluation. Note: when the trivially-passes case applies we
-                // also force the single-phase code path even if useTwoPhase is enabled, since
-                // there are no survivors-only pages to skip in Phase 2.
-                currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
-                    && TriviallyPassesChecker.check(triviallyPassesPredicate, block);
-                if (currentRowGroupTriviallyPasses) {
-                    rowGroupsWithTrivialFilter++;
-                }
-                try (PendingPrefetchSelection prefetch = takePendingPrefetch(rowGroupOrdinal)) {
-                    NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks = prefetch.chunks();
-                    boolean syncFallback = chunks == null;
-                    if (syncFallback == false) {
-                        // The expected result is usable, so skipped entries no longer need to be
-                        // held for a possible fallback barrier.
-                        prefetch.close();
-                    } else if (useTwoPhase) {
-                        // Cancellation is not a release barrier: wait for all speculative reads and
-                        // release their results before reserving the synchronous fallback buffers.
-                        prefetch.drainForFallback(detachPendingPrefetches());
-                        ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                triggerNextRowGroupPrefetch();
+                return true;
+            }
+            int nextOrdinal = neededRowGroupOrdinal();
+            if (nextOrdinal >= reader.getRowGroups().size()) {
+                exhausted = true;
+                setPhase(ReadinessPhase.DONE);
+                releaseHeldIo();
+                logIteratorDiagnostics();
+                return false;
+            }
+            if (rowGroupOrdinal != nextOrdinal) {
+                groupPrefetchRetried = false;
+                phase2Retried = false;
+            }
+            rowGroupOrdinal = nextOrdinal;
+            pageBatchIndexInRowGroup = 0;
+            if (currentPrefetchInFlight(rowGroupOrdinal)) {
+                // Look-ahead I/O started as optional; this group is now the required head.
+                setPhase(ReadinessPhase.GROUP_IO_PENDING);
+                return false;
+            }
+            if (pendingTicket != null || grantedIo != null) {
+                return false;
+            }
+
+            BlockMetaData block = reader.getRowGroups().get(rowGroupOrdinal);
+            if (rowGroupDominatedByThreshold(block)) {
+                continue;
+            }
+            // Per-row-group trivially-passes check: when stats prove every row matches the
+            // filter, the late-materialization machinery (decode predicate columns → evaluate
+            // filter → compact survivors) is pure overhead. Switching to the standard path
+            // eliminates filter evaluation. Note: when the trivially-passes case applies we
+            // also force the single-phase code path even if useTwoPhase is enabled, since
+            // there are no survivors-only pages to skip in Phase 2.
+            currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
+                && TriviallyPassesChecker.check(triviallyPassesPredicate, block);
+            if (currentRowGroupTriviallyPasses) {
+                rowGroupsWithTrivialFilter++;
+            }
+            try (PendingPrefetchSelection prefetch = takePendingPrefetch(rowGroupOrdinal)) {
+                NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks = prefetch.chunks();
+                boolean syncFallback = chunks == null;
+                if (syncFallback == false) {
+                    // The expected result is usable, so skipped entries no longer need to be
+                    // held for a possible fallback barrier.
+                    prefetch.close();
+                } else if (useTwoPhase) {
+                    switch (retryOrFailRequiredGroupMiss(prefetch)) {
+                        case WORK -> {
+                            return false;
+                        }
+                        case SKIP -> {
+                            continue;
+                        }
+                        case FAIL -> {
+                            // Sync fallback below.
+                        }
+                    }
+                    // Local / non-async storage still uses breaker-accounted sync I/O.
+                    prefetch.drainForFallback(detachPendingPrefetches(), rowGroupOrdinal);
+                    Set<String> syncColumns = currentRowGroupTriviallyPasses ? projectedColumnPaths : predicateColumnPaths;
+                    long syncBytes = ColumnChunkPrefetcher.computePrefetchBytes(block, syncColumns);
+                    RequiredSyncAdmit syncAdmit = admitRequiredSync(block, syncColumns, null, syncBytes);
+                    if (syncAdmit.park()) {
+                        return false;
+                    }
+                    RowGroupIo lease = leaseFor(rowGroupOrdinal);
+                    ColumnChunkPrefetcher.PrefetchedChunks fetched;
+                    boolean keepDecode = false;
+                    try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, false)) {
+                        fetched = ColumnChunkPrefetcher.fetchSync(
                             storageObjectForFallback(),
                             block,
-                            predicateColumnPaths,
-                            breaker
+                            syncColumns,
+                            breaker,
+                            formatReader.ioWatermark(),
+                            formatReader.footerBytes(),
+                            syncAdmit.gate(),
+                            syncAdmit.hold()
                         );
-                        currentChunksReleasable = fetched.release();
-                        chunks = fetched.chunks();
+                        keepDecode = true;
+                    } finally {
+                        settleSyncAdmit(syncAdmit, block, syncColumns, keepDecode);
                     }
-                    if (useTwoPhase) {
-                        if (currentRowGroupTriviallyPasses) {
-                            // Phase-1 chunks contain only predicate columns; the trivially-passes path
-                            // bypasses late-mat entirely and decodes every projected column through
-                            // {@link #nextStandard}. Synchronously fetch the projection columns now so
-                            // the standard read path sees a complete row-group store.
-                            prepareTwoPhaseTriviallyPassesRowGroup(block, chunks);
-                            triggerNextRowGroupPrefetch();
-                            return rowsRemainingInGroup > 0;
+                    currentChunksReleasable = fetched.release();
+                    heldLease = lease;
+                    chunks = fetched.chunks();
+                }
+                if (useTwoPhase) {
+                    if (currentRowGroupTriviallyPasses && prefetch.fullProjection() == false && syncFallback == false) {
+                        // Queue-time and consume-time use the same checker on the same stats, so
+                        // this path should be unreachable. Keep P1+P2 forced growth if the assert
+                        // is wrong so the scan does not hang.
+                        trivialFallbackForced++;
+                        logger.debug("trivially-passes fallback forced P1+P2 in [{}]", fileLocation);
+                        assert false : "trivially-passes fallback is unreachable";
+                        if (prepareTwoPhaseTriviallyPassesRowGroup(block, chunks) == false) {
+                            return false;
                         }
+                        triggerNextRowGroupPrefetch();
+                        setPhase(ReadinessPhase.DECODING);
+                        return rowsRemainingInGroup > 0;
+                    }
+                    if (currentRowGroupTriviallyPasses) {
+                        // Full-projection ticket already holds P1+P2 until rollover, or the
+                        // two-phase sync fallback already fetched projected columns. Clear
+                        // syncFallback so we do not fetchSync again and orphan the first
+                        // releasable. Decode through the standard path.
+                        syncFallback = false;
+                    } else {
                         // Two-phase decode: pre-decode predicate columns from chunks, accumulate the
                         // global survivor mask, fetch projection columns for surviving pages only, and
                         // emit per-batch results in nextTwoPhaseBatch. When all rows are filtered out
                         // we drop the row group entirely and continue with the next survivor.
-                        boolean prepared = prepareTwoPhaseRowGroup(block, chunks);
+                        Boolean prepared = prepareTwoPhaseRowGroup(block, chunks);
+                        if (prepared == null) {
+                            return false;
+                        }
                         if (prepared == false) {
                             // All rows filtered out; loop and try the next surviving row group.
                             triggerNextRowGroupPrefetch();
                             continue;
                         }
                         triggerNextRowGroupPrefetch();
+                        setPhase(ReadinessPhase.DECODING);
                         return rowsRemainingInGroup > 0;
                     }
+                }
 
-                    RowRanges currentRowRanges = resolveCurrentRowRanges(block);
-                    if (currentRowRanges != null && currentRowRanges.isEmpty()) {
-                        // Close before refilling: try-with-resources would otherwise keep skipped
-                        // reservations live while triggerNextRowGroupPrefetch allocates replacements.
-                        prefetch.close();
-                        releaseCurrentReservation();
-                        triggerNextRowGroupPrefetch();
-                        continue;
+                RowRanges currentRowRanges = resolveCurrentRowRanges(block);
+                if (currentRowRanges != null && currentRowRanges.isEmpty()) {
+                    // Close before refilling: try-with-resources would otherwise keep skipped
+                    // reservations live while triggerNextRowGroupPrefetch allocates replacements.
+                    prefetch.close();
+                    releaseHeldGroup();
+                    triggerNextRowGroupPrefetch();
+                    continue;
+                }
+                // When late materialization is active, skip ColumnIndex page filtering — late-mat
+                // handles row-level filtering itself via the survivor mask. Applying both
+                // ColumnIndex RowRanges AND late-mat evaluation causes double-filtering that
+                // drops rows incorrectly. The trivially-passes case is handled the same way:
+                // we already know all rows match, so leaving page filtering off is consistent and
+                // safe (RowRanges would be all() anyway).
+                RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
+                if (buildRowRanges != null && canSynchronizeListRows(rowGroupOrdinal) == false) {
+                    buildRowRanges = null;
+                }
+                if (syncFallback) {
+                    switch (retryOrFailRequiredGroupMiss(prefetch)) {
+                        case WORK -> {
+                            return false;
+                        }
+                        case SKIP -> {
+                            continue;
+                        }
+                        case FAIL -> {
+                            // Sync fallback below.
+                        }
                     }
-                    // When late materialization is active, skip ColumnIndex page filtering — late-mat
-                    // handles row-level filtering itself via the survivor mask. Applying both
-                    // ColumnIndex RowRanges AND late-mat evaluation causes double-filtering that
-                    // drops rows incorrectly. The trivially-passes case is handled the same way:
-                    // we already know all rows match, so leaving page filtering off is consistent and
-                    // safe (RowRanges would be all() anyway).
-                    RowRanges buildRowRanges = lateMaterialization ? null : currentRowRanges;
-                    if (syncFallback) {
-                        // Delay the barrier until after the empty-range branch above. An empty
-                        // row group needs no fallback and later queued prefetches remain useful.
-                        prefetch.drainForFallback(detachPendingPrefetches());
-                        ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                    // Delay the barrier until after the empty-range branch above. An empty
+                    // row group needs no fallback and later queued prefetches remain useful.
+                    prefetch.drainForFallback(detachPendingPrefetches(), rowGroupOrdinal);
+                    long syncBytes = buildRowRanges != null
+                        ? ColumnChunkPrefetcher.computePrefetchBytes(
+                            ColumnChunkPrefetcher.computeFilteredPageRanges(
+                                block,
+                                buildRowRanges,
+                                preloadedMetadata,
+                                rowGroupOrdinal,
+                                projectedColumnPaths,
+                                block.getRowCount()
+                            )
+                        )
+                        : ColumnChunkPrefetcher.computePrefetchBytes(block, projectedColumnPaths);
+                    RequiredSyncAdmit syncAdmit = admitRequiredSync(block, projectedColumnPaths, buildRowRanges, syncBytes);
+                    if (syncAdmit.park()) {
+                        return false;
+                    }
+                    RowGroupIo lease = leaseFor(rowGroupOrdinal);
+                    ColumnChunkPrefetcher.PrefetchedChunks fetched;
+                    boolean keepDecode = false;
+                    try (StorageIoAffinity.Scope ignored = StorageIoAffinity.open(lease, false)) {
+                        fetched = ColumnChunkPrefetcher.fetchSync(
                             storageObjectForFallback(),
                             block,
                             projectedColumnPaths,
@@ -1349,37 +2414,68 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                             preloadedMetadata,
                             rowGroupOrdinal,
                             block.getRowCount(),
-                            breaker
+                            breaker,
+                            formatReader.ioWatermark(),
+                            formatReader.footerBytes(),
+                            syncAdmit.gate(),
+                            syncAdmit.hold()
                         );
-                        currentChunksReleasable = fetched.release();
-                        chunks = fetched.chunks();
+                        keepDecode = true;
+                    } finally {
+                        settleSyncAdmit(syncAdmit, block, projectedColumnPaths, keepDecode);
                     }
-                    rowGroup = PrefetchedRowGroupBuilder.build(
-                        block,
-                        rowGroupOrdinal,
-                        projectedSchema,
-                        projectedColumnPaths,
-                        buildRowRanges,
-                        preloadedMetadata,
-                        chunks,
-                        codecFactory,
-                        breaker
-                    );
-                    rowsRemainingInGroup = buildRowRanges != null ? buildRowRanges.selectedRowCount() : rowGroup.getRowCount();
-                    triggerNextRowGroupPrefetch();
-                    initColumnReaders(buildRowRanges);
-                    return rowsRemainingInGroup > 0;
-                } catch (Throwable e) {
-                    releaseCurrentReservation();
-                    throw e;
+                    currentChunksReleasable = fetched.release();
+                    heldLease = lease;
+                    chunks = fetched.chunks();
                 }
-            }
-        } finally {
-            counters.addTotalReadNanos(System.nanoTime() - startNanos);
-            if (startCpuNanos >= 0) {
-                counters.addTotalReadCpuNanos(ThreadCpuTimer.elapsedNanos(startCpuNanos));
+                rowGroup = PrefetchedRowGroupBuilder.build(
+                    block,
+                    rowGroupOrdinal,
+                    projectedSchema,
+                    projectedColumnPaths,
+                    buildRowRanges,
+                    preloadedMetadata,
+                    chunks,
+                    codecFactory,
+                    breaker,
+                    decodeBudgetOrNoop()
+                );
+                rowsRemainingInGroup = buildRowRanges != null ? buildRowRanges.selectedRowCount() : rowGroup.getRowCount();
+                currentGroupRowsForBudget = rowsRemainingInGroup;
+                triggerNextRowGroupPrefetch();
+                initColumnReaders(buildRowRanges);
+                if (rowsRemainingInGroup == 0 && validateListExhaustion) {
+                    validateListColumnsExhausted();
+                }
+                setPhase(ReadinessPhase.DECODING);
+                return rowsRemainingInGroup > 0;
+            } catch (Throwable e) {
+                closePhase2Pending();
+                dropGrantedIo();
+                releaseHeldGroup();
+                throw e;
             }
         }
+    }
+
+    /** Projection columns whose two-phase batches took the bulk decode. */
+    int bulkDecodedColumns() {
+        return bulkDecodedColumns;
+    }
+
+    /** Row groups rejected completely by two-phase Phase 1 (all rows filtered). */
+    long twoPhaseRowGroupsAllFiltered() {
+        return twoPhaseRowGroupsAllFiltered;
+    }
+
+    /** Row groups where two-phase fetched full projection chunks instead of page-filtering. */
+    long twoPhaseRowGroupsFullProjectionFetch() {
+        return twoPhaseRowGroupsFullProjectionFetch;
+    }
+
+    /** Row groups where two-phase enabled Phase-2 page filtering. */
+    long twoPhaseRowGroupsWithPageSkipping() {
+        return twoPhaseRowGroupsWithPageSkipping;
     }
 
     private void logIteratorDiagnostics() {
@@ -1393,13 +2489,20 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 fileLocation
             );
         }
-        if (twoPhaseRowGroupsWithPageSkipping > 0 || twoPhaseRowGroupsFullProjectionFetch > 0 || twoPhaseRowGroupsAllFiltered > 0) {
+        if (twoPhaseRowGroupsWithPageSkipping > 0
+            || twoPhaseRowGroupsFullProjectionFetch > 0
+            || twoPhaseRowGroupsAllFiltered > 0
+            || phase2TrimGrowths > 0
+            || trivialFallbackForced > 0) {
             logger.debug(
-                "Two-phase I/O for [{}]: page-skipping [{}], full-projection-fetch [{}], all-filtered [{}]",
+                "Two-phase I/O for [{}]: page-skipping [{}], full-projection-fetch [{}], all-filtered [{}], "
+                    + "phase-2 trim growths [{}], trivial fallback [{}]",
                 fileLocation,
                 twoPhaseRowGroupsWithPageSkipping,
                 twoPhaseRowGroupsFullProjectionFetch,
-                twoPhaseRowGroupsAllFiltered
+                twoPhaseRowGroupsAllFiltered,
+                phase2TrimGrowths,
+                trivialFallbackForced
             );
         }
     }
@@ -1514,9 +2617,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * @param phase1Chunks Phase-1 prefetched chunks (predicate columns only)
      * @return {@code true} if the row group has at least one surviving row and is ready to emit;
      *         {@code false} when every row was filtered out and the iterator should advance to
-     *         the next surviving row group ordinal
+     *         the next surviving row group ordinal; {@code null} when Phase 2 I/O was started
+     *         and {@link #waitForReady()} should park
      */
-    private boolean prepareTwoPhaseRowGroup(BlockMetaData block, NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> phase1Chunks) {
+    @Nullable
+    private Boolean prepareTwoPhaseRowGroup(BlockMetaData block, NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> phase1Chunks) {
         long rowGroupRowCount = block.getRowCount();
         if (rowGroupRowCount > Integer.MAX_VALUE) {
             throw new IllegalStateException(
@@ -1540,7 +2645,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             preloadedMetadata,
             phase1Chunks,
             codecFactory,
-            breaker
+            breaker,
+            decodeBudgetOrNoop()
         );
         rowGroup = predicateStore;
         initPredicateColumnReaders();
@@ -1562,7 +2668,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // LIMIT can stop Phase-1 without decoding the tail. sourceRowsPerBatch then
                     // sums to less than rowGroupRowCount; rowsRemainingInGroup is still set to the
                     // full group below so per-batch bookkeeping stays in source-row units.
-                    // hasNext() zeroes it when hasMoreBatches() is false after the last emitted batch.
+                    // hasBufferedRows() zeroes it when hasMoreBatches() is false after the last emitted batch.
                     break;
                 }
                 int rowsToRead = (int) Math.min(batchSize, rowGroupRowCount - rowsConsumed);
@@ -1574,39 +2680,40 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 totalSurvivors += batch.survivorCount;
                 rowsConsumed += rowsToRead;
             }
-        } catch (Exception e) {
+            // Predicate readers are exhausted; their per-column dictionary caches are still useful
+            // only if we kept reading predicates, which we don't. Releasing them now frees the
+            // cached dict-vector refs before we hand the projection store to the same field.
+            closePageColumnReaders();
+            dropCurrentDecodeBudget();
+            PrefetchedPageReadStore predicateRowGroup = rowGroup;
+            rowGroup = null;
+            predicateRowGroup.close();
+        } catch (Exception | Error e) {
             // Mirror the success path's cleanup so a partially-decoded row group doesn't leak the
             // predicate PageReadStore / PageColumnReaders even if the caller forgets to close()
             // the iterator. close() itself is still defensive against this state, so doing the
             // teardown here just narrows the leak window to "exception propagated and iterator
             // immediately discarded".
             for (Block[] arr : predicateBatches) {
-                Releasables.closeExpectNoException(arr);
+                ParquetReadFailures.closePreservingCause(e, arr);
             }
-            closePageColumnReaders();
+            if (pageColumnReaders != null) {
+                PageColumnReader[] readers = pageColumnReaders;
+                pageColumnReaders = null;
+                ParquetReadFailures.closePreservingCause(e, readers);
+            }
             if (rowGroup != null) {
                 try {
                     rowGroup.close();
-                } catch (Exception closeEx) {
-                    e.addSuppressed(closeEx);
+                } catch (Exception | Error closeEx) {
+                    if (closeEx != e) {
+                        e.addSuppressed(closeEx);
+                    }
                 }
                 rowGroup = null;
             }
             throw e;
         }
-
-        // Predicate readers are exhausted; their per-column dictionary caches are still useful
-        // only if we kept reading predicates, which we don't. Releasing them now frees the
-        // BytesRefArray refcounts before we hand the projection store to the same field.
-        closePageColumnReaders();
-        rowGroup.close();
-        rowGroup = null;
-        // Phase 1 chunks are no longer referenced by any reader: dictionary entries were
-        // deep-copied into their own BytesRefArray, plain values were copied into compacted
-        // predicate Blocks, and the page-column-readers themselves have been closed. Releasing
-        // the breaker reservation here halves the memory footprint during Phase 2 fetch +
-        // decode, which is the regime where the iterator typically holds the most memory.
-        releaseCurrentReservation();
 
         if (totalSurvivors == 0) {
             twoPhaseRowGroupsAllFiltered++;
@@ -1614,53 +2721,173 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             for (Block[] arr : predicateBatches) {
                 Releasables.closeExpectNoException(arr);
             }
+            releaseHeldGroup();
             return false;
         }
-        rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
-
-        RowRanges survivorRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
-        // Phase-2 fetch path:
-        // - If projection-only columns is empty (shouldn't happen because the gate excludes that
-        // case, but defend against it): no fetch needed, projection store is empty.
-        // - If survivorRanges.shouldDiscard(): the survivors are too dense or fragmented to
-        // benefit from page skipping; fetch full projection chunks instead.
-        // - Otherwise: fetch only pages that overlap survivor ranges.
-        boolean usePageFiltering = survivorRanges.shouldDiscard() == false;
-        PrefetchedPageReadStore projectionStore;
         try {
-            projectionStore = fetchProjectionPhase(block, survivorRanges, usePageFiltering);
-        } catch (Throwable e) {
+            // Phase 1 chunks are no longer referenced by any reader. Retarget to the phase-2
+            // footer bound before releasing those buffers: growth is ≤ the bytes released next
+            // because P2 ≤ R (#161464 folded decode into both phase inputs).
+            retargetGroupHold(phaseAdmitBytes(block, projectionOnlyColumnPaths));
+            releaseCurrentReservation();
+            rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
+
+            RowRanges survivorRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
+            // Clip excess survivor bits from the final Phase-1 batch before building Phase-2 ranges
+            // so payload pages covered only by post-LIMIT survivors are not fetched. Skip clipping
+            // when no projection page would be excluded or when coalesced reads/admission would not
+            // decrease, preserving full-chunk bulk decode if dense.
+            if (rowBudget != FormatReader.NO_LIMIT && totalSurvivors > rowBudget) {
+                int lastIdx = survivorCountsPerBatch.size() - 1;
+                int lastSourceRows = sourceRowsPerBatch.get(lastIdx);
+                int lastSurvivorCount = survivorCountsPerBatch.get(lastIdx);
+                int[] lastPositions = survivorPositionsPerBatch.get(lastIdx);
+                int lastBatchStart = (int) (rowsConsumed - lastSourceRows);
+                int keep = (int) (lastSurvivorCount - (totalSurvivors - rowBudget));
+                assert keep >= 1 && keep < lastSurvivorCount
+                    : "expected 1 <= keep < lastSurvivorCount, got keep=" + keep + ", lastSurvivorCount=" + lastSurvivorCount;
+                int cut = lastBatchStart + (lastPositions == null ? keep : lastPositions[keep - 1] + 1);
+                if (canClipExcludeAnyProjectionPage(globalSurvivors, cut, (int) rowsConsumed, rowGroupRowCount)) {
+                    for (int pos = cut; pos < (int) rowsConsumed; pos++) {
+                        globalSurvivors.clear(pos);
+                    }
+                    RowRanges clippedRanges = WordMaskRowRangesConverter.fromWordMask(globalSurvivors, rowGroupRowCount);
+                    if (clipReducesActualProjectionReads(block, survivorRanges, clippedRanges, rowGroupRowCount)) {
+                        survivorRanges = clippedRanges;
+                    }
+                }
+            }
+
+            // Phase-2 fetch path:
+            // - If projection-only columns is empty (shouldn't happen because the gate excludes that
+            // case, but defend against it): no fetch needed, projection store is empty.
+            // - If survivorRanges.shouldDiscard(): the survivors are too dense or fragmented to
+            // benefit from page skipping; fetch full projection chunks instead.
+            // - Otherwise: fetch only pages that overlap survivor ranges.
+            boolean usePageFiltering = survivorRanges.shouldDiscard() == false;
+            phase2Pending = new Phase2Pending(
+                block,
+                predicateBatches,
+                survivorPositionsPerBatch,
+                toIntArray(survivorCountsPerBatch),
+                toIntArray(sourceRowsPerBatch),
+                totalSurvivors,
+                survivorRanges,
+                usePageFiltering,
+                rowGroupRowCount,
+                false
+            );
+        } catch (Exception | Error e) {
             for (Block[] arr : predicateBatches) {
-                Releasables.closeExpectNoException(arr);
+                ParquetReadFailures.closePreservingCause(e, arr);
             }
             throw e;
         }
-        if (usePageFiltering) {
-            twoPhaseRowGroupsWithPageSkipping++;
-        } else {
-            twoPhaseRowGroupsFullProjectionFetch++;
+        if (startPhase2Fetch(block, phase2Pending.usePageFiltering ? phase2Pending.survivorRanges : null) == false) {
+            if (completePhase2()) {
+                return true;
+            }
+            return phase2Pending == null ? false : null;
         }
+        return null;
+    }
 
-        TwoPhaseRowGroup state = new TwoPhaseRowGroup(
-            predicateBatches,
-            survivorPositionsPerBatch,
-            toIntArray(survivorCountsPerBatch),
-            toIntArray(sourceRowsPerBatch),
-            totalSurvivors,
-            projectionStore,
-            // Pass the survivor RowRanges to the projection PageColumnReaders only when page
-            // filtering is actually in play; otherwise we have full chunks and the readers
-            // should not skip pages.
-            usePageFiltering ? survivorRanges : null
-        );
-        this.twoPhase = state;
-        // The iterator's row counter tracks source rows so existing per-batch bookkeeping
-        // (row budget, batch index, etc.) keeps working unchanged. Survivor count is
-        // applied per-batch via TwoPhaseRowGroup state.
-        rowsRemainingInGroup = rowGroupRowCount;
-        rowGroup = projectionStore;
-        initProjectionColumnReaders(state.survivorRowRanges());
+    private boolean canClipExcludeAnyProjectionPage(WordMask globalSurvivors, int cut, int rowsConsumed, long rowGroupRowCount) {
+        if (preloadedMetadata == null || projectionOnlyColumnPaths.isEmpty()) {
+            return false;
+        }
+        boolean excludesAny = false;
+        for (String path : projectionOnlyColumnPaths) {
+            OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
+            if (oi == null) {
+                continue;
+            }
+            if (isValidOffsetIndex(oi, rowGroupRowCount) == false) {
+                return false;
+            }
+            int pageCount = oi.getPageCount();
+            if (pageCount <= 1 || excludesAny) {
+                continue;
+            }
+            for (int p = 0; p < pageCount; p++) {
+                long pageStart = oi.getFirstRowIndex(p);
+                if (pageStart >= rowsConsumed) {
+                    break;
+                }
+                long pageEnd = (p + 1 < pageCount) ? oi.getFirstRowIndex(p + 1) : rowGroupRowCount;
+                if (pageEnd <= cut) {
+                    continue;
+                }
+                if (globalSurvivors.hasAnySetBit((int) pageStart, (int) Math.min(pageEnd, cut)) == false
+                    && globalSurvivors.hasAnySetBit((int) Math.max(pageStart, cut), (int) Math.min(pageEnd, rowsConsumed))) {
+                    excludesAny = true;
+                    break;
+                }
+            }
+        }
+        return excludesAny;
+    }
+
+    static boolean isValidOffsetIndex(OffsetIndex oi, long rowGroupRowCount) {
+        int pageCount = oi.getPageCount();
+        if (pageCount <= 0 || rowGroupRowCount <= 0 || oi.getFirstRowIndex(0) != 0) {
+            return false;
+        }
+        long prevStart = 0L;
+        for (int p = 1; p < pageCount; p++) {
+            long pageStart = oi.getFirstRowIndex(p);
+            if (pageStart <= prevStart || pageStart >= rowGroupRowCount) {
+                return false;
+            }
+            prevStart = pageStart;
+        }
         return true;
+    }
+
+    private boolean clipReducesActualProjectionReads(BlockMetaData block, RowRanges unclipped, RowRanges clipped, long rowGroupRowCount) {
+        if (clipped.shouldDiscard()) {
+            return false;
+        }
+        List<CoalescedRangeReader.ByteRange> clippedPageRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+            block,
+            clipped,
+            preloadedMetadata,
+            rowGroupOrdinal,
+            projectionOnlyColumnPaths,
+            rowGroupRowCount
+        );
+        long decodeBytes = 0L;
+        if (currentGroupHold != null) {
+            decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, projectionOnlyColumnPaths);
+            long clippedPrefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(clippedPageRanges);
+            long clippedAdmitBytes = ParquetDecodeWorkingSet.admitTotal(clippedPrefetchBytes, decodeBytes);
+            if (phase2FetchRanges(clipped, clippedAdmitBytes, currentGroupHold.remaining()) == null) {
+                return false;
+            }
+        }
+        List<CoalescedRangeReader.ByteRange> baselineRanges;
+        if (unclipped.shouldDiscard()) {
+            baselineRanges = ColumnChunkPrefetcher.computeColumnChunkRanges(block, projectionOnlyColumnPaths);
+        } else {
+            baselineRanges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                unclipped,
+                preloadedMetadata,
+                rowGroupOrdinal,
+                projectionOnlyColumnPaths,
+                rowGroupRowCount
+            );
+            if (currentGroupHold != null) {
+                long unclippedPrefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(baselineRanges);
+                long unclippedAdmitBytes = ParquetDecodeWorkingSet.admitTotal(unclippedPrefetchBytes, decodeBytes);
+                if (phase2FetchRanges(unclipped, unclippedAdmitBytes, currentGroupHold.remaining()) == null) {
+                    return false;
+                }
+            }
+        }
+        return ColumnChunkPrefetcher.computeMergedRangeBytes(clippedPageRanges) < ColumnChunkPrefetcher.computeMergedRangeBytes(
+            baselineRanges
+        );
     }
 
     /**
@@ -1674,8 +2901,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private BatchPredicateResult decodePredicateBatch(int rowsToRead, int rowsConsumedSoFar, WordMask globalSurvivors) {
         Block[] predicateBlocks = new Block[attributes.size()];
-        Map<String, Block> predicateBlockMap = new HashMap<>();
         try {
+            if (stagedPredicateEval) {
+                StagedPredicateResult result = evaluateStagedPredicates(predicateBlocks, rowsToRead, dictionaryBitmapsForCurrentRowGroup());
+                int survivorCount = result.finalCount();
+                int[] positions = result.finalPositions();
+                if (survivorCount == rowsToRead) {
+                    globalSurvivors.setRange(rowsConsumedSoFar, rowsConsumedSoFar + rowsToRead);
+                } else if (survivorCount > 0) {
+                    for (int j = 0; j < survivorCount; j++) {
+                        globalSurvivors.set(rowsConsumedSoFar + positions[j]);
+                    }
+                }
+                return new BatchPredicateResult(predicateBlocks, positions, survivorCount);
+            }
+            Map<String, Block> predicateBlockMap = new HashMap<>();
             for (int col = 0; col < columnInfos.length; col++) {
                 if (isPredicateColumn[col] == false) {
                     continue;
@@ -1718,28 +2958,200 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // and survivorCount==rowsToRead) we keep the full-size blocks as-is.
             if (positions != null) {
                 for (int col = 0; col < columnInfos.length; col++) {
-                    if (isPredicateColumn[col] && predicateBlocks[col] != null) {
-                        predicateBlocks[col] = PageColumnReader.filterBlock(predicateBlocks[col], positions, survivorCount, blockFactory);
+                    Block source = predicateBlocks[col];
+                    if (isPredicateColumn[col] && source != null) {
+                        Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+                        if (filtered != source) {
+                            predicateBlocks[col] = filtered;
+                            source.close();
+                        }
                     }
                 }
             } else if (survivorCount == 0) {
                 // Nothing survives: drop the predicate blocks; the batch contributes 0 rows.
                 for (int col = 0; col < columnInfos.length; col++) {
-                    if (predicateBlocks[col] != null) {
-                        predicateBlocks[col].close();
+                    Block block = predicateBlocks[col];
+                    if (block != null) {
                         predicateBlocks[col] = null;
+                        block.close();
                     }
                 }
             }
             return new BatchPredicateResult(predicateBlocks, positions, survivorCount);
-        } catch (RuntimeException e) {
-            Releasables.closeExpectNoException(predicateBlocks);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
         }
     }
 
+    /**
+     * Evaluates {@link #evalStages} in order so non-cast predicates (and eager LIST columns) run
+     * before deferred scalar cast predicate columns and each cast stage narrows survivors before
+     * the next cast column is decoded. Compacts previously decoded blocks lazily when a later
+     * stage reads them or once after the final stage, keeping block copies linear across
+     * independent stages. Shared by both single-phase ({@link #nextWithLateMaterialization}) and
+     * two-phase ({@link #decodePredicateBatch}) paths.
+     */
+    private StagedPredicateResult evaluateStagedPredicates(Block[] blocks, int rowsToRead, Map<Expression, boolean[]> dictCache) {
+        int survivorCount = rowsToRead;
+        int[] positions = null;
+        int[][] blockSourcePositions = new int[blocks.length][];
+        Map<String, Block> stageBlockMap = new HashMap<>();
+        for (EvalStage stage : evalStages) {
+            if (survivorCount == 0) {
+                for (int col : stage.newColumns()) {
+                    if (pageColumnReaders != null && pageColumnReaders[col] != null) {
+                        pageColumnReaders[col].skipRows(rowsToRead);
+                    }
+                }
+                continue;
+            }
+            for (int col : stage.newColumns()) {
+                ColumnInfo info = columnInfos[col];
+                if (info == null) {
+                    blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
+                } else if (positions == null) {
+                    blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
+                } else {
+                    blocks[col] = pageColumnReaders[col].readSurvivors(rowsToRead, blockFactory, positions, survivorCount);
+                }
+                blockSourcePositions[col] = positions;
+            }
+            stageBlockMap.clear();
+            for (int col : stage.requiredColumns()) {
+                Block b = blocks[col];
+                if (b.getPositionCount() > survivorCount) {
+                    int[] localPos = localPositions(blockSourcePositions[col], positions, survivorCount);
+                    Block filtered = PageColumnReader.filterBlockKeepSource(b, localPos, survivorCount, blockFactory);
+                    if (filtered != b) {
+                        blocks[col] = filtered;
+                        b.close();
+                        b = filtered;
+                    }
+                    blockSourcePositions[col] = positions;
+                }
+                stageBlockMap.put(attributes.get(col).name(), b);
+            }
+            WordMask stageMask = pushedExpressions.evaluateExpressions(
+                stage.expressions(),
+                stageBlockMap,
+                survivorCount,
+                survivorMask,
+                dictCache
+            );
+            if (stageMask != null) {
+                int nextCount = stageMask.popCount();
+                if (nextCount < survivorCount) {
+                    if (nextCount == 0) {
+                        for (int col = 0; col < blocks.length; col++) {
+                            if (blocks[col] != null) {
+                                Block b = blocks[col];
+                                blocks[col] = null;
+                                blockSourcePositions[col] = null;
+                                b.close();
+                            }
+                        }
+                        survivorCount = 0;
+                        positions = null;
+                    } else {
+                        int[] stagePositions = stageMask.survivingPositions();
+                        if (positions == null) {
+                            positions = stagePositions;
+                        } else {
+                            int[] composed = UninitializedArrays.newIntArray(nextCount);
+                            for (int j = 0; j < nextCount; j++) {
+                                composed[j] = positions[stagePositions[j]];
+                            }
+                            positions = composed;
+                        }
+                        survivorCount = nextCount;
+                    }
+                }
+            }
+        }
+        if (survivorCount > 0 && positions != null) {
+            for (int col = 0; col < blocks.length; col++) {
+                Block b = blocks[col];
+                if (b != null && b.getPositionCount() > survivorCount) {
+                    int[] localPos = localPositions(blockSourcePositions[col], positions, survivorCount);
+                    Block filtered = PageColumnReader.filterBlockKeepSource(b, localPos, survivorCount, blockFactory);
+                    if (filtered != b) {
+                        blocks[col] = filtered;
+                        b.close();
+                    }
+                }
+            }
+        }
+        return new StagedPredicateResult(positions, survivorCount);
+    }
+
+    private static int[] localPositions(@Nullable int[] blockSourcePositions, int[] targetPositions, int targetCount) {
+        if (blockSourcePositions == null) {
+            return targetPositions;
+        }
+        int[] local = UninitializedArrays.newIntArray(targetCount);
+        int srcIdx = 0;
+        int srcLen = blockSourcePositions.length;
+        for (int i = 0; i < targetCount; i++) {
+            int target = targetPositions[i];
+            while (srcIdx < srcLen && blockSourcePositions[srcIdx] < target) {
+                srcIdx++;
+            }
+            assert srcIdx < srcLen && blockSourcePositions[srcIdx] == target
+                : "target position [" + target + "] missing from block source positions";
+            local[i] = srcIdx;
+            srcIdx++;
+        }
+        return local;
+    }
+
     /** Result of decoding and filtering a single predicate-column batch under two-phase. */
     private record BatchPredicateResult(Block[] compactedPredicateBlocks, int[] survivorPositions, int survivorCount) {}
+
+    /**
+     * Predicate-decode output held while Phase-2 I/O is in flight on the group reservation.
+     * {@code triviallyPasses} merges Phase-1 chunks with Phase-2 instead of building
+     * {@link TwoPhaseRowGroup}.
+     */
+    private static final class Phase2Pending {
+        private final BlockMetaData block;
+        private final List<Block[]> predicateBatches;
+        private final List<int[]> survivorPositionsPerBatch;
+        private final int[] survivorCountsPerBatch;
+        private final int[] sourceRowsPerBatch;
+        private final long totalSurvivors;
+        @Nullable
+        private final RowRanges survivorRanges;
+        private final boolean usePageFiltering;
+        private final long rowGroupRowCount;
+        private final boolean triviallyPasses;
+        @Nullable
+        private NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> phase1Chunks;
+
+        private Phase2Pending(
+            BlockMetaData block,
+            List<Block[]> predicateBatches,
+            List<int[]> survivorPositionsPerBatch,
+            int[] survivorCountsPerBatch,
+            int[] sourceRowsPerBatch,
+            long totalSurvivors,
+            @Nullable RowRanges survivorRanges,
+            boolean usePageFiltering,
+            long rowGroupRowCount,
+            boolean triviallyPasses
+        ) {
+            this.block = block;
+            this.predicateBatches = predicateBatches;
+            this.survivorPositionsPerBatch = survivorPositionsPerBatch;
+            this.survivorCountsPerBatch = survivorCountsPerBatch;
+            this.sourceRowsPerBatch = sourceRowsPerBatch;
+            this.totalSurvivors = totalSurvivors;
+            this.survivorRanges = survivorRanges;
+            this.usePageFiltering = usePageFiltering;
+            this.rowGroupRowCount = rowGroupRowCount;
+            this.triviallyPasses = triviallyPasses;
+        }
+    }
 
     /**
      * Variant of {@link #prepareTwoPhaseRowGroup} for the trivially-passes case: every row matches
@@ -1748,26 +3160,206 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * merge them into a unified row-group store so {@link #nextStandard} can read all columns from
      * a single store.
      */
-    private void prepareTwoPhaseTriviallyPassesRowGroup(
+    private boolean prepareTwoPhaseTriviallyPassesRowGroup(
         BlockMetaData block,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> phase1Chunks
     ) {
-        ColumnChunkPrefetcher.PrefetchedChunks phase2Result = fetchPhase2Chunks(
-            block,
-            null,
-            "Trivially-passes Phase-2 fetch failed for row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]"
+        phase2Pending = new Phase2Pending(block, List.of(), List.of(), new int[0], new int[0], 0L, null, false, block.getRowCount(), true);
+        phase2Pending.phase1Chunks = phase1Chunks;
+        if (startPhase2Fetch(block, null)) {
+            return false;
+        }
+        return completePhase2();
+    }
+
+    /**
+     * Starts Phase-2 I/O without joining. Returns {@code true} when {@link #waitForReady()} should
+     * park (GET still in flight). Uses the group reservation already held; never {@code admitAsync}.
+     * Filtered phase 2 that would exceed leftover reservation fetches full chunks instead — they
+     * fit {@code max(P1, P2 full)}, and the filtered page store can slice survivor pages from a
+     * covering chunk. A retry whose leftover was already dropped by a failed alloc may still
+     * launch over {@code remaining}; that shortfall is bounded by the original reservation.
+     * Retarget and the GET launch run on this thread with no park between them.
+     */
+    private boolean startPhase2Fetch(BlockMetaData block, @Nullable RowRanges rowRanges) {
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        long prefetchBytes = phaseIoBytes(block, projectionOnlyColumnPaths, rowRanges);
+        Set<String> decodeColumns = currentRowGroupTriviallyPasses ? projectedColumnPaths : projectionOnlyColumnPaths;
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, decodeColumns);
+        long phase2Bytes = ParquetDecodeWorkingSet.admitTotal(prefetchBytes, decodeBytes);
+        RowGroupIo lease = leaseFor(rowGroupOrdinal);
+        ParquetIoWatermark.AdmitHold hold = currentGroupHold;
+        RowRanges fetchRanges = rowRanges;
+        if (hold != null) {
+            if (rowRanges == null) {
+                assert phase2Bytes <= hold.bytes()
+                    : "phase-2 full fetch " + phase2Bytes + " exceeds reservation " + hold.bytes() + " in " + fileLocation;
+            }
+            long remaining = hold.remaining();
+            fetchRanges = phase2FetchRanges(rowRanges, phase2Bytes, remaining);
+            if (fetchRanges == null && rowRanges != null) {
+                prefetchBytes = phaseIoBytes(block, projectionOnlyColumnPaths, null);
+                phase2Bytes = ParquetDecodeWorkingSet.admitTotal(prefetchBytes, decodeBytes);
+            }
+            if (phase2Bytes > remaining) {
+                assert phase2Bytes <= hold.bytes()
+                    : "phase-2 shortfall "
+                        + (phase2Bytes - remaining)
+                        + " exceeds first-attempt bytes "
+                        + (hold.bytes() - remaining)
+                        + " in "
+                        + fileLocation;
+                warnPhase2Shortfall(phase2Bytes, remaining, hold.bytes());
+                phase2TrimGrowths++;
+                logger.debug("phase-2 fetch [{}] exceeds remaining reservation [{}] in [{}]", phase2Bytes, remaining, fileLocation);
+            } else {
+                retargetGroupHold(phase2Bytes);
+            }
+        }
+        launchPhase2Io(block, fetchRanges, lease, watermark, hold, decodeBytes);
+        return phase2Future != null && phase2Future.isDone() == false;
+    }
+
+    /**
+     * Phase-2 GET ranges. Null means full chunks. Filtered ranges that do not fit leftover
+     * reservation fall back to full chunks: G1 rounding of many mid-size pages can exceed the
+     * one-region charge admission used for the merged chunk.
+     */
+    @Nullable
+    static RowRanges phase2FetchRanges(@Nullable RowRanges requested, long requestedBytes, long remaining) {
+        if (requested != null && requestedBytes > remaining) {
+            return null;
+        }
+        return requested;
+    }
+
+    private void warnPhase2Shortfall(long phase2Bytes, long remaining, long reservation) {
+        if (PHASE2_SHORTFALL_WARNED.compareAndSet(false, true) == false) {
+            return;
+        }
+        logger.warn(
+            "phase-2 fetch [{}] exceeds remaining reservation [{}] (shortfall [{}], original [{}]) for row group [{}] in [{}]",
+            phase2Bytes,
+            remaining,
+            phase2Bytes - remaining,
+            reservation,
+            rowGroupOrdinal,
+            fileLocation
         );
+    }
+
+    long phase2TrimGrowths() {
+        return phase2TrimGrowths;
+    }
+
+    private void launchPhase2Io(
+        BlockMetaData block,
+        @Nullable RowRanges rowRanges,
+        RowGroupIo lease,
+        @Nullable ParquetIoWatermark watermark,
+        @Nullable ParquetIoWatermark.AdmitHold hold,
+        long decodeBytes
+    ) {
+        ParquetIoWatermark.ByteGate gate = hold != null ? ParquetIoWatermark.ByteGate.GROUP_HOLD : ParquetIoWatermark.ByteGate.UNGATED;
+        boolean reserved = hold != null;
+        try {
+            CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future = startPrefetchIo(
+                rowGroupOrdinal,
+                block,
+                projectionOnlyColumnPaths,
+                rowRanges,
+                lease,
+                watermark,
+                hold,
+                gate
+            );
+            if (hold != null) {
+                attachHoldToFuture(future, hold, decodeBytes, false);
+                reserved = false;
+                adoptDecodeBudget(watermark, decodeBytes);
+            }
+            phase2Future = future;
+            watchPrefetch(future);
+            if (future.isDone() == false) {
+                setPhase(ReadinessPhase.PHASE2_IO_PENDING);
+            }
+        } finally {
+            if (reserved) {
+                hold.drop();
+            }
+        }
+    }
+
+    private boolean completePhase2() {
+        Phase2Pending pending = phase2Pending;
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future = phase2Future;
+        if (pending == null || future == null) {
+            throw new IllegalStateException("Phase 2 completion without a pending fetch in [" + fileLocation + "]");
+        }
+        ColumnChunkPrefetcher.PrefetchedChunks result;
+        try {
+            result = future.getNow(null);
+        } catch (CompletionException | CancellationException e) {
+            Throwable unwrapped = unwrapPrefetchFailure(e);
+            if (unwrapped instanceof Error error) {
+                phase2Future = null;
+                closePhase2Pending();
+                releaseHeldGroup();
+                throw error;
+            }
+            phase2Future = null;
+            String failureContext = "Phase 2 prefetch failed for row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]";
+            RuntimeException asyncFailure = ParquetReadFailures.wrap(e, failureContext);
+            if (isCredentialsExpired(asyncFailure)) {
+                closePhase2Pending();
+                releaseHeldGroup();
+                abortPrefetchOnExpiredCredentials(asyncFailure, null, failureContext);
+            }
+            if (storageObject != null && storageObject.supportsNativeAsync() && isCredentialsExpired(asyncFailure) == false) {
+                if (phase2Retried) {
+                    closePhase2Pending();
+                    releaseHeldGroup();
+                    throw asyncFailure;
+                }
+                phase2Retried = true;
+                prefetchFailed();
+                logger.debug(() -> Strings.format("%s; retrying Phase 2", failureContext), asyncFailure);
+                startPhase2Fetch(pending.block, pending.usePageFiltering ? pending.survivorRanges : null);
+                return false;
+            }
+            closePhase2Pending();
+            releaseHeldGroup();
+            throw asyncFailure;
+        }
+        phase2Future = null;
+        if (result == null) {
+            closePhase2Pending();
+            releaseHeldGroup();
+            throw new IllegalStateException("Phase 2 future completed without chunks in [" + fileLocation + "]");
+        }
+        try {
+            if (pending.triviallyPasses) {
+                finishTrivialPhase2(pending, result);
+            } else {
+                finishFilteredPhase2(pending, result);
+            }
+        } catch (Throwable t) {
+            closePhase2Pending();
+            releaseHeldGroup();
+            throw t;
+        }
+        phase2Pending = null;
+        setPhase(ReadinessPhase.DECODING);
+        return rowsRemainingInGroup > 0;
+    }
+
+    private void finishTrivialPhase2(Phase2Pending pending, ColumnChunkPrefetcher.PrefetchedChunks phase2Result) {
         Releasable phase2Releasable = phase2Result.release();
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> merged;
         try {
-            // Both phases fetched disjoint columns (predicate vs. projection-only), so file
-            // offsets cannot collide.
             merged = new TreeMap<>();
-            merged.putAll(phase1Chunks);
+            merged.putAll(pending.phase1Chunks);
             merged.putAll(phase2Result.chunks());
-            // Compose the Phase-1 (still live in currentChunksReleasable) and Phase-2
-            // releasables so both sets of chunks are freed at the next row-group rollover.
-            // Keep this assignment last: before it succeeds, this guard alone owns Phase 2.
             Releasable phase1Releasable = currentChunksReleasable;
             assert phase1Releasable != null : "trivially-passes Phase 1 must remain owned while Phase 2 is fetched";
             currentChunksReleasable = () -> Releasables.close(phase1Releasable, phase2Releasable);
@@ -1776,7 +3368,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             throw t;
         }
         rowGroup = PrefetchedRowGroupBuilder.build(
-            block,
+            pending.block,
             rowGroupOrdinal,
             projectedSchema,
             projectedColumnPaths,
@@ -1784,106 +3376,269 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             preloadedMetadata,
             merged,
             codecFactory,
-            breaker
+            breaker,
+            decodeBudgetOrNoop()
         );
         rowsRemainingInGroup = rowGroup.getRowCount();
         initColumnReaders(null);
     }
 
-    /**
-     * Fetches the Phase-2 (projection-only) chunks for the current row group and builds the
-     * projection {@link PrefetchedPageReadStore}. A failed asynchronous fetch is retried with
-     * breaker-accounted synchronous I/O after pending speculative reservations have been drained.
-     * Breaker accounting for the fetched bytes is tracked by the DirectReadBuffers inside the
-     * returned releasable.
-     *
-     * @param block metadata for the row group
-     * @param survivorRanges row ranges of survivors as produced by {@link WordMaskRowRangesConverter}
-     * @param usePageFiltering when {@code true}, only pages overlapping {@code survivorRanges}
-     *            are fetched; when {@code false}, full column chunks are fetched (i.e., page
-     *            filtering would not pay off because survivors are too dense or fragmented)
-     */
-    private PrefetchedPageReadStore fetchProjectionPhase(BlockMetaData block, RowRanges survivorRanges, boolean usePageFiltering) {
-        ColumnChunkPrefetcher.PrefetchedChunks result = fetchPhase2Chunks(
-            block,
-            usePageFiltering ? survivorRanges : null,
-            "Phase 2 prefetch failed for row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]"
-        );
+    private void finishFilteredPhase2(Phase2Pending pending, ColumnChunkPrefetcher.PrefetchedChunks result) {
         Releasable phase2Releasable = result.release();
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks;
         try {
             chunks = result.chunks();
-            // The Phase-2 chunks' breaker-accounted memory is the sole I/O accounting for this
-            // row group's projection columns. Phase 1 was already released after predicate
-            // decode; assert before installing the new owner so a failed assertion still closes
-            // Phase 2 through this transfer guard.
-            assert currentChunksReleasable == null : "Phase-1 releasable must be closed before fetchProjectionPhase overwrites it";
+            assert currentChunksReleasable == null : "Phase-1 releasable must be closed before Phase 2 overwrites it";
             currentChunksReleasable = phase2Releasable;
         } catch (Throwable t) {
             closeAndSuppress(phase2Releasable, t);
             throw t;
         }
-        return PrefetchedRowGroupBuilder.build(
-            block,
+        if (pending.usePageFiltering) {
+            twoPhaseRowGroupsWithPageSkipping++;
+        } else {
+            twoPhaseRowGroupsFullProjectionFetch++;
+        }
+        PrefetchedPageReadStore projectionStore = PrefetchedRowGroupBuilder.build(
+            pending.block,
             rowGroupOrdinal,
             projectedSchema,
             projectionOnlyColumnPaths,
-            usePageFiltering ? survivorRanges : null,
+            pending.usePageFiltering ? pending.survivorRanges : null,
             preloadedMetadata,
             chunks,
             codecFactory,
-            breaker
+            breaker,
+            decodeBudgetOrNoop()
+        );
+        TwoPhaseRowGroup state = new TwoPhaseRowGroup(
+            pending.predicateBatches,
+            pending.survivorPositionsPerBatch,
+            pending.survivorCountsPerBatch,
+            pending.sourceRowsPerBatch,
+            pending.totalSurvivors,
+            projectionStore,
+            pending.usePageFiltering ? pending.survivorRanges : null
+        );
+        this.twoPhase = state;
+        rowsRemainingInGroup = pending.rowGroupRowCount;
+        rowGroup = projectionStore;
+        initProjectionColumnReaders(state.survivorRowRanges());
+    }
+
+    /**
+     * Local/fallback sync GET. Keep a successful {@link ParquetIoWatermark#tryAdmit} through the
+     * GET as {@code GROUP_HOLD} so two local scans cannot stack past the cap. Refuse starts a
+     * ticket and parks; do not fetch ungated after dropping the probe hold.
+     */
+    private RequiredSyncAdmit admitRequiredSync(
+        BlockMetaData block,
+        Set<String> columns,
+        @Nullable RowRanges rowRanges,
+        long prefetchBytes
+    ) {
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, columns);
+        boolean twoPhasePred = useTwoPhase && currentRowGroupTriviallyPasses == false;
+        GroupAdmitBytes sizes = groupAdmitBytes(prefetchBytes, decodeBytes, block, twoPhasePred);
+        if (watermark == null || sizes.reservation() <= 0L) {
+            return RequiredSyncAdmit.proceed(null);
+        }
+        ParquetIoWatermark.AdmitHold hold = watermark.tryAdmit(sizes.reservation());
+        if (hold != null) {
+            return RequiredSyncAdmit.proceed(hold);
+        }
+        startRequiredGroupTicket(
+            rowGroupOrdinal,
+            block,
+            columns,
+            rowRanges,
+            decodeBytes,
+            sizes.reservation(),
+            sizes.queueBytes(),
+            twoPhasePred
+        );
+        return RequiredSyncAdmit.PARK;
+    }
+
+    /**
+     * After a local-disk {@code fetchSync}, keep the decode slice on the hold until group
+     * release. A failed GET drops the whole ticket so leftover I/O does not stick.
+     */
+    private void settleSyncAdmit(RequiredSyncAdmit syncAdmit, BlockMetaData block, Set<String> columns, boolean keepDecode) {
+        if (keepDecode == false || syncAdmit.hold() == null) {
+            syncAdmit.drop();
+            return;
+        }
+        long decodeBytes = ParquetDecodeWorkingSet.estimateBytes(block, columns);
+        if (useTwoPhase && currentRowGroupTriviallyPasses == false) {
+            adoptGroupHold(syncAdmit.hold(), formatReader.ioWatermark(), decodeBytes);
+            return;
+        }
+        syncAdmit.hold().dropIoRemainder(decodeBytes);
+        adoptGroupHold(syncAdmit.hold(), formatReader.ioWatermark(), decodeBytes);
+    }
+
+    private record RequiredSyncAdmit(@Nullable ParquetIoWatermark.AdmitHold hold, boolean park) {
+        private static final RequiredSyncAdmit PARK = new RequiredSyncAdmit(null, true);
+
+        private static RequiredSyncAdmit proceed(@Nullable ParquetIoWatermark.AdmitHold hold) {
+            return new RequiredSyncAdmit(hold, false);
+        }
+
+        private ParquetIoWatermark.ByteGate gate() {
+            return hold == null ? ParquetIoWatermark.ByteGate.UNGATED : ParquetIoWatermark.ByteGate.GROUP_HOLD;
+        }
+
+        private void drop() {
+            if (hold != null) {
+                hold.drop();
+            }
+        }
+    }
+
+    /**
+     * One re-ticket on a transient GET miss for async storage. A second miss fails like Phase 2
+     * instead of joining look-ahead and {@code fetchSync} on {@code esql_worker}. Local disk
+     * still falls through to {@code drainForFallback} + {@code fetchSync}. An empty queue after
+     * {@link #revokeOvershootOnPark} is not a GET miss — re-issue without spending the retry.
+     * A dominated discard, {@code noFurtherCandidates}, or {@code budgetExhausted} is
+     * {@link ReticketOutcome#SKIP} so the caller continues instead of treating a successful
+     * skip as a GET miss.
+     */
+    private ReticketOutcome retryOrFailRequiredGroupMiss(PendingPrefetchSelection prefetch) {
+        if (storageObject == null || storageObject.supportsNativeAsync() == false) {
+            return ReticketOutcome.FAIL;
+        }
+        boolean consumeRetry = prefetch.isTransientMiss();
+        ReticketOutcome outcome = reticketCurrentGroup(prefetch, consumeRetry);
+        if (outcome != ReticketOutcome.FAIL) {
+            return outcome;
+        }
+        if (consumeRetry) {
+            RuntimeException failure = prefetch.takeTransientFailure();
+            if (failure != null) {
+                throw failure;
+            }
+        }
+        throw new ElasticsearchException(
+            "async storage I/O failed for required row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]"
         );
     }
 
-    private ColumnChunkPrefetcher.PrefetchedChunks fetchPhase2Chunks(
-        BlockMetaData block,
-        @Nullable RowRanges rowRanges,
-        String failureContext
-    ) {
+    /**
+     * Re-issues the current group's ticket/GET. Outstanding work is {@link ReticketOutcome#WORK}.
+     * Empty after fill is {@link ReticketOutcome#SKIP} when the group is no longer required
+     * (dominated, no further candidates, or the row budget is spent) so a real GET miss stays
+     * {@link ReticketOutcome#FAIL}. A second transient miss returns {@code FAIL} without a skip
+     * re-check — that bookkeeping must not hide a failed GET.
+     */
+    private ReticketOutcome reticketCurrentGroup(PendingPrefetchSelection prefetch, boolean consumeRetry) {
+        if (storageObject == null || storageObject.supportsNativeAsync() == false) {
+            return ReticketOutcome.FAIL;
+        }
+        if (consumeRetry) {
+            if (groupPrefetchRetried) {
+                return ReticketOutcome.FAIL;
+            }
+            groupPrefetchRetried = true;
+        }
+        cancelPendingPrefetch();
+        // Cancel/release staged skips without joining in-flight GETs on esql_worker.
+        // close() is idempotent: the caller's try-with-resources is then a no-op.
+        prefetch.close();
+        fillPrefetchQueue(rowGroupOrdinal, true);
+        consumeGrantedIo();
+        if (pendingTicket != null || grantedIo != null || queuedPrefetchFor(rowGroupOrdinal)) {
+            return ReticketOutcome.WORK;
+        }
+        if (currentGroupNoLongerRequired()) {
+            return ReticketOutcome.SKIP;
+        }
+        return ReticketOutcome.FAIL;
+    }
+
+    private boolean currentGroupNoLongerRequired() {
+        if (budgetExhausted()) {
+            return true;
+        }
+        if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
+            return true;
+        }
+        List<BlockMetaData> rowGroups = reader.getRowGroups();
+        return rowGroupOrdinal >= 0 && rowGroupOrdinal < rowGroups.size() && rowGroupDominatedByThreshold(rowGroups.get(rowGroupOrdinal));
+    }
+
+    private void closePhase2Pending() {
+        Phase2Pending pending = phase2Pending;
+        phase2Pending = null;
+        if (pending == null) {
+            return;
+        }
+        for (Block[] arr : pending.predicateBatches) {
+            Releasables.closeExpectNoException(arr);
+        }
+    }
+
+    private void releasePhase2Future(CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future) {
+        if (future == null) {
+            return;
+        }
+        FutureUtils.cancel(future);
         try {
-            CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future = rowRanges == null
-                ? ColumnChunkPrefetcher.prefetchAsync(storageObject, block, projectionOnlyColumnPaths, breaker)
-                : ColumnChunkPrefetcher.prefetchAsync(
-                    storageObject,
-                    block,
-                    projectionOnlyColumnPaths,
-                    rowRanges,
-                    preloadedMetadata,
-                    rowGroupOrdinal,
-                    block.getRowCount(),
-                    breaker
-                );
-            return future.join();
-        } catch (Exception joinFailure) {
-            // Classify before retrying so a CompletionException-wrapped Error cannot be hidden by
-            // a successful synchronous retry.
-            RuntimeException asyncFailure = ParquetReadFailures.wrap(joinFailure, failureContext);
-            prefetchFailed();
-            logger.debug(() -> Strings.format("%s; retrying with synchronous I/O", failureContext), asyncFailure);
-            try {
-                // This drains only the speculative queue. It never touches
-                // currentChunksReleasable, so the trivially-passes path can keep Phase 1 live.
-                drainPendingPrefetches(detachPendingPrefetches());
-                return rowRanges == null
-                    ? ColumnChunkPrefetcher.fetchSync(storageObjectForFallback(), block, projectionOnlyColumnPaths, breaker)
-                    : ColumnChunkPrefetcher.fetchSync(
-                        storageObjectForFallback(),
-                        block,
-                        projectionOnlyColumnPaths,
-                        rowRanges,
-                        preloadedMetadata,
-                        rowGroupOrdinal,
-                        block.getRowCount(),
-                        breaker
-                    );
-            } catch (Throwable retryFailure) {
-                if (retryFailure != asyncFailure) {
-                    retryFailure.addSuppressed(asyncFailure);
-                }
-                throw retryFailure;
+            ColumnChunkPrefetcher.PrefetchedChunks chunks = future.getNow(null);
+            if (chunks != null) {
+                chunks.release().close();
+            }
+        } catch (CompletionException | CancellationException ignored) {
+            // Cancelled or failed GET produced no chunks. prefetchCoalesced releases buffers
+            // when complete() loses to cancel.
+        }
+    }
+
+    private boolean currentPrefetchInFlight(int ordinal) {
+        PendingPrefetch head = pendingPrefetches.peekFirst();
+        return head != null && head.ordinal() == ordinal && head.future().isDone() == false;
+    }
+
+    private boolean queuedPrefetchFor(int ordinal) {
+        for (PendingPrefetch pending : pendingPrefetches) {
+            if (pending.ordinal() == ordinal) {
+                return true;
             }
         }
+        return false;
+    }
+
+    /**
+     * Row group {@link #advanceRowGroup()} will open next. A failed or in-flight current group
+     * must be retried before {@link #rowGroupOrdinal} advances; {@link #isReadyNow()} uses the
+     * same ordinal so a completed re-ticket GET cannot be missed. Threshold-dominated groups are
+     * skipped even when their prefetch is still queued: pinning to them spins in
+     * {@link #advanceRowGroup()} ({@code continue} after {@link #rowGroupDominatedByThreshold})
+     * while {@link #isReadyNow()} stays true on the completed stale future.
+     */
+    private int neededRowGroupOrdinal() {
+        int ordinal;
+        if (rowGroup == null
+            && rowGroupOrdinal >= 0
+            && (pendingTicket != null
+                || grantedIo != null
+                || currentPrefetchInFlight(rowGroupOrdinal)
+                || queuedPrefetchFor(rowGroupOrdinal))) {
+            ordinal = rowGroupOrdinal;
+        } else {
+            ordinal = nextSurvivingRowGroupOrdinal(rowGroupOrdinal + 1);
+        }
+        return skipThresholdDominated(ordinal);
+    }
+
+    private int skipThresholdDominated(int ordinal) {
+        List<BlockMetaData> rowGroups = reader.getRowGroups();
+        while (ordinal < rowGroups.size() && rowGroupDominatedByThreshold(rowGroups.get(ordinal))) {
+            ordinal = nextSurvivingRowGroupOrdinal(ordinal + 1);
+        }
+        return ordinal;
     }
 
     private static void closeAndSuppress(Releasable releasable, Throwable failure) {
@@ -1910,6 +3665,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         closePageColumnReaders();
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
+        listColumnReaders = null;
+        validateListExhaustion = false;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null
                 && columnInfos[i].isRowPosition() == false
@@ -1917,7 +3674,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
-                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], null, coercionWarnings());
+                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], null, coercionWarnings(), warningSink);
             }
         }
         // Sink intentionally not armed: see Javadoc above.
@@ -1937,6 +3694,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         closePageColumnReaders();
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
+        listColumnReaders = null;
+        validateListExhaustion = false;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null
                 && columnInfos[i].isRowPosition() == false
@@ -1944,10 +3703,36 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
-                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], survivorRowRanges, coercionWarnings());
+                RowRanges readerRanges = allProjectionPagesPresent(String.join(".", desc.getPath()), survivorRowRanges)
+                    ? null
+                    : survivorRowRanges;
+                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], readerRanges, coercionWarnings(), warningSink);
             }
         }
         // Sink intentionally not armed: see Javadoc above.
+    }
+
+    private boolean allProjectionPagesPresent(String path, @Nullable RowRanges survivorRowRanges) {
+        if (survivorRowRanges == null || survivorRowRanges.isAll() || preloadedMetadata == null) {
+            return true;
+        }
+        OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
+        if (oi == null) {
+            return true;
+        }
+        int pageCount = oi.getPageCount();
+        long rowGroupRowCount = rowGroup.getRowCount();
+        if (isValidOffsetIndex(oi, rowGroupRowCount) == false) {
+            return false;
+        }
+        for (int p = 0; p < pageCount; p++) {
+            long pageStart = oi.getFirstRowIndex(p);
+            long pageEnd = (p + 1 < pageCount) ? oi.getFirstRowIndex(p + 1) : rowGroupRowCount;
+            if (survivorRowRanges.overlaps(pageStart, pageEnd) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -1986,17 +3771,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
-        // holds a ref-counted BytesRefArray (the cached dictionary) that must be released here.
-        // Pages already emitted are unaffected: they own their own BytesRefArrayVector wrappers,
-        // which hold independent refs to the underlying array.
+        // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
+        // Pages already emitted are unaffected: they keep the vector alive via their own refs.
         closePageColumnReaders();
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
+        listColumnReaders = null;
+        validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
-                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], currentRowRanges, coercionWarnings());
+                pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], currentRowRanges, coercionWarnings(), warningSink);
             }
         }
         // Arm the sink only when this batch will be processed by nextStandard, which is the only
@@ -2019,9 +3805,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 createdBy
             );
             columnReaders = new ColumnReader[columnInfos.length];
+            listColumnReaders = new ParquetColumnDecoding.ListColumnReader[columnInfos.length];
             for (int i = 0; i < columnInfos.length; i++) {
                 if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() > 0) {
                     columnReaders[i] = store.getColumnReader(columnInfos[i].descriptor());
+                    listColumnReaders[i] = ParquetColumnDecoding.ListColumnReader.bind(
+                        columnReaders[i],
+                        columnInfos[i],
+                        listCorruptionHandler,
+                        attributes.get(i).name(),
+                        fileLocation,
+                        rowGroupOrdinal,
+                        rowsBeforeCurrentGroup
+                    );
                 }
             }
         }
@@ -2042,7 +3838,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * original throwable.
      */
     private PendingPrefetchSelection takePendingPrefetch(int expectedOrdinal) {
-        releaseCurrentReservation();
+        releaseHeldGroup();
         PendingPrefetchSelection selection = new PendingPrefetchSelection();
         try {
             while (pendingPrefetches.isEmpty() == false) {
@@ -2050,8 +3846,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (head.ordinal() == expectedOrdinal) {
                     break;
                 }
-                assert head.ordinal() <= expectedOrdinal
-                    : "prefetch queue has ordinal " + head.ordinal() + " > expected " + expectedOrdinal;
+                if (head.ordinal() > expectedOrdinal) {
+                    // Current group was not queued (zero-byte filtered ranges). Keep later work.
+                    return selection;
+                }
                 selection.stage(dequeuePending());
             }
 
@@ -2059,25 +3857,52 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 return selection;
             }
 
-            PendingPrefetch head = dequeuePending();
-            selection.stage(head);
-            boolean wasReady = head.future().isDone();
-            ColumnChunkPrefetcher.PrefetchedChunks result;
-            try {
-                result = head.future().join();
-            } catch (CompletionException | CancellationException e) {
-                String failureContext = "Prefetch failed for row group [" + expectedOrdinal + "] in [" + fileLocation + "]";
-                RuntimeException asyncFailure = ParquetReadFailures.wrap(e, failureContext);
-                logger.debug(() -> Strings.format("%s; falling back to synchronous I/O", failureContext), asyncFailure);
-                prefetchFailed();
+            PendingPrefetch head = pendingPrefetches.peekFirst();
+            if (head.future().isDone() == false) {
                 return selection;
             }
-            prefetchSucceeded(wasReady);
+            head = dequeuePending();
+            selection.stage(head);
+            ColumnChunkPrefetcher.PrefetchedChunks result;
+            try {
+                result = head.future().getNow(null);
+            } catch (CompletionException | CancellationException e) {
+                Throwable failure = unwrapPrefetchFailure(e);
+                if (failure instanceof Error error) {
+                    throw error;
+                }
+                if (failure instanceof TaskCancelledException cancelled) {
+                    throw cancelled;
+                }
+                Exception ex = failure instanceof Exception exception ? exception : e;
+                String failureContext = "Prefetch failed for row group [" + expectedOrdinal + "] in [" + fileLocation + "]";
+                if (isCredentialsExpired(ex)) {
+                    RuntimeException asyncFailure = ParquetReadFailures.wrap(ex, failureContext);
+                    abortPrefetchOnExpiredCredentials(asyncFailure, selection, failureContext);
+                }
+                if (e instanceof CancellationException || failure instanceof CancellationException) {
+                    // Revoke/close cancelled this GET. Not a storage miss — re-issue without
+                    // spending the group's one retry.
+                    prefetchFailed();
+                    return selection;
+                }
+                if (isTransientPrefetchFailure(ex instanceof CompletionException || ex instanceof CancellationException ? ex : e)) {
+                    RuntimeException asyncFailure = ParquetReadFailures.wrap(ex, failureContext);
+                    logger.debug(() -> Strings.format("%s; re-ticketing", failureContext), asyncFailure);
+                    prefetchFailed();
+                    selection.markTransientMiss(asyncFailure);
+                    return selection;
+                }
+                throw ex instanceof RuntimeException re ? re : new CompletionException(ex);
+            }
+            prefetchSucceeded();
             NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> data = result.chunks();
             logger.trace("Took [{}] prefetched column chunks for row group [{}] in [{}]", data.size(), expectedOrdinal, fileLocation);
             selection.unstage(head);
             currentChunksReleasable = result.release();
-            selection.select(data);
+            heldLease = head.lease() != null ? head.lease() : leaseFor(expectedOrdinal);
+            adoptGroupHold(head.hold(), head.watermark(), head.decodeBytes());
+            selection.select(data, head.fullProjection());
             return selection;
         } catch (Throwable t) {
             try {
@@ -2091,23 +3916,70 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    static boolean isCredentialsExpired(Throwable t) {
+        return ExceptionsHelper.unwrap(t, ExternalCredentialsExpiredException.class) != null;
+    }
+
+    private static Throwable unwrapPrefetchFailure(Throwable t) {
+        Throwable failure = t;
+        while (failure instanceof CompletionException completionException && completionException.getCause() != null) {
+            failure = completionException.getCause();
+        }
+        return failure;
+    }
+
+    // CompletionException-wrapped I/O can fall back; a bare/wrapped expiry cannot.
+    static boolean isTransientPrefetchFailure(Exception e) {
+        return (e instanceof CompletionException || e instanceof CancellationException) && isCredentialsExpired(e) == false;
+    }
+
+    private void abortPrefetchOnExpiredCredentials(
+        RuntimeException asyncFailure,
+        @Nullable PendingPrefetchSelection selection,
+        String failureContext
+    ) {
+        logger.debug(
+            () -> Strings.format("%s; session credentials expired, not falling back to synchronous I/O", failureContext),
+            asyncFailure
+        );
+        if (selection != null) {
+            selection.close();
+        }
+        abortExpiredPrefetches(asyncFailure, detachPendingPrefetches());
+    }
+
+    static void abortExpiredPrefetches(RuntimeException asyncFailure, ArrayDeque<PendingPrefetch> remaining) {
+        try {
+            cancelPendingPrefetches(remaining);
+        } catch (RuntimeException | AssertionError cleanupFailure) {
+            if (cleanupFailure != asyncFailure) {
+                asyncFailure.addSuppressed(cleanupFailure);
+            }
+        }
+        throw asyncFailure;
+    }
+
     private void prefetchFailed() {
         consecutiveNoStalls = 0;
         probing = true;
         prefetchDepth = 1;
     }
 
-    private void prefetchSucceeded(boolean wasReady) {
+    private void prefetchSucceeded() {
         if (probing) {
             probing = false;
             prefetchDepth = Math.max(prefetchDepth, prefetchDepthFloor);
+            ioParked = false;
+            return;
         }
+        boolean wasReady = ioParked == false;
+        ioParked = false;
         adaptPrefetchDepth(wasReady);
     }
 
     /**
-     * Adjusts {@link #prefetchDepth} based on whether the consumed prefetch future was already
-     * complete. A stall ({@code wasReady == false}) means the consumer outpaced the producer —
+     * Adjusts {@link #prefetchDepth} based on whether {@link #waitForReady()} parked for this
+     * group. A stall ({@code wasReady == false}) means the consumer outpaced the producer —
      * grow depth by {@link #PREFETCH_DEPTH_GROWTH} unless the circuit breaker is under pressure.
      * Unfiltered LIMIT still grows: {@link #limitPrefetchCovered()} is what stops extra groups
      * once the remaining budget is queued. Sustained no-stalls mean the queue is deep enough —
@@ -2190,6 +4062,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.prefetchByteBudget = prefetchByteBudget;
     }
 
+    /** Test-only: raise the count wish so {@link #fillLookaheadPrefetches} actually attempts a second group. */
+    void setPrefetchDepth(int depth) {
+        this.prefetchDepth = depth;
+    }
+
     /**
      * Test-only: cancel in-flight prefetches and refill from the next surviving ordinal after
      * the current row group. After construction that is the first group, so tests can inject a
@@ -2198,6 +4075,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     void refillPrefetchQueue() {
         cancelPendingPrefetch();
         fillPrefetchQueue(nextSurvivingRowGroupOrdinal(rowGroupOrdinal + 1));
+    }
+
+    /**
+     * Test-only: attempt more look-ahead without cancelling in-flight groups. Used to assert the
+     * node watermark refuses extra groups while the current overshoot is still held.
+     */
+    void fillLookaheadPrefetches() {
+        int fromOrdinal = pendingPrefetches.isEmpty()
+            ? nextSurvivingRowGroupOrdinal(rowGroupOrdinal + 1)
+            : nextSurvivingRowGroupOrdinal(pendingPrefetches.peekLast().ordinal() + 1);
+        fillPrefetchQueue(fromOrdinal);
     }
 
     private PendingPrefetch dequeuePending() {
@@ -2279,20 +4167,29 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     // Package-private for direct cleanup-contract tests.
     static void drainPendingPrefetches(ArrayDeque<PendingPrefetch> pendingPrefetches) {
-        Throwable firstReleaseFailure = drainPendingPrefetchQueue(pendingPrefetches, null);
+        drainPendingPrefetches(pendingPrefetches, Integer.MIN_VALUE);
+    }
+
+    static void drainPendingPrefetches(ArrayDeque<PendingPrefetch> pendingPrefetches, int keepOrdinal) {
+        Throwable firstReleaseFailure = drainPendingPrefetchQueue(pendingPrefetches, null, keepOrdinal);
         rethrowCleanupFailure(firstReleaseFailure);
     }
 
     private static void drainPendingPrefetches(
         ArrayDeque<PendingPrefetch> stagedPrefetches,
-        ArrayDeque<PendingPrefetch> remainingPrefetches
+        ArrayDeque<PendingPrefetch> remainingPrefetches,
+        int keepOrdinal
     ) {
-        Throwable firstReleaseFailure = drainPendingPrefetchQueue(stagedPrefetches, null);
-        firstReleaseFailure = drainPendingPrefetchQueue(remainingPrefetches, firstReleaseFailure);
+        Throwable firstReleaseFailure = drainPendingPrefetchQueue(stagedPrefetches, null, keepOrdinal);
+        firstReleaseFailure = drainPendingPrefetchQueue(remainingPrefetches, firstReleaseFailure, keepOrdinal);
         rethrowCleanupFailure(firstReleaseFailure);
     }
 
-    private static Throwable drainPendingPrefetchQueue(ArrayDeque<PendingPrefetch> pendingPrefetches, Throwable firstReleaseFailure) {
+    private static Throwable drainPendingPrefetchQueue(
+        ArrayDeque<PendingPrefetch> pendingPrefetches,
+        Throwable firstReleaseFailure,
+        int keepOrdinal
+    ) {
         while (pendingPrefetches.isEmpty() == false) {
             PendingPrefetch entry = pendingPrefetches.pollFirst();
             ColumnChunkPrefetcher.PrefetchedChunks chunks;
@@ -2307,18 +4204,25 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (failure instanceof Error) {
                     firstReleaseFailure = collectCleanupFailure(firstReleaseFailure, failure);
                 }
+                entry.dropHold();
+                entry.finishLeaseUnless(keepOrdinal);
                 continue;
             } catch (CancellationException e) {
                 logger.debug(
                     () -> Strings.format("Speculative prefetch for row group [%d] was cancelled while draining", entry.ordinal()),
                     e
                 );
+                entry.dropHold();
+                entry.finishLeaseUnless(keepOrdinal);
                 continue;
             }
             try {
                 chunks.release().close();
             } catch (Throwable t) {
                 firstReleaseFailure = collectCleanupFailure(firstReleaseFailure, t);
+            } finally {
+                entry.dropHold();
+                entry.finishLeaseUnless(keepOrdinal);
             }
         }
         return firstReleaseFailure;
@@ -2350,6 +4254,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Frees the breaker-accounted heap buffers holding the chunks currently in use by the row
      * group. Called when those chunks are about to be replaced (next advance) or dropped (close).
      * Closing the releasable releases the {@code DirectReadBuffer} charge. Idempotent.
+     * Does not finish {@link #heldLease}: phase 2 reuses the same lease after a mid-group
+     * phase-1 release.
      */
     private void releaseCurrentReservation() {
         if (currentChunksReleasable != null) {
@@ -2363,50 +4269,199 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    /**
+     * Drops the current group's buffers and finishes the lease that actually ended. Used when
+     * rolling to the next group or releasing held I/O, not when phase-1 bytes are freed mid-group.
+     */
+    private void finishRemainingLeases() {
+        if (rowGroupLeases == null) {
+            return;
+        }
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        for (RowGroupIo lease : rowGroupLeases) {
+            if (lease != null && lease.isFinished() == false) {
+                lease.finish();
+                if (watermark != null) {
+                    watermark.clearOwner(lease);
+                }
+            }
+        }
+    }
+
+    private void releaseHeldGroup() {
+        RowGroupIo done = heldLease;
+        heldLease = null;
+        releaseCurrentReservation();
+        dropCurrentGroupHold();
+        if (done != null) {
+            done.finish();
+            ParquetIoWatermark watermark = formatReader.ioWatermark();
+            if (watermark != null) {
+                watermark.clearOwner(done);
+            }
+        }
+    }
+
+    private void adoptGroupHold(@Nullable ParquetIoWatermark.AdmitHold hold, @Nullable ParquetIoWatermark watermark, long decodeBytes) {
+        dropCurrentGroupHold();
+        currentGroupHold = hold;
+        currentGroupReservation = hold == null ? 0L : hold.bytes();
+        currentDecodeBudget = ParquetDecodeBudget.tracking(watermark, decodeBytes);
+    }
+
+    private void adoptDecodeBudget(@Nullable ParquetIoWatermark watermark, long decodeBytes) {
+        dropCurrentDecodeBudget();
+        currentDecodeBudget = ParquetDecodeBudget.tracking(watermark, decodeBytes);
+    }
+
+    private void retargetGroupHold(long target) {
+        assert currentGroupReservation <= 0L || target <= currentGroupReservation
+            : "phase-2 retarget " + target + " exceeds admitted reservation " + currentGroupReservation;
+        if (currentGroupHold != null) {
+            currentGroupHold.retarget(target);
+        }
+    }
+
+    private void dropCurrentDecodeBudget() {
+        ParquetDecodeBudget budget = currentDecodeBudget;
+        currentDecodeBudget = null;
+        if (budget != null) {
+            budget.close();
+        }
+    }
+
+    private void dropCurrentGroupHold() {
+        dropCurrentDecodeBudget();
+        ParquetIoWatermark.AdmitHold hold = currentGroupHold;
+        currentGroupHold = null;
+        currentGroupReservation = 0L;
+        if (hold != null) {
+            hold.drop();
+        }
+    }
+
+    /**
+     * Ticket sizes for one row group. {@code reservation} is {@code max(phase1, phase2)} so
+     * phase 2 never takes a second ticket. Decode is folded into each phase input (#161464).
+     * {@code queueBytes} is I/O-only ({@code max} of the two phase I/O sizes) for the
+     * per-iterator look-ahead cap.
+     */
+    private record GroupAdmitBytes(long reservation, long queueBytes) {
+        static GroupAdmitBytes of(long phase1, long phase2, long queueBytes) {
+            return new GroupAdmitBytes(Math.max(phase1, phase2), queueBytes);
+        }
+    }
+
+    private GroupAdmitBytes groupAdmitBytes(long phase1Io, long phase1Decode, BlockMetaData block, boolean twoPhase) {
+        long phase1 = ParquetDecodeWorkingSet.admitTotal(phase1Io, phase1Decode);
+        if (twoPhase == false) {
+            return GroupAdmitBytes.of(phase1, 0L, phase1Io);
+        }
+        long phase2Io = phaseIoBytes(block, projectionOnlyColumnPaths, null);
+        return GroupAdmitBytes.of(phase1, phaseAdmitBytes(block, projectionOnlyColumnPaths), Math.max(phase1Io, phase2Io));
+    }
+
+    private long phaseAdmitBytes(BlockMetaData block, Set<String> columns) {
+        return ParquetDecodeWorkingSet.admitTotal(
+            phaseIoBytes(block, columns, null),
+            ParquetDecodeWorkingSet.estimateBytes(block, columns)
+        );
+    }
+
+    private long phaseIoBytes(BlockMetaData block, Set<String> columns, @Nullable RowRanges rowRanges) {
+        return rowRanges != null
+            ? ColumnChunkPrefetcher.computePrefetchBytes(
+                ColumnChunkPrefetcher.computeFilteredPageRanges(
+                    block,
+                    rowRanges,
+                    preloadedMetadata,
+                    rowGroupOrdinal,
+                    columns,
+                    block.getRowCount()
+                )
+            )
+            : ColumnChunkPrefetcher.computePrefetchBytes(block, columns);
+    }
+
+    private ParquetDecodeBudget decodeBudgetOrNoop() {
+        return currentDecodeBudget == null ? ParquetDecodeBudget.NOOP : currentDecodeBudget;
+    }
+
+    private RowGroupIo leaseFor(int ordinal) {
+        if (rowGroupLeases == null) {
+            rowGroupLeases = new RowGroupIo[reader.getRowGroups().size()];
+        }
+        RowGroupIo lease = rowGroupLeases[ordinal];
+        if (lease == null || lease.isFinished()) {
+            lease = new RowGroupIo();
+            rowGroupLeases[ordinal] = lease;
+            if (storageObject != null) {
+                storageObject.bindRowGroup(lease);
+            }
+            adapter.bindRowGroup(lease);
+        }
+        return lease;
+    }
+
     @Override
     public Page next() {
-        if (hasNext() == false) {
-            throw new NoSuchElementException();
+        // Drain any already-decoded batch without re-reading noFurtherCandidates. After
+        // advanceRowGroup() a new two-phase group may still have leading empty batches, so a true
+        // hasNext() is not enough to emit: loop until hasBufferedRows() or the iterator is done.
+        while (hasBufferedRows() == false) {
+            if (hasNext() == false) {
+                throw new NoSuchElementException("Parquet iterator exhausted");
+            }
         }
-        long startNanos = System.nanoTime();
-        long startCpuNanos = ThreadCpuTimer.currentNanos();
-        try {
-            if (twoPhase != null) {
-                // Captured before nextTwoPhaseBatch decrements rowsRemainingInGroup: the in-block index
-                // of the first source row this batch is about to emit. Same shape as the standard /
-                // late-mat paths, just computed in the two-phase branch where the source-row delta is
-                // queried from {@link TwoPhaseRowGroup#currentSourceRows} rather than {@link #batchSize}.
-                int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
-                return nextTwoPhaseBatch(firstRowOfBatchInRG);
-            }
-            int effectiveBatch = batchSize;
-            if (rowBudget != FormatReader.NO_LIMIT) {
-                effectiveBatch = Math.min(effectiveBatch, rowBudget);
-            }
-            int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
-            // Captured before the row counts are subtracted: the in-block index of the first row this
-            // batch is about to emit. The row-position injector uses it to compute file-global ids.
+        return emitReadyPage();
+    }
+
+    private Page emitReadyPage() {
+        if (twoPhase != null) {
+            // Captured before nextTwoPhaseBatch decrements rowsRemainingInGroup: the in-block index
+            // of the first source row this batch is about to emit. Same shape as the standard /
+            // late-mat paths, just computed in the two-phase branch where the source-row delta is
+            // queried from {@link TwoPhaseRowGroup#currentSourceRows} rather than {@link #batchSize}.
             int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
+            return nextTwoPhaseBatch(firstRowOfBatchInRG);
+        }
+        int effectiveBatch = batchSize;
+        if (rowBudget != FormatReader.NO_LIMIT) {
+            effectiveBatch = Math.min(effectiveBatch, rowBudget);
+        }
+        int rowsToRead = (int) Math.min(effectiveBatch, rowsRemainingInGroup);
+        // Captured before the row counts are subtracted: the in-block index of the first row this
+        // batch is about to emit. The row-position injector uses it to compute file-global ids.
+        int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
 
-            boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-            Page result = useLateMaterialization
-                ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
-                : nextStandard(rowsToRead, firstRowOfBatchInRG);
+        boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
+        Page result = useLateMaterialization
+            ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
+            : nextStandard(rowsToRead, firstRowOfBatchInRG);
+        int droppedRows = useLateMaterialization == false && rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+        try {
+            listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
+        } catch (RuntimeException e) {
+            result.releaseBlocks();
+            throw e;
+        }
 
-            pageBatchIndexInRowGroup++;
-            rowsRemainingInGroup -= rowsToRead;
-            if (rowBudget != FormatReader.NO_LIMIT) {
-                // Decrement by emitted (post-drop) rows so that skip_row failures on the standard
-                // path don't eat from the LIMIT budget — the downstream sees only surviving rows.
-                rowBudget -= result.getPositionCount();
-            }
-            return result;
-        } finally {
-            counters.addTotalReadNanos(System.nanoTime() - startNanos);
-            if (startCpuNanos >= 0) {
-                counters.addTotalReadCpuNanos(ThreadCpuTimer.elapsedNanos(startCpuNanos));
+        pageBatchIndexInRowGroup++;
+        rowsRemainingInGroup -= rowsToRead;
+        if (rowsRemainingInGroup == 0 && validateListExhaustion) {
+            try {
+                validateListColumnsExhausted();
+            } catch (RuntimeException e) {
+                result.releaseBlocks();
+                throw e;
             }
         }
+        if (rowBudget != FormatReader.NO_LIMIT) {
+            // Decrement by emitted (post-drop) rows so that skip_row failures on the standard
+            // path don't eat from the LIMIT budget — the downstream sees only surviving rows.
+            rowBudget -= result.getPositionCount();
+        }
+        return result;
     }
 
     /**
@@ -2423,14 +4478,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private Page nextTwoPhaseBatch(int firstRowOfBatchInRG) {
         TwoPhaseRowGroup state = twoPhase;
-        // hasNext() drains any leading fully-filtered batches before returning true, so the
+        // hasBufferedRows() drains any leading fully-filtered batches before next() emits, so the
         // current cursor must point at a batch with at least one survivor by the time we get
-        // here. An assertion guards against an unexpected entry from a buggy hasNext path.
+        // here. An assertion guards against an unexpected entry from a buggy next/hasNext path.
         assert state.hasMoreBatches() && state.currentSurvivorCount() > 0
-            : "nextTwoPhaseBatch invoked on empty/missing batch (hasNext should have advanced or returned false)";
+            : "nextTwoPhaseBatch invoked on empty/missing batch (hasBufferedRows should have advanced or next returned false)";
         int sourceRows = state.currentSourceRows();
         int survivorCount = state.currentSurvivorCount();
         int[] survivorPositions = state.currentSurvivorPositions();
+        // Allocate the output array before detaching predicateBlocks from state so an OOM here
+        // leaves the iterator state owning the batch for close().
+        Block[] blocks = new Block[attributes.size()];
         Block[] predicateBlocks = state.takeCurrentPredicateBlocks();
 
         // Ownership invariant for the rest of this method: every predicate Block lives in EXACTLY
@@ -2444,9 +4502,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // CircuitBreakingException from a projection allocation) then triggered a double-release
         // when the catch closed both arrays — observed as the production crash on q23 with a
         // selective LIKE filter.
-        Block[] blocks = new Block[attributes.size()];
         int emitCount = survivorCount;
         boolean budgetExhaustsBatch = false;
+        Page page;
         try {
             // Apply the row budget to survivor count: if the budget is smaller than the number of
             // surviving rows in this batch, truncate predicate and projection blocks to the first
@@ -2470,13 +4528,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     }
                 }
                 survivorPositions = truncated;
-                // sliceBlockHead either returns the same block (no slice needed) or closes the
-                // source on success. predicateBlocks[col] is reassigned to the result before any
-                // subsequent call so a failure on column N+1 leaves columns 0..N owned by
-                // predicateBlocks[] for the catch to release.
+                // sliceBlockHead now closes source on failure. Null the slot first so the outer
+                // catch cannot double-close a block that sliceBlockHead already released.
                 for (int col = 0; col < columnInfos.length; col++) {
                     if (isPredicateColumn[col] && predicateBlocks[col] != null) {
-                        predicateBlocks[col] = sliceBlockHead(predicateBlocks[col], newCount);
+                        Block source = predicateBlocks[col];
+                        predicateBlocks[col] = null;
+                        predicateBlocks[col] = sliceBlockHead(source, newCount);
                     }
                 }
                 emitCount = newCount;
@@ -2518,46 +4576,33 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // transferred predicate Blocks) — that's the production crash signature.
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     if (budgetExhaustsBatch) {
-                        // sliceBlockHead returns the same block when sizes match (no slice), or
-                        // closes source on success. On failure we own fullBlock and must close it.
-                        try {
-                            blocks[col] = sliceBlockHead(fullBlock, emitCount);
-                        } catch (RuntimeException sliceEx) {
-                            Releasables.closeExpectNoException(fullBlock);
-                            throw sliceEx;
-                        }
+                        blocks[col] = sliceBlockHead(fullBlock, emitCount);
                     } else {
                         blocks[col] = fullBlock;
                     }
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    blocks[col] = pageColumnReaders[col].readBatchSparse(sourceRows, blockFactory, survivorPositions, emitCount);
-                } else {
-                    // Read the full source-rows block and immediately filter to survivors.
-                    // We hand fullBlock to filterBlock which closes it on success; on failure
-                    // (e.g. a breaker trip during the new filtered allocation) filterBlock does
-                    // NOT close source, so we must close it explicitly to avoid a leak.
-                    Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
-                    try {
-                        blocks[col] = PageColumnReader.filterBlock(fullBlock, survivorPositions, emitCount, blockFactory);
-                    } catch (RuntimeException filterEx) {
-                        Releasables.closeExpectNoException(fullBlock);
-                        throw filterEx;
+                    blocks[col] = pageColumnReaders[col].readSurvivors(sourceRows, blockFactory, survivorPositions, emitCount);
+                    if (pageColumnReaders[col].lastReadWasBulk()) {
+                        bulkDecodedColumns++;
                     }
+                } else {
+                    Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
+                    blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
                 }
             }
-        } catch (CircuitBreakingException e) {
+            page = new Page(blocks);
+        } catch (CircuitBreakingException | Error e) {
             // Invariant: blocks[] and predicateBlocks[] hold disjoint references at every point
             // in the loop above (eager null-on-transfer for predicate slots; readColumnBlockNoCleanup
             // for projection slots leaves blocks[] alone on failure). Closing both arrays here
-            // therefore releases each Block exactly once. Surface the breaker exception unwrapped
-            // to match the sibling iterator paths so upstream operators (LIMIT, exchange, breaker
-            // telemetry) classify it correctly.
-            Releasables.closeExpectNoException(blocks);
-            Releasables.closeExpectNoException(predicateBlocks);
+            // therefore releases each Block exactly once. Surface breaker exceptions and Errors
+            // unwrapped so upstream handlers classify them correctly.
+            ParquetReadFailures.closePreservingCause(e, blocks);
+            ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw e;
         } catch (RuntimeException e) {
-            Releasables.closeExpectNoException(blocks);
-            Releasables.closeExpectNoException(predicateBlocks);
+            ParquetReadFailures.closePreservingCause(e, blocks);
+            ParquetReadFailures.closePreservingCause(e, predicateBlocks);
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to emit two-phase Page at row group ["
@@ -2581,8 +4626,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // or close().
             rowsRemainingInGroup = 0;
         }
-        counters.addRowsEmitted(emitCount);
-        return new Page(blocks);
+        if (counters != null) {
+            counters.addRowsEmitted(emitCount);
+        }
+        return page;
     }
 
     /**
@@ -2608,11 +4655,29 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (newCount == source.getPositionCount()) {
             return source;
         }
-        int[] head = UninitializedArrays.newIntArray(newCount);
+        int[] head;
+        try {
+            head = UninitializedArrays.newIntArray(newCount);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, source);
+            throw e;
+        }
         for (int i = 0; i < newCount; i++) {
             head[i] = i;
         }
-        return PageColumnReader.filterBlock(source, head, newCount, blockFactory);
+        return filterBlockClosingOnFailure(source, head, newCount);
+    }
+
+    /**
+     * Calls {@link PageColumnReader#filterAndRelease} and, on any {@link RuntimeException} or
+     * {@link Error} during filtering, closes {@code source} before rethrowing; on a failure while
+     * closing {@code source}, releases any allocated replacement without double-closing
+     * {@code source}. Use only when {@code source} is a local variable not yet stored in a
+     * {@code blocks[]} array that an outer catch can clean up; leave in-array sources owned by
+     * their array.
+     */
+    private Block filterBlockClosingOnFailure(Block source, int[] positions, int count) {
+        return PageColumnReader.filterAndRelease(source, positions, count, blockFactory);
     }
 
     private void closeTwoPhaseState() {
@@ -2684,10 +4749,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
         } catch (CircuitBreakingException e) {
-            Releasables.closeExpectNoException(blocks);
+            ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {
-            Releasables.closeExpectNoException(blocks);
+            ParquetReadFailures.closePreservingCause(e, blocks);
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to create Page batch at row group ["
@@ -2699,64 +4764,72 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     + "]"
             );
         }
-        // Budget accounting sits outside the try on purpose: checkBudget throws ParsingException to mark a
-        // client-data problem (HTTP 400), and routing it through ParquetReadFailures.wrap above would put it
-        // at the mercy of that mapping rather than stating the classification here. Mirrors OrcFormatReader.
-        if (rowDropHelper != null) {
-            rowDropHelper.addToTotals(rowsToRead, rowDropHelper.failedCount());
-            try {
-                rowDropHelper.checkBudget(coercionWarnings());
-            } catch (Exception e) {
-                Releasables.closeExpectNoException(blocks);
-                throw e;
-            }
+        if (counters != null) {
+            counters.addRowsEmitted(producedRows);
         }
-        counters.addRowsEmitted(producedRows);
         return new Page(blocks);
     }
 
     private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         try {
-            // Phase 1: decode predicate columns
-            Map<String, Block> predicateBlockMap = new HashMap<>();
-            for (int col = 0; col < columnInfos.length; col++) {
-                if (isPredicateColumn[col]) {
-                    ColumnInfo info = columnInfos[col];
-                    if (info == null) {
-                        blocks[col] = blockFactory.newConstantNullBlock(rowsToRead);
-                    } else {
-                        blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
-                    }
-                    predicateBlockMap.put(attributes.get(col).name(), blocks[col]);
-                }
-            }
-            // _rowPosition is never a predicate column (the optimizer never references it from a
-            // pushed expression) so it's always handled below in Phase 3, where the survivor mask
-            // is already known and the values can be filled in survivor order.
-
-            // Phase 2: evaluate filter
-            WordMask mask = pushedExpressions.evaluateFilter(
-                predicateBlockMap,
-                rowsToRead,
-                survivorMask,
-                dictionaryBitmapsForCurrentRowGroup()
-            );
-
-            int survivorCount = rowsToRead;
-            int[] positions = null;
-            if (mask != null) {
-                survivorCount = mask.popCount();
+            final int survivorCount;
+            final int[] positions;
+            if (stagedPredicateEval) {
+                // Phases 1 & 2 (staged): decode and evaluate per stage, narrowing survivors before
+                // decoding deferred cast predicate columns.
+                StagedPredicateResult result = evaluateStagedPredicates(blocks, rowsToRead, dictionaryBitmapsForCurrentRowGroup());
+                survivorCount = result.finalCount();
+                positions = result.finalPositions();
                 rowsEliminatedByLateMaterialization += (rowsToRead - survivorCount);
-                if (survivorCount < rowsToRead) {
-                    positions = mask.survivingPositions();
-                    // Compact predicate blocks
-                    for (int col = 0; col < columnInfos.length; col++) {
-                        if (isPredicateColumn[col] && blocks[col] != null) {
-                            blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
+            } else {
+                // Phase 1: decode predicate columns
+                Map<String, Block> predicateBlockMap = new HashMap<>();
+                for (int col = 0; col < columnInfos.length; col++) {
+                    if (isPredicateColumn[col]) {
+                        ColumnInfo info = columnInfos[col];
+                        if (info == null) {
+                            blocks[col] = blockFactory.newConstantNullBlock(rowsToRead);
+                        } else {
+                            blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
+                        }
+                        predicateBlockMap.put(attributes.get(col).name(), blocks[col]);
+                    }
+                }
+                // _rowPosition is never a predicate column (the optimizer never references it from a
+                // pushed expression) so it's always handled below in Phase 3, where the survivor mask
+                // is already known and the values can be filled in survivor order.
+
+                // Phase 2: evaluate filter
+                WordMask mask = pushedExpressions.evaluateFilter(
+                    predicateBlockMap,
+                    rowsToRead,
+                    survivorMask,
+                    dictionaryBitmapsForCurrentRowGroup()
+                );
+
+                int count = rowsToRead;
+                int[] pos = null;
+                if (mask != null) {
+                    count = mask.popCount();
+                    rowsEliminatedByLateMaterialization += (rowsToRead - count);
+                    if (count < rowsToRead) {
+                        pos = mask.survivingPositions();
+                        // Compact predicate blocks
+                        for (int col = 0; col < columnInfos.length; col++) {
+                            Block source = blocks[col];
+                            if (isPredicateColumn[col] && source != null) {
+                                Block filtered = PageColumnReader.filterBlockKeepSource(source, pos, count, blockFactory);
+                                if (filtered != source) {
+                                    blocks[col] = filtered;
+                                    source.close();
+                                }
+                            }
                         }
                     }
                 }
+                survivorCount = count;
+                positions = pos;
             }
 
             // Phase 3: decode projection-only columns
@@ -2775,11 +4848,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (info == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 } else if (survivorCount == 0) {
-                    // Skip entirely
                     if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                         pageColumnReaders[col].skipRows(rowsToRead);
                     } else if (columnReaders != null && columnReaders[col] != null) {
-                        ParquetColumnDecoding.skipValues(columnReaders[col], rowsToRead);
+                        if (listColumnReaders != null && listColumnReaders[col] != null) {
+                            ParquetColumnDecoding.skipListValues(listColumnReaders[col], rowsToRead);
+                        } else {
+                            ParquetColumnDecoding.skipValues(columnReaders[col], rowsToRead);
+                        }
                     }
                     blocks[col] = blockFactory.newConstantNullBlock(0);
                 } else if (positions == null) {
@@ -2788,7 +4864,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
-                    blocks[col] = PageColumnReader.filterBlock(fullBlock, positions, survivorCount, blockFactory);
+                    blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
                 }
             }
 
@@ -2799,13 +4875,15 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            counters.addRowsEmitted(survivorCount);
+            if (counters != null) {
+                counters.addRowsEmitted(survivorCount);
+            }
             return new Page(blocks);
-        } catch (CircuitBreakingException e) {
-            Releasables.closeExpectNoException(blocks);
+        } catch (CircuitBreakingException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
         } catch (Exception e) {
-            Releasables.closeExpectNoException(blocks);
+            ParquetReadFailures.closePreservingCause(e, blocks);
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to create late-materialized Page at row group ["
@@ -2874,7 +4952,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private RuntimeException wrapColumnReadException(int colIndex, Exception e) {
-        Attribute attr = attributes.get(colIndex);
+        DatasetField attr = attributes.get(colIndex);
         return ParquetReadFailures.wrap(
             e,
             "Failed to read Parquet column ["
@@ -2895,7 +4973,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (pageColumnReaders != null && pageColumnReaders[colIndex] != null) {
             // PageColumnReader handles maxDefLevel > 1 for nested-flat STRUCT leaves (e.g.
             // `event.action`). maxRepLevel must stay 0 because LIST<STRUCT> is intentionally
-            // unsupported in this PR — see issue elastic/esql-planning#435. Enforce the invariant
+            // unsupported. Enforce the invariant
             // with a hard throw rather than an assertion so it survives production builds where
             // assertions are disabled — a LIST<STRUCT> leaf reaching this branch would otherwise
             // silently emit wrong data.
@@ -2910,18 +4988,30 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         if (info.maxRepLevel() > 0) {
             return ParquetColumnDecoding.readListColumn(
-                cr,
+                listColumnReaders[colIndex],
                 info,
                 rowsToRead,
                 blockFactory,
                 attributes.get(colIndex).name(),
                 coercionWarnings(),
                 listColumnSink,
+                warningSink,
                 nullListElementWarnings()
             );
         }
         ParquetColumnDecoding.skipValues(cr, rowsToRead);
         return blockFactory.newConstantNullBlock(rowsToRead);
+    }
+
+    private void validateListColumnsExhausted() {
+        if (listColumnReaders == null) {
+            return;
+        }
+        for (ParquetColumnDecoding.ListColumnReader listReader : listColumnReaders) {
+            if (listReader != null) {
+                listReader.validateExhausted();
+            }
+        }
     }
 
     /**
@@ -2937,11 +5027,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return null;
         }
         if (coercionWarnings == null) {
-            String outcome = errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW ? "their entire row is dropped" : "they are returned as null";
-            coercionWarnings = new SkipWarnings(
-                "Parquet file [" + fileLocation + "] has values that could not be coerced to the declared column type; " + outcome,
-                warningSink
-            );
+            String outcome = errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW ? "skipping their rows" : "returning null";
+            String prefix = "Some values in [" + fileLocation + "] cannot be read as their declared type; ";
+            coercionWarnings = new SkipWarnings(prefix + outcome, prefix + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME, warningSink);
         }
         return coercionWarnings;
     }
@@ -3001,10 +5089,28 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     @Override
     public void close() throws IOException {
+        closed.set(true);
+        ticketAbandoned.set(true);
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (watermark != null) {
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> inFlightPhase2 = phase2Future;
+        phase2Future = null;
+        readinessPhase = ReadinessPhase.DONE;
+        signalReady();
         try {
-            releaseHeldIo(true);
+            releasePhase2Future(inFlightPhase2);
         } finally {
-            reader.close();
+            try {
+                releaseHeldIo(true);
+            } finally {
+                dropCurrentGroupHold();
+                finishRemainingLeases();
+                reader.close();
+            }
         }
     }
 
@@ -3043,8 +5149,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 rowGroup = null;
             }
         } finally {
+            closePhase2Pending();
             cancelPendingPrefetch();
-            releaseCurrentReservation();
+            releaseHeldGroup();
             if (preloadedMetadata != null) {
                 // Drop OffsetIndex / ColumnIndex buffers once this iterator will not open another
                 // row group (LIMIT exhaust, EOF, TopN early-stop, close).
@@ -3061,15 +5168,59 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Closes any non-null entries in {@link #pageColumnReaders}, releasing each reader's cached
-     * dictionary {@link org.elasticsearch.common.util.BytesRefArray}. Idempotent — null entries
+     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}. Idempotent — null entries
      * and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {
-        if (pageColumnReaders == null) {
+        PageColumnReader[] readers = pageColumnReaders;
+        if (readers == null) {
             return;
         }
-        Releasables.close(pageColumnReaders);
         pageColumnReaders = null;
+        Releasables.close(readers);
+    }
+
+    /**
+     * A ticket grant waiting for the consumer thread to start the GET. Written by the grant
+     * callback; read and cleared by {@link #consumeGrantedIo()}.
+     */
+    private static final class GrantedIo {
+        private final ParquetIoWatermark.AdmitHold hold;
+        private final int ordinal;
+        private final BlockMetaData block;
+        private final Set<String> columns;
+        @Nullable
+        private final RowRanges rowRanges;
+        private final RowGroupIo lease;
+        private final ParquetIoWatermark watermark;
+        private final long queueBytes;
+        private final long decodeBytes;
+        /** Two-phase phase-1: keep the group reservation until {@code retarget}, do not drop on GET settle. */
+        private final boolean retainHold;
+
+        private GrantedIo(
+            ParquetIoWatermark.AdmitHold hold,
+            int ordinal,
+            BlockMetaData block,
+            Set<String> columns,
+            @Nullable RowRanges rowRanges,
+            RowGroupIo lease,
+            ParquetIoWatermark watermark,
+            long queueBytes,
+            long decodeBytes,
+            boolean retainHold
+        ) {
+            this.hold = hold;
+            this.ordinal = ordinal;
+            this.block = block;
+            this.columns = columns;
+            this.rowRanges = rowRanges;
+            this.lease = lease;
+            this.watermark = watermark;
+            this.queueBytes = queueBytes;
+            this.decodeBytes = decodeBytes;
+            this.retainHold = retainHold;
+        }
     }
 
     /**
@@ -3081,7 +5232,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private static final class PendingPrefetchSelection implements Releasable {
         private final ArrayDeque<PendingPrefetch> stagedPrefetches = new ArrayDeque<>();
         private NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks;
+        private boolean fullProjection;
         private boolean closed;
+        private RuntimeException transientFailure;
 
         private void stage(PendingPrefetch pendingPrefetch) {
             assert closed == false;
@@ -3093,22 +5246,43 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             stagedPrefetches.removeLast();
         }
 
-        private void select(NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks) {
+        private void select(NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks, boolean fullProjection) {
             this.chunks = chunks;
+            this.fullProjection = fullProjection;
         }
 
         private NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks() {
             return chunks;
         }
 
+        private boolean fullProjection() {
+            return fullProjection;
+        }
+
+        private void markTransientMiss(RuntimeException failure) {
+            this.transientFailure = failure;
+        }
+
+        private boolean isTransientMiss() {
+            return transientFailure != null;
+        }
+
+        private RuntimeException takeTransientFailure() {
+            RuntimeException failure = transientFailure;
+            transientFailure = null;
+            return failure;
+        }
+
         /**
          * Converts every entry still owned by this guard plus every later queued entry into one
          * release barrier. The queues are empty before a release failure is rethrown.
          */
-        private void drainForFallback(ArrayDeque<PendingPrefetch> remainingPrefetches) {
-            assert closed == false;
+        private void drainForFallback(ArrayDeque<PendingPrefetch> remainingPrefetches, int keepOrdinal) {
+            if (closed) {
+                return;
+            }
             closed = true;
-            drainPendingPrefetches(stagedPrefetches, remainingPrefetches);
+            drainPendingPrefetches(stagedPrefetches, remainingPrefetches, keepOrdinal);
         }
 
         /**
@@ -3135,30 +5309,85 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * current result then transfers its releasable to {@link #currentChunksReleasable}; otherwise
      * the guard either cancels this entry or includes it in the synchronous-fallback barrier.
      *
-     * <p>{@link #bytes} is the footer estimate from {@link ColumnChunkPrefetcher#computePrefetchBytes}
-     * used for queued-byte admission; it is not the live breaker charge.
+     * <p>{@link #bytes} is the I/O size used for queued-byte admission ({@code max} of the two
+     * phase I/O sizes, or the single-phase I/O). The node-wide hold is the full reservation.
      */
-    record PendingPrefetch(int ordinal, CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future, long bytes) {
+    record PendingPrefetch(
+        int ordinal,
+        CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+        long bytes,
+        RowGroupIo lease,
+        ParquetIoWatermark watermark,
+        boolean fullProjection,
+        long decodeBytes,
+        ParquetIoWatermark.AdmitHold hold
+    ) {
 
         PendingPrefetch(int ordinal, CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future) {
-            this(ordinal, future, 0);
+            this(ordinal, future, 0, null, null, true, 0L, null);
+        }
+
+        PendingPrefetch(int ordinal, CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future, long bytes) {
+            this(ordinal, future, bytes, null, null, true, 0L, null);
+        }
+
+        PendingPrefetch(int ordinal, CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future, long bytes, RowGroupIo lease) {
+            this(ordinal, future, bytes, lease, null, true, 0L, null);
+        }
+
+        PendingPrefetch(
+            int ordinal,
+            CompletableFuture<ColumnChunkPrefetcher.PrefetchedChunks> future,
+            long bytes,
+            RowGroupIo lease,
+            ParquetIoWatermark watermark,
+            boolean fullProjection
+        ) {
+            this(ordinal, future, bytes, lease, watermark, fullProjection, 0L, null);
         }
 
         void release() {
             // Non-blocking cancellation cleanup: if I/O is still in flight, FutureUtils.cancel()
-            // has made completion terminal from this future's perspective and the backend
-            // completion path releases any chunks it later produces.
-            ColumnChunkPrefetcher.PrefetchedChunks chunks;
+            // plus the prefetch wrapper's cancel hook abort the backend GET.
             try {
-                chunks = future.getNow(null);
-            } catch (CompletionException | CancellationException ignored) {
-                // Future completed exceptionally (or was cancelled) — no chunks were ever produced
-                // so there is nothing for us to release. Narrowing the catch keeps real bugs in
-                // release().close() visible to the caller.
-                return;
+                ColumnChunkPrefetcher.PrefetchedChunks chunks;
+                try {
+                    chunks = future.getNow(null);
+                } catch (CompletionException | CancellationException ignored) {
+                    // Future completed exceptionally (or was cancelled) — no chunks were ever produced
+                    // so there is nothing for us to release. Narrowing the catch keeps real bugs in
+                    // release().close() visible to the caller.
+                    return;
+                }
+                if (chunks != null) {
+                    chunks.release().close();
+                }
+            } finally {
+                if (hold != null) {
+                    hold.drop();
+                }
+                finishLease();
             }
-            if (chunks != null) {
-                chunks.release().close();
+        }
+
+        void dropHold() {
+            if (hold != null) {
+                hold.drop();
+            }
+        }
+
+        void finishLease() {
+            if (lease != null) {
+                lease.finish();
+                if (watermark != null) {
+                    watermark.clearOwner(lease);
+                }
+            }
+        }
+
+        void finishLeaseUnless(int keepOrdinal) {
+            if (ordinal != keepOrdinal) {
+                finishLease();
             }
         }
     }

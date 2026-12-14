@@ -149,9 +149,6 @@ public class TransportGetAction extends TransportSingleShardAction<GetRequest, G
     }
 
     private static void requireSliceRoutingWhenEnabled(ProjectState state, GetRequest request, String concreteIndex) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return;
-        }
         final boolean sliceEnabled = Optional.ofNullable(state.metadata().index(concreteIndex))
             .map(metadata -> IndexSettings.SLICE_ENABLED.get(metadata.getSettings()))
             .orElse(false);
@@ -240,7 +237,7 @@ public class TransportGetAction extends TransportSingleShardAction<GetRequest, G
             final var indexMetadata = projectResolver.getProjectMetadata(clusterService.state()).getIndexSafe(shardId.getIndex());
             var refreshRequest = new BasicReplicationRequest(shardId, SplitShardCountSummary.forIndexing(indexMetadata, shardId.getId()));
             refreshRequest.setParentTask(request.getParentTask());
-            client.executeLocally(
+            client.execute(
                 TransportShardRefreshAction.TYPE,
                 refreshRequest,
                 listener.delegateFailureAndWrap((l, replicationResponse) -> super.asyncShardOperation(request, shardId, l))

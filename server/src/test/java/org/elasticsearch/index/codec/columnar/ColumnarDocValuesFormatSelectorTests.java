@@ -10,12 +10,13 @@
 package org.elasticsearch.index.codec.columnar;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.common.settings.IndexScopedSettings;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
@@ -23,72 +24,77 @@ import java.util.List;
 
 public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
 
-    public void testColumnarCodecSettingIsRegisteredWhenFlagEnabled() {
-        assumeTrue("columnar_codec feature flag must be enabled", columnarFeatureFlagEnabled());
-        assertNotNull(
-            "index.columnar_codec.enabled must be a registered index setting",
-            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.get(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey())
-        );
-    }
-
-    public void testColumnarCodecSettingIsNotRegisteredWhenFlagDisabled() {
-        assumeFalse("columnar_codec feature flag must be disabled", columnarFeatureFlagEnabled());
-        assertNull(
-            "index.columnar_codec.enabled must not be registered when the columnar_codec feature flag is disabled",
-            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.get(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey())
-        );
-    }
-
-    public void testUsesColumnarForStrictColumnarModesWhenEnabled() {
-        assumeTrue("columnar_codec feature flag must be enabled", columnarFeatureFlagEnabled());
+    public void testUsesColumnarForStrictColumnarModes() {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
-            assertTrue(
-                "mode=" + mode,
-                ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(mode, randomEligibleVersion(), true))
-            );
+            assertTrue("mode=" + mode, ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(mode, randomEligibleVersion())));
         }
     }
 
     public void testNotUsedForNonStrictColumnarModes() {
-        assumeTrue("columnar_codec feature flag must be enabled", columnarFeatureFlagEnabled());
         for (IndexMode mode : List.of(IndexMode.STANDARD, IndexMode.TIME_SERIES, IndexMode.LOGSDB)) {
-            assertFalse(
-                "mode=" + mode,
-                ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(mode, IndexVersion.current(), true))
-            );
+            assertFalse("mode=" + mode, ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(mode, IndexVersion.current())));
         }
     }
 
-    public void testSettingDisabledNeverSelects() {
-        assumeTrue("columnar_codec feature flag must be enabled", columnarFeatureFlagEnabled());
-        assertFalse(ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(IndexMode.COLUMNAR, randomEligibleVersion(), false)));
-    }
-
     public void testVersionBoundary() {
-        assumeTrue("columnar_codec feature flag must be enabled", columnarFeatureFlagEnabled());
-        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DOC_VALUES_CODEC_FEATURE_FLAG);
-        assertFalse(ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(IndexMode.COLUMNAR, justBefore, true)));
+        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG);
+        assertFalse(ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(IndexMode.COLUMNAR, justBefore)));
         assertTrue(
             ColumnarDocValuesFormatSelector.useColumnarCodec(
-                indexSettings(IndexMode.COLUMNAR, IndexVersions.COLUMNAR_DOC_VALUES_CODEC_FEATURE_FLAG, true)
+                indexSettings(IndexMode.COLUMNAR, IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG)
             )
         );
     }
 
-    public void testFlagDisabledNeverSelects() {
-        assumeFalse("columnar_codec feature flag must be disabled", columnarFeatureFlagEnabled());
-        assertFalse(ColumnarDocValuesFormatSelector.useColumnarCodec(indexSettings(IndexMode.COLUMNAR, randomEligibleVersion(), true)));
+    public void testWriteVersionFollowsTheIndexVersionCreated() {
+        final IndexVersion justBefore = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX);
+        assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(justBefore));
+        assertEquals(
+            FormatVersion.BASELINE,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, justBefore)
+            )
+        );
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)
+        );
+        final IndexVersion justBeforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
+        assertEquals(
+            FormatVersion.VERSION_SKIP_INDEX_PLAIN,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX, justBeforeValuesLength)
+            )
+        );
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_VALUES_LENGTH)
+        );
+        assertEquals(
+            FormatVersion.VERSION_VALUES_LENGTH,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS))
+        );
+        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS));
+        assertEquals(
+            FormatVersion.CURRENT,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current())
+            )
+        );
     }
 
-    private static boolean columnarFeatureFlagEnabled() {
-        return ColumnarDocValuesFormatSelector.COLUMNAR_CODEC_FEATURE_FLAG.isEnabled();
+    /** An index written without null slots has mappers that drop every null, so none reaches the codec. */
+    public void testAnIndexWrittenWithoutNullSlotsDropsNulls() {
+        final IndexVersion created = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current());
+        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS, ColumnarDocValuesFormatSelector.writeVersion(created));
+        assertTrue(ColumnarNullPolicy.dropsNulls(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), created));
     }
 
     private static IndexVersion randomEligibleVersion() {
-        return IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_DOC_VALUES_CODEC_FEATURE_FLAG, IndexVersion.current());
+        return IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersion.current());
     }
 
-    private static IndexSettings indexSettings(final IndexMode mode, final IndexVersion version, boolean columnarEnabled) {
+    private static IndexSettings indexSettings(final IndexMode mode, final IndexVersion version) {
         final Settings.Builder builder = Settings.builder()
             .put(IndexMetadata.SETTING_VERSION_CREATED, version)
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
@@ -99,7 +105,6 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         if (mode == IndexMode.TIME_SERIES) {
             builder.put("index.routing_path", "dimension");
         }
-        builder.put(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey(), columnarEnabled);
         final IndexMetadata metadata = IndexMetadata.builder("test").settings(builder).build();
         return new IndexSettings(metadata, Settings.EMPTY);
     }

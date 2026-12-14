@@ -14,11 +14,16 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.junit.After;
@@ -33,6 +38,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 /**
  * Capture-on-close gate for CSV. The close hook publishes a flat {@code _stats.*} contribution to the
  * thread-bound {@link ExternalStatsCapture} sink (the only sink now — the legacy JVM-static cache was
@@ -45,7 +52,7 @@ public class CsvStatsCaptureTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() throws Exception {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /** SKIP_ROW emits HeaderWarning; drop the context so ensureNoWarnings sees an empty list. */
@@ -225,10 +232,10 @@ public class CsvStatsCaptureTests extends ESTestCase {
         // File a: untyped header, 3 valid integer col values. Reconciled/anchor schema col:INTEGER pushed as readSchema.
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 1.0, false);
         StorageObject fileA = obj("id,col,note\n1,123,alpha\n2,456,gamma\n3,789,delta\n");
-        List<org.elasticsearch.xpack.esql.core.expression.Attribute> readSchema = List.of(
-            attr("id", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("col", org.elasticsearch.xpack.esql.core.type.DataType.INTEGER),
-            attr("note", org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD)
+        List<DatasetField> readSchema = List.of(
+            attr("id", DataType.INTEGER),
+            attr("col", DataType.INTEGER),
+            attr("note", DataType.KEYWORD)
         );
         FormatReadContext ctx = FormatReadContext.builder()
             .batchSize(10)
@@ -258,15 +265,31 @@ public class CsvStatsCaptureTests extends ESTestCase {
         assertEquals("control col value_count", 3L, stats.columnValueCount("col"));
     }
 
-    private static org.elasticsearch.xpack.esql.core.expression.Attribute attr(
-        String name,
-        org.elasticsearch.xpack.esql.core.type.DataType type
-    ) {
-        return new org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute(
-            org.elasticsearch.xpack.esql.core.tree.Source.EMPTY,
-            name,
-            type
+    /**
+     * The CSV whole-file publish reaches {@code TextFormatStats} through {@code publishToCaptureSink}.
+     */
+    public void testTheWidthSettingReachesTheWholeFilePublish() throws Exception {
+        String csv = "a:integer,k:keyword\n1,alpha\n2,bravo\n";
+
+        Map<String, Object> atDefault = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).build()
         );
+        assertNotNull("the default publishes a contribution", atDefault);
+        assertEquals("a five-byte extremum publishes under the default", new BytesRef("alpha"), SplitStats.of(atDefault).columnMin("k"));
+
+        Map<String, Object> narrowed = capture(
+            obj(csv),
+            FormatReadContext.builder().batchSize(10).projectedColumns(List.of("a", "k")).statsMaxExtremumBytes(4).build()
+        );
+        assertNotNull("the narrowed read still publishes", narrowed);
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMin("k"));
+        assertNull("four bytes withholds it", SplitStats.of(narrowed).columnMax("k"));
+        assertEquals("and the counts survive", 2L, SplitStats.of(narrowed).rowCount());
+    }
+
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     /** Binds a capture sink, drains the reader to EOF, returns the single contribution for the path (or null). */
@@ -315,13 +338,23 @@ public class CsvStatsCaptureTests extends ESTestCase {
         Instant fixedMtime = Instant.now();
         return new StorageObject() {
             @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return AbstractTestStorageObject.NOOP;
+            }
+
+            @Override
             public InputStream newStream() {
                 return new ByteArrayInputStream(bytes);
             }
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override

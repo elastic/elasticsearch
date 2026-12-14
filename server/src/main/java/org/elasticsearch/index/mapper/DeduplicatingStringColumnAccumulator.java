@@ -63,6 +63,13 @@ final class DeduplicatingStringColumnAccumulator {
         hasEntries = true;
     }
 
+    /** Like {@link #record}, and a no-op when the pair is already there. */
+    void recordIfAbsent(int doc, BytesRef value) {
+        if (noDuplicateOrd(doc, intern(value))) {
+            record(doc, value);
+        }
+    }
+
     private boolean noDuplicateOrd(int doc, int ord) {
         final int[] ords = docOrds[doc];
         if (ords != null) {
@@ -80,21 +87,22 @@ final class DeduplicatingStringColumnAccumulator {
         final int docCount = docOrds.length;
         // MERGE: a doc with several interned values becomes a multi-valued ARRAY row. Hint STRING so an
         // all-absent column still finishes as STRING rather than the default kind.
-        final EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
-        builder.hintScalar(EscfColumnKind.STRING);
-        for (int doc = 0; doc < docCount; doc++) {
-            final int[] ords = docOrds[doc];
-            if (ords == null) {
-                continue;
+        try (EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
+            builder.hintScalar(EscfColumnKind.STRING);
+            for (int doc = 0; doc < docCount; doc++) {
+                final int[] ords = docOrds[doc];
+                if (ords == null) {
+                    continue;
+                }
+                for (int ord : ords) {
+                    builder.setString(doc, ordToValue[ord]);
+                }
             }
-            for (int ord : ords) {
-                builder.setString(doc, ordToValue[ord]);
-            }
+            docOrds = null;
+            valueToOrd = null;
+            ordToValue = null;
+            return builder.finish(docCount);
         }
-        docOrds = null;
-        valueToOrd = null;
-        ordToValue = null;
-        return builder.finish(docCount);
     }
 
     private int intern(BytesRef value) {

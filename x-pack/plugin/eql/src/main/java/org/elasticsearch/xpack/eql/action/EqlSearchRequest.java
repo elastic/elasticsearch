@@ -10,10 +10,14 @@ import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.UntypedActionRequest;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -22,6 +26,7 @@ import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ObjectParser.ValueType;
 import org.elasticsearch.xcontent.ParseField;
@@ -29,6 +34,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParser.Token;
+import org.elasticsearch.xpack.core.async.AsyncTask;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -46,7 +52,7 @@ import static org.elasticsearch.xpack.eql.action.RequestDefaults.FIELD_TIMESTAMP
 public class EqlSearchRequest extends UntypedActionRequest implements IndicesRequest.Replaceable, ToXContent {
 
     public static final long MIN_KEEP_ALIVE = TimeValue.timeValueMinutes(1).millis();
-    public static final TimeValue DEFAULT_KEEP_ALIVE = TimeValue.timeValueDays(5);
+    public static final TimeValue LEGACY_DEFAULT_KEEP_ALIVE = TimeValue.timeValueDays(5);
     public static final IndicesOptions DEFAULT_INDICES_OPTIONS = IndicesOptions.fromOptions(true, true, true, false);
 
     private String[] originalIndices;
@@ -70,10 +76,19 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     private String projectRouting;
     private ResolvedIndexExpressions resolvedIndexExpressions;
     private transient TargetProjects resolvedTargetProjects;
+    // An already-resolved merged field-caps response for this request's indices, which the engine plans against instead
+    // of issuing its own _field_caps. A caller-supplied optimization (e.g. the ES|QL EQL source command reusing the caps
+    // it already fetched). Coordinator-local like resolvedTargetProjects above: never serialized (see the writeTo assert)
+    // because a proxied cross-cluster request must re-resolve on the executing cluster — a caller's resolution describes
+    // the caller's view of the mapping.
+    private transient FieldCapabilitiesResponse preResolvedFieldCaps;
+    private transient ExternalPointInTime externalPointInTime;
+    private transient boolean fetchSource = true;
 
     // Async settings
     private TimeValue waitForCompletionTimeout = null;
-    private TimeValue keepAlive = DEFAULT_KEEP_ALIVE;
+    @Nullable
+    private TimeValue keepAlive = null;
     private boolean keepOnCompletion;
 
     static final String KEY_FILTER = "filter";
@@ -120,6 +135,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     public EqlSearchRequest(StreamInput in) throws IOException {
         super(in);
         indices = in.readStringArray();
+        originalIndices = indices == null ? null : indices.clone();
         indicesOptions = IndicesOptions.readIndicesOptions(in);
         filter = in.readOptionalNamedWriteable(QueryBuilder.class);
         timestampField = in.readString();
@@ -206,6 +222,55 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
             validationException = addValidationError("max_samples_per_key must be greater than 0", validationException);
         }
 
+        if (externalPointInTime != null) {
+            if (waitForCompletionTimeout != null) {
+                validationException = addValidationError(
+                    "[wait_for_completion_timeout] is not supported with an external point in time",
+                    validationException
+                );
+            }
+            if (projectRouting != null || (indicesOptions != null && indicesOptions.resolveCrossProjectIndexExpression())) {
+                validationException = addValidationError(
+                    "cross-project search is not supported with an external point in time",
+                    validationException
+                );
+            }
+            if (indices != null) {
+                for (String index : indices) {
+                    if (index != null && RemoteClusterAware.isRemoteIndexName(index)) {
+                        validationException = addValidationError(
+                            "remote index [" + index + "] is not supported with an external point in time",
+                            validationException
+                        );
+                        break;
+                    }
+                }
+            }
+            validationException = validateLocalPointInTime(externalPointInTime.id(), validationException);
+        }
+
+        return validationException;
+    }
+
+    // searches are routed by the point in time id, so a remote context in it is searched even when every requested index is local
+    private static ActionRequestValidationException validateLocalPointInTime(
+        BytesReference pointInTimeId,
+        ActionRequestValidationException validationException
+    ) {
+        String[] pitIndices;
+        try {
+            pitIndices = SearchContextId.decodeIndices(pointInTimeId);
+        } catch (IllegalArgumentException e) {
+            return addValidationError("invalid external point in time id: " + e.getMessage(), validationException);
+        }
+        for (String index : pitIndices) {
+            if (RemoteClusterAware.isRemoteIndexName(index)) {
+                return addValidationError(
+                    "the external point in time holds remote index [" + index + "], which is not supported",
+                    validationException
+                );
+            }
+        }
         return validationException;
     }
 
@@ -336,6 +401,48 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return resolvedTargetProjects;
     }
 
+    /**
+     * Supplies an already-resolved merged field-caps response for this request's indices; the engine plans against it
+     * instead of resolving its own. See {@link #preResolvedFieldCaps}.
+     */
+    public EqlSearchRequest preResolvedFieldCaps(FieldCapabilitiesResponse preResolvedFieldCaps) {
+        this.preResolvedFieldCaps = preResolvedFieldCaps;
+        return this;
+    }
+
+    /**
+     * Transfers ownership of the supplied field-caps to the execution-scoped configuration (consume-once), so no plan-
+     * or operator-side reference pins the potentially large response beyond planning; {@code null} if none was set.
+     */
+    public FieldCapabilitiesResponse takePreResolvedFieldCaps() {
+        FieldCapabilitiesResponse caps = preResolvedFieldCaps;
+        preResolvedFieldCaps = null;
+        return caps;
+    }
+
+    public EqlSearchRequest externalPointInTime(ExternalPointInTime externalPointInTime) {
+        this.externalPointInTime = externalPointInTime;
+        return this;
+    }
+
+    public ExternalPointInTime externalPointInTime() {
+        return externalPointInTime;
+    }
+
+    /**
+     * Whether the event query and the sequence and sample hit fetch load {@code _source}; the ES|QL EQL command clears it if it reads none.
+     * Defaults to {@code true}. Coordinator-local: never serialized (see the writeTo assert), so a request from the wire always loads it.
+     */
+    public EqlSearchRequest fetchSource(boolean fetchSource) {
+        this.fetchSource = fetchSource;
+        return this;
+    }
+
+    /** See {@link #fetchSource(boolean)}. */
+    public boolean fetchSource() {
+        return fetchSource;
+    }
+
     public QueryBuilder filter() {
         return this.filter;
     }
@@ -417,11 +524,12 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         return this;
     }
 
+    @Nullable
     public TimeValue keepAlive() {
         return keepAlive;
     }
 
-    public EqlSearchRequest keepAlive(TimeValue keepAlive) {
+    public EqlSearchRequest keepAlive(@Nullable TimeValue keepAlive) {
         this.keepAlive = keepAlive;
         return this;
     }
@@ -507,6 +615,9 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        assert preResolvedFieldCaps == null : "pre-resolved field caps are coordinator-local and must never be serialized";
+        assert externalPointInTime == null : "an external point in time is coordinator-local and must never be serialized";
+        assert fetchSource : "turning off _source is coordinator-local and must never be serialized";
         super.writeTo(out);
         out.writeStringArrayNullable(indices);
         indicesOptions.writeIndicesOptions(out);
@@ -519,7 +630,11 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         out.writeString(query);
         out.writeBoolean(ccsMinimizeRoundtrips);
         out.writeOptionalTimeValue(waitForCompletionTimeout);
-        out.writeOptionalTimeValue(keepAlive);
+        if (out.getTransportVersion().supports(AsyncTask.ASYNC_DEFAULT_KEEP_ALIVE_SETTING)) {
+            out.writeOptionalTimeValue(keepAlive);
+        } else {
+            out.writeOptionalTimeValue(keepAlive != null ? keepAlive : LEGACY_DEFAULT_KEEP_ALIVE);
+        }
         out.writeBoolean(keepOnCompletion);
         out.writeString(resultPosition);
         out.writeBoolean(fetchFields != null);
@@ -606,7 +721,18 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
 
     @Override
     public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        return new EqlSearchTask(id, type, action, getDescription(), parentTaskId, headers, null, null, keepAlive);
+        // Sync tasks are never stored. Use DEFAULT_KEEP_ALIVE as fallback so StoredAsyncTask doesn't NPE.
+        return new EqlSearchTask(
+            id,
+            type,
+            action,
+            getDescription(),
+            parentTaskId,
+            headers,
+            null,
+            null,
+            keepAlive != null ? keepAlive : LEGACY_DEFAULT_KEEP_ALIVE
+        );
     }
 
     @Override

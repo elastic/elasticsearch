@@ -94,7 +94,11 @@ public class TransportInternalInferModelAction extends HandledTransportAction<Re
         this.licenseState = licenseState;
         this.trainedModelProvider = trainedModelProvider;
         this.adaptiveAllocationsScalerService = adaptiveAllocationsScalerService;
-        this.waitForAllocation = new InferenceWaitForAllocation(assignmentService, this::inferOnBlockedRequest);
+        this.waitForAllocation = new InferenceWaitForAllocation(
+            assignmentService,
+            this::inferOnBlockedRequest,
+            threadPool::relativeTimeInMillis
+        );
         this.threadPool = threadPool;
     }
 
@@ -280,7 +284,7 @@ public class TransportInternalInferModelAction extends HandledTransportAction<Re
             String message = "Trained model deployment [" + assignment.getDeploymentId() + "] is not allocated to any nodes";
             boolean starting = adaptiveAllocationsScalerService.maybeStartAllocation(assignment);
             if (starting) {
-                message += "; starting deployment of one allocation";
+                message += "; starting deployment";
                 logger.debug(message);
                 waitForAllocation.waitForAssignment(
                     new InferenceWaitForAllocation.WaitingRequest(

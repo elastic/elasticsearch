@@ -82,9 +82,25 @@ public final class BytesRefArrayVector extends AbstractVector implements BytesRe
         return values.get(position, scratch);
     }
 
+    /**
+     * Whether {@code predicate} accepts any contiguous run of the bytes backing this vector's values. See
+     * {@link BytesRefArray#anyBackingRun} for the caveats: runs can split a value and ignore value boundaries,
+     * so this is only suitable for per-byte questions such as "is this byte present anywhere".
+     */
+    public boolean anyBackingRun(BytesRefArray.BackingRunPredicate predicate) {
+        return values.anyBackingRun(predicate);
+    }
+
     @Override
     public int valueMaxByteSize() {
         return values.valueMaxByteSize();
+    }
+
+    @Override
+    public long estimateTotalValueBytes() {
+        // The array sums its values as they are appended. When it holds more than this vector, scale its average.
+        final long size = values.size();
+        return size == getPositionCount() || size == 0 ? values.totalBytes() : values.totalBytes() * getPositionCount() / size;
     }
 
     @Override

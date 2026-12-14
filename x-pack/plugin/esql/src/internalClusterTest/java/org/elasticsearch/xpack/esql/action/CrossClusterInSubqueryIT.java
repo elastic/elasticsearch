@@ -14,6 +14,7 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -522,14 +523,18 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
      * {@code EsqlResolveFieldsAction} runs before IN-subquery resolution and cannot be bypassed.
      */
     public void testRemoteViewRejectedWithInSubquery() {
-        expectThrows(
-            Exception.class,
-            containsString("ES|QL queries with remote views are not supported. Matched [cluster-a:remote_events_view]."),
-            () -> runQuery("""
-                FROM events
-                | WHERE id IN (FROM cluster-a:remote_events_view | KEEP id)
-                """, null)
-        );
+        setSkipUnavailable(REMOTE_CLUSTER_1, false);
+        expectThrows(VerificationException.class, containsString("Unknown index [cluster-a:remote_events_view]"), () -> runQuery("""
+            FROM events
+            | WHERE id IN (FROM cluster-a:remote_events_view | KEEP id)
+            """, null).close());
+
+        setSkipUnavailable(REMOTE_CLUSTER_1, true);
+        expectThrows(VerificationException.class, containsString("Unknown column [id]"), () -> runQuery("""
+            FROM events
+            | WHERE id IN (FROM cluster-a:remote_events_view | KEEP id)
+            """, null).close());
+
     }
 
     // ---- LOOKUP JOIN inside WHERE IN subquery body (issue #149877) ----
@@ -633,6 +638,29 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
             | KEEP v, lookup_name
             """, randomBoolean())) {
             assertThat(getValuesList(resp), equalTo(List.of(List.of(4L, "lookup_4"))));
+        }
+    }
+
+    /**
+     * Only the IN subquery reads a remote index, so the LOOKUP JOIN in the main query joins local rows: it can follow STATS,
+     * and the lookup index resolves on the local cluster.
+     */
+    public void testLookupJoinAfterStatsWithRemoteInSubquery() {
+        populateLookupIndex(LOCAL_CLUSTER, "values_lookup", 10);
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | WHERE id IN (FROM cluster-a:events | WHERE color == "red" | KEEP id)
+            | STATS c = COUNT(*) BY id
+            | EVAL lookup_key = TO_LONG(id)
+            | LOOKUP JOIN values_lookup ON lookup_key
+            | SORT id
+            | KEEP id, c, lookup_name
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(List.of(List.of(1, 1L, "lookup_1"), List.of(3, 1L, "lookup_3"), List.of(5, 1L, "lookup_5")))
+            );
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
         }
     }
 
@@ -1152,6 +1180,30 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
             }
         } finally {
             deleteEnrichPolicy(client(REMOTE_CLUSTER_1), "values_enrich_a");
+            deleteEnrichPolicy(client(REMOTE_CLUSTER_2), "values_enrich_b");
+            clearSkipUnavailable(3);
+        }
+    }
+
+    public void testEnrichWithRemoteModePolicyAfterSubqueryWithStatsSucceeds() {
+        setupEnrichPolicy(client(REMOTE_CLUSTER_2), "values_enrich_b", 10);
+        setSkipUnavailable(REMOTE_CLUSTER_1, false);
+        setSkipUnavailable(REMOTE_CLUSTER_2, false);
+        try {
+            try (EsqlQueryResponse resp = runQuery("""
+                FROM remote-b:logs-*
+                | WHERE v IN (
+                    FROM cluster-a:logs-*
+                    | WHERE v > 1 AND v < 7
+                    | STATS c = COUNT(*) BY v
+                    | KEEP v
+                  )
+                | ENRICH _remote:values_enrich_b ON v WITH enrich_name
+                | KEEP v
+                """, false)) {
+                assertThat(getValuesList(resp), equalTo(List.of(List.of(4L))));
+            }
+        } finally {
             deleteEnrichPolicy(client(REMOTE_CLUSTER_2), "values_enrich_b");
             clearSkipUnavailable(3);
         }
@@ -1683,6 +1735,223 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
         }
     }
 
+    // ---- INLINE STATS WHERE IN / NOT IN subquery across clusters ----
+
+    /**
+     * INLINE STATS WHERE IN with outer FROM spanning both remotes and subquery on the local cluster.
+     * The subquery returns red ids {1,3,5}; both remotes have 3 matching rows each → count = 6.
+     * Every row in the result carries c = 6.
+     */
+    public void testInlineStatsWhereInFromOuterLocalSubquery() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | INLINE STATS c = COUNT(*) WHERE id IN (FROM events | WHERE color == "red" | KEEP id)
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(2));
+            assertEquals(List.of(6L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(6L, REMOTE_CLUSTER_2), values.get(1));
+            // subquery is local-only (1 shard); main plan hits both remotes each with 1 shard
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE NOT IN with outer FROM spanning both remotes and subquery on the local cluster.
+     * The subquery returns red ids {1,3,5}; the NOT IN count is the 3 blue rows per remote → 6 total.
+     */
+    public void testInlineStatsWhereNotInFromOuterLocalSubquery() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | INLINE STATS c = COUNT(*) WHERE id NOT IN (FROM events | WHERE color == "red" | KEEP id)
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(2));
+            assertEquals(List.of(6L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(6L, REMOTE_CLUSTER_2), values.get(1));
+            // subquery is local-only (1 shard); main plan hits both remotes each with 1 shard
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE IN with local outer FROM and subquery on a remote cluster.
+     * The subquery on cluster-a returns red ids {1,3,5}; local events have 3 matching rows → c = 3.
+     */
+    public void testInlineStatsWhereInLocalOuterRemoteSubquery() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | INLINE STATS c = COUNT(*) WHERE id IN (FROM cluster-a:events | WHERE color == "red" | KEEP id)
+            | STATS max_c = MAX(c)
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(1));
+            assertEquals(List.of(3L), values.get(0));
+            // subquery hits cluster-a (1 shard); main plan is local-only (1 shard)
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE IN with outer FROM spanning all three clusters and a ROW subquery.
+     * ROW produces id = 1; one row per cluster matches → count = 3 across all clusters.
+     */
+    public void testInlineStatsWhereInFromOuterRowSubquery() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events, events
+            | INLINE STATS c = COUNT(*) WHERE id IN (ROW id = 1 | KEEP id)
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(3));
+            assertEquals(List.of(3L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(3L, "local"), values.get(1));
+            assertEquals(List.of(3L, REMOTE_CLUSTER_2), values.get(2));
+            // ROW subplan touches no remote clusters; all shard counts come from the main plan
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE NOT IN with outer FROM spanning both remotes and a ROW subquery.
+     * ROW produces id = 1; NOT IN {1} matches 5 rows per remote → count = 10.
+     */
+    public void testInlineStatsWhereNotInFromOuterRowSubquery() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | INLINE STATS c = COUNT(*) WHERE id NOT IN (ROW id = 1 | KEEP id)
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(2));
+            assertEquals(List.of(10L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(10L, REMOTE_CLUSTER_2), values.get(1));
+            // ROW subplan touches no clusters; main plan hits both remotes each with 1 shard
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1));
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE IN with outer FROM spanning both remotes and a TS subquery on cluster-a.
+     * The subquery aggregates ts_metrics and returns cluster = "cluster-a"; the IN count is the
+     * 6 rows from cluster-a in {@code *:events} whose tag equals that dimension value.
+     */
+    public void testInlineStatsWhereInFromOuterTsSubquery() {
+        setupTsMetricsIndex(REMOTE_CLUSTER_1, "cluster-a");
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | INLINE STATS c = COUNT(*) WHERE tag IN (
+                TS cluster-a:ts_metrics
+                | STATS top_bytes = MAX(max_bytes) BY cluster
+                | KEEP cluster
+              )
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(2));
+            // tag IN {"cluster-a"}: 6 rows from cluster-a in *:events (12 total) → c = 6
+            assertEquals(List.of(6L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(6L, REMOTE_CLUSTER_2), values.get(1));
+            // subplan queries cluster-a:ts_metrics (1 shard); main plan queries both remote events indices
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1));
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE NOT IN with outer FROM spanning all three clusters and a TS subquery on cluster-a.
+     * The subquery returns cluster = "cluster-a"; NOT IN {"cluster-a"} matches the 6 local rows
+     * plus the 6 remote-b rows → count = 12 for every row in the result.
+     */
+    public void testInlineStatsWhereNotInAllClustersOuterTsSubquery() {
+        setupTsMetricsIndex(REMOTE_CLUSTER_1, "cluster-a");
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events, events
+            | INLINE STATS c = COUNT(*) WHERE tag NOT IN (
+                TS cluster-a:ts_metrics
+                | STATS top_bytes = MAX(max_bytes) BY cluster
+                | KEEP cluster
+              )
+            | STATS max_c = MAX(c) BY tag
+            | SORT tag
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(3));
+            // NOT IN {"cluster-a"}: local (6) + remote-b (6) = 12 rows → c = 12
+            assertEquals(List.of(12L, REMOTE_CLUSTER_1), values.get(0));
+            assertEquals(List.of(12L, "local"), values.get(1));
+            assertEquals(List.of(12L, REMOTE_CLUSTER_2), values.get(2));
+            // subplan queries cluster-a:ts_metrics (1 shard); main plan hits all three clusters (1 shard each)
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE IN with TS as the outer source and a ROW subquery.
+     * TS cluster-a:ts_metrics → after STATS BY cluster: one row {cluster="cluster-a", mb=2000}.
+     * ROW returns {"cluster-a"}; the single TS row's cluster matches → c = 1.
+     */
+    public void testInlineStatsWhereInTsOuterRowSubquery() {
+        setupTsMetricsIndex(REMOTE_CLUSTER_1, "cluster-a");
+        try (EsqlQueryResponse resp = runQuery("""
+            TS cluster-a:ts_metrics
+            | STATS mb = MAX(max_bytes) BY cluster
+            | INLINE STATS c = COUNT(*) WHERE cluster IN (ROW cluster = "cluster-a")
+            | KEEP cluster, c
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(1));
+            assertEquals(List.of("cluster-a", 1L), values.get(0));
+            // TS main plan queries cluster-a:ts_metrics (1 shard); ROW subplan touches no clusters
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(REMOTE_CLUSTER_1, 1));
+        }
+    }
+
+    /**
+     * INLINE STATS WHERE NOT IN with TS as the outer source and a FROM subquery on the local cluster.
+     * TS cluster-a:ts_metrics → one row with cluster="cluster-a". The subquery on the local cluster
+     * returns tag="local" (renamed to cluster). NOT IN {"local"}: the single TS row qualifies → c = 1.
+     */
+    public void testInlineStatsWhereNotInTsOuterLocalFromSubquery() {
+        setupTsMetricsIndex(REMOTE_CLUSTER_1, "cluster-a");
+        try (EsqlQueryResponse resp = runQuery("""
+            TS cluster-a:ts_metrics
+            | STATS mb = MAX(max_bytes) BY cluster
+            | INLINE STATS c = COUNT(*) WHERE cluster NOT IN (
+                FROM events
+                | WHERE color == "blue"
+                | EVAL cluster = tag
+                | KEEP cluster
+              )
+            | KEEP cluster, c
+            """, randomBoolean())) {
+            List<List<Object>> values = getValuesList(resp);
+            assertThat(values, hasSize(1));
+            // cluster-a NOT IN {"local"} → the single TS STATS row passes → c = 1
+            assertEquals(List.of("cluster-a", 1L), values.get(0));
+            // TS main plan queries cluster-a:ts_metrics (1 shard); subquery hits local events (1 shard)
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
+        }
+    }
+
     // ---- helpers ----
 
     /**
@@ -1738,6 +2007,42 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
      * {@code id integer, color keyword, tag keyword}. Six docs per cluster:
      * ids 1–6, odd ids are red, even ids are blue.
      */
+    // ---- the length of the IN list over an index the coordinator cannot inspect ----
+
+    /**
+     * An IN list over an indexed field is kept as a {@code terms} query up to the {@code index.max_terms_count} of the indices it reads,
+     * which the coordinator only knows for local indices. A remote index may accept fewer terms than the list holds, and its shards
+     * reject a longer query, so over a remote index the list must stay within the default limit and the join becomes a hash join.
+     */
+    public void testSemiJoinRemoteOuterWithLowMaxTermsCountAndManyValues() {
+        int values = 200;
+        createIdsIndex(LOCAL_CLUSTER, null);
+        createIdsIndex(REMOTE_CLUSTER_1, values - 50);
+        String subquery = "(FROM ids | WHERE id < " + values + " | KEEP id)";
+
+        try (EsqlQueryResponse resp = runQuery("FROM cluster-a:ids | WHERE id IN " + subquery + " | STATS c = COUNT(*)", randomBoolean())) {
+            assertEquals(List.of(List.of((long) values)), getValuesList(resp));
+        }
+        try (
+            EsqlQueryResponse resp = runQuery("FROM ids,cluster-a:ids | WHERE id IN " + subquery + " | STATS c = COUNT(*)", randomBoolean())
+        ) {
+            assertEquals(List.of(List.of(2L * values)), getValuesList(resp));
+        }
+    }
+
+    private void createIdsIndex(String cluster, Integer maxTermsCount) {
+        Settings.Builder settings = Settings.builder().put("index.number_of_shards", 1);
+        if (maxTermsCount != null) {
+            settings.put(IndexSettings.MAX_TERMS_COUNT_SETTING.getKey(), maxTermsCount);
+        }
+        assertAcked(client(cluster).admin().indices().prepareCreate("ids").setSettings(settings).setMapping("id", "type=long"));
+        BulkRequestBuilder bulk = client(cluster).prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < 300; i++) {
+            bulk.add(new IndexRequest("ids").source("id", i));
+        }
+        assertFalse(bulk.get().hasFailures());
+    }
+
     private void setupInSubqueryIndices() {
         for (String cluster : new String[] { LOCAL_CLUSTER, REMOTE_CLUSTER_1, REMOTE_CLUSTER_2 }) {
             String tag = cluster.isEmpty() ? "local" : cluster;

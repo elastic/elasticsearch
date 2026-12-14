@@ -168,16 +168,19 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
 
         if (indicesPerCluster.isEmpty()) {
             // for CPS requests that are targeting origin only, could be because of project_routing or other reasons, execute standard pit.
-            final Exception ex = CrossProjectIndexResolutionValidator.validate(
-                originalIndicesOptions,
-                request.getProjectRouting(),
-                localResolvedIndexExpressions,
-                Map.of(),
-                Map.of()
-            );
-            if (ex != null) {
-                listener.onFailure(ex);
-                return;
+            // Without a security filter there is no local resolution to validate; a null list would throw inside the validator.
+            if (localResolvedIndexExpressions != null) {
+                final Exception ex = CrossProjectIndexResolutionValidator.validate(
+                    originalIndicesOptions,
+                    request.getProjectRouting(),
+                    localResolvedIndexExpressions,
+                    Map.of(),
+                    Map.of()
+                );
+                if (ex != null) {
+                    listener.onFailure(ex);
+                    return;
+                }
             }
             executeOpenPit(task, request, listener);
             return;
@@ -229,7 +232,14 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 if (localResolvedIndexExpressions != null) { // this should never be null in CPS
                     collectedIndices.addAll(localResolvedIndexExpressions.getLocalIndicesList());
                 }
-                request.indices(collectedIndices.toArray(String[]::new));
+                List<String> pitIndices = new ArrayList<>(collectedIndices);
+                // A failed project's expressions keep their order: an exclusion only applies to the expressions before it.
+                for (String remoteAlias : remoteExceptions.keySet()) {
+                    for (String index : indicesPerCluster.get(remoteAlias).indices()) {
+                        pitIndices.add(buildRemoteIndexName(remoteAlias, index));
+                    }
+                }
+                request.indices(pitIndices.toArray(String[]::new));
                 executeOpenPit(task, request, listener);
             });
         ActionListener<Map.Entry<String, SearchPlanningPhaseResolutionResult>> groupedListener = new GroupedActionListener<>(
@@ -278,9 +288,10 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
         final SearchRequest searchRequest = new SearchRequest().indices(request.indices())
             .indicesOptions(request.indicesOptions())
             .preference(request.preference())
-            .routing(request.routing())
             .allowPartialSearchResults(request.allowPartialSearchResults())
-            .source(new SearchSourceBuilder().query(request.indexFilter()));
+            .source(new SearchSourceBuilder().query(request.indexFilter()))
+            .routing(request.routing())
+            .setRoutingFromSlice(request.isRoutingFromSlice());
         searchRequest.setMaxConcurrentShardRequests(request.maxConcurrentShardRequests());
         searchRequest.setCcsMinimizeRoundtrips(false);
 
@@ -342,7 +353,8 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                     searchService.getCoordinatorRewriteContextProvider(timeProvider::absoluteStartMillis),
                     searchResponseMetrics,
                     searchRequestAttributes,
-                    false
+                    false,
+                    clusterState
                 ).addListener(listener.delegateFailureAndWrap((searchResponseActionListener, canMatchResult) -> {
                     skippedByClusterAlias.forEach(
                         (cluster, count) -> canMatchResult.skippedByClusterAlias().merge(cluster, count, Integer::sum)
@@ -416,6 +428,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 clusterState,
                 task,
                 new ArraySearchPhaseResults<>(shardIterators.size()),
+                searchService.getCircuitBreaker(),
                 searchRequest.getMaxConcurrentShardRequests(),
                 clusters,
                 searchResponseMetrics,
@@ -463,7 +476,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 }
 
                 @Override
-                protected BytesReference buildSearchContextId(ShardSearchFailure[] failures) {
+                protected BytesReference buildSearchContextId(List<ShardSearchFailure> failures) {
                     return SearchContextId.encode(results.getAtomicArray().asList(), aliasFilter, minTransportVersion, failures);
                 }
             }.start();
@@ -482,7 +495,7 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
             SearchResponse.Clusters clusters,
             List<SearchShardIterator> shardsIts,
             Map<String, Integer> skippedByClusterAlias,
-            ShardSearchFailure[] shardFailures,
+            List<ShardSearchFailure> shardFailures,
             TransportSearchAction.SearchTimeProvider timeProvider
         ) {
             if (clusters.hasClusterObjects() == false) {

@@ -8,7 +8,7 @@
 `allow_leading_wildcard`
 :   (boolean) If true, the wildcard characters * and ? are allowed as the first character of the query string. Defaults to true.
 
-`allow_wildcard`
+`analyze_wildcard`
 :   (boolean) If true, the query attempts to analyze wildcard terms in the query string. Defaults to false.
 
 `analyzer`
@@ -28,9 +28,6 @@
 
 `enable_position_increments`
 :   (boolean) If true, enable position increments in queries constructed from a query_string search. Defaults to true.
-
-`fields`
-:   (keyword) Array of fields to search. Supports wildcards (*).
 
 `fuzzy_max_expansions`
 :   (integer) Maximum number of terms to which the query expands for fuzzy matching. Defaults to 50.

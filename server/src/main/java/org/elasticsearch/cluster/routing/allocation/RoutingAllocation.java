@@ -13,7 +13,9 @@ import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.DiskUsage;
 import org.elasticsearch.cluster.RestoreInProgress;
+import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.metadata.DesiredNodes;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
@@ -37,6 +39,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 
 import static java.util.Collections.emptySet;
 
@@ -47,7 +50,15 @@ import static java.util.Collections.emptySet;
  */
 public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocation, MutableRoutingAllocation {
 
+    private static final LabelledDecisionCache LABELLED_DECISION_CACHE = new LabelledDecisionCache();
+
+    /** A zero demand search load returned when the index in question is gone, or has no replicas */
+    private static final SearchCopyDemand NO_DEMAND = new SearchCopyDemand(0d, 0d);
+
     protected final AllocationDeciders deciders;
+
+    /// Fixed for the lifetime of this instance so that all decisions within a single allocation run are consistent.
+    protected final boolean preserveDecisionLabels;
 
     protected final ClusterState clusterState;
 
@@ -57,6 +68,10 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     // Lazily populated; MutableRoutingAllocation invalidates entries when shard state changes.
     final Map<String, Double> nodeMaxShardWriteLoadProportionCache = new ConcurrentHashMap<>();
+
+    // Lazily populated from the original per-shard demand and number_of_replicas.
+    // This cache is never invalidated since a replacement ClusterInfo does not change the number of replicas for a shard.
+    final Map<ShardId, SearchCopyDemand> perReplicaDemandCache = new ConcurrentHashMap<>();
 
     private Map<ShardId, Set<String>> ignoredShardToNodes = null;
 
@@ -81,15 +96,18 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     /// @param clusterInfo information about node disk usage and shard disk usage
     /// @param shardSizeInfo information about snapshot shard sizes
     /// @param currentNanoTime the nano time to use for all delay allocation calculation (typically `System#nanoTime()`)
+    /// @param preserveDecisionLabels whether decisions returned by [#decision] retain their decider label when not in debug mode
     ///
     RoutingAllocation(
         AllocationDeciders deciders,
         ClusterState clusterState,
         ClusterInfo clusterInfo,
         SnapshotShardSizeInfo shardSizeInfo,
-        long currentNanoTime
+        long currentNanoTime,
+        boolean preserveDecisionLabels
     ) {
         this.deciders = deciders;
+        this.preserveDecisionLabels = preserveDecisionLabels;
         this.clusterState = clusterState;
         this.clusterInfo = clusterInfo;
         this.shardSizeInfo = shardSizeInfo;
@@ -238,6 +256,31 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         nodeMaxShardWriteLoadProportionCache.remove(nodeId);
     }
 
+    /**
+     * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
+     * <p>
+     * A shard with no demand entry returns a zero demand.
+     * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@link #NO_DEMAND}.
+     */
+    public SearchCopyDemand perReplicaDemand(ShardId shardId) {
+        final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
+        if (cached != null) {
+            return cached;
+        }
+        final int replicas = metadata().findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
+        final SearchCopyDemand searchCopyDemand;
+        if (replicas < 1) {
+            searchCopyDemand = NO_DEMAND;
+        } else {
+            final SearchCopyDemand total = clusterInfo.getPerShardDemands().get(shardId);
+            final double cpu = total == null ? 0d : total.cpuDemand();
+            final double threads = total == null ? 0d : total.threadDemand();
+            searchCopyDemand = new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
+        }
+        final SearchCopyDemand raced = perReplicaDemandCache.putIfAbsent(shardId, searchCopyDemand);
+        return raced == null ? searchCopyDemand : raced;
+    }
+
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {
         return shardSizeInfo;
     }
@@ -353,6 +396,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     public Decision decision(Decision decision, String deciderLabel, String reason, Object... params) {
         if (debugDecision()) {
             return Decision.single(decision.type(), deciderLabel, reason, params);
+        } else if (preserveDecisionLabels) {
+            return LABELLED_DECISION_CACHE.get(decision, deciderLabel);
         } else {
             return decision;
         }
@@ -400,6 +445,21 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     public abstract void setSimulatedClusterInfo(ClusterInfo clusterInfo);
 
+    /**
+     * Sets a function that starts the shard of each move the allocator makes as soon as the allocator initializes it, and returns the
+     * started shard, so that the allocator can carry on to its next decision with the move applied. Only while simulating.
+     */
+    public abstract void setInlineShardStarter(@Nullable UnaryOperator<ShardRouting> inlineShardStarter);
+
+    /**
+     * @return the function that starts the shard of each move as the allocator makes it, or {@code null} if the allocator leaves its moves
+     *         in flight, which is how it allocates for real.
+     */
+    @Nullable
+    public UnaryOperator<ShardRouting> inlineShardStarter() {
+        return null;
+    }
+
     public RoutingAllocation immutableClone() {
         GlobalRoutingTable routingTable = clusterState.globalRoutingTable();
         return new ImmutableRoutingAllocation(
@@ -409,11 +469,19 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
                 : clusterState,
             clusterInfo,
             shardSizeInfo,
-            currentNanoTime
+            currentNanoTime,
+            preserveDecisionLabels
         );
     }
 
     public RoutingAllocation mutableCloneForSimulation() {
+        return mutableCloneForSimulation(RoutingChangesObserver.NOOP);
+    }
+
+    /**
+     * @param changesObserver additionally notified of every change made to the simulated routing nodes
+     */
+    public RoutingAllocation mutableCloneForSimulation(RoutingChangesObserver changesObserver) {
         return new MutableRoutingAllocation(
             deciders,
             clusterState.mutableRoutingNodes(),
@@ -422,7 +490,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
             shardSizeInfo,
             currentNanoTime,
             true,
-            RoutingChangesObserver.NOOP
+            changesObserver,
+            preserveDecisionLabels
         );
     }
 
@@ -439,7 +508,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         SnapshotShardSizeInfo shardSizeInfo,
         long currentNanoTime
     ) {
-        return new ImmutableRoutingAllocation(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime);
+        return new ImmutableRoutingAllocation(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime, false);
     }
 
     public enum DebugMode {

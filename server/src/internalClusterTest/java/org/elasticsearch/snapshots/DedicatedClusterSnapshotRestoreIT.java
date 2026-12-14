@@ -10,6 +10,7 @@
 package org.elasticsearch.snapshots;
 
 import org.apache.logging.log4j.Level;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
@@ -19,6 +20,7 @@ import org.elasticsearch.action.admin.cluster.snapshots.status.SnapshotStats;
 import org.elasticsearch.action.admin.cluster.snapshots.status.SnapshotStatus;
 import org.elasticsearch.action.admin.cluster.snapshots.status.SnapshotsStatusResponse;
 import org.elasticsearch.action.admin.indices.ResizeIndexTestUtils;
+import org.elasticsearch.action.admin.indices.recovery.ShardRecoveryInfo;
 import org.elasticsearch.action.admin.indices.shrink.ResizeType;
 import org.elasticsearch.action.admin.indices.stats.ShardStats;
 import org.elasticsearch.action.index.IndexRequestBuilder;
@@ -27,6 +29,7 @@ import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
+import org.elasticsearch.cluster.NotMasterException;
 import org.elasticsearch.cluster.SnapshotsInProgress;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
@@ -188,8 +191,7 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
             .cluster()
             .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, "test-repo", "test-snap")
             .execute();
-        // Make sure that abort makes some progress
-        Thread.sleep(100);
+        awaitNDeletionsInProgress(1);
         unblockNode("test-repo", blockedNode);
         logger.info("--> stopping node [{}]", blockedNode);
         stopNode(blockedNode);
@@ -199,7 +201,11 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
             // When master node is closed during this test, it sometime manages to delete the snapshot files before
             // completely stopping. In this case the retried delete snapshot operation on the new master can fail
             // with SnapshotMissingException
+        } catch (RepositoryException ex) {
+            // The stopped node was the master, which fails pending deletes on master failover. The new master completes the delete.
+            assertThat(ExceptionsHelper.unwrap(ex, NotMasterException.class), instanceOf(NotMasterException.class));
         }
+        awaitNoMoreRunningOperations();
 
         logger.info("--> making sure that snapshot no longer exists");
         expectThrows(
@@ -456,7 +462,13 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
         ensureGreen("test-idx");
 
         Set<Integer> reusedShards = new HashSet<>();
-        List<RecoveryState> recoveryStates = indicesAdmin().prepareRecoveries("test-idx").get().shardRecoveryStates().get("test-idx");
+        List<RecoveryState> recoveryStates = indicesAdmin().prepareRecoveries("test-idx")
+            .get()
+            .shardRecoveryInfos()
+            .get("test-idx")
+            .stream()
+            .map(ShardRecoveryInfo::recoveryState)
+            .toList();
         for (RecoveryState recoveryState : recoveryStates) {
             if (recoveryState.getIndex().reusedBytes() > 0) {
                 reusedShards.add(recoveryState.getShardId().getId());
@@ -1063,7 +1075,8 @@ public class DedicatedClusterSnapshotRestoreIT extends AbstractSnapshotIntegTest
                 long requestId,
                 String action,
                 TransportRequest request,
-                TransportRequestOptions finalOptions
+                TransportRequestOptions finalOptions,
+                int networkMessageSize
             ) {
                 if (blocked.get() && action.equals(TransportUpdateSnapshotStatusAction.NAME)) {
                     throw new AssertionError("Node had no assigned shard snapshots so it shouldn't send out shard state updates");

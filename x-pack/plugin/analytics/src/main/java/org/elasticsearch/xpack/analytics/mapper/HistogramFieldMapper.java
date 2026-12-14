@@ -17,9 +17,16 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Explicit;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.BigArrays;
-import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnData;
+import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.LuceneBinaryColumn;
+import org.elasticsearch.escf.PresentDocIterator;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.fielddata.HistogramValue;
@@ -28,7 +35,8 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexFieldData.XFieldComparatorSource.Nested;
 import org.elasticsearch.index.fielddata.IndexHistogramFieldData;
 import org.elasticsearch.index.fielddata.LeafHistogramFieldData;
-import org.elasticsearch.index.fielddata.SortedBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -41,6 +49,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryBlockLoader;
@@ -61,6 +70,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 
@@ -74,10 +84,6 @@ public class HistogramFieldMapper extends FieldMapper {
     // use the same default as numbers
     private static final Setting<Boolean> COERCE_SETTING = NumberFieldMapper.COERCE_SETTING;
 
-    private static HistogramFieldMapper toType(FieldMapper in) {
-        return (HistogramFieldMapper) in;
-    }
-
     public static class Builder extends FieldMapper.Builder {
 
         private final Parameter<Map<String, String>> meta = Parameter.metaParam();
@@ -88,19 +94,14 @@ public class HistogramFieldMapper extends FieldMapper {
          * Only the metric type histogram is supported.
          */
         private final Parameter<TimeSeriesParams.MetricType> metric;
-        private final IndexVersion indexCreatedVersion;
+        private final IndexSettings indexSettings;
 
-        public Builder(String name, boolean ignoreMalformedByDefault, boolean coerceByDefault, IndexVersion indexCreatedVersion) {
+        public Builder(String name, boolean ignoreMalformedByDefault, boolean coerceByDefault, IndexSettings indexSettings) {
             super(name);
-            this.indexCreatedVersion = indexCreatedVersion;
-            this.ignoreMalformed = Parameter.explicitBoolParam(
-                "ignore_malformed",
-                true,
-                m -> toType(m).ignoreMalformed,
-                ignoreMalformedByDefault
-            );
-            this.coerce = Parameter.explicitBoolParam("coerce", true, m -> toType(m).coerce, coerceByDefault);
-            this.metric = TimeSeriesParams.metricParam(m -> toType(m).metricType, TimeSeriesParams.MetricType.HISTOGRAM);
+            this.indexSettings = indexSettings;
+            this.ignoreMalformed = Parameter.explicitBoolParam("ignore_malformed", true, ignoreMalformedByDefault);
+            this.coerce = Parameter.explicitBoolParam("coerce", true, coerceByDefault);
+            this.metric = TimeSeriesParams.metricParam(TimeSeriesParams.MetricType.HISTOGRAM);
         }
 
         public Builder metric(TimeSeriesParams.MetricType metric) {
@@ -130,31 +131,20 @@ public class HistogramFieldMapper extends FieldMapper {
     }
 
     public static final TypeParser PARSER = new TypeParser(
-        (n, c) -> new Builder(
-            n,
-            IGNORE_MALFORMED_SETTING.get(c.getSettings()),
-            COERCE_SETTING.get(c.getSettings()),
-            c.getIndexSettings().getIndexVersionCreated()
-        ),
+        (n, c) -> new Builder(n, IGNORE_MALFORMED_SETTING.get(c.getSettings()), COERCE_SETTING.get(c.getSettings()), c.getIndexSettings()),
         notInMultiFields(CONTENT_TYPE)
     );
 
     private final Explicit<Boolean> ignoreMalformed;
-    private final boolean ignoreMalformedByDefault;
 
     private final Explicit<Boolean> coerce;
-    private final boolean coerceByDefault;
-    private final TimeSeriesParams.MetricType metricType;
-    private final IndexVersion indexCreatedVersion;
+    private final IndexSettings indexSettings;
 
     public HistogramFieldMapper(String simpleName, MappedFieldType mappedFieldType, BuilderParams builderParams, Builder builder) {
         super(simpleName, mappedFieldType, builderParams);
         this.ignoreMalformed = builder.ignoreMalformed.getValue();
-        this.ignoreMalformedByDefault = builder.ignoreMalformed.getDefaultValue().value();
-        this.indexCreatedVersion = builder.indexCreatedVersion;
+        this.indexSettings = builder.indexSettings;
         this.coerce = builder.coerce.getValue();
-        this.coerceByDefault = builder.coerce.getDefaultValue().value();
-        this.metricType = builder.metric.get();
     }
 
     @Override
@@ -169,11 +159,6 @@ public class HistogramFieldMapper extends FieldMapper {
     @Override
     protected String contentType() {
         return CONTENT_TYPE;
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), ignoreMalformedByDefault, coerceByDefault, indexCreatedVersion).metric(metricType).init(this);
     }
 
     @Override
@@ -287,7 +272,7 @@ public class HistogramFieldMapper extends FieldMapper {
                         }
 
                         @Override
-                        public SortedBinaryDocValues getBytesValues() {
+                        public SortableBinaryDocValues getBytesValues() {
                             throw new UnsupportedOperationException(
                                 "String representation of doc values " + "for [" + CONTENT_TYPE + "] fields is not supported"
                             );
@@ -435,6 +420,75 @@ public class HistogramFieldMapper extends FieldMapper {
         return EncodedTDigest.encodeCentroids(values, counts);
     }
 
+    /** The encoder explodes the histogram object into {@code <field>.values} and {@code <field>.counts}, which have no mapper. */
+    @Override
+    public ColumnGroup resolvesColumnGroup() {
+        return ColumnGroup.SINGLE_OBJECT;
+    }
+
+    /**
+     * No mapping option changes what {@link #parse} writes. A batch whose histogram objects carry any key but
+     * {@code values} and {@code counts} falls back here, including a nested or dotted one, which the row path rejects;
+     * other unsupported shapes are refused per batch in {@link #mapColumnGroupBatch}.
+     */
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return relativePaths.isEmpty() || HistogramParser.COLUMN_PATHS.equals(relativePaths);
+    }
+
+    /**
+     * Combines the {@code values} and {@code counts} source columns into the binary doc-values column that
+     * {@link #parse} builds one document at a time, with the T-Digest encoding of {@link #encodeBytesRef}.
+     *
+     * <p>Any shape {@link HistogramParser#parseColumns} cannot reproduce exactly raises
+     * {@link UnsupportedOperationException}, falling the whole batch back to the row path — the only path that can
+     * record a malformed value in {@code _ignored_source}, or raise the per-document parse error when
+     * {@code ignore_malformed} is off.
+     */
+    @Override
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        try (
+            EscfColumnBuilder docValues = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            BytesStreamOutput encoded = new BytesStreamOutput()
+        ) {
+            docValues.lockScalar(EscfColumnKind.BINARY);
+            HistogramParser.parseColumns(columns, relativePaths, this::unsupported, (centroids, row) -> {
+                encoded.reset();
+                try {
+                    EncodedTDigest.encodeCentroidsFromIterator(centroids, encoded);
+                } catch (IOException e) {
+                    // BytesStreamOutput does not do I/O; it only grows its in-memory pages.
+                    throw new UncheckedIOException(e);
+                }
+                // An empty histogram encodes to zero bytes, which parse() writes as an empty value, not no value.
+                docValues.setBinary(row, encoded.bytes().toBytesRef());
+            });
+            if (docValues.isEmpty() == false) {
+                final EscfColumnData data = docValues.finish(ctx.docCount());
+                ctx.addColumn(LuceneBinaryColumn.of(data, fieldType().name(), BinaryDocValuesField.TYPE), data);
+            }
+        }
+    }
+
+    /**
+     * Handles the leaf at the field's own path, which the encoder produces for {@code {"field": null}}. A null
+     * histogram indexes nothing, so an all-null column emits no output column; every other value form there is
+     * malformed or multi-valued and belongs to the row path.
+     */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
+        final PresentDocIterator presentDocs = column.presentDocs();
+        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
+            if (column.isNull(row) == false) {
+                throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
+            }
+        }
+    }
+
+    private UnsupportedOperationException unsupported(String message) {
+        return new UnsupportedOperationException("histogram [" + fullPath() + "] " + message);
+    }
+
     /** re-usable {@link HistogramValue} implementation */
     static class InternalHistogramValue extends HistogramValue {
         final EncodedTDigest encodedTDigest;
@@ -474,7 +528,7 @@ public class HistogramFieldMapper extends FieldMapper {
                 leafName(),
                 fullPath(),
                 new HistogramSyntheticFieldLoader(),
-                CompositeSyntheticFieldLoader.malformedValuesLayer(fullPath(), indexCreatedVersion)
+                CompositeSyntheticFieldLoader.malformedFallbackLayer(this, indexSettings)
             )
         );
     }

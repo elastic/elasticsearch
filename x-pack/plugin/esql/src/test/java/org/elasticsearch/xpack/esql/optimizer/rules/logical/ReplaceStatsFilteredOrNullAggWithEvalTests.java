@@ -47,6 +47,10 @@ import static org.hamcrest.Matchers.startsWith;
 
 public class ReplaceStatsFilteredOrNullAggWithEvalTests extends AbstractLogicalPlanOptimizerTests {
 
+    public ReplaceStatsFilteredOrNullAggWithEvalTests(VersionMode versionMode) {
+        super(versionMode);
+    }
+
     /**
      * {@snippet lang="text":
      * Limit[1000[INTEGER]]
@@ -339,7 +343,6 @@ public class ReplaceStatsFilteredOrNullAggWithEvalTests extends AbstractLogicalP
      * \_LocalRelation[[count{r}#7],[LongVectorBlock[vector=ConstantLongVector[positions=1, value=0]]]]
      * }
      */
-    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/100634") // i.e. PropagateEvalFoldables applicability to Aggs
     public void testReplaceStatsFilteredAggWithEvalFilterUsingEvaledValue() {
         var plan = plan("""
             from test
@@ -805,6 +808,38 @@ public class ReplaceStatsFilteredOrNullAggWithEvalTests extends AbstractLogicalP
         assertTrue(aliasCc.child().foldable());
         assertThat(aliasCc.child().fold(FoldContext.small()), is(0L));
         as(eval.child(), EsRelation.class);
+    }
+
+    /*
+     * The right-hand side's Projects must keep the left-hand side columns, here c2, which only exists as an alias of c1.
+     * Project[[c1{r}#4, c1{r}#4 AS c2#6, x{r}#8]]
+     * \_Eval[[null[DOUBLE] AS x#8]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_Aggregate[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c1#4]]
+     *       \_EsRelation[test][_meta_field{f}#15, emp_no{f}#9, first_name{f}#10, g..]
+     */
+    public void testReplaceInlineStatsNullAggKeepsLeftHandSideAliases() {
+        var query = """
+            FROM test
+            | STATS c1 = count(*), c2 = count(*)
+            | INLINE STATS x = sum(null) + std_dev(null)
+            """;
+        if (releaseBuildForInlineStats(query)) {
+            return;
+        }
+        var plan = plan(query);
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("c1", "c2", "x"));
+
+        var eval = as(project.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("x"));
+        var aliasX = as(eval.fields().getFirst(), Alias.class);
+        assertThat(aliasX.child().fold(FoldContext.small()), nullValue());
+
+        var limit = as(eval.child(), Limit.class);
+        var aggregate = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(aggregate.aggregates()), contains("c1"));
+        as(aggregate.child(), EsRelation.class);
     }
 
     /**

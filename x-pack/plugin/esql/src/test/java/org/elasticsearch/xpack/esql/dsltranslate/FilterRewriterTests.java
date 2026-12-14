@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.dsltranslate;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -65,7 +67,7 @@ public class FilterRewriterTests extends ESTestCase {
 
     private static ExternalRelation relation(String name, Attribute... attrs) {
         List<Attribute> output = List.of(attrs);
-        SourceMetadata metadata = new SimpleSourceMetadata(output, "test", "file:///" + name + ".csv");
+        SourceMetadata metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "test", "file:///" + name + ".csv");
         return new ExternalRelation(Source.EMPTY, "file:///" + name + ".csv", metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 
@@ -74,7 +76,13 @@ public class FilterRewriterTests extends ESTestCase {
     public void testInstallsAboveAnArbitraryNonSourceNode() {
         ExternalRelation rel = relation("ds", attr("a", DataType.INTEGER));
         Limit limit = new Limit(Source.EMPTY, new Literal(Source.EMPTY, 10, DataType.INTEGER), rel);
-        LogicalPlan result = FilterRewriter.rewrite(limit, node -> node == limit, QueryBuilders.termQuery("a", 1), CONFIG).plan();
+        LogicalPlan result = FilterRewriter.rewrite(
+            limit,
+            node -> node == limit,
+            QueryBuilders.termQuery("a", 1),
+            CONFIG,
+            TransportVersion.current()
+        ).plan();
         assertThat(result, instanceOf(Filter.class));
         Filter filter = (Filter) result;
         assertThat("installs above the chosen node, not the leaf", filter.child(), sameInstance(limit));
@@ -87,8 +95,13 @@ public class FilterRewriterTests extends ESTestCase {
         ExternalRelation rel = relation("ds", a, x);
         // Project drops x from its output; installing above the Project must bind x to NULL (absent from THAT node).
         Project project = new Project(Source.EMPTY, rel, List.of(a));
-        LogicalPlan aboveProject = FilterRewriter.rewrite(project, node -> node == project, QueryBuilders.termQuery("x", "v"), CONFIG)
-            .plan();
+        LogicalPlan aboveProject = FilterRewriter.rewrite(
+            project,
+            node -> node == project,
+            QueryBuilders.termQuery("x", "v"),
+            CONFIG,
+            TransportVersion.current()
+        ).plan();
         assertThat(
             "x is absent from the Project's output -> NULL-bound -> no references",
             ((Filter) aboveProject).condition().references().names(),
@@ -96,13 +109,20 @@ public class FilterRewriterTests extends ESTestCase {
         );
 
         // Installing above the relation, where x is present, binds the real attribute.
-        LogicalPlan aboveRelation = FilterRewriter.rewrite(rel, node -> node == rel, QueryBuilders.termQuery("x", "v"), CONFIG).plan();
+        LogicalPlan aboveRelation = FilterRewriter.rewrite(
+            rel,
+            node -> node == rel,
+            QueryBuilders.termQuery("x", "v"),
+            CONFIG,
+            TransportVersion.current()
+        ).plan();
         assertThat(((Filter) aboveRelation).condition().references().names(), contains("x"));
     }
 
     public void testPredicateMatchingNothingReturnsThePlanUntouched() {
         ExternalRelation rel = relation("ds", attr("a", DataType.INTEGER));
-        LogicalPlan result = FilterRewriter.rewrite(rel, node -> false, QueryBuilders.termQuery("a", 1), CONFIG).plan();
+        LogicalPlan result = FilterRewriter.rewrite(rel, node -> false, QueryBuilders.termQuery("a", 1), CONFIG, TransportVersion.current())
+            .plan();
         assertThat(result, sameInstance(rel));
     }
 
@@ -110,8 +130,13 @@ public class FilterRewriterTests extends ESTestCase {
         ExternalRelation relA = relation("dsA", attr("id", DataType.INTEGER));
         ExternalRelation relB = relation("dsB", attr("id", DataType.INTEGER));
         UnionAll union = new UnionAll(Source.EMPTY, List.of(relA, relB), List.of());
-        LogicalPlan result = FilterRewriter.rewrite(union, ExternalRelation.class::isInstance, QueryBuilders.termQuery("id", 1), CONFIG)
-            .plan();
+        LogicalPlan result = FilterRewriter.rewrite(
+            union,
+            ExternalRelation.class::isInstance,
+            QueryBuilders.termQuery("id", 1),
+            CONFIG,
+            TransportVersion.current()
+        ).plan();
         List<Filter> filters = new ArrayList<>();
         result.forEachDown(Filter.class, filters::add);
         assertThat("one Filter per matching leaf", filters, hasSize(2));
@@ -129,7 +154,8 @@ public class FilterRewriterTests extends ESTestCase {
             union,
             ExternalRelation.class::isInstance,
             QueryBuilders.termQuery("region", "eu"),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         Map<String, Filter> byDataset = new HashMap<>();
         result.plan().forEachDown(Filter.class, f -> byDataset.put(((ExternalRelation) f.child()).datasetName(), f));
@@ -155,7 +181,8 @@ public class FilterRewriterTests extends ESTestCase {
             union,
             ExternalRelation.class::isInstance,
             QueryBuilders.termQuery("status", "active"),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         assertFalse("incomplete: one dataset cannot translate the term", result.isComplete());
         assertThat(result.failures(), not(empty()));
@@ -175,7 +202,8 @@ public class FilterRewriterTests extends ESTestCase {
             rel,
             ExternalRelation.class::isInstance,
             QueryBuilders.wildcardQuery("a", "x*"),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         assertFalse("wholly unsupported: incomplete", result.isComplete());
         assertThat(result.failures(), not(empty()));
@@ -187,7 +215,8 @@ public class FilterRewriterTests extends ESTestCase {
             rel,
             ExternalRelation.class::isInstance,
             QueryBuilders.matchAllQuery(),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         assertTrue("match_all is fully translatable", result.isComplete());
         assertThat("match_all is a supported no-op -> node left unwrapped", result.plan(), sameInstance(rel));
@@ -199,7 +228,8 @@ public class FilterRewriterTests extends ESTestCase {
             rel,
             ExternalRelation.class::isInstance,
             new MatchNoneQueryBuilder(),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         assertTrue("match_none is fully translatable", result.isComplete());
         assertThat(result.plan(), instanceOf(Filter.class));
@@ -216,7 +246,8 @@ public class FilterRewriterTests extends ESTestCase {
             rel,
             ExternalRelation.class::isInstance,
             QueryBuilders.boolQuery().mustNot(QueryBuilders.wildcardQuery("a", "x*")),
-            CONFIG
+            CONFIG,
+            TransportVersion.current()
         );
         assertFalse("must_not with unsupported arm: incomplete", result.isComplete());
         assertThat(result.failures(), not(empty()));
@@ -227,15 +258,27 @@ public class FilterRewriterTests extends ESTestCase {
     public void testNowInMillisIsThreadedIntoTheTranslation() {
         ExternalRelation rel = relation("ds", attr("ts", DataType.DATETIME));
         QueryBuilder filter = QueryBuilders.rangeQuery("ts").gte("now-15m");
-        Filter early = (Filter) FilterRewriter.rewrite(rel, ExternalRelation.class::isInstance, filter, CONFIG).plan();
-        Filter later = (Filter) FilterRewriter.rewrite(rel, ExternalRelation.class::isInstance, filter, config(NOW + 3_600_000L)).plan();
+        Filter early = (Filter) FilterRewriter.rewrite(rel, ExternalRelation.class::isInstance, filter, CONFIG, TransportVersion.current())
+            .plan();
+        Filter later = (Filter) FilterRewriter.rewrite(
+            rel,
+            ExternalRelation.class::isInstance,
+            filter,
+            config(NOW + 3_600_000L),
+            TransportVersion.current()
+        ).plan();
         assertThat("different query start times resolve now-math to different bounds", early.condition(), not(equalTo(later.condition())));
     }
 
     public void testInstalledTreeIsMarkedAnalyzed() {
         ExternalRelation rel = relation("ds", attr("a", DataType.INTEGER));
-        LogicalPlan result = FilterRewriter.rewrite(rel, ExternalRelation.class::isInstance, QueryBuilders.termQuery("a", 1), CONFIG)
-            .plan();
+        LogicalPlan result = FilterRewriter.rewrite(
+            rel,
+            ExternalRelation.class::isInstance,
+            QueryBuilders.termQuery("a", 1),
+            CONFIG,
+            TransportVersion.current()
+        ).plan();
         result.forEachDown(LogicalPlan.class, node -> assertTrue("every node incl. the fresh Filter is marked analyzed", node.analyzed()));
     }
 }

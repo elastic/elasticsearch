@@ -50,14 +50,14 @@ import static org.elasticsearch.xpack.inference.InferencePlugin.UTILITY_THREAD_P
 
 /**
  * A service for queuing and executing {@link RequestTask}. This class is useful because the
- * {@link org.apache.http.impl.nio.conn.PoolingNHttpClientConnectionManager} will block when leasing a connection if no
+ * {@link org.apache.hc.client5.http.impl.nio.PoolingAsyncClientConnectionManager} will block when leasing a connection if no
  * connections are available. To avoid blocking the inference transport threads, this executor will queue up the
  * requests until connections are available.
  *
- * <b>NOTE:</b> It is the responsibility of the class constructing the
- * {@link org.apache.http.client.methods.HttpUriRequest} to set a timeout for how long this executor will wait
- * attempting to execute a task (aka waiting for the connection manager to lease a connection). See
- * {@link org.apache.http.client.config.RequestConfig.Builder#setConnectionRequestTimeout} for more info.
+ * <b>NOTE:</b> requests wait for a pooled connection indefinitely: the http client disables the connection lease timeout
+ * ({@link org.apache.hc.client5.http.config.RequestConfig.Builder#setConnectionRequestTimeout}), so a queued task is bounded
+ * only by the per-request inference timeout. Once a task fails or times out, its http exchanges are aborted, which removes them
+ * from the connection pool's pending queue (see {@link TimedListener#addAbortHandler(Runnable)}).
  *
  * The request flow looks as follows:
  *
@@ -119,13 +119,6 @@ public class RequestExecutorService implements RequestExecutor {
     interface RateLimiterCreator {
         RateLimiter create(double accumulatedTokensLimit, double tokensPerTimeUnit, TimeUnit unit);
     }
-
-    // TODO: for later (after 8.18)
-    // TODO: pass in divisor to RateLimiterCreator
-    // TODO: another map for service/task-type-key -> set of RateLimitingEndpointHandler (used for updates; update divisor and then update
-    // all endpoint handlers)
-    // TODO: one map for service/task-type-key -> divisor (this gets also read when we create an inference endpoint)
-    // TODO: divisor value read/writes need to be synchronized in some way
 
     // default for testing
     static final RateLimiterCreator DEFAULT_RATE_LIMIT_CREATOR = RateLimiter::new;
@@ -359,8 +352,7 @@ public class RequestExecutorService implements RequestExecutor {
 
     private void executeTaskImmediately(RejectableTask task) {
         try {
-            task.getRequestManager()
-                .execute(task.getInferenceInputs(), requestSender, task.getRequestCompletedFunction(), task.getListener());
+            task.getRequestManager().execute(task.getInferenceInputs(), requestSender, task.getTimedListener());
         } catch (Exception e) {
             logger.warn(
                 format("Failed to execute fast-path request for inference id [%s]", task.getRequestManager().inferenceEntityId()),
@@ -731,8 +723,7 @@ public class RequestExecutorService implements RequestExecutor {
                     assert shouldExecuteImmediately(reserveRes) : "Reserving request tokens required a sleep when it should not have";
                 }
 
-                task.getRequestManager()
-                    .execute(task.getInferenceInputs(), requestSender, task.getRequestCompletedFunction(), task.getListener());
+                task.getRequestManager().execute(task.getInferenceInputs(), requestSender, task.getTimedListener());
             } catch (Exception e) {
                 logger.warn(format("Executor service grouping [%s] failed to execute request", rateLimitGroupingId), e);
                 // Reject the task to free up tracked bytes
@@ -864,7 +855,7 @@ public class RequestExecutorService implements RequestExecutor {
         }
 
         @Override
-        public Supplier<Boolean> getRequestCompletedFunction() {
+        public TimedListener<InferenceServiceResults> getTimedListener() {
             throw new UnsupportedOperationException("NoopTask is a pure marker class for signals in the request queue");
         }
     };

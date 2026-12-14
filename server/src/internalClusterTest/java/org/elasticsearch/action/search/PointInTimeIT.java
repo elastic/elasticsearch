@@ -11,6 +11,8 @@ package org.elasticsearch.action.search;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.admin.indices.alias.Alias;
@@ -32,6 +34,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
@@ -45,13 +48,17 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.ActionNotFoundTransportException;
 
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
@@ -60,12 +67,14 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertFail
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailuresAndResponse;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -84,6 +93,63 @@ public class PointInTimeIT extends ESIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
             .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(randomIntBetween(100, 500)))
             .build();
+    }
+
+    public void testInconsistentPointInTimeIdIsRejected() {
+        final String dataNode = clusterService().state().nodes().getDataNodes().values().iterator().next().getName();
+        final Settings settings = Settings.builder()
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put("index.routing.allocation.include._name", dataNode) // force all shards onto 1 node
+            .build();
+        final String index1 = randomIndexName();
+        final String index2 = randomIndexName();
+        createIndex(index1, settings);
+        createIndex(index2, settings);
+        ensureGreen(index1, index2);
+        prepareIndex(index1).setId("1").setSource("value", "doc-1").get();
+        prepareIndex(index2).setId("2").setSource("value", "doc-2").get();
+        refresh(index1, index2);
+
+        BytesReference pit1 = openPointInTime(new String[] { index1 }, TimeValue.timeValueMinutes(2)).getPointInTimeId();
+        BytesReference pit2 = openPointInTime(new String[] { index2 }, TimeValue.timeValueMinutes(2)).getPointInTimeId();
+        try {
+            assertHitCount(prepareSearch().setPointInTime(new PointInTimeBuilder(pit1)), 1);
+            assertHitCount(prepareSearch().setPointInTime(new PointInTimeBuilder(pit2)), 1);
+
+            SearchContextId context1 = SearchContextId.decode(writableRegistry(), pit1);
+            SearchContextId context2 = SearchContextId.decode(writableRegistry(), pit2);
+            assertThat(context1.shards(), aMapWithSize(1));
+            assertThat(context2.shards(), aMapWithSize(1));
+            Map.Entry<ShardId, SearchContextIdForNode> entry1 = context1.shards().entrySet().iterator().next();
+            Map.Entry<ShardId, SearchContextIdForNode> entry2 = context2.shards().entrySet().iterator().next();
+            assertThat(entry2.getValue().getNode(), equalTo(entry1.getValue().getNode()));
+            // Pair index1's shard with index2's reader. A real point-in-time id never does this;
+            // searching it must fail rather than run against the other reader.
+            BytesReference forged = SearchContextId.encode(
+                Map.of(entry1.getKey(), entry2.getValue()),
+                context1.aliasFilter(),
+                TransportVersion.current(),
+                List.of()
+            );
+
+            SearchPhaseExecutionException failure = expectThrows(
+                SearchPhaseExecutionException.class,
+                prepareSearch().setAllowPartialSearchResults(randomBoolean()).setPointInTime(new PointInTimeBuilder(forged))
+            );
+            assertThat(failure.shardFailures(), hasSize(1));
+            Throwable cause = ExceptionsHelper.unwrapCause(failure.shardFailures().getFirst().getCause());
+            assertThat(cause, instanceOf(IllegalArgumentException.class));
+            assertThat(cause.getMessage(), equalTo("search context id is not valid"));
+            assertThat(failure.toString(), not(containsString(index2)));
+            assertThat(failure.toString(), not(containsString("doc-2")));
+
+            assertHitCount(prepareSearch().setPointInTime(new PointInTimeBuilder(pit1)), 1);
+            assertHitCount(prepareSearch().setPointInTime(new PointInTimeBuilder(pit2)), 1);
+        } finally {
+            closePointInTime(pit1);
+            closePointInTime(pit2);
+        }
     }
 
     public void testBasic() {
@@ -532,6 +598,87 @@ public class PointInTimeIT extends ESIntegTestCase {
         assertThat(tasks, empty());
     }
 
+    /**
+     * A renewal sends one request to each node, for all its readers.
+     */
+    public void testRenew() {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        createIndex("test", between(3, 10), 0);
+        ensureGreen("test");
+        BytesReference pit = openPointInTime(new String[] { "test" }, TimeValue.timeValueMinutes(1)).getPointInTimeId();
+        Map<ShardId, SearchContextIdForNode> readers = SearchContextId.decode(writableRegistry(), pit).shards();
+        Map<String, AtomicInteger> requests = new ConcurrentHashMap<>();
+        try {
+            for (DiscoveryNode node : clusterService().state().nodes().getDataNodes().values()) {
+                MockTransportService.getInstance(node.getName())
+                    .addRequestHandlingBehavior(SearchTransportService.RENEW_CONTEXTS_ACTION_NAME, (handler, request, channel, task) -> {
+                        requests.computeIfAbsent(node.getId(), n -> new AtomicInteger()).incrementAndGet();
+                        handler.messageReceived(request, channel, task);
+                    });
+            }
+            assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), readers.size(), readers.size());
+            assertThat(
+                requests.keySet(),
+                equalTo(readers.values().stream().map(SearchContextIdForNode::getNode).collect(Collectors.toSet()))
+            );
+            requests.forEach((node, count) -> assertThat(node, count.get(), equalTo(1)));
+        } finally {
+            clearMockRules();
+            closePointInTime(pit);
+        }
+        assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), readers.size(), 0);
+    }
+
+    /**
+     * A node that can't renew its readers doesn't prevent renewing the others.
+     */
+    public void testRenewWhenANodeFails() {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        List<String> nodes = List.copyOf(clusterService().state().nodes().getDataNodes().values())
+            .stream()
+            .map(DiscoveryNode::getName)
+            .toList();
+        String failing = nodes.get(0);
+        String working = nodes.get(1);
+        assertAcked(prepareCreate("failing").setSettings(indexSettings(2, 0).put("index.routing.allocation.require._name", failing)));
+        assertAcked(prepareCreate("working").setSettings(indexSettings(3, 0).put("index.routing.allocation.require._name", working)));
+        ensureGreen("failing", "working");
+        BytesReference pit = openPointInTime(new String[] { "failing", "working" }, TimeValue.timeValueMinutes(1)).getPointInTimeId();
+        try {
+            MockTransportService.getInstance(failing)
+                .addRequestHandlingBehavior(
+                    SearchTransportService.RENEW_CONTEXTS_ACTION_NAME,
+                    (handler, request, channel, task) -> channel.sendResponse(
+                        new ActionNotFoundTransportException(SearchTransportService.RENEW_CONTEXTS_ACTION_NAME)
+                    )
+                );
+            assertRenewed(renew(pit, TimeValue.timeValueMinutes(5)), 5, 3);
+        } finally {
+            clearMockRules();
+            closePointInTime(pit);
+        }
+    }
+
+    public void testRenewInvalidRequest() {
+        expectThrows(ActionRequestValidationException.class, () -> renew(BytesArray.EMPTY, TimeValue.timeValueMinutes(1)));
+        expectThrows(ActionRequestValidationException.class, () -> renew(new BytesArray("id"), TimeValue.ZERO));
+    }
+
+    private static void clearMockRules() {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node).clearAllRules();
+        }
+    }
+
+    private static void assertRenewed(RenewPointInTimeResponse response, int total, int renewed) {
+        assertThat(response.total(), equalTo(total));
+        assertThat(response.renewed(), equalTo(renewed));
+    }
+
+    private static RenewPointInTimeResponse renew(BytesReference pit, TimeValue keepAlive) {
+        return client().execute(TransportRenewPointInTimeAction.TYPE, new RenewPointInTimeRequest(pit, keepAlive)).actionGet();
+    }
+
     public void testOpenPITConcurrentShardRequests() throws Exception {
         DiscoveryNode dataNode = randomFrom(clusterService().state().nodes().getDataNodes().values());
         int numShards = randomIntBetween(5, 10);
@@ -712,7 +859,7 @@ public class PointInTimeIT extends ESIntegTestCase {
                             assertThat(resp.getTotalShards(), equalTo(numShards));
                             assertThat(resp.getSuccessfulShards(), equalTo(numShards - shardsRemoved));
                             assertThat(resp.getFailedShards(), equalTo(shardsRemoved));
-                            assertThat(resp.getShardFailures().length, equalTo(shardsRemoved));
+                            assertThat(resp.getShardFailures(), hasSize(shardsRemoved));
                             for (var failure : resp.getShardFailures()) {
                                 assertTrue(shardsToRelocate.contains(failure.shardId()));
                                 assertThat(failure.getCause(), instanceOf(NoShardAvailableActionException.class));

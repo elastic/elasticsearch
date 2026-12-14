@@ -9,8 +9,11 @@ package org.elasticsearch.xpack.prometheus.rest;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Substring;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -23,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatchers;
 
 import java.time.Instant;
+import java.util.Collections;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
@@ -52,6 +56,22 @@ public class PrometheusPlanBuilderUtilsTests extends ESTestCase {
                 "Invalid match[] selector [{not valid!!!}]: line 1:6: mismatched input 'valid' expecting {'!=', '=', '=~', '!~', '}', ','}"
             )
         );
+    }
+
+    public void testParseInstantSelectorsRejectsOversizedBatch() {
+        // Individually valid selectors whose operator count exceeds the limit in total
+        String oneOp = "up == 1";
+        List<String> batch = Collections.nCopies(PromqlParser.MAX_BINARY_OPERATORS + 1, oneOp);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> PrometheusPlanBuilderUtils.parseInstantSelectors(batch)
+        );
+        assertThat(ex.getMessage(), containsString("maximum number of binary operators allowed in total"));
+    }
+
+    public void testParseInstantSelectorsAcceptsBatchWithinLimits() {
+        List<InstantSelector> selectors = PrometheusPlanBuilderUtils.parseInstantSelectors(List.of("up", "{job=\"api\"}"));
+        assertThat(selectors.size(), is(2));
     }
 
     public void testBuildPreInfoSelectorConditionReturnsIsNotNullForBareMetricName() {
@@ -94,6 +114,49 @@ public class PrometheusPlanBuilderUtilsTests extends ESTestCase {
         Expression cond = PrometheusPlanBuilderUtils.buildPostInfoSelectorCondition(selector);
         assertThat(containsAttribute(cond, PrometheusPlanBuilderUtils.METRIC_NAME_FIELD), is(true));
         assertThat(containsAttribute(cond, "__name__"), is(false));
+    }
+
+    /**
+     * A metric stored as {@code metrics.<name>} is matched by its name without the prefix, so the {@code ^} of the regex
+     * holds at the start of the name. A name of eight other characters before the same suffix has no prefix to take off.
+     */
+    public void testBuildPostInfoSelectorConditionMatchesPrefixedNameWithoutThePrefix() {
+        for (String regex : List.of("^system\\..*", "^system\\.(cpu|memory)\\..*")) {
+            String escaped = regex.replace("\\", "\\\\");
+            Expression matches = PrometheusPlanBuilderUtils.buildPostInfoSelectorCondition(
+                parseInstantSelector("{__name__=~\"" + escaped + "\"}")
+            );
+            Expression doesNotMatch = PrometheusPlanBuilderUtils.buildPostInfoSelectorCondition(
+                parseInstantSelector("{__name__!~\"" + escaped + "\", job=\"a\"}")
+            );
+            for (String name : List.of("system.cpu.time", "metrics.system.cpu.time")) {
+                assertThat(regex + " on " + name, matchesMetricName(matches, name), is(true));
+                assertThat(regex + " on " + name, matchesMetricName(doesNotMatch, name), is(false));
+            }
+            for (String name : List.of("abcdefghsystem.cpu.time", "metrics.xsystem.cpu.time", "metrics.")) {
+                assertThat(regex + " on " + name, matchesMetricName(matches, name), is(false));
+                assertThat(regex + " on " + name, matchesMetricName(doesNotMatch, name), is(true));
+            }
+        }
+    }
+
+    /** A literal is compared with the prefix prepended, which needs no regex. */
+    public void testBuildPostInfoSelectorConditionComparesPrefixedNameForLiteral() {
+        Expression cond = PrometheusPlanBuilderUtils.buildPostInfoSelectorCondition(parseInstantSelector("{__name__!=\"up\", job=\"a\"}"));
+        assertThat(containsExpressionOfType(cond, Substring.class), is(false));
+        assertThat(matchesMetricName(cond, "up"), is(false));
+        assertThat(matchesMetricName(cond, "metrics.up"), is(false));
+        assertThat(matchesMetricName(cond, "down"), is(true));
+        assertThat(matchesMetricName(cond, "abcdefghup"), is(true));
+    }
+
+    /** Evaluates the condition on a metric named {@code name}. */
+    private static boolean matchesMetricName(Expression condition, String name) {
+        Expression bound = condition.transformUp(
+            UnresolvedAttribute.class,
+            a -> a.name().equals(PrometheusPlanBuilderUtils.METRIC_NAME_FIELD) ? Literal.keyword(Source.EMPTY, name) : a
+        );
+        return Boolean.TRUE.equals(bound.fold(FoldContext.small()));
     }
 
     public void testBuildPostInfoSelectorConditionForNameRegexMatcherDoesNotWrapWithIsNotNull() {

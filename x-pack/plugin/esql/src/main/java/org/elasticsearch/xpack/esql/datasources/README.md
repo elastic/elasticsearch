@@ -114,10 +114,16 @@ Abstracts access to storage systems (HTTP, S3, local filesystem, etc.):
 public interface StorageProvider extends Closeable {
     StorageObject newObject(StoragePath path);
     StorageIterator listObjects(StoragePath directory) throws IOException;
+    StorageChildren listChildren(StoragePath prefix, int limit) throws IOException; // null = no directory support
     boolean exists(StoragePath path) throws IOException;
     List<String> supportedSchemes();
 }
 ```
+
+`listChildren` is the directory-aware listing (files plus subdirectories, via a delimiter listing on
+blob stores) powering partition-pruned enumeration of `**` globs: `GlobExpander` walks the Hive tree and
+never lists `key=value` folders a partition filter excludes. Returning `null` (no directory support, or
+more than `limit` children) keeps the flat `listObjects` path.
 
 **Built-in Implementations:**
 - `HttpStorageProvider` - HTTP/HTTPS access with Range request support
@@ -184,7 +190,7 @@ Unified metadata output from any schema discovery mechanism:
 
 ```java
 public interface SourceMetadata {
-    List<Attribute> schema();
+    List<DatasetField> schema();
     String sourceType();
     String location();
     Optional<SourceStatistics> statistics();
@@ -205,13 +211,15 @@ StorageProvider provider = storageProviderRegistry.getProvider(path);
 FormatReader reader = formatReaderRegistry.getByExtension(path.objectName());
 
 // Create operator factory
-ExternalSourceOperatorFactory factory = new ExternalSourceOperatorFactory(
+AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
     provider,
     reader,
     path,
     attributes,
-    1000  // batch size
-);
+    1000,   // batch size
+    maxBufferSize,
+    readExecutor
+).build();
 ```
 
 ### Example 2: Reading a Parquet file from S3
@@ -223,13 +231,15 @@ StoragePath path = StoragePath.of("s3://my-bucket/data/sales.parquet");
 StorageProvider provider = storageProviderRegistry.getProvider(path);  // S3StorageProvider
 FormatReader reader = formatReaderRegistry.getByExtension(".parquet"); // ParquetFormatReader
 
-ExternalSourceOperatorFactory factory = new ExternalSourceOperatorFactory(
+AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
     provider,
     reader,
     path,
     attributes,
-    5000
-);
+    5000,
+    maxBufferSize,
+    readExecutor
+).build();
 ```
 
 ### Example 3: Reading an Iceberg table
@@ -385,7 +395,8 @@ masked as a partial-stats result". Users who want to keep their buffered rows mu
    its next iteration of the drain loop. This is the path for distributed plans and CCS — its Javadoc
    pins the contract: "unlike cancel, this does not discard the results".
 2. **Per-task stop hooks.** `AsyncExternalSourceOperatorFactory` registers a hook on its driver's
-   `DriverContext` that calls `AsyncExternalSourceBuffer.finish(false)`. `TransportEsqlAsyncStopAction`
+   `DriverContext` that calls `AsyncExternalSourceBuffer.stop()`, which is `finish(false)` that also records
+   the cut. `TransportEsqlAsyncStopAction`
    fans those hooks out via `EsqlExecutionInfo#runStopHooks`. The hook flips `noMoreInputs` on the
    buffer — pages already accepted into the queue stay reachable to the driver loop and flow through
    the pipeline normally, while producer threads exit instead of accepting more. This covers
@@ -398,6 +409,10 @@ paths reports it actually transitioned a still-running unit of work — `finishS
 would be a lie about a possibly complete result (for example, when the task is in the async-store
 persistence window between final compute and `onResponse`). Stop hooks that fire on already-finished
 buffers report `false` and never mark a complete response partial.
+
+The hook also records the cut on the buffer, in the same transition that lets the query complete. The
+driver's final status carries it into the result, so `is_partial` is set even when the query stores its
+async response before `TransportEsqlAsyncStopAction` gets to `markPartial`.
 
 ### A note on the opt-in "always return partial on first cancel"
 
@@ -414,7 +429,6 @@ The abstraction includes comprehensive tests:
 - `HttpStorageProviderTests` - Tests for HTTP/HTTPS access
 - `CsvFormatReaderTests` - Tests for CSV parsing
 - `DataSourceModuleTests` - Integration tests for plugin discovery
-- `ExternalSourceOperatorFactoryTests` - Integration tests
 
 Run tests:
 

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -23,7 +22,7 @@ public final class RangeReadContext {
     private final int batchSize;
     private final long rangeStart;
     private final long rangeEnd;
-    private final List<Attribute> resolvedAttributes;
+    private final List<DatasetField> resolvedAttributes;
     private final ErrorPolicy errorPolicy;
     /** See {@link #informationalWarningSink()}. */
     @Nullable
@@ -35,6 +34,18 @@ public final class RangeReadContext {
      */
     private final int rowLimit;
     /**
+     * Per-read error budget shared between the columnar reader and {@code SchemaAdaptingIterator}.
+     * {@code null} when the split's error policy is not {@code SKIP_ROW}.
+     */
+    @Nullable
+    private final SharedErrorBudget sharedErrorBudget;
+    /**
+     * Per-operator counter struct. {@code null} when the caller does not participate in
+     * instrumentation (tests, benchmarks, planning-time reads).
+     */
+    @Nullable
+    private final FormatReadCounters readCounters;
+    /**
      * Opaque file-level context, single-writer/single-reader, carried by the owning producer across successive readRange calls.
      */
     @Nullable
@@ -45,7 +56,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy
     ) {
         this(projectedColumns, batchSize, rangeStart, rangeEnd, resolvedAttributes, errorPolicy, null);
@@ -61,7 +72,7 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink
     ) {
@@ -86,10 +97,58 @@ public final class RangeReadContext {
         int batchSize,
         long rangeStart,
         long rangeEnd,
-        List<Attribute> resolvedAttributes,
+        List<DatasetField> resolvedAttributes,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> informationalWarningSink,
         int rowLimit
+    ) {
+        this(projectedColumns, batchSize, rangeStart, rangeEnd, resolvedAttributes, errorPolicy, informationalWarningSink, rowLimit, null);
+    }
+
+    /**
+     * As the above, plus {@code sharedErrorBudget} — per-read budget shared with the adapter.
+     * {@code null} when the error policy is not {@code SKIP_ROW}.
+     */
+    public RangeReadContext(
+        List<String> projectedColumns,
+        int batchSize,
+        long rangeStart,
+        long rangeEnd,
+        List<DatasetField> resolvedAttributes,
+        ErrorPolicy errorPolicy,
+        @Nullable Consumer<String> informationalWarningSink,
+        int rowLimit,
+        @Nullable SharedErrorBudget sharedErrorBudget
+    ) {
+        this(
+            projectedColumns,
+            batchSize,
+            rangeStart,
+            rangeEnd,
+            resolvedAttributes,
+            errorPolicy,
+            informationalWarningSink,
+            rowLimit,
+            sharedErrorBudget,
+            null
+        );
+    }
+
+    /**
+     * As the above, plus {@code readCounters} — per-operator counter struct.
+     * {@code null} when the caller does not participate in instrumentation.
+     */
+    public RangeReadContext(
+        List<String> projectedColumns,
+        int batchSize,
+        long rangeStart,
+        long rangeEnd,
+        List<DatasetField> resolvedAttributes,
+        ErrorPolicy errorPolicy,
+        @Nullable Consumer<String> informationalWarningSink,
+        int rowLimit,
+        @Nullable SharedErrorBudget sharedErrorBudget,
+        @Nullable FormatReadCounters readCounters
     ) {
         this.projectedColumns = projectedColumns;
         this.batchSize = batchSize;
@@ -99,6 +158,8 @@ public final class RangeReadContext {
         this.errorPolicy = errorPolicy;
         this.informationalWarningSink = informationalWarningSink;
         this.rowLimit = rowLimit;
+        this.sharedErrorBudget = sharedErrorBudget;
+        this.readCounters = readCounters;
     }
 
     public List<String> projectedColumns() {
@@ -117,7 +178,7 @@ public final class RangeReadContext {
         return rangeEnd;
     }
 
-    public List<Attribute> resolvedAttributes() {
+    public List<DatasetField> resolvedAttributes() {
         return resolvedAttributes;
     }
 
@@ -127,12 +188,13 @@ public final class RangeReadContext {
 
     /**
      * Optional relay for client-visible lenient-policy warnings (see {@code SkipWarnings}) raised
-     * while reading this range. {@code null} means the reader should fall back to emitting warnings
-     * directly via {@link org.elasticsearch.common.logging.HeaderWarning}, which is only correct when
-     * the read runs on the request/driver thread. Callers that dispatch {@code readRange} to a
-     * background thread (e.g. {@code AsyncExternalSourceOperatorFactory}) must set this to a sink so
-     * the warning is relayed back and re-emitted on the correct thread instead of being silently
-     * dropped. See {@link FormatReadContext#informationalWarningSink()} for the non-range-read counterpart.
+     * while reading this range. {@code null} disables sink-only informational warnings;
+     * {@code SkipWarnings}-based paths use their legacy direct
+     * {@link org.elasticsearch.common.logging.HeaderWarning} fallback on the invoking thread. This is
+     * retained for standalone tests and benchmarks. Driver-associated production reads must provide an explicit
+     * structured or buffered sink; merely running on the driver thread does not make direct headers part
+     * of ES|QL's structured warning transport. See {@link FormatReadContext#informationalWarningSink()}
+     * for the non-range-read counterpart.
      */
     @Nullable
     public Consumer<String> informationalWarningSink() {
@@ -141,6 +203,20 @@ public final class RangeReadContext {
 
     public int rowLimit() {
         return rowLimit;
+    }
+
+    @Nullable
+    public SharedErrorBudget sharedErrorBudget() {
+        return sharedErrorBudget;
+    }
+
+    /**
+     * Per-operator counter struct for format-specific instrumentation, or {@code null} when the
+     * caller does not participate in instrumentation (tests, benchmarks, planning-time reads).
+     */
+    @Nullable
+    public FormatReadCounters readCounters() {
+        return readCounters;
     }
 
     @Nullable

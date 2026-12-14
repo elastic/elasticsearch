@@ -11,6 +11,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.XContentTestUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -19,9 +20,12 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.security.authz.RoleDescriptor;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 
 public class GetServiceAccountResponseTests extends AbstractWireSerializingTestCase<GetServiceAccountResponse> {
@@ -33,47 +37,123 @@ public class GetServiceAccountResponseTests extends AbstractWireSerializingTestC
 
     @Override
     protected GetServiceAccountResponse createTestInstance() {
-        final String principal = randomPrincipal();
-        return new GetServiceAccountResponse(
-            randomBoolean()
-                ? new ServiceAccountInfo[] { new ServiceAccountInfo(principal, getRoleDescriptorFor(principal)) }
-                : new ServiceAccountInfo[0]
-        );
+        return new GetServiceAccountResponse(randomServiceAccountInfos(randomIntBetween(0, 3)));
     }
 
     @Override
     protected GetServiceAccountResponse mutateInstance(GetServiceAccountResponse instance) {
-        if (instance.getServiceAccountInfos().length == 0) {
-            final String principal = randomPrincipal();
-            return new GetServiceAccountResponse(
-                new ServiceAccountInfo[] { new ServiceAccountInfo(principal, getRoleDescriptorFor(principal)) }
+        final int length = instance.getServiceAccountInfos().length;
+        return new GetServiceAccountResponse(randomServiceAccountInfos(randomValueOtherThan(length, () -> randomIntBetween(0, 3))));
+    }
+
+    public void testToXContentReportsEveryAccountWithItsType() throws IOException {
+        final RoleDescriptor roleDescriptor = getRoleDescriptorFor("elastic/fleet-server");
+        final GetServiceAccountResponse response = new GetServiceAccountResponse(
+            new ServiceAccountInfo[] {
+                new ServiceAccountInfo.BuiltIn("elastic/fleet-server", roleDescriptor),
+                new ServiceAccountInfo.UserManaged("my-team/worker", List.of("role-a", "role-b"), false, "Worker for my-team"),
+                new ServiceAccountInfo.UserManaged("my-team/quiet_worker", List.of(), true, null),
+                new ServiceAccountInfo.UserManaged(
+                    "soc/alert_zero",
+                    List.of("viewer"),
+                    true,
+                    null,
+                    "AlertZero",
+                    "AZ",
+                    null,
+                    null,
+                    null,
+                    null
+                ) }
+        );
+
+        final Map<String, Object> responseMap = toMap(response);
+
+        assertThat(responseMap.size(), equalTo(4));
+        final Map<String, Object> builtIn = fragment(responseMap, "elastic/fleet-server");
+        assertThat(builtIn.get("type"), equalTo("built_in"));
+        assertRoleDescriptorEquals(builtIn, roleDescriptor);
+        assertThat(
+            fragment(responseMap, "my-team/worker"),
+            equalTo(
+                Map.of("type", "user_managed", "roles", List.of("role-a", "role-b"), "enabled", false, "description", "Worker for my-team")
+            )
+        );
+        // An account without a description, full name or initials does not report those fields at all.
+        assertThat(
+            fragment(responseMap, "my-team/quiet_worker"),
+            equalTo(Map.of("type", "user_managed", "roles", List.of(), "enabled", true))
+        );
+        assertThat(
+            fragment(responseMap, "soc/alert_zero"),
+            equalTo(Map.of("type", "user_managed", "roles", List.of("viewer"), "enabled", true, "full_name", "AlertZero", "initials", "AZ"))
+        );
+    }
+
+    /**
+     * A node that predates the full name and initials receives each account in the response without them.
+     */
+    public void testTheFullNameAndInitialsAreDroppedForNodesThatDoNotKnowThem() throws IOException {
+        final GetServiceAccountResponse response = new GetServiceAccountResponse(
+            new ServiceAccountInfo[] {
+                new ServiceAccountInfo.UserManaged(
+                    "soc/alert_zero",
+                    List.of("viewer"),
+                    true,
+                    "Triages alerts",
+                    "AlertZero",
+                    "AZ",
+                    null,
+                    null,
+                    null,
+                    null
+                ) }
+        );
+        final GetServiceAccountResponse copy = copyInstance(
+            response,
+            TransportVersionUtils.getPreviousVersion(ServiceAccountInfo.USER_MANAGED_SERVICE_ACCOUNT_FULL_NAME)
+        );
+        assertThat(
+            copy.getServiceAccountInfos(),
+            arrayContaining(new ServiceAccountInfo.UserManaged("soc/alert_zero", List.of("viewer"), true, "Triages alerts"))
+        );
+    }
+
+    public void testToXContentOfNoAccountsIsAnEmptyObject() throws IOException {
+        assertThat(toMap(new GetServiceAccountResponse(new ServiceAccountInfo[0])), anEmptyMap());
+    }
+
+    private ServiceAccountInfo[] randomServiceAccountInfos(int count) {
+        // Principals are distinct because a response renders each account as a field named for its principal.
+        return IntStream.range(0, count).mapToObj(i -> randomServiceAccountInfo("ns" + i + "/svc" + i)).toArray(ServiceAccountInfo[]::new);
+    }
+
+    private ServiceAccountInfo randomServiceAccountInfo(String principal) {
+        return randomBoolean()
+            ? new ServiceAccountInfo.BuiltIn(principal, getRoleDescriptorFor(principal))
+            : new ServiceAccountInfo.UserManaged(
+                principal,
+                randomList(0, 3, () -> randomAlphaOfLengthBetween(3, 8)),
+                randomBoolean(),
+                randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
+                randomBoolean() ? null : randomAlphaOfLengthBetween(1, 20),
+                randomBoolean() ? null : randomAlphaOfLengthBetween(1, 2),
+                null,
+                null,
+                null,
+                null
             );
-        } else {
-            return new GetServiceAccountResponse(new ServiceAccountInfo[0]);
-        }
+    }
+
+    private static Map<String, Object> toMap(GetServiceAccountResponse response) throws IOException {
+        final XContentBuilder builder = XContentFactory.jsonBuilder();
+        response.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        return XContentHelper.convertToMap(BytesReference.bytes(builder), false, builder.contentType()).v2();
     }
 
     @SuppressWarnings("unchecked")
-    public void testToXContent() throws IOException {
-        final GetServiceAccountResponse response = createTestInstance();
-        XContentBuilder builder = XContentFactory.jsonBuilder();
-        response.toXContent(builder, ToXContent.EMPTY_PARAMS);
-        final Map<String, Object> responseMap = XContentHelper.convertToMap(BytesReference.bytes(builder), false, builder.contentType())
-            .v2();
-        final ServiceAccountInfo[] serviceAccountInfos = response.getServiceAccountInfos();
-        if (serviceAccountInfos.length == 0) {
-            assertThat(responseMap, anEmptyMap());
-        } else {
-            assertThat(responseMap.size(), equalTo(serviceAccountInfos.length));
-            for (int i = 0; i < serviceAccountInfos.length - 1; i++) {
-                final String key = serviceAccountInfos[i].getPrincipal();
-                assertRoleDescriptorEquals((Map<String, Object>) responseMap.get(key), serviceAccountInfos[i].getRoleDescriptor());
-            }
-        }
-    }
-
-    private String randomPrincipal() {
-        return randomAlphaOfLengthBetween(3, 8) + "/" + randomAlphaOfLengthBetween(3, 8);
+    private static Map<String, Object> fragment(Map<String, Object> responseMap, String principal) {
+        return (Map<String, Object>) responseMap.get(principal);
     }
 
     private RoleDescriptor getRoleDescriptorFor(String name) {

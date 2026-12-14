@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.breaker.AllCircuitBreakerStats;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.CircuitBreakerStats;
@@ -31,10 +32,14 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.search.SearchService.ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING;
+import static org.elasticsearch.search.SearchService.ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING;
 import static org.elasticsearch.search.SearchService.MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ASYNC_SEARCH_ORIGIN;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 // TODO: test CRUD operations
@@ -413,6 +418,178 @@ public class AsyncSearchIndexServiceTests extends ESSingleNodeTestCase {
             );
             updateSettingsRequest.transientSettings(Settings.builder().put("search.max_async_search_response_size", (String) null));
             assertAcked(clusterAdmin().updateSettings(updateSettingsRequest).actionGet());
+        }
+    }
+
+    public void testFailureStoredInPlaceOfARejectedResponseIsReleased() {
+        try {
+            AsyncExecutionId executionId = new AsyncExecutionId(
+                Long.toString(randomNonNegativeLong()),
+                new TaskId(randomAlphaOfLength(10), randomNonNegativeLong())
+            );
+            PlainActionFuture<DocWriteResponse> createFuture = new PlainActionFuture<>();
+            indexService.createResponse(executionId.getDocId(), Map.of(), new TestAsyncResponse("initial", randomLong()), createFuture);
+            createFuture.actionGet();
+            updateClusterSettings(Settings.builder().put(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey(), "100b").build());
+
+            // convertToFailure hands over a new reference, which the store releases once it has serialized the failure, on this
+            // thread and before updateResponse returns. Only the index request is sent asynchronously.
+            AtomicInteger failureDecRefs = new AtomicInteger();
+            TestAsyncResponse tooLarge = new TestAsyncResponse(randomAlphaOfLength(130), randomLong()) {
+                @Override
+                public TestAsyncResponse convertToFailure(Exception exc) {
+                    return new TestAsyncResponse(test, expirationTimeMillis, exc.getMessage()) {
+                        @Override
+                        public boolean decRef() {
+                            failureDecRefs.incrementAndGet();
+                            return true;
+                        }
+                    };
+                }
+            };
+            PlainActionFuture<UpdateResponse> updateFuture = new PlainActionFuture<>();
+            indexService.updateResponse(executionId.getDocId(), Map.of(), tooLarge, updateFuture);
+            assertThat(failureDecRefs.get(), equalTo(1));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, updateFuture::actionGet);
+            assertThat(e.getMessage(), equalTo(tooLargeMessage(100)));
+
+            PlainActionFuture<TestAsyncResponse> getFuture = new PlainActionFuture<>();
+            indexService.getResponse(executionId, randomBoolean(), getFuture);
+            assertThat(getFuture.actionGet().failure, equalTo(tooLargeMessage(100)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()).build());
+        }
+    }
+
+    public void testRejectedResponseWithoutAFailureFormStillFailsTheUpdate() {
+        try {
+            AsyncExecutionId executionId = new AsyncExecutionId(
+                Long.toString(randomNonNegativeLong()),
+                new TaskId(randomAlphaOfLength(10), randomNonNegativeLong())
+            );
+            PlainActionFuture<DocWriteResponse> createFuture = new PlainActionFuture<>();
+            indexService.createResponse(executionId.getDocId(), Map.of(), new TestAsyncResponse("initial", randomLong()), createFuture);
+            createFuture.actionGet();
+            updateClusterSettings(Settings.builder().put(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey(), "100b").build());
+
+            // Like a response that keeps the default of AsyncResponse, which has no failure form.
+            TestAsyncResponse tooLarge = new TestAsyncResponse(randomAlphaOfLength(130), randomLong()) {
+                @Override
+                public TestAsyncResponse convertToFailure(Exception exc) {
+                    return null;
+                }
+            };
+            PlainActionFuture<UpdateResponse> updateFuture = new PlainActionFuture<>();
+            indexService.updateResponse(executionId.getDocId(), Map.of(), tooLarge, updateFuture);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, updateFuture::actionGet);
+            assertThat(e.getMessage(), equalTo(tooLargeMessage(100)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()).build());
+        }
+    }
+
+    private static String tooLargeMessage(long limit) {
+        return "Can't store an async search response larger than ["
+            + limit
+            + "] bytes. This limit can be set by changing the ["
+            + MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING.getKey()
+            + "] setting.";
+    }
+
+    public void testResolveKeepAlive() {
+        // null → default (5d)
+        TimeValue resolved = indexService.resolveKeepAlive(null);
+        assertEquals(ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING.getDefault(Settings.EMPTY), resolved);
+
+        // explicit value is returned as-is when max is unbounded
+        TimeValue oneDay = TimeValue.timeValueDays(1);
+        assertEquals(oneDay, indexService.resolveKeepAlive(oneDay));
+    }
+
+    public void testResolveKeepAliveMaxEnforced() {
+        // apply a 7d max via cluster settings
+        ClusterUpdateSettingsRequest req = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+        req.transientSettings(Settings.builder().put(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey(), "7d"));
+        assertAcked(clusterAdmin().updateSettings(req).actionGet());
+        try {
+            // value equal to max is accepted (inclusive)
+            assertEquals(TimeValue.timeValueDays(7), indexService.resolveKeepAlive(TimeValue.timeValueDays(7)));
+
+            // null resolves to 5d which is within the 7d max
+            TimeValue resolved = indexService.resolveKeepAlive(null);
+            assertEquals(ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING.getDefault(Settings.EMPTY), resolved);
+
+            // value exceeding max is rejected
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> indexService.resolveKeepAlive(TimeValue.timeValueDays(8))
+            );
+            assertThat(e.getMessage(), containsString("is too large"));
+            assertThat(e.getMessage(), containsString("7d"));
+        } finally {
+            ClusterUpdateSettingsRequest reset = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+            reset.transientSettings(Settings.builder().putNull(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey()));
+            assertAcked(clusterAdmin().updateSettings(reset).actionGet());
+        }
+    }
+
+    public void testEnsureValidKeepAliveExtension() {
+        // null and non-positive values are no-ops
+        indexService.ensureValidKeepAliveExtension(null);
+        indexService.ensureValidKeepAliveExtension(TimeValue.MINUS_ONE);
+        indexService.ensureValidKeepAliveExtension(TimeValue.ZERO);
+
+        // positive value is accepted when max is unbounded
+        indexService.ensureValidKeepAliveExtension(TimeValue.timeValueDays(30));
+    }
+
+    public void testEnsureValidKeepAliveExtensionMaxEnforced() {
+        ClusterUpdateSettingsRequest req = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+        req.transientSettings(Settings.builder().put(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey(), "7d"));
+        assertAcked(clusterAdmin().updateSettings(req).actionGet());
+        try {
+            // exactly max is accepted
+            indexService.ensureValidKeepAliveExtension(TimeValue.timeValueDays(7));
+
+            // exceeding max is rejected
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> indexService.ensureValidKeepAliveExtension(TimeValue.timeValueDays(8))
+            );
+            assertThat(e.getMessage(), containsString("is too large"));
+        } finally {
+            ClusterUpdateSettingsRequest reset = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+            reset.transientSettings(Settings.builder().putNull(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey()));
+            assertAcked(clusterAdmin().updateSettings(reset).actionGet());
+        }
+    }
+
+    public void testKeepAliveSettingsDynamicUpdate() {
+        // set a 2d default and 3d max
+        ClusterUpdateSettingsRequest req = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+        req.transientSettings(
+            Settings.builder()
+                .put(ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING.getKey(), "2d")
+                .put(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey(), "3d")
+        );
+        assertAcked(clusterAdmin().updateSettings(req).actionGet());
+        try {
+            // null resolves to the new default
+            assertEquals(TimeValue.timeValueDays(2), indexService.resolveKeepAlive(null));
+
+            // 3d is exactly the max → allowed
+            assertEquals(TimeValue.timeValueDays(3), indexService.resolveKeepAlive(TimeValue.timeValueDays(3)));
+
+            // 4d exceeds the max → rejected
+            expectThrows(IllegalArgumentException.class, () -> indexService.resolveKeepAlive(TimeValue.timeValueDays(4)));
+        } finally {
+            ClusterUpdateSettingsRequest reset = new ClusterUpdateSettingsRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT);
+            reset.transientSettings(
+                Settings.builder()
+                    .putNull(ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING.getKey())
+                    .putNull(ASYNC_SEARCH_MAX_KEEP_ALIVE_SETTING.getKey())
+            );
+            assertAcked(clusterAdmin().updateSettings(reset).actionGet());
         }
     }
 

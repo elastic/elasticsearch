@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169383
+summary: Query approximation of time series queries
+type: feature

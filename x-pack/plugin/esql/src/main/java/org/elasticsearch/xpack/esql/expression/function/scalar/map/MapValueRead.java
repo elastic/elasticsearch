@@ -7,18 +7,12 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.compute.ann.Evaluator;
-import org.elasticsearch.compute.ann.Fixed;
-import org.elasticsearch.compute.ann.Position;
-import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.analysis.MapLike;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -27,11 +21,9 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -51,11 +43,10 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * multivalue in the order of the maps: a column with several maps is read like a single map that holds all their children. A
  * value that several maps hold is in the result once for each of them.
  * <p>
- * How the child is read depends on the type of the map. For a {@code flattened} value it is parsed out of the value. Where the map
- * is a field of an index and the data node that holds the index plans the read directly over that field, the child is read from the
- * index instead, without the rest of the map, see
- * {@link org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyRead}. That is an optimization of this
- * expression and has to give the same result.
+ * How the child is read depends on the type of the map, which says so as a {@link MapLike}: this expression knows no type itself.
+ * For a {@code flattened} value the child is parsed out of the value. Where the map is a field of an index, the child can be
+ * read from the index instead, without the rest of the map. That is an optimization of this expression and has to give the same
+ * result.
  */
 public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -143,29 +134,11 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
         if (type == DataType.NULL) {
             return ConstantEvaluators.CONSTANT_NULL_FACTORY;
         }
-        if (type == DataType.FLATTENED) {
-            return new MapValueReadFlattenedEvaluator.Factory(source(), toEvaluator.apply(map), path);
+        MapLike mapLike = MapLike.of(type);
+        if (mapLike == null) {
+            throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
         }
-        throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
-    }
-
-    /**
-     * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that is no
-     * object holds no key. Each value is read up to the key, and JSON that cannot be parsed on the way there is a failure for the
-     * row. See {@link FieldExtract#collectTopLevelKey} for what the value of a key is read as.
-     * <p>
-     * This takes the block and not a single value, because a row can hold several maps.
-     */
-    @Evaluator(extraName = "Flattened", warnExceptions = IllegalArgumentException.class)
-    static void processFlattened(BytesRefBlock.Builder builder, @Position int position, BytesRefBlock maps, @Fixed String path) {
-        int first = maps.getFirstValueIndex(position);
-        int end = first + maps.getValueCount(position);
-        List<BytesRef> values = new ArrayList<>();
-        BytesRef scratch = new BytesRef();
-        for (int i = first; i < end; i++) {
-            FieldExtract.collectTopLevelKey(maps.getBytesRef(i, scratch), path, values);
-        }
-        FieldExtract.appendValues(builder, values);
+        return mapLike.childEvaluator(source(), toEvaluator.apply(map), path);
     }
 
     @Override

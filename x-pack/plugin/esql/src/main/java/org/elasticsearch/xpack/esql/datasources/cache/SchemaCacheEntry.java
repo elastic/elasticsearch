@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.apache.lucene.util.RamUsageEstimator;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
@@ -34,7 +33,10 @@ import java.util.Objects;
  */
 public final class SchemaCacheEntry {
 
-    /** Object header and reference fields of the entry; the same figure the entry has always charged. */
+    /**
+     * Flat allowance for the entry object itself: its header, seven reference fields and the {@code long} weight.
+     * Not a measured size.
+     */
     static final long FIXED_BYTES = 64L;
     /** The schema list's reference to one field. */
     static final long SLOT_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
@@ -68,18 +70,6 @@ public final class SchemaCacheEntry {
         this.connectorConfig = connectorConfig != null ? Map.copyOf(connectorConfig) : Map.of();
         this.warnings = warnings != null ? List.copyOf(warnings) : List.of();
         this.widenedColumns = widenedColumns != null ? List.copyOf(widenedColumns) : List.of();
-        this.estimatedBytes = computeEstimatedBytes();
-    }
-
-    /** {@code source} with {@code safeMetadata} replaced; its other components are reused as they are, copied when it was built. */
-    private SchemaCacheEntry(SchemaCacheEntry source, Map<String, Object> safeMetadata) {
-        this.schema = source.schema;
-        this.sourceType = source.sourceType;
-        this.location = source.location;
-        this.safeMetadata = safeMetadata != null ? Map.copyOf(safeMetadata) : Map.of();
-        this.connectorConfig = source.connectorConfig;
-        this.warnings = source.warnings;
-        this.widenedColumns = source.widenedColumns;
         this.estimatedBytes = computeEstimatedBytes();
     }
 
@@ -142,7 +132,7 @@ public final class SchemaCacheEntry {
      * and swaps the whole entry.
      */
     public SchemaCacheEntry withSafeMetadata(Map<String, Object> metadata) {
-        return new SchemaCacheEntry(this, metadata);
+        return new SchemaCacheEntry(schema, sourceType, location, metadata, connectorConfig, warnings, widenedColumns);
     }
 
     public static SchemaCacheEntry from(
@@ -182,13 +172,13 @@ public final class SchemaCacheEntry {
         for (DatasetField field : schema) {
             bytes += SLOT_BYTES + HeapEstimates.fieldBytes(field);
         }
-        bytes += estimatedStringBytes(sourceType);
-        bytes += estimatedStringBytes(location);
+        bytes += HeapEstimates.stringBytes(sourceType);
+        bytes += HeapEstimates.stringBytes(location);
         for (String warning : warnings) {
-            bytes += estimatedStringBytes(warning);
+            bytes += HeapEstimates.stringBytes(warning);
         }
         for (WidenedColumn widened : widenedColumns) {
-            bytes += estimatedStringBytes(widened.columnName()) + estimatedStringBytes(widened.value()) + 48;
+            bytes += HeapEstimates.stringBytes(widened.columnName()) + HeapEstimates.stringBytes(widened.value()) + 48;
         }
         // ~100B per map entry (key String + value Object) plus the payload of variable-width values
         // (keyword/text extrema as String or BytesRef). Nested maps (per-stripe stats under
@@ -197,10 +187,6 @@ public final class SchemaCacheEntry {
         bytes += HeapEstimates.mapBytes(safeMetadata);
         bytes += HeapEstimates.mapBytes(connectorConfig);
         return bytes;
-    }
-
-    static long estimatedStringBytes(@Nullable String s) {
-        return HeapEstimates.stringBytes(s);
     }
 
 }

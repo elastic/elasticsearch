@@ -2945,9 +2945,10 @@ public class ExternalSourceResolver {
         boolean implicitNulls = foldsAbsentColumnAsImplicitNull(formatForStats);
         RunningFileStatsFold fold = RunningFileStatsFold.reconciliation(implicitNulls);
         DatasetAggregatePrefetch datasetPrefetch = prefetchDatasetAggregate(fileList, storageIdentity, secretIdentity, config, cacheable);
-        // Each file's schema list stays reachable until gatherPerFile's completion drops
-        // its list. That is after this listener returns, so overlay and the next path's listing still run
-        // under the charge. queryHeld keeps the listing credit and the unique-schema overflow until query
+        // Each file's schema list is charged on this run, as if private, until gatherPerFile's completion
+        // drops it; on a schema-cache hit the list is the cache entry's shared list, which the cache keeps
+        // reachable after that. The completion runs after this listener returns, so overlay and the next
+        // path's listing still run under the charge. queryHeld keeps the listing credit and the unique-schema overflow until query
         // close. Stats gathers, first-file-wins, and declared strict do not open a run.
         ExternalPlanningReservation.Run privateLists = planningReservation == null ? null : planningReservation.openRun();
         ActionListener<Map<StoragePath, SourceMetadata>> metadataListener = new ActionListener<>() {
@@ -3060,7 +3061,7 @@ public class ExternalSourceResolver {
                 } catch (Exception e) {
                     failure = e;
                 }
-                // The private lists are still on the gather frame that called us. That frame closes the run
+                // The schema lists are still on the gather frame that called us. That frame closes the run
                 // after we return, once overlay and the next path's listing have finished.
                 if (failure != null) {
                     listener.onFailure(failure);
@@ -3102,8 +3103,9 @@ public class ExternalSourceResolver {
 
     /**
      * Estimated heap one file's metadata keeps reachable in {@link #gatherPerFile}'s results array until the gather
-     * completes. Not a measured deep size. Counts the shell and location, the private schema list when
-     * {@code chargeSchema} (the reconcile path charges it on its own run), the config map's entries, harvested
+     * completes. Not a measured deep size. Counts the shell and location, the schema list when {@code chargeSchema}
+     * (the reconcile path charges it on its own run) as if private even when it is a schema cache entry's shared
+     * list, the config map's entries, harvested
      * {@link SourceStatistics} (never shared from the schema cache), and the source-metadata map unless it is the
      * schema cache entry's own map.
      *
@@ -3314,8 +3316,9 @@ public class ExternalSourceResolver {
      * <p>
      * When a {@link #planningReservation} is set, the method opens a {@link ExternalPlanningReservation.Run} and charges
      * {@link #gatheredFileBytes} per resolved file to the circuit breaker, so concurrent gather fan-outs from different
-     * queries are visible to the shared breaker. On the stats path that includes each file's private schema list, which
-     * the reconcile path charges on {@code privateLists} instead. The run is released in {@code onCompletion} after the
+     * queries are visible to the shared breaker. On the stats path that includes each file's schema list, charged as if
+     * private even when it is a schema cache entry's shared list, which the reconcile path charges on
+     * {@code privateLists} instead. The run is released in {@code onCompletion} after the
      * results array is nulled out.
      */
     private void gatherPerFile(
@@ -3419,12 +3422,12 @@ public class ExternalSourceResolver {
                     // keeping first-miss sizing avoids letting a wide anchor suppress caching narrower siblings.
                     admission.tryAdmit(anchorEstimatedBytes);
                 }
-                // Fold and slim the original metadata so its private schema list stays reachable for the
-                // planning charge. The canonical wrapper is applied after and forwards the rest.
+                // Fold and slim the original metadata, which keeps its schema list reachable while the planning
+                // charge covers it. The canonical wrapper is applied after and forwards the rest.
                 SourceMetadata stored = fold != null && fileCount > 1 ? RunningFileStatsFold.slim(meta) : meta;
                 if (resultsRun != null) {
                     // Charge what the results array retains: the slimmed record when folding, before the
-                    // canonical wrapper hides the private schema list.
+                    // canonical wrapper hides the file's schema list.
                     resultsRun.charge(gatheredFileBytes(stored, privateLists == null));
                     if (gatherResultsRunProbe != null) {
                         gatherResultsRunProbe.accept(resultsRun);
@@ -3483,7 +3486,7 @@ public class ExternalSourceResolver {
             }
         }, metadataReadConcurrency, () -> {
             // This frame owns the file list. Closing earlier, in the reconcile listener, releases the run
-            // while this frame and readAllFileMetadata's map still hold every private list — and while
+            // while this frame and readAllFileMetadata's map still hold every file's schema list — and while
             // overlay and the next path's listing are still running on this stack.
             List<SourceMetadata> out = null;
             try {
@@ -3514,7 +3517,8 @@ public class ExternalSourceResolver {
 
     /**
      * Replaces {@code metadata.schema()} with the canonical list and forwards the rest. The wrapper still
-     * references {@code metadata}, so that file's private attribute list stays reachable until the wrapper is dropped.
+     * references {@code metadata}, so that file's schema list stays reachable until the wrapper is
+     * dropped, and on a schema-cache hit for as long as the cache entry is.
      */
     private static ExternalSourceMetadata withCanonicalSchema(SourceMetadata metadata, List<DatasetField> schema) {
         return new ExternalSourceMetadata() {

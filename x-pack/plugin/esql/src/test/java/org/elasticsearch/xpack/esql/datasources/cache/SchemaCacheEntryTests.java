@@ -341,6 +341,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(List.of(withChildren("items")), entry.schema());
         expectThrows(UnsupportedOperationException.class, () -> entry.schema().add(DatasetField.value("x", DataType.LONG, true)));
         assertEquals(weight, entry.withSafeMetadata(Map.of()).estimatedBytes());
+        assertSame(entry.schema(), entry.withSafeMetadata(Map.of()).schema());
     }
 
     private static SchemaCacheEntry entry(List<DatasetField> schema) {

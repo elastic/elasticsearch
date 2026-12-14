@@ -65,19 +65,20 @@ public class PayloadColumnMergeTests extends ESTestCase {
     public void testRoundTripAndMerge() throws IOException {
         for (int iter = 0; iter < 3; iter++) {
             final StringColumnOptions options = randomOptions();
+            final boolean nulls = randomBoolean();
             final int numDocs = between(50, 300);
             final byte[][][] values = new byte[numDocs][][];
             for (int d = 0; d < numDocs; d++) {
                 values[d] = new byte[between(1, 3)][];
                 for (int s = 0; s < values[d].length; s++) {
-                    values[d][s] = randomValue(options);
+                    values[d][s] = randomValue(options, nulls);
                 }
             }
             final boolean[] deleted = new boolean[numDocs];
             final boolean deleting = randomBoolean();
             final FieldType type = columnarBinaryFieldType();
             try (Directory dir = newDirectory()) {
-                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(payloadCodec(options))
+                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(payloadCodec(options, nulls))
                     .setMergePolicy(new LogDocMergePolicy());
                 final int batch = Math.max(1, numDocs / between(2, 5));
                 try (IndexWriter writer = new IndexWriter(dir, iwc)) {
@@ -134,7 +135,8 @@ public class PayloadColumnMergeTests extends ESTestCase {
         final byte[][] second = { a, a, b };
         final FieldType type = columnarBinaryFieldType();
         try (Directory dir = newDirectory()) {
-            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(payloadCodec(options)).setMergePolicy(new LogDocMergePolicy());
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(payloadCodec(options, false))
+                .setMergePolicy(new LogDocMergePolicy());
             try (IndexWriter writer = new IndexWriter(dir, iwc)) {
                 int id = 0;
                 for (byte[][] segment : new byte[][][] { first, second }) {
@@ -176,6 +178,7 @@ public class PayloadColumnMergeTests extends ESTestCase {
     public void testIndexSortedMergeRoundTrips() throws IOException {
         for (int iter = 0; iter < 3; iter++) {
             final StringColumnOptions options = randomOptions();
+            final boolean nulls = randomBoolean();
             final int numDocs = between(100, 600);
             final List<Integer> keys = new ArrayList<>();
             for (int k = 0; k < numDocs; k++) {
@@ -184,17 +187,17 @@ public class PayloadColumnMergeTests extends ESTestCase {
             Collections.shuffle(keys, random());
             final byte[][] runs = new byte[numDocs / 4 + 1][];
             for (int r = 0; r < runs.length; r++) {
-                runs[r] = randomValue(options);
+                runs[r] = randomValue(options, nulls);
             }
             // One slot a document, the value fixed by the key's run, so documents next to each other in key order repeat.
             final byte[][][] byKey = new byte[numDocs][][];
             for (int k = 0; k < numDocs; k++) {
-                byKey[k] = rarely() ? new byte[][] { runs[k / 4], randomValue(options) } : new byte[][] { runs[k / 4] };
+                byKey[k] = rarely() ? new byte[][] { runs[k / 4], randomValue(options, nulls) } : new byte[][] { runs[k / 4] };
             }
             final boolean[] deletedKey = new boolean[numDocs];
             final FieldType type = columnarBinaryFieldType();
             try (Directory dir = newDirectory()) {
-                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(sortedPayloadCodec(options))
+                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(sortedPayloadCodec(options, nulls))
                     .setIndexSort(new Sort(new SortField(SORT, SortField.Type.INT)))
                     .setMergePolicy(new LogDocMergePolicy());
                 try (IndexWriter writer = new IndexWriter(dir, iwc)) {
@@ -237,9 +240,10 @@ public class PayloadColumnMergeTests extends ESTestCase {
     public void testALargePayloadIsNotKept() throws IOException {
         final byte[] large = randomByteArrayOfLength((1 << 20) + between(1, 100_000));
         final byte[] small = randomByteArrayOfLength(between(1, 100));
-        final byte[][] first = { large, null, small, new byte[0] };
+        final boolean nulls = randomBoolean();
+        final byte[][] first = nulls ? new byte[][] { large, null, small, new byte[0] } : new byte[][] { large, small, new byte[0] };
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(payloadCodec(randomOptions())))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(payloadCodec(randomOptions(), nulls)))) {
                 for (byte[][] slots : List.of(first, new byte[][] { small })) {
                     final Document doc = new Document();
                     doc.add(new Field(FIELD, encode(slots), columnarBinaryFieldType()));
@@ -315,9 +319,9 @@ public class PayloadColumnMergeTests extends ESTestCase {
         );
     }
 
-    /** Mostly short, sometimes several chunks long, sometimes empty or null; some compress and some do not. */
-    private static byte[] randomValue(StringColumnOptions options) {
-        if (rarely()) {
+    /** Mostly short, sometimes several chunks long, sometimes empty or, with {@code nulls}, null; some compress and some do not. */
+    private static byte[] randomValue(StringColumnOptions options, boolean nulls) {
+        if (nulls && rarely()) {
             return null;
         }
         final int chunk = options.sizes().plainChunks().targetBytes();
@@ -335,26 +339,26 @@ public class PayloadColumnMergeTests extends ESTestCase {
         return value;
     }
 
-    private static org.apache.lucene.codecs.Codec payloadCodec(StringColumnOptions options) {
+    private static org.apache.lucene.codecs.Codec payloadCodec(StringColumnOptions options, boolean nulls) {
         return columnarCodec(
             new ColumNARDocValuesFormat(
                 (fieldName, type) -> NumericPipeline::defaultPipeline,
                 field -> ColumnarFieldType.STRING,
                 ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
                 StringColumnOptionsSelector.always(options),
-                FormatVersion.CURRENT
+                ColumnarTestUtils.writeVersionFor(nulls)
             )
         );
     }
 
     /** The payload format for the field under test, and the default for the sort key. */
-    private static org.apache.lucene.codecs.Codec sortedPayloadCodec(StringColumnOptions options) {
+    private static org.apache.lucene.codecs.Codec sortedPayloadCodec(StringColumnOptions options, boolean nulls) {
         final org.apache.lucene.codecs.DocValuesFormat payloads = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             StringColumnOptionsSelector.always(options),
-            FormatVersion.CURRENT
+            ColumnarTestUtils.writeVersionFor(nulls)
         );
         final org.apache.lucene.codecs.DocValuesFormat fallback = new Lucene90DocValuesFormat();
         final org.apache.lucene.codecs.Codec base = TestUtil.getDefaultCodec();

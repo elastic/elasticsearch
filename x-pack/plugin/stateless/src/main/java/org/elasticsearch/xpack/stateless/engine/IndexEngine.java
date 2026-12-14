@@ -73,8 +73,9 @@ import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
-import org.elasticsearch.xpack.stateless.commits.CommitBCCResolver;
+import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -149,7 +150,7 @@ public class IndexEngine extends InternalEngine {
     private final RefreshManager refreshManager;
     private final ReshardIndexService reshardIndexService;
     private final IndexEngineDynamicSettings indexEngineDynamicSettings;
-    private final CommitBCCResolver commitBCCResolver;
+    private final CommitBlobsDependenciesResolver commitBlobsDependenciesResolver;
     private final DocumentParsingProvider documentParsingProvider;
     private final DocumentSizeAccumulator documentSizeAccumulator;
     private final DocumentSizeReporter documentParsingReporter;
@@ -176,7 +177,7 @@ public class IndexEngine extends InternalEngine {
         SharedBlobCacheWarmingService cacheWarmingService,
         RefreshManagerService refreshManagerService,
         ReshardIndexService reshardIndexService,
-        CommitBCCResolver commitBCCResolver,
+        CommitBlobsDependenciesResolver commitBlobsDependenciesResolver,
         DocumentParsingProvider documentParsingProvider,
         EngineMetrics metrics,
         IndexEngineDynamicSettings indexEngineDynamicSettings,
@@ -191,7 +192,7 @@ public class IndexEngine extends InternalEngine {
             cacheWarmingService,
             refreshManagerService,
             reshardIndexService,
-            commitBCCResolver,
+            commitBlobsDependenciesResolver,
             documentParsingProvider,
             metrics,
             indexEngineDynamicSettings,
@@ -210,7 +211,7 @@ public class IndexEngine extends InternalEngine {
         SharedBlobCacheWarmingService cacheWarmingService,
         RefreshManagerService refreshManagerService,
         ReshardIndexService reshardIndexService,
-        CommitBCCResolver commitBCCResolver,
+        CommitBlobsDependenciesResolver commitBlobsDependenciesResolver,
         DocumentParsingProvider documentParsingProvider,
         EngineMetrics metrics,
         IndexEngineDynamicSettings indexEngineDynamicSettings,
@@ -228,7 +229,7 @@ public class IndexEngine extends InternalEngine {
             this.cacheWarmingService = cacheWarmingService;
             this.reshardIndexService = reshardIndexService;
             this.indexEngineDynamicSettings = indexEngineDynamicSettings;
-            this.commitBCCResolver = commitBCCResolver;
+            this.commitBlobsDependenciesResolver = commitBlobsDependenciesResolver;
             this.documentParsingProvider = documentParsingProvider;
             this.shouldSkipMerges = shouldSkipMerges;
             this.localReadersTracker = shardLocalReadersTracker;
@@ -242,9 +243,9 @@ public class IndexEngine extends InternalEngine {
                 documentSizeAccumulator
             );
             this.refreshManager = refreshManagerService.createRefreshManager(engineConfig.getIndexSettings(), this::doExternalRefresh);
-            // We have to track the initial BCC references held by local readers at this point instead of doing it in
+            // We have to track the initial blob references held by local readers at this point instead of doing it in
             // #createInternalReaderManager because that method is called from the super constructor and at that point,
-            // commitBCCResolver field is not set yet.
+            // commitBlobsDependenciesResolver field is not set yet.
             var referenceManager = getReferenceManager(SearcherScope.INTERNAL);
             try {
                 ElasticsearchDirectoryReader directoryReader = referenceManager.acquire();
@@ -551,10 +552,10 @@ public class IndexEngine extends InternalEngine {
     private void trackOpenLocalReader(ElasticsearchDirectoryReader directoryReader) {
         long generation = getLatestCommittedGeneration(directoryReader);
 
-        var referencedBCCsForCommit = commitBCCResolver.resolveReferencedBCCsForCommit(generation);
-        // If the set of referenced BCC commits is empty it means that the shard has been relocated or closed,
+        final var referencedBlobs = commitBlobsDependenciesResolver.resolveReferencedBlobsForCommit(generation);
+        // If the set of referenced blobs is empty it means that the shard has been relocated or closed,
         // in that case we're not interested tracking this newly open reader for file deletions.
-        if (referencedBCCsForCommit.isEmpty()) {
+        if (referencedBlobs.isEmpty()) {
             return;
         }
 
@@ -562,7 +563,7 @@ public class IndexEngine extends InternalEngine {
             directoryReader,
             ignored -> localReadersTracker.onLocalReaderClosed(directoryReader)
         );
-        localReadersTracker.trackOpenReader(directoryReader, referencedBCCsForCommit);
+        localReadersTracker.onLocalReaderOpened(directoryReader, referencedBlobs);
     }
 
     static long getLatestCommittedGeneration(DirectoryReader directoryReader) {
@@ -856,7 +857,7 @@ public class IndexEngine extends InternalEngine {
     }
 
     // visible for testing
-    Map<DirectoryReader, Set<PrimaryTermAndGeneration>> getOpenReaders() {
+    Map<DirectoryReader, Set<Blob>> getOpenReaders() {
         return localReadersTracker.getOpenReaders();
     }
 

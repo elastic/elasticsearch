@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -37,6 +38,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
@@ -61,6 +63,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -73,9 +76,9 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
@@ -1851,6 +1854,63 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
     }
 
     /**
+     * A known outer {@code METADATA} name next to an unknown one is neither listed as unresolved nor reported on a line of its own.
+     */
+    public void testUnknownOuterMetadataNextToKnownNameOnSubquery() {
+        analyzer().addDefaultIndex()
+            .error(
+                "FROM (FROM test) METADATA _index, _bogus",
+                equalTo(
+                    "Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]"
+                )
+            );
+    }
+
+    /**
+     * A known outer {@code METADATA} name that reaches the analyzer unresolved is typed on the wrapper, so the wrapper's message lists
+     * only the unknown name next to it and the known name adds no line of its own.
+     */
+    public void testUnresolvedKnownOuterMetadataNameIsTypedOnSubquery() {
+        LogicalPlan parsed = TEST_PARSER.parseQuery("FROM (FROM test) METADATA _index, _bogus");
+        LogicalPlan plan = parsed.transformUp(
+            UnresolvedMetadata.class,
+            um -> new UnresolvedMetadata(
+                um.source(),
+                um.child(),
+                um.metadataFields()
+                    .stream()
+                    .map(
+                        f -> f instanceof MetadataAttribute known
+                            ? new UnresolvedMetadataAttributeExpression(known.source(), known.name())
+                            : f
+                    )
+                    .toList()
+            )
+        );
+        var analyzer = analyzer().addDefaultIndex().buildAnalyzer();
+        VerificationException e = expectThrows(VerificationException.class, () -> analyzer.analyze(plan));
+        assertThat(
+            e.getMessage(),
+            equalTo("Found 2 problems\nline 1:6: unresolved metadata fields: [?_bogus]\nline 1:35: Unresolved metadata pattern [_bogus]")
+        );
+    }
+
+    /**
+     * A pattern outer {@code METADATA} name next to an unknown one: the wrapper's message lists both, and each is reported on a line
+     * of its own.
+     */
+    public void testUnknownOuterMetadataNextToPatternOnSubquery() {
+        analyzer().addDefaultIndex()
+            .error(
+                "FROM (FROM test) METADATA _ind*, _bogus",
+                equalTo(
+                    "Found 3 problems\nline 1:6: unresolved metadata fields: [?_ind*, ?_bogus]"
+                        + "\nline 1:27: Unresolved metadata pattern [_ind*]\nline 1:34: Unresolved metadata pattern [_bogus]"
+                )
+            );
+    }
+
+    /**
      * Regression test for the interplay between the outer {@code METADATA} wrapper and union-type handling.
      * {@code client_ip} is {@code ip} in one branch and {@code keyword} in another, so {@code client_ip::ip} is pushed
      * into the branches and the multi-typed union column is null-filled. If the wrapper delays the resolution of the
@@ -2067,10 +2127,10 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
 
     /** A resolved external source named {@code emp_no}/{@code name}/{@code salary} with the given salary type. */
     private static ExternalSourceResolution.ResolvedSource externalSource(String path, DataType salaryType) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", INTEGER),
-            referenceAttribute("name", KEYWORD),
-            referenceAttribute("salary", salaryType)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", INTEGER, false),
+            datasetColumn("name", KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -2079,7 +2139,7 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

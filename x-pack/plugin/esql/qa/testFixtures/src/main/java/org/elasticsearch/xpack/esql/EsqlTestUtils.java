@@ -115,6 +115,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FlattenedCases;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohash;
@@ -359,6 +360,11 @@ public final class EsqlTestUtils {
             value = BytesRefs.toBytesRef(value);
         }
         return new Literal(source, value, dataType);
+    }
+
+    /** One column of a dataset's schema: a name, a type and whether it can be null. */
+    public static DatasetField datasetColumn(String name, DataType type, boolean nullable) {
+        return DatasetField.value(name, type, nullable);
     }
 
     public static ReferenceAttribute referenceAttribute(String name, DataType type) {

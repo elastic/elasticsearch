@@ -26,8 +26,9 @@ import java.util.stream.Collectors;
  * the blobs still referenced by existing readers.
  */
 public class ShardLocalReadersTracker {
-    // The values of this map are sets of BCCs referenced by the reader. This map is guarded by the openReaders monitor.
-    private final Map<DirectoryReader, Set<PrimaryTermAndGeneration>> openReaders = new HashMap<>();
+
+    // The values of this map are the sets of blobs referenced by the reader. This map is guarded by the openReaders monitor.
+    private final Map<DirectoryReader, Set<Blob>> openReaders = new HashMap<>();
 
     private final IndexEngineLocalReaderListener localReaderListener;
 
@@ -35,29 +36,39 @@ public class ShardLocalReadersTracker {
         this.localReaderListener = localReaderListener;
     }
 
-    public void trackOpenReader(DirectoryReader directoryReader, Set<PrimaryTermAndGeneration> referencedBCCsForCommit) {
+    public void onLocalReaderOpened(DirectoryReader directoryReader, Set<Blob> referencedBlobsForCommit) {
         synchronized (openReaders) {
-            openReaders.put(directoryReader, referencedBCCsForCommit);
+            openReaders.put(directoryReader, referencedBlobsForCommit);
         }
     }
 
     public void onLocalReaderClosed(DirectoryReader reader) {
-        Set<PrimaryTermAndGeneration> bccDependencies;
-        Set<PrimaryTermAndGeneration> remainingReferencedBCCs;
+        Set<Blob> referencedBlobs;
+        Set<Blob> remainingReferencedBlobs;
         // CHM iterators are weakly consistent, meaning that we're not guaranteed to see new insertions while we compute
-        // the set of remainingReferencedBCCs, that's why we use a regular HashMap with synchronized.
+        // the set of remainingReferencedBlobs, that's why we use a regular HashMap with synchronized.
         synchronized (openReaders) {
-            bccDependencies = openReaders.remove(reader);
-            assert bccDependencies != null : openReaders + " -> " + reader;
-            assert bccDependencies.isEmpty() == false;
-            remainingReferencedBCCs = openReaders.values().stream().flatMap(Collection::stream).collect(Collectors.toSet());
+            referencedBlobs = openReaders.remove(reader);
+            assert referencedBlobs != null : openReaders + " -> " + reader;
+            assert referencedBlobs.isEmpty() == false;
+            remainingReferencedBlobs = openReaders.values().stream().flatMap(Collection::stream).collect(Collectors.toSet());
         }
 
-        long bccHoldingCommit = bccDependencies.stream().max(PrimaryTermAndGeneration::compareTo).get().generation();
-        localReaderListener.onLocalReaderClosed(bccHoldingCommit, remainingReferencedBCCs);
+        // The commit held by the reader is stored in the most recent BCC among the blobs it references, the other blobs hold files
+        // that the commit reuses. The BCC holding the commit is always one of the referenced blobs.
+        long bccHoldingCommit = referencedBlobs.stream()
+            .filter(BccBlob.class::isInstance)
+            .map(blob -> ((BccBlob) blob).termAndGeneration())
+            .max(PrimaryTermAndGeneration::compareTo)
+            .orElseThrow(() -> new AssertionError("no BCC among the blobs " + referencedBlobs + " referenced by " + reader))
+            .generation();
+        localReaderListener.onLocalReaderClosed(bccHoldingCommit, remainingReferencedBlobs);
     }
 
-    public Map<DirectoryReader, Set<PrimaryTermAndGeneration>> getOpenReaders() {
+    /**
+     * @return a snapshot of the blobs referenced by each open reader
+     */
+    public Map<DirectoryReader, Set<Blob>> getOpenReaders() {
         synchronized (openReaders) {
             return Map.copyOf(openReaders);
         }

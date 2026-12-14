@@ -20,10 +20,6 @@ import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
@@ -36,6 +32,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -61,6 +58,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.not;
@@ -170,9 +168,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         System.arraycopy(header, 0, full, 0, header.length);
         System.arraycopy(data, 0, full, header.length, data.length);
         long stripe = 9;
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "colname", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("colname", DataType.KEYWORD, true));
 
         List<Map<String, Object>> frags = new ArrayList<>();
         // Whole file (skips the header), file-final.
@@ -520,7 +516,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         byte[] data = asciiCsv(0, total);
         byte[] full = concat(header, data);
         long stripe = 64; // one stripe over the whole file
-        List<Attribute> schema = List.of(intCol("n"));
+        List<DatasetField> schema = List.of(intCol("n"));
 
         // COUNT: row count present, no _stats.columns.* keys.
         List<Map<String, Object>> countFrags = captureScoped(full, 0, true, true, 1000, stripe, List.of("n"), StripeColumnScope.COUNT);
@@ -542,7 +538,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         // header a,b ; rows a=0..9 (INTEGER), b=100..109 (INTEGER). Query projects only "a".
         byte[] full = twoColumnCsv(10);
         long stripe = 1024; // one stripe over the whole file
-        List<Attribute> twoColSchema = List.of(intCol("a"), intCol("b"));
+        List<DatasetField> twoColSchema = List.of(intCol("a"), intCol("b"));
 
         List<Map<String, Object>> allFrags = captureScoped(full, 0, true, true, 1000, stripe, List.of("a"), StripeColumnScope.ALL);
         Map<String, Object> meta = reconcileToMetadata(allFrags, twoColSchema);
@@ -580,7 +576,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
     public void testAllScopeUnderCountStarHarvestsEveryColumn() throws Exception {
         byte[] full = twoColumnCsv(10);
         long stripe = 1024;
-        List<Attribute> twoColSchema = List.of(intCol("a"), intCol("b"));
+        List<DatasetField> twoColSchema = List.of(intCol("a"), intCol("b"));
 
         // COUNT(*) = null projection. ALL must commit BOTH columns even though the page carries none.
         List<Map<String, Object>> allFrags = captureScoped(full, 0, true, true, 1000, stripe, List.of(), StripeColumnScope.ALL);
@@ -613,10 +609,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             StandardCharsets.UTF_8
         );
         long stripe = 20; // several stripes across the file, exercising per-stripe emit + reconcile fold
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "name", DataType.KEYWORD, Nullability.TRUE, null, false),
-            intCol("val")
-        );
+        List<DatasetField> schema = List.of(datasetColumn("name", DataType.KEYWORD, true), intCol("val"));
         Map<String, Object> meta = reconcileToMetadata(
             captureScoped(full, 0, true, true, 1000, stripe, List.of("val"), StripeColumnScope.ALL),
             schema
@@ -663,7 +656,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
     public void testShortRowReachesTheAllScopeHarvestOnlyWhenPadded() throws Exception {
         byte[] full = "a,b\n0,100\n1\n2,102\n".getBytes(StandardCharsets.UTF_8);
         long stripe = 1024; // one stripe over the whole file
-        List<Attribute> twoColSchema = List.of(intCol("a"), intCol("b"));
+        List<DatasetField> twoColSchema = List.of(intCol("a"), intCol("b"));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
 
         Map<String, Object> dropped = reconcileToMetadata(
@@ -741,8 +734,8 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         return reconcileToMetadata(raw, List.of(intCol("a"), keywordCol("k")));
     }
 
-    private static Attribute keywordCol(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
+    private static DatasetField keywordCol(String name) {
+        return datasetColumn(name, DataType.KEYWORD, true);
     }
 
     /** {@link #captureScoped} with an explicit error policy and extra reader config, for a file with a bad row. */
@@ -791,7 +784,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
     }
 
     /** Reconciles fragments through the production cache service and returns the enriched safeMetadata. */
-    private Map<String, Object> reconcileToMetadata(List<Map<String, Object>> fragments, List<Attribute> schema) throws Exception {
+    private Map<String, Object> reconcileToMetadata(List<Map<String, Object>> fragments, List<DatasetField> schema) throws Exception {
         assertFalse("expected real reader fragments", fragments.isEmpty());
         String fingerprint = (String) fragments.get(0).get(ExternalStats.CONFIG_FINGERPRINT_KEY);
         long mtime = ((Number) fragments.get(0).get(ExternalStats.MTIME_MILLIS_KEY)).longValue();
@@ -860,7 +853,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         int batchSize,
         long stripeSize,
         boolean headerRow,
-        List<Attribute> readSchema
+        List<DatasetField> readSchema
     ) throws Exception {
         StorageObject o = memoryObject(bytes);
         FormatReadContext ctx = FormatReadContext.builder()
@@ -872,7 +865,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             // A later split of a headered file binds the schema by the header columns the planner hands it; the
             // schema here names the file's columns in file order.
             .fileHeaderColumns(
-                headerRow && firstSplit == false && readSchema != null ? readSchema.stream().map(Attribute::name).toList() : null
+                headerRow && firstSplit == false && readSchema != null ? readSchema.stream().map(DatasetField::name).toList() : null
             )
             .splitStartByte(baseOffset)
             .stats(baseOffset, stripeSize, fileFinal)
@@ -982,10 +975,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         }
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
         long stripe = 8; // small grid -> many stripes across the file
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
 
         List<Map<String, Object>> frags = captureFusedBracket(data, 0, true, true, 3, stripe, schema, skipRow);
@@ -1021,10 +1011,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         }
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
         long stripe = 8; // small grid -> many stripes, so a served fragment would be a real (wrong) commit
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
 
         List<Map<String, Object>> frags = captureFusedBracket(data, 0, true, true, 3, stripe, schema, skipRow, 24);
@@ -1050,10 +1037,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         System.arraycopy(cleanBytes, 0, data, 0, cleanBytes.length);
         System.arraycopy(badRow, 0, data, cleanBytes.length, badRow.length);
 
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
 
         List<Map<String, Object>> frags = captureFusedBracket(data, 0, true, true, 3, 8, schema, skipRow);
@@ -1072,10 +1056,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             sb.append(i).append(",[a,b]\n");
         }
         byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         StorageObject o = memoryObject(bytes);
         FormatReadContext ctx = FormatReadContext.builder()
             .projectedColumns(List.of("id", "tags")) // NO _rowPosition -> the S1 case
@@ -1113,7 +1094,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         boolean fileFinal,
         int batchSize,
         long stripeSize,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         ErrorPolicy policy
     ) throws Exception {
         return captureFusedBracket(
@@ -1144,10 +1125,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             sb.append(id).append(",x\n");
         }
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
         List<Map<String, Object>> frags = captureRecordReaderPath(data, 0, true, true, 3, 8, schema, skipRow, 24);
         assertTrue(
@@ -1168,10 +1146,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
      */
     public void testOnlyFailFastLicensesTheRowCountToCrossReadConfigurations() throws Exception {
         byte[] data = "1,a\n2,b\n3,c\n".getBytes(StandardCharsets.UTF_8);
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
 
         // A budget is rejected with FAIL_FAST (it always aborts on the first error), so it carries none.
         ErrorPolicy failFast = new ErrorPolicy(ErrorPolicy.Mode.FAIL_FAST, 0, 0.0, false);
@@ -1208,10 +1183,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             sb.append(id).append(",x\n");
         }
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
-        List<Attribute> schema = List.of(
-            intCol("id"),
-            new ReferenceAttribute(Source.EMPTY, null, "tags", DataType.KEYWORD, Nullability.TRUE, null, false)
-        );
+        List<DatasetField> schema = List.of(intCol("id"), datasetColumn("tags", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 1.0, false);
         List<Map<String, Object>> frags = captureDirectBlockPath(data, 0, true, true, 3, 8, schema, skipRow, 24);
         assertTrue(
@@ -1267,7 +1239,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         boolean fileFinal,
         int batchSize,
         long stripeSize,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         ErrorPolicy policy,
         int maxRecordBytes
     ) throws Exception {
@@ -1308,7 +1280,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         boolean fileFinal,
         int batchSize,
         long stripeSize,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         ErrorPolicy policy,
         int maxRecordBytes
     ) throws Exception {
@@ -1348,7 +1320,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         boolean fileFinal,
         int batchSize,
         long stripeSize,
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         ErrorPolicy policy,
         int maxRecordBytes
     ) throws Exception {
@@ -1599,8 +1571,8 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
         return out;
     }
 
-    private static Attribute intCol(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.INTEGER, Nullability.TRUE, null, false);
+    private static DatasetField intCol(String name) {
+        return datasetColumn(name, DataType.INTEGER, true);
     }
 
     /** True iff any stripe fragment carries a {@code _stats.columns.<name>.*} key. */
@@ -1646,9 +1618,7 @@ public class CsvStripeStatsCaptureTests extends ESTestCase {
             .build();
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
-            List<Attribute> schema = List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.KEYWORD, Nullability.TRUE, null, false)
-            );
+            List<DatasetField> schema = List.of(datasetColumn("col0", DataType.KEYWORD, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "csv", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())

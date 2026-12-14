@@ -32,6 +32,7 @@ import org.junit.runner.notification.StoppedByUserException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -452,9 +453,41 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
             }
             assertTrue(filter.successful);
             calls += filter.calls;
+            // Reading the description in between does not filter RandomizedRunner, which goes through all of its tests
+            assertThat(runner.getDescription().getChildren().size(), equalTo(tests.size() - i - 1));
         }
 
         assertThat("calls to the filters: " + calls, calls <= 2 * tests.size(), equalTo(true));
+        // Once, by the filter that removed the last test
+        assertThat(runner.acceptedApplications(), equalTo(1));
+    }
+
+    /**
+     * The runner relies on the filter Vintage builds for each removed test being found by its simple name and rejecting exactly one
+     * description. This checks both against the Vintage engine on the classpath, so an upgrade that changes either fails here.
+     */
+    @SuppressForbidden(reason = "the Vintage filter is package-private, and only the engine creates it")
+    public void testVintageExcludeFilterRejectsExactlyOneDescription() throws Exception {
+        Class<?> vintageFilterClass = Class.forName("org.junit.vintage.engine.descriptor.RunnerTestDescriptor$ExcludeDescriptionFilter");
+        assertThat(vintageFilterClass.getSimpleName(), equalTo(ESRandomizedRunner.EXCLUDE_DESCRIPTION_FILTER_NAME));
+        Constructor<?> constructor = vintageFilterClass.getDeclaredConstructor(Description.class);
+        constructor.setAccessible(true);
+
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, "org.junit.vintage.engine.");
+        List<Description> tests = new ArrayList<>(runner.getDescription().getChildren());
+        Description excluded = tests.get(1);
+        Filter filter = (Filter) constructor.newInstance(excluded);
+
+        for (Description test : tests) {
+            assertThat(test.toString(), filter.shouldRun(test), equalTo(test.equals(excluded) == false));
+        }
+        assertTrue(filter.shouldRun(runner.getDescription()));
+        assertTrue(filter.shouldRun(Description.createTestDescription(ParameterizedFixture.class, excluded.getMethodName() + "x")));
+
+        runner.filter(filter);
+        List<Description> remaining = new ArrayList<>(tests);
+        remaining.remove(excluded);
+        assertThat(runner.getDescription().getChildren(), equalTo(remaining));
     }
 
     /** Excludes a test the way Vintage does, by its description in the tree the runner exposes, and says if the filter was used. */

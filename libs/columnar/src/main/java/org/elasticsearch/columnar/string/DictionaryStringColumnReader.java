@@ -184,8 +184,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
 
     @Override
     public ValueStream.Reader dictionaryTerms() throws IOException {
-        // Opened afresh rather than handed out: a reader keeps one decoded block that a read overwrites, so sharing the one
-        // this column reads its own terms through would let either side change a term the other still holds.
+        // Opened fresh: a reader's decoded block is overwritten on read, so sharing ours would corrupt held terms.
         return dictionaryMeta.dictionary().open(inputs);
     }
 

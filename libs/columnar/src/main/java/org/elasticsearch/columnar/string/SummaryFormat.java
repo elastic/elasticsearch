@@ -67,8 +67,8 @@ final class SummaryFormat {
     }
 
     /**
-     * The counts written beside a summary's terms, summed, or -1 as soon as the sum passes {@code limit}. It lives
-     * here, beside {@link #write} and {@link #read}, so a change to how the counts are encoded is made in this file.
+     * The sum of the summary's counts, or -1 once it passes {@code limit}. Lives beside {@link #write} and
+     * {@link #read} so they share the encoding.
      */
     static long sumCounts(StringColumnMetadata.Summary summary, ColumnInputs inputs, long limit) throws IOException {
         // Cloned rather than read in place: the caller's own reads are interleaved with these.

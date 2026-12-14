@@ -535,7 +535,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         );
     }
 
-    /** A dictionary that leaves no value to escape names every value, with no summary to consult. */
     public void testNamesEveryValueWhenNothingEscapes() throws IOException {
         final String[] terms = { "DEBUG", "ERROR", "INFO" };
         final BytesRef[] docValues = new BytesRef[600];
@@ -549,7 +548,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** Values that escaped the dictionary are still named by the summary's terms, whose counts then add up to every value. */
+    /** Escaped values are named by the summary, whose counts then cover every value. */
     public void testNamesEveryValueWhenEscapedValuesAreInTheSummary() throws IOException {
         final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
         final BytesRef[] docValues = new BytesRef[between(400, 1200)];
@@ -564,7 +563,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** A plain column's summary holds every term it saw, so its counts add up to every value and prove nothing is missing. */
+    /** A plain column's summary holds every term, so its counts cover every value. */
     public void testNamesEveryValueWhenThePlainSummaryCountsEveryValue() throws IOException {
         final BytesRef[] docValues = new BytesRef[600];
         for (int d = 0; d < docValues.length; d++) {
@@ -577,7 +576,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** Null slots are not values, so a plain column that is mostly nulls is still proven complete by counts over its real values. */
+    /** Null slots aren't values, so a mostly-null plain column is still proven complete. */
     public void testNamesEveryValueWhenMostSlotsAreNull() throws IOException {
         final BytesRef[][] docSlots = new BytesRef[600][];
         for (int d = 0; d < docSlots.length; d++) {
@@ -598,7 +597,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         );
     }
 
-    /** The dictionary's list is its own terms, in byte order, which is what makes a seek into it by bisection possible. */
     public void testDictionaryTermsAreTheDictionarysTermsInOrder() throws IOException {
         final String[] terms = { "DEBUG", "ERROR", "INFO" };
         final BytesRef[] docValues = new BytesRef[600];
@@ -619,9 +617,8 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
     }
 
     /**
-     * A reader keeps one decoded block that each read overwrites, and a dictionary larger than a chunk is read through a
-     * single reused buffer. So a term held from the list must survive the column's own reads, and a value the column
-     * returned must survive reads through the list, which is why each call opens a reader of its own.
+     * The dictionary spans several chunks read through one reused buffer, so held terms from the list and from the
+     * column must each survive reads through the other.
      */
     public void testDictionaryTermsDoNotShareABufferWithTheColumn() throws IOException {
         final int distinct = 2000;
@@ -656,7 +653,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         );
     }
 
-    /** Each call opens a reader of its own. */
     public void testDictionaryTermsOpensAReaderPerCall() throws IOException {
         final BytesRef[] docValues = new BytesRef[600];
         for (int d = 0; d < docValues.length; d++) {
@@ -692,10 +688,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /**
-     * The sum of a summary's counts is read where the counts are written and read back, so what it adds up must be what
-     * {@link StringColumnReader#readSummary} reads, and it gives up once the sum passes its limit.
-     */
+    /** sumCounts matches what {@link StringColumnReader#readSummary} reads, and gives up past its limit. */
     public void testSumOfCountsIsWhatTheSummaryHolds() throws IOException {
         withDictionary(everyTermTwice(300), (metadata, reader) -> {
             final List<BytesRef> terms = new ArrayList<>();
@@ -709,7 +702,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** A plain column has no dictionary to list. */
     public void testDictionaryTermsAreNullOnAPlainColumn() throws IOException {
         withDictionary(everyTermTwice(300), (metadata, reader) -> {
             assertEquals("layout", StringColumnLayout.PLAIN, metadata.layout());
@@ -717,7 +709,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** A plain column keeps its terms only in the summary, in byte order. */
     public void testSummaryTermsOfAPlainColumnAreItsTermsInOrder() throws IOException {
         final int distinct = 300;
         withDictionary(everyTermTwice(distinct), (metadata, reader) -> {
@@ -738,7 +729,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** A column written under no summary policy has no terms to list. */
     public void testSummaryTermsAreNullWhenNoSummaryIsKept() throws IOException {
         withColumn(singleValued(everyTermTwice(300)), optionsFor(ROOMY, SummaryPolicy.NONE), (metadata, reader) -> {
             assertFalse(reader.hasSummaryTerms());
@@ -746,7 +736,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** A dictionary that names every value is its own summary, so there is no second list of terms to read. */
+    /** A dictionary naming every value is its own summary. */
     public void testSummaryTermsAreNullWhenTheDictionaryIsTheSummary() throws IOException {
         final BytesRef[] docValues = new BytesRef[600];
         for (int d = 0; d < docValues.length; d++) {
@@ -767,7 +757,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** Values escaped the dictionary and no summary names them, so the dictionary alone cannot prove completeness. */
     public void testDoesNotNameEveryValueWhenValuesEscapedAndThereIsNoSummary() throws IOException {
         final String[] terms = { "DEBUG", "ERROR", "INFO", "TRACE", "WARN" };
         final BytesRef[] docValues = new BytesRef[600];
@@ -781,7 +770,6 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
         });
     }
 
-    /** Past the cap on counts the proof is not attempted, and the safe answer is that nothing is proven. */
     public void testDoesNotNameEveryValueWhenTheCountsAreLargerThanTheCap() throws IOException {
         withDictionary(everyTermTwice(300), (metadata, reader) -> {
             assertTrue("proven under the real cap", reader.namesEveryValue());

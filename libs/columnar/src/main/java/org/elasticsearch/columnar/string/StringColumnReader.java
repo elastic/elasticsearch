@@ -340,24 +340,16 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
     }
 
     /**
-     * The dictionary's terms in byte order, addressable by position for a seek, or null on a column with no
-     * dictionary. Callers can bisect it and read a prefix's run without touching the column's values, which is
-     * what makes a prefix lookup cheap. It holds the terms the dictionary names and nothing else, so a value
-     * that escaped it is not here.
-     *
-     * <p>Each call returns a reader of its own, so reading terms through it never disturbs the column's own reads
-     * or another call's reader. It keeps a decoded block, so it is for one thread at a time, and a term read
-     * through it is valid only until its next read. A reader starts with nothing cached, so open one per
-     * enumeration and reuse it rather than one per seek.
+     * The dictionary's terms in byte order for bisection, or null without a dictionary; escaped values are absent.
+     * Each call opens a fresh single-threaded reader whose terms are valid until its next read; reuse one per scan.
      */
     public ValueStream.Reader dictionaryTerms() throws IOException {
         return null;
     }
 
     /**
-     * The terms the summary stored of its own, in byte order, or null when the column recorded none. A
-     * dictionary column whose summary is its dictionary answers null here; read {@link #dictionaryTerms}
-     * instead. Like the dictionary, the terms are the frequent ones: a rare value may be missing.
+     * The summary's own terms in byte order, or null if none (including when the summary is the dictionary, see
+     * {@link #dictionaryTerms}). Only frequent terms are kept, so rare values may be missing.
      */
     public ValueStream.Reader summaryTerms() throws IOException {
         final StringColumnMetadata.Summary summary = meta.summary();
@@ -367,24 +359,12 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         return summary.terms().open(inputs);
     }
 
-    /**
-     * The most bytes of summary counts {@link #namesEveryValue} will read to prove a column complete. Past this the
-     * proof is not attempted and the column is reported as not proven, which is the safe answer, so a request that
-     * asked for a cheap answer never pays for a long pass over a large summary.
-     */
+    /** The most summary-count bytes {@link #namesEveryValue} reads; past it the column is reported as not proven. */
     static final long MAX_COUNTS_BYTES_TO_PROVE_COMPLETE = 64 * 1024;
 
     /**
-     * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value of this column,
-     * so a list of terms built from them leaves nothing out. A false answer means the lists may be missing values,
-     * not that they are. The two lists can overlap, since a summary may name terms the dictionary also names, so a
-     * caller combining them must drop the duplicates.
-     *
-     * <p>Two things prove it. A dictionary that left no value to escape names all of them. Otherwise the summary's
-     * counts, which never exceed how often a term occurs, add up to the number of values it was taken over: then no
-     * occurrence is left unaccounted for, so no term is missing. A merge that dropped rare terms makes the counts
-     * add up to less, and is reported as not proven. A column with no summary, or one too large to read cheaply,
-     * is not proven either.
+     * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value (they may overlap).
+     * True if nothing escaped or the summary's lower-bound counts sum to the non-null values; false means "not proven".
      */
     public boolean namesEveryValue() throws IOException {
         return namesEveryValue(MAX_COUNTS_BYTES_TO_PROVE_COMPLETE);

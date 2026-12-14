@@ -14,8 +14,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -54,6 +56,24 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
     private static Literal integer(int value) {
         return new Literal(Source.EMPTY, value, DataType.INTEGER);
     }
+
+    /** A field that the queried indices map to different types, as {@code FieldAttribute#flagTypeConflicts} makes it. */
+    private static UnsupportedAttribute conflicting(String name) {
+        return new UnsupportedAttribute(
+            Source.EMPTY,
+            name,
+            new UnsupportedEsField(name, List.of("keyword", "long")),
+            "Cannot use field [" + name + "] due to ambiguities being mapped as [2] incompatible types"
+        );
+    }
+
+    /** A field of a type ES|QL does not support, which is null in every row. */
+    private static UnsupportedAttribute unsupportedType(String name) {
+        return UnsupportedAttribute.ofUnsupportedType(Source.EMPTY, name, new UnsupportedEsField(name, List.of("flattened")));
+    }
+
+    private static final String CONFLICT_WARNING = "Line -1:-1: [FILLNULL] the following fields have conflicting types and were left "
+        + "unchanged: [%s]; cast them to a single type to fill them";
 
     /** The same column, unfillable for the same reason, warns identically whether it was named or swept up by `*`. */
     public void testWarningDoesNotDependOnHowTheColumnWasSelected() {
@@ -133,5 +153,66 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         Attribute i = getFieldAttribute("i", DataType.INTEGER);
         applyRule(fillNull(integer(0), List.of(i), List.of(i), false));
         ensureNoWarnings();
+    }
+
+    /** A column with conflicting types takes no fill value, so a `*` reports it - with its own remedy, whatever the value. */
+    public void testColumnWithConflictingTypesIsReportedForAllColumns() {
+        List<Attribute> output = List.of(getFieldAttribute("i", DataType.INTEGER), conflicting("c"));
+
+        applyRule(fillNull(integer(0), output, List.of(), true));
+        assertWarnings(CONFLICT_WARNING.formatted("c"));
+
+        applyRule(fillNull(null, output, List.of(), true));
+        assertWarnings(CONFLICT_WARNING.formatted("c"));
+    }
+
+    /** The remedies differ, so the columns the value does not fit and the columns with conflicting types are reported apart. */
+    public void testColumnWithConflictingTypesIsReportedApartFromUnfillableColumns() {
+        List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), conflicting("c"));
+
+        applyRule(fillNull(null, output, List.of(), true));
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left "
+                + "unchanged: [d]; provide an explicit value",
+            CONFLICT_WARNING.formatted("c")
+        );
+
+        applyRule(fillNull(integer(0), output, List.of(), true));
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d]",
+            CONFLICT_WARNING.formatted("c")
+        );
+    }
+
+    /** A column of a type ES|QL does not support is null in every row: nothing is lost by leaving it, so nothing is reported. */
+    public void testColumnOfUnsupportedTypeIsNotReported() {
+        List<Attribute> output = List.of(getFieldAttribute("i", DataType.INTEGER), unsupportedType("u"));
+
+        applyRule(fillNull(integer(0), output, List.of(), true));
+        ensureNoWarnings();
+
+        applyRule(fillNull(null, output, List.of(), true));
+        ensureNoWarnings();
+    }
+
+    /** A `*` leaves the internals alone, so a column with conflicting types under an underscore name is not in scope either. */
+    public void testColumnWithConflictingTypesUnderAnUnderscoreNameIsNotReported() {
+        applyRule(fillNull(integer(0), List.of(conflicting("_c")), List.of(), true));
+        ensureNoWarnings();
+    }
+
+    /** An explicit NULL means "do not fill", so a column with conflicting types was not unexpectedly left unchanged either. */
+    public void testExplicitNullFillIsSilentAboutConflictingTypes() {
+        applyRule(fillNull(new Literal(Source.EMPTY, null, DataType.NULL), List.of(conflicting("c")), List.of(), true));
+        ensureNoWarnings();
+    }
+
+    public void testMoreThanTenColumnsWithConflictingTypesAreCapped() {
+        List<Attribute> output = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            output.add(conflicting("c" + i));
+        }
+        applyRule(fillNull(integer(0), output, List.of(), true));
+        assertWarnings(CONFLICT_WARNING.formatted("c0, c1, c2, c3, c4, c5, c6, c7, c8, c9") + "; only the first 10 of 12 fields are shown");
     }
 }

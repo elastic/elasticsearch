@@ -1326,6 +1326,76 @@ d:datetime | a:ip | i:integer
 null       | null | 0
 ;
 
+fillNullAllColumnsWarnsAboutColumnWithConflictingTypes
+required_capability: fillnull
+required_capability: fillnull_warns_on_conflicting_types
+
+// The two indices map languages to different types, so a * cannot fill it, whatever the fill value. The cast emp_no is filled as usual.
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, x = TO_INTEGER(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, x
+| FILLNULL DEFAULT ON *
+;
+warning:Line 5:3: [FILLNULL] the following fields have conflicting types and were left unchanged: [languages]; cast them to a single type to fill them
+
+emp_no:long | languages:unsupported | x:integer
+10001       | null                  | 0
+10001       | null                  | 0
+;
+
+fillNullAllColumnsWarnsAboutConflictingTypesApartFromTheFillValue
+required_capability: fillnull
+required_capability: fillnull_warns_on_conflicting_types
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, d = TO_DATETIME(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, d
+| FILLNULL 7 ON *
+;
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d]
+warning:Line 5:3: [FILLNULL] the following fields have conflicting types and were left unchanged: [languages]; cast them to a single type to fill them
+
+emp_no:long | languages:unsupported | d:datetime
+10001       | null                  | null
+10001       | null                  | null
+;
+
+fillNullAllColumnsFillsColumnWithConflictingTypesOnceCast
+required_capability: fillnull
+required_capability: fillnull_warns_on_conflicting_types
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, languages = languages::integer
+| WHERE emp_no == 10001
+| KEEP emp_no, languages
+| EVAL languages = CASE(languages > 0, null, languages)
+| FILLNULL 9 ON *
+;
+
+emp_no:long | languages:integer
+10001       | 9
+10001       | 9
+;
+
+fillNullAllColumnsWarnsAboutColumnWithConflictingTypesInSubqueries
+required_capability: fillnull
+required_capability: fillnull_warns_on_conflicting_types
+required_capability: subquery_in_from_command
+
+FROM (FROM employees | WHERE emp_no == 10001 | EVAL x = 1 | KEEP emp_no, x),
+     (FROM employees | WHERE emp_no == 10002 | EVAL x = "a" | KEEP emp_no, x)
+| FILLNULL 0 ON *
+| SORT emp_no
+;
+warning:Line 3:3: [FILLNULL] the following fields have conflicting types and were left unchanged: [x]; cast them to a single type to fill them
+
+emp_no:integer | x:unsupported
+10001          | null
+10002          | null
+;
+
 fillNullExplicitValueForUnsignedLong
 required_capability: fillnull
 

@@ -4085,7 +4085,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /**
-     * Files of a merged segment can be stored in a {@link MergeBlob}: warming them for a merge must not assume the blob is a {@link BccBlob}
+     * Files of a merged segment can be stored in a {@link MergeBlob}: warming them for a merge must not assume the blob is {@link BccBlob}
      */
     public void testMergeWarmingSchedulesOneTaskPerRegionForMergeBlob() throws IOException {
         assertMergeWarmingSchedulesOneTaskPerRegion(primaryTerm -> new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), primaryTerm));

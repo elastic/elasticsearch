@@ -1607,10 +1607,13 @@ public class EsqlSession {
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            // null for a relation that was not resolved from a dataset
             if (name != null) {
                 recordDatasetName(name, projectMetadata, executionInfo);
-            }
+            } else if (relation.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY) instanceof Map<?, ?> context
+                && context.get("datasource") instanceof String dataSource) {
+                    // A dataset written in the query: no name, but a data source stands behind it, as for a registered one.
+                    executionInfo.addInlineDataSource(dataSource);
+                }
         });
     }
 
@@ -2374,9 +2377,9 @@ public class EsqlSession {
     }
 
     /**
-     * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
-     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category,
-     * and record the dataset for the query log.
+     * A query refused because the dataset it names, or the data source a dataset written in the query reads through, is closed
+     * fails before the analyzed plan could flag it as an external-source query. Flag it here, or its failure would be recorded
+     * nowhere, not even under the {@code closed} category, and record the dataset, or the data source, for the query log.
      */
     static <T> ActionListener<T> recordClosedRefusal(
         ActionListener<T> listener,
@@ -2390,7 +2393,11 @@ public class EsqlSession {
                 executionInfo.markExternalSource();
             }
             if (e instanceof DatasetClosedException closed) {
-                recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                if (closed.dataset() != null) {
+                    recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                } else {
+                    executionInfo.addInlineDataSource(closed.dataSource());
+                }
             }
             l.onFailure(e);
         });

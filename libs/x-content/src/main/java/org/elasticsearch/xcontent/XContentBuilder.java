@@ -301,6 +301,13 @@ public final class XContentBuilder implements Closeable, Flushable {
     }
 
     /**
+     * Whether what is written next would be dropped by the {@code filter_path} filter, see {@link XContentGenerator#isFilteredOut}.
+     */
+    public boolean isFilteredOut() {
+        return generator.isFilteredOut();
+    }
+
+    /**
      * Indicate that the current {@link XContentBuilder} must write a line feed ("\n")
      * at the end of the built object.
      * <p>

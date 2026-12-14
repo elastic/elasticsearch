@@ -233,8 +233,7 @@ class ValuesFromSingleReader extends ValuesReader {
         }
         int p = offset;
         long estimated = 0;
-        // Always load at least one doc per call, like ValuesFromDocSequence, so a budget <= 0 still makes progress.
-        while (p < docs.count() && (p == offset || estimated < jumboBytes)) {
+        while (p < docs.count()) {
             int doc = docs.get(p++);
             storedFields.advanceTo(doc);
             for (RowStrideReaderWork work : rowStrideReaders) {
@@ -244,6 +243,9 @@ class ValuesFromSingleReader extends ValuesReader {
             operator.trackSourceBytesAndRelease(storedFields);
             estimated = estimatedRamBytesUsed(rowStrideReaders);
             log.trace("{}: bytes loaded {}/{}", p, estimated, jumboBytes);
+            if (estimated >= jumboBytes) {
+                break;
+            }
         }
         for (RowStrideReaderWork work : rowStrideReaders) {
             target[work.idx] = work.build();

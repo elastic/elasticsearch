@@ -562,6 +562,52 @@ public class EscfEncoderMapTests extends ESTestCase {
         assertSameAsSerialized(Map.of("\uD83D\uDE00", 1, "o", Map.of("a\uD83D\uDE00b", List.of(Map.of("\uD83D\uDE00", "v")))));
     }
 
+    /**
+     * The builder fails to write a document that is nested too deep, so the walk stops where it does. Finds that depth by
+     * serializing, for objects, for arrays and for the two mixed, with something empty or not at the bottom.
+     */
+    public void testNestedTooDeep() throws IOException {
+        for (int shape = 0; shape < 6; shape++) {
+            boolean walkedAtSomeDepth = false;
+            boolean notWalkedAtSomeDepth = false;
+            for (int levels = 990; levels <= 1010; levels++) {
+                Map<String, Object> map = nested(shape, levels);
+                boolean serializes;
+                try {
+                    serialized(map);
+                    serializes = true;
+                } catch (IOException | RuntimeException e) {
+                    serializes = false;
+                }
+                if (serializes) {
+                    walk(map);
+                    assertSameAsSerialized(map);
+                    walkedAtSomeDepth = true;
+                } else {
+                    expectThrows(EscfMapWalker.UnsupportedValueException.class, () -> walk(map));
+                    assertFailsAsSerializing(map);
+                    notWalkedAtSomeDepth = true;
+                }
+            }
+            assertTrue("shape " + shape, walkedAtSomeDepth && notWalkedAtSomeDepth);
+        }
+    }
+
+    /** A map that contains itself is one that is nested too deep, and fails as serializing it does, not with a stack that is spent. */
+    public void testMapThatContainsItself() {
+        Map<String, Object> inMap = new LinkedHashMap<>();
+        inMap.put("a", 1);
+        inMap.put("self", inMap);
+        List<Object> list = new ArrayList<>();
+        list.add(list);
+        Map<String, Object> inListOfMap = new LinkedHashMap<>();
+        inListOfMap.put("l", List.of(1, inListOfMap));
+        for (Map<String, Object> map : List.of(inMap, Map.<String, Object>of("l", list), inListOfMap)) {
+            expectThrows(EscfMapWalker.UnsupportedValueException.class, () -> walk(map));
+            assertFailsAsSerializing(map);
+        }
+    }
+
     /** The builder does not write a {@code Character}, so a document with one cannot be serialized, and is not encoded either. */
     public void testCharacterIsRejected() throws IOException {
         try (EscfEncoder encoder = new EscfEncoder(newRecycler(), false)) {
@@ -757,6 +803,47 @@ public class EscfEncoderMapTests extends ESTestCase {
             sources.add(serialized(map));
         }
         assertSameBatch(maps, sources);
+    }
+
+    /**
+     * A document of {@code levels} objects or arrays, one in the other, below the document itself. By {@code shape}: all
+     * objects, all arrays, or the two in turn, each with a number or with something empty at the bottom.
+     */
+    private static Map<String, Object> nested(int shape, int levels) {
+        final boolean emptyAtTheBottom = shape % 2 == 1;
+        Object value = emptyAtTheBottom ? null : (Object) 1;
+        for (int level = levels; level >= 1; level--) {
+            final boolean object = switch (shape / 2) {
+                case 0 -> true;
+                case 1 -> false;
+                case 2 -> level % 2 == 0;
+                default -> throw new AssertionError(shape);
+            };
+            if (value == null) {
+                value = object ? Map.of() : List.of();
+            } else {
+                value = object ? Map.of("k", value) : List.of(value);
+            }
+        }
+        return Map.of("top", value);
+    }
+
+    /** Asserts that encoding {@code map} fails with what serializing it fails with, and that the encoder is of use after it. */
+    private static void assertFailsAsSerializing(Map<String, Object> map) {
+        Exception expected = expectThrows(Exception.class, () -> serialized(map));
+        for (boolean allowSimd : new boolean[] { true, false }) {
+            try (EscfEncoder encoder = new EscfEncoder(newRecycler(), allowSimd)) {
+                Exception e = expectThrows(expected.getClass(), () -> encoder.encodeToScratch(map));
+                assertEquals(expected.getMessage(), e.getMessage());
+                encoder.encodeToScratch(Map.of("a", 1));
+                encoder.commitScratchTo(0);
+                try (EscfBatch batch = encoder.buildPartition(0)) {
+                    assertEquals(Map.of("a", 1), reconstruct(batch, 0));
+                }
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }
     }
 
     private static BytesReference serialized(Map<String, Object> map) throws IOException {

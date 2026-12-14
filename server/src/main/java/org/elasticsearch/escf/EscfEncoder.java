@@ -232,7 +232,7 @@ public final class EscfEncoder implements SourceBatchEncoder {
      *
      * <p>In raw-text mode, the text of a number or a boolean is how Java renders the value, there being no source bytes.
      *
-     * <p>The map must not contain itself, which is not checked.
+     * <p>A map that contains itself is not checked for, and fails as serializing it does, for being nested too deep.
      */
     public void encodeToScratch(Map<String, Object> source, LeafSink sink) throws IOException {
         final boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();

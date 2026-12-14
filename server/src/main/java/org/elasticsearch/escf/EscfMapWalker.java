@@ -55,9 +55,16 @@ import java.util.Set;
  *
  * <p>The numbers that have no token are spelled as Java renders them, which is also how the builder writes them.
  *
- * <p>The map must not contain itself, which is not checked.
+ * <p>Nor is a map walked past the depth that the builder writes, which is also where a map that contains itself ends up,
+ * so that neither is encoded and the walk of the latter ends.
  */
 final class EscfMapWalker {
+
+    /**
+     * How deep the builder writes objects and arrays before it fails, the document itself being the first level. This is
+     * the default of the JSON generator, which the builder does not change.
+     */
+    private static final int MAX_DEPTH = 1000;
 
     /** Thrown for a value, or the key of a map, that the walk does not report. The row is left partly written. */
     static final class UnsupportedValueException extends RuntimeException {
@@ -76,6 +83,8 @@ final class EscfMapWalker {
     private final EscfDocumentHandler handler;
     /** Whether the handler passes the text of numbers on, in which case each needs its rendering. */
     private final boolean rawTextMode;
+    /** How many objects and arrays the walk is inside of, the document included. */
+    private int depth = 1;
 
     private EscfMapWalker(EscfDocumentHandler handler, boolean rawTextMode) {
         this.handler = handler;
@@ -141,6 +150,7 @@ final class EscfMapWalker {
         } else if (value == null) {
             handler.nullField(name);
         } else if (value instanceof Map<?, ?> map) {
+            descend();
             if (map.isEmpty()) {
                 handler.emptyObject(name);
             } else {
@@ -148,10 +158,13 @@ final class EscfMapWalker {
                 members(map);
                 handler.endObject();
             }
+            depth--;
         } else if (isArray(value)) {
+            descend();
             handler.startArray(name);
             elements(value);
             handler.endArray();
+            depth--;
         } else {
             final Object parsed = asParsed(value);
             if (parsed instanceof SpelledDouble spelled) {
@@ -182,15 +195,26 @@ final class EscfMapWalker {
         } else if (value == null) {
             handler.arrayElemNull();
         } else if (value instanceof Map<?, ?> map) {
+            descend();
             handler.arrayElemStartObject();
             members(map);
             handler.arrayElemEndObject();
+            depth--;
         } else if (isArray(value)) {
+            descend();
             handler.arrayElemStartArray();
             elements(value);
             handler.arrayElemEndArray();
+            depth--;
         } else {
             parsedElement(asParsed(value));
+        }
+    }
+
+    /** Enters an object or an array, which the builder fails to write past {@link #MAX_DEPTH}. */
+    private void descend() {
+        if (++depth > MAX_DEPTH) {
+            throw new UnsupportedValueException("nested deeper than [" + MAX_DEPTH + "]");
         }
     }
 

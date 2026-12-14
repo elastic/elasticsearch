@@ -21,6 +21,51 @@ groups:
       }
       ```
     settings:
+      - setting: esql.query.allow_partial_results
+        id: esql-query-allow-partial-results
+        description: |
+          Sets whether an {{esql}} query returns partial results when some shards fail. When `true`, the query continues on the remaining shards and the response sets `is_partial` to `true`. When `false`, any such failure fails the query. A per-request `allow_partial_results` query parameter on the [{{esql}} query API]({{es-apis}}operation/operation-esql-query) overrides this default. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: true
+        applies_to:
+          stack: ga 9.1
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.max_fillnull_fields
+        id: esql-query-max-fillnull-fields
+        description: |
+          Sets how many columns all [`FILLNULL`](/reference/query-languages/esql/commands/fillnull.md) commands in a query may fill. Each `FORK` branch and view reference that runs a `FILLNULL` counts toward the query's total. An `IN` subquery has its own limit. A query that would exceed this limit is rejected rather than filling a subset. This is a dynamic cluster setting. Allowed values are `1` to `10000`.
+        datatype: integer
+        type: dynamic
+        default: 1000
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
+      - setting: esql.query.metrics_info_max_time_range
+        id: esql-query-metrics-info-max-time-range
+        description: |
+          Sets how far back [`METRICS_INFO`](/reference/query-languages/esql/commands/metrics-info.md) and [`TS_INFO`](/reference/query-languages/esql/commands/ts-info.md) scan. This includes the {{promql}} HTTP API metadata and discovery endpoints built on those commands. The commands read the most recent part of the requested time range, up to this duration. This is a dynamic cluster setting. Allowed values are `-1` or greater. `-1` turns the limit off.
+        datatype: time value
+        type: dynamic
+        default: 1d
+        applies_to:
+          stack: ga 9.7
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.result_truncation_default_size
         id: esql-query-result-truncation-default-size
         description: |

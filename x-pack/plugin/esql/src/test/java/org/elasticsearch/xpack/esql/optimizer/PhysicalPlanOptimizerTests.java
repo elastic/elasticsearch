@@ -66,6 +66,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NotQuery;
@@ -11160,9 +11161,22 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var physical = mapper.map(new Versioned<>(logical, dataSource.minimumVersion()));
         // System.out.println("Physical\n" + physical);
         if (assertSerialization) {
-            assertSerialization(physical, config);
+            assertSerialization(withoutAlwaysNull(physical), config);
         }
         return physical;
+    }
+
+    /**
+     * {@link UnsupportedAttribute#isAlwaysNull()} is not serialized, so the plan is compared without it.
+     */
+    private static PhysicalPlan withoutAlwaysNull(PhysicalPlan plan) {
+        PhysicalPlan stripped = plan.transformExpressionsDown(UnsupportedAttribute.class, attribute -> attribute.withAlwaysNull(false));
+        return stripped.transformDown(
+            FragmentExec.class,
+            fragmentExec -> fragmentExec.withFragment(
+                fragmentExec.fragment().transformExpressionsDown(UnsupportedAttribute.class, attribute -> attribute.withAlwaysNull(false))
+            )
+        );
     }
 
     private LogicalPlanOptimizer logicalOptimizer() {

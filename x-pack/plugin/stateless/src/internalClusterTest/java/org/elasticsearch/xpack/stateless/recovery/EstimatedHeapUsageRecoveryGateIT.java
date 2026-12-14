@@ -438,7 +438,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
                     "reroute for node A remaining above the high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * for nodes [" + nodeAId + "], triggering reroute"
+                    "estimated heap usages for nodes [" + nodeAId + "] remain above the high watermark *, retrying reroute"
                 )
             );
             blocked = refreshClusterInfo();

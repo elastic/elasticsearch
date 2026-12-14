@@ -30,7 +30,6 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -294,7 +293,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     // TODO: write a _slice column as the slice of the document, like _id. Until then a slice-enabled destination refuses every row
     public void testSliceEnabledDestinationIsNotSupportedYet() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         assumeTrue("_slice metadata required", EsqlCapabilities.Cap.METADATA_SLICE.isEnabled());
         String sliced = "dest-into-sliced";
         assertAcked(

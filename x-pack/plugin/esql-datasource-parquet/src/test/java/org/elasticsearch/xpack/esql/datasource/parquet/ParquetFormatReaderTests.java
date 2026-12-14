@@ -89,6 +89,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
+import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
@@ -160,6 +161,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -182,6 +184,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 public class ParquetFormatReaderTests extends ESTestCase {
 
@@ -1673,6 +1676,921 @@ public class ParquetFormatReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * Cold sync footer load on a file larger than the sliding window must issue a single 64 KiB
+     * tail GET when {@code footer + 8 <= 64 KiB}, and {@link FooterByteCache} must store the 64 KiB
+     * tail read (matching the async loader policy).
+     */
+    public void testSyncLargeFileFooterLoadIssuesSingleTailGetAndCachesTail() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024);
+        assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(footerRegion, lessThanOrEqualTo(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        SourceMetadata meta = reader.metadata(object);
+        assertEquals(1, meta.schema().size());
+        assertEquals("sync footer load must issue a single tail GET", 1, streamReads.size());
+        assertEquals((long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[0]);
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+
+        byte[] expectedTail = Arrays.copyOfRange(
+            parquetData,
+            parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES,
+            parquetData.length
+        );
+        byte[] cached = reader.footerByteCacheForTests().get(key);
+        assertNotNull("FooterByteCache must retain the 64 KiB tail read", cached);
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, cached.length);
+        assertArrayEquals(expectedTail, cached);
+
+        // Fresh reader sharing no ParsedFooterCache, exercising the cold sync scan path (read).
+        ParquetFormatReader scanReader = new ParquetFormatReader(blockFactory);
+        scanReader.clearFooterCachesForTests();
+        streamReads.clear();
+        assertEquals(1, drainAllRows(scanReader, object));
+        assertThat(streamReads.size(), greaterThanOrEqualTo(1));
+        assertEquals(
+            "first GET on cold sync scan must be the 64 KiB tail prefetch, not an 8-byte trailer GET",
+            ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES,
+            streamReads.getFirst()[1]
+        );
+        byte[] scanCached = scanReader.footerByteCacheForTests().get(key);
+        assertNotNull(scanCached);
+        assertArrayEquals(expectedTail, scanCached);
+
+        // Also exercise the cold sync readRange path.
+        ParquetFormatReader rangeReader = new ParquetFormatReader(blockFactory);
+        rangeReader.clearFooterCachesForTests();
+        streamReads.clear();
+        ParquetReaderCounters counters = (ParquetReaderCounters) rangeReader.newReadCounters();
+        try (
+            CloseableIterator<Page> it = rangeReader.readRange(
+                object,
+                new RangeReadContext(
+                    List.of("payload"),
+                    10,
+                    0,
+                    ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE,
+                    List.of(),
+                    ErrorPolicy.STRICT,
+                    null,
+                    FormatReader.NO_LIMIT,
+                    null,
+                    counters
+                )
+            )
+        ) {
+            int rows = 0;
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+            assertEquals(1, rows);
+        }
+        assertEquals(1, counters.snapshot().footerCacheMisses());
+        assertThat(streamReads.size(), greaterThanOrEqualTo(1));
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+        byte[] rangeCached = rangeReader.footerByteCacheForTests().get(key);
+        assertNotNull(rangeCached);
+        assertArrayEquals(expectedTail, rangeCached);
+    }
+
+    /**
+     * Cold sync footer load on a file larger than the sliding window whose {@code footer + 8}
+     * exceeds 64 KiB must fall back to a second exact GET and store only the exact {@code footer + 8}
+     * bytes (never the partial 64 KiB tail).
+     */
+    public void testSyncLargeWideFooterIssuesTwoGetsAndCachesExactFooter() throws Exception {
+        int columns = 2000;
+        Types.MessageTypeBuilder builder = Types.buildMessage();
+        for (int i = 0; i < columns - 1; i++) {
+            builder.optional(PrimitiveType.PrimitiveTypeName.INT64).named("col_" + i);
+        }
+        builder.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("payload");
+        byte[] parquetData = createParquetFile(builder.named("wide_large_schema"), factory -> {
+            Group g = factory.newGroup();
+            g.add("col_0", 1L);
+            g.add("payload", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024));
+            return List.of(g);
+        });
+        assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(footerRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(
+            ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+        );
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        SourceMetadata meta = reader.metadata(object);
+        assertEquals(columns, meta.schema().size());
+        assertEquals("wide footer > 64 KiB needs tail prefetch + exact footer GET", 2, streamReads.size());
+        assertEquals((long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.get(0)[0]);
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.get(0)[1]);
+        assertEquals((long) parquetData.length - footerRegion, streamReads.get(1)[0]);
+        assertEquals(footerRegion, streamReads.get(1)[1]);
+
+        byte[] cached = reader.footerByteCacheForTests().get(key);
+        assertNotNull(cached);
+        assertEquals(footerRegion, cached.length);
+        assertArrayEquals(Arrays.copyOfRange(parquetData, parquetData.length - footerRegion, parquetData.length), cached);
+    }
+
+    /**
+     * An allowed Parquet footer larger than {@link ParquetStorageObjectAdapter#DEFAULT_WINDOW_SIZE}
+     * (up to {@link ParquetFormatReader#MAX_FOOTER_READ_BYTES}) must fall back to a single exact
+     * second GET through {@link ParquetFormatReader#metadata(StorageObject)}.
+     */
+    public void testSyncAllowedFooterLargerThanDefaultWindowUsesTwoGets() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("large_footer_schema");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y");
+            writer.write(g);
+        }
+        byte[] parquetData = out.toByteArray();
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(footerRegion, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        assertThat(footerRegion, lessThanOrEqualTo(ParquetFormatReader.MAX_FOOTER_READ_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+
+        SourceMetadata meta = reader.metadata(object);
+        assertEquals(1, meta.schema().size());
+        assertEquals("allowed footer > DEFAULT_WINDOW_SIZE must take exactly 2 GETs", 2, streamReads.size());
+        assertEquals((long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.get(0)[0]);
+        assertEquals((long) ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.get(0)[1]);
+        assertEquals((long) parquetData.length - footerRegion, streamReads.get(1)[0]);
+        assertEquals((long) footerRegion, streamReads.get(1)[1]);
+    }
+
+    /**
+     * When a file fits in the adapter's sliding window ({@code 64 KiB < length <= windowSize}),
+     * even a footer exceeding {@link ParquetFormatReader#FOOTER_TAIL_PREFETCH_BYTES} must load in
+     * 1 whole-file GET (for both default 4 MiB and {@code forRange} 8 MiB windows) without
+     * storing the whole file in {@link FooterByteCache}.
+     */
+    public void testSyncWithinWindowWideFooterTakesSingleGet() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("within_window_wide_footer");
+        ByteArrayOutputStream smallOut = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(smallOut))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y");
+            writer.write(g);
+        }
+        byte[] defaultWindowData = smallOut.toByteArray();
+        assertThat(defaultWindowData.length, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        assertThat(defaultWindowData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        assertThat(parquetFooterRegion(defaultWindowData), greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> defaultReads = new ArrayList<>();
+        StorageObject defaultObj = createRecordingSyncStorageObject(defaultWindowData, defaultReads);
+        FooterByteCache.Key defaultKey = FooterByteCache.Key.keyFor(defaultObj);
+
+        assertEquals(1, reader.metadata(defaultObj).schema().size());
+        assertEquals("file within default window with wide footer must take 1 GET", 1, defaultReads.size());
+        assertEquals(0L, defaultReads.getFirst()[0]);
+        assertEquals((long) defaultWindowData.length, defaultReads.getFirst()[1]);
+        assertNull(
+            "whole-file fill > 64 KiB must not displace genuine footers from FooterByteCache",
+            reader.footerByteCacheForTests().get(defaultKey)
+        );
+
+        ByteArrayOutputStream rangeOut = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(rangeOut))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(128 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024));
+            writer.write(g);
+        }
+        byte[] rangeWindowData = rangeOut.toByteArray();
+        assertThat(rangeWindowData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        assertThat(rangeWindowData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.MAX_WINDOW_SIZE));
+        assertThat(parquetFooterRegion(rangeWindowData), greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        reader.clearFooterCachesForTests();
+        List<long[]> rangeReads = new ArrayList<>();
+        StorageObject rangeObj = createRecordingSyncStorageObject(rangeWindowData, rangeReads);
+        try (
+            CloseableIterator<Page> it = reader.readRange(
+                rangeObj,
+                new RangeReadContext(List.of(), 10, 0, rangeWindowData.length, List.of(), ErrorPolicy.STRICT)
+            )
+        ) {
+            int rows = 0;
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+            assertEquals(1, rows);
+        }
+        assertEquals("file within forRange 8 MiB window with wide footer must take 1 GET", 1, rangeReads.size());
+        assertEquals(0L, rangeReads.getFirst()[0]);
+        assertEquals((long) rangeWindowData.length, rangeReads.getFirst()[1]);
+    }
+
+    /**
+     * Cold sync scan on a small file ({@code <= 64 KiB}) must load the whole file in 1 GET, store
+     * it in {@link FooterByteCache}, and serve the scan with no further GETs.
+     */
+    public void testSyncSmallFileFooterAndScanTakesSingleGet() throws Exception {
+        byte[] parquetData = createVpcFlowShapedParquet();
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        assertEquals(1, drainAllRows(reader, object));
+        assertEquals("cold sync scan on small file must take 1 GET total", 1, streamReads.size());
+        assertEquals(0L, streamReads.getFirst()[0]);
+        assertEquals((long) parquetData.length, streamReads.getFirst()[1]);
+        byte[] stored = reader.footerByteCacheForTests().get(key);
+        assertNotNull(stored);
+        assertArrayEquals(parquetData, stored);
+    }
+
+    /**
+     * An unversioned object ({@code version() == null}) has no cache key; sync footer load must
+     * still take 1 tail GET when {@code footer + 8 <= 64 KiB} and cache nothing.
+     */
+    public void testSyncUnversionedObjectLoadsFooterWithoutCaching() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject unversioned = createRecordingSyncStorageObject(parquetData, streamReads, null, -1);
+
+        assertEquals(1, reader.metadata(unversioned).schema().size());
+        assertEquals(1, streamReads.size());
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+
+        assertEquals(1, reader.metadata(unversioned).schema().size());
+        assertEquals("unversioned object must hit storage again on the second read", 2, streamReads.size());
+    }
+
+    /**
+     * When {@link FooterByteCache} is already warm (e.g. seeded by {@code metadataAsync}), a sync
+     * footer load on a parsed-cache miss must issue 0 GETs for a complete tail and 1 exact GET
+     * for an incomplete 64 KiB tail.
+     */
+    public void testSyncFooterByteCacheHitIssuesZeroGetsAndIncompleteHitIssuesExactGet() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        byte[] tail = Arrays.copyOfRange(
+            parquetData,
+            parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES,
+            parquetData.length
+        );
+        reader.footerByteCacheForTests().put(key, tail);
+
+        SourceMetadata meta = reader.metadata(object);
+        assertEquals(1, meta.schema().size());
+        assertEquals("FooterByteCache hit must issue 0 GETs", 0, streamReads.size());
+
+        // Incomplete cached suffix for a wide footer skips the 64 KiB prefetch and issues 1 exact GET.
+        int columns = 2000;
+        Types.MessageTypeBuilder builder = Types.buildMessage();
+        for (int i = 0; i < columns - 1; i++) {
+            builder.optional(PrimitiveType.PrimitiveTypeName.INT64).named("col_" + i);
+        }
+        builder.required(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("payload");
+        byte[] wideData = createParquetFile(builder.named("wide_hit_schema"), factory -> {
+            Group g = factory.newGroup();
+            g.add("col_0", 1L);
+            g.add("payload", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024));
+            return List.of(g);
+        });
+        int footerRegion = parquetFooterRegion(wideData);
+        assertThat(footerRegion, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+
+        ParquetFormatReader wideReader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(
+            ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+        );
+        wideReader.clearFooterCachesForTests();
+        List<long[]> wideReads = new ArrayList<>();
+        StorageObject wideObj = createRecordingSyncStorageObject(wideData, wideReads);
+        FooterByteCache.Key wideKey = FooterByteCache.Key.keyFor(wideObj);
+        wideReader.footerByteCacheForTests()
+            .put(wideKey, Arrays.copyOfRange(wideData, wideData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, wideData.length));
+
+        SourceMetadata wideMeta = wideReader.metadata(wideObj);
+        assertEquals(columns, wideMeta.schema().size());
+        assertEquals("incomplete FooterByteCache hit must issue 1 exact GET", 1, wideReads.size());
+        assertEquals((long) wideData.length - footerRegion, wideReads.getFirst()[0]);
+        assertEquals((long) footerRegion, wideReads.getFirst()[1]);
+    }
+
+    /**
+     * A short read from storage on the sync footer path must fail and must never store a truncated
+     * prefix in {@link FooterByteCache} or the parsed-footer cache.
+     */
+    public void testSyncShortReadFailsAndStoresNothing() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject truncating = createRecordingSyncStorageObject(parquetData, streamReads, "v1", 1024);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(truncating);
+
+        IOException ex = expectThrows(IOException.class, () -> reader.metadata(truncating));
+        assertThat(ex.getMessage(), containsString("Unexpected end of stream"));
+        assertNull("short read must not populate FooterByteCache", reader.footerByteCacheForTests().get(key));
+        assertNull("short read must not populate ParsedFooterCache", reader.parsedFooterForTests(key));
+    }
+
+    /**
+     * An encrypted {@code PARE} footer whose declared length exceeds the 64 KiB suffix (with a
+     * valid in-file footer index) must still fail on the sync path with the legacy invalid-file
+     * {@link IllegalArgumentException} ("No keys available"), not a tail-stream {@link IOException}.
+     */
+    public void testSyncRejectsLargeEncryptedPareFooterWithInvalidFileException() throws Exception {
+        int fileLen = ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 16 * 1024;
+        int footerLen = ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES + 1024;
+        byte[] data = new byte[fileLen];
+        data[0] = 'P';
+        data[1] = 'A';
+        data[2] = 'R';
+        data[3] = 'E';
+        int trailerPos = fileLen - 8;
+        data[trailerPos] = (byte) (footerLen & 0xFF);
+        data[trailerPos + 1] = (byte) ((footerLen >>> 8) & 0xFF);
+        data[trailerPos + 2] = (byte) ((footerLen >>> 16) & 0xFF);
+        data[trailerPos + 3] = (byte) ((footerLen >>> 24) & 0xFF);
+        data[trailerPos + 4] = 'P';
+        data[trailerPos + 5] = 'A';
+        data[trailerPos + 6] = 'R';
+        data[trailerPos + 7] = 'E';
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(data, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        IllegalArgumentException metaEx = expectThrows(IllegalArgumentException.class, () -> reader.metadata(object));
+        assertEquals("Could not read the Parquet file: Trying to read file with encrypted footer. No keys available", metaEx.getMessage());
+        assertEquals("PARE failure must not issue a second read", 1, streamReads.size());
+        assertEquals((long) fileLen - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[0]);
+        assertEquals((long) ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+        assertNull(reader.footerByteCacheForTests().get(key));
+        assertNull(reader.parsedFooterForTests(key));
+
+        IllegalArgumentException readEx = expectThrows(IllegalArgumentException.class, () -> reader.read(object, null, 10));
+        assertEquals("Could not read the Parquet file: Trying to read file with encrypted footer. No keys available", readEx.getMessage());
+    }
+
+    /**
+     * A valid footer larger than {@link ParquetStorageObjectAdapter#DEFAULT_WINDOW_SIZE} must fit
+     * within the request-breaker headroom that the previous sliding-window path required: parsing
+     * directly from a view of the exact read avoids allocating a second copy of the footer.
+     */
+    public void testSyncLargeFooterBreakerHeadroomMatchesWindowPath() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("large_footer_headroom_schema");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withExtraMetaData(Map.of("pad", "x".repeat(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024)))
+                .build()
+        ) {
+            Group g = groupFactory.newGroup();
+            g.add("payload", "y");
+            writer.write(g);
+        }
+        byte[] parquetData = out.toByteArray();
+        int footerRegion = parquetFooterRegion(parquetData);
+        int footerLen = footerRegion - 8;
+        assertThat(footerLen, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+
+        long windowPathPeak = HeapFootprint.byteArrayBytes(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE) + HeapFootprint.byteArrayBytes(
+            footerLen
+        ) + (ParquetFormatReader.FOOTER_PARSE_EXPANSION - 1) * footerLen;
+        var breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(windowPathPeak));
+        var limitedFactory = new BlockFactory(breaker, this.blockFactory.bigArrays());
+        ParquetFormatReader reader = new ParquetFormatReader(limitedFactory);
+        reader.clearFooterCachesForTests();
+
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        SourceMetadata meta = reader.metadata(object);
+        assertEquals(1, meta.schema().size());
+        assertEquals(2, streamReads.size());
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * Direct sync footer reads must charge the node-wide {@link ParquetIoWatermark} (non-waiting)
+     * so concurrent look-ahead admission sees the live open buffer, and must release both the
+     * watermark and request breaker on every exit including {@link Error}.
+     */
+    public void testSyncFooterReadChargesAndReleasesIoWatermarkIncludingOnError() throws Exception {
+        byte[] parquetData = createPaddedParquet(3 * 1024 * 1024);
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        long expectedFootprint = HeapFootprint.byteArrayBytes(parquetData.length);
+
+        var breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
+        var limitedFactory = new BlockFactory(breaker, this.blockFactory.bigArrays());
+        NodeByteBudgetService budget = new NodeByteBudgetService(4L * 1024 * 1024);
+        ParquetFormatReader reader = new ParquetFormatReader(Settings.EMPTY, limitedFactory, budget);
+        reader.clearFooterCachesForTests();
+
+        AtomicLong watermarkDuringRead = new AtomicLong();
+        AtomicBoolean lookAheadAdmittedDuringRead = new AtomicBoolean(true);
+        StorageObject object = new StorageObject() {
+            private final StorageObject delegate = createRecordingSyncStorageObject(parquetData, new ArrayList<>());
+
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                InputStream in = delegate.newStream(position, length);
+                return new InputStream() {
+                    private boolean probed;
+
+                    private void probeOnce() {
+                        if (probed == false) {
+                            probed = true;
+                            watermarkDuringRead.set(reader.ioWatermark().used());
+                            ParquetIoWatermark.AdmitHold hold = reader.ioWatermark().tryAdmit(2L * 1024 * 1024);
+                            lookAheadAdmittedDuringRead.set(hold != null);
+                            if (hold != null) {
+                                hold.drop();
+                            }
+                        }
+                    }
+
+                    @Override
+                    public int read() throws IOException {
+                        probeOnce();
+                        return in.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        probeOnce();
+                        return in.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        in.close();
+                    }
+                };
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+        };
+
+        assertEquals(1, reader.metadata(object).schema().size());
+        assertThat(
+            "watermark must reflect retained sync footer buffer during read",
+            watermarkDuringRead.get(),
+            greaterThanOrEqualTo(expectedFootprint)
+        );
+        assertFalse("look-ahead exceeding remaining budget must be refused during sync footer read", lookAheadAdmittedDuringRead.get());
+        assertEquals(0L, reader.ioWatermark().used());
+        assertEquals(0L, breaker.getUsed());
+        ParquetIoWatermark.AdmitHold postHold = reader.ioWatermark().tryAdmit(2L * 1024 * 1024);
+        assertNotNull("look-ahead must succeed once sync footer buffer is released", postHold);
+        postHold.drop();
+
+        // Error path during read must release both the watermark and the request breaker.
+        StorageObject errorObject = new StorageObject() {
+            private final StorageObject delegate = createRecordingSyncStorageObject(parquetData, new ArrayList<>(), "v-err", -1);
+
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                return new InputStream() {
+                    @Override
+                    public int read() {
+                        throw new Error("injected sync footer error");
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) {
+                        throw new Error("injected sync footer error");
+                    }
+                };
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://sync-footer-error.parquet");
+            }
+        };
+        expectThrows(Error.class, () -> reader.metadata(errorObject));
+        assertEquals("watermark must be released on Error", 0L, reader.ioWatermark().used());
+        assertEquals("breaker must be released on Error", 0L, breaker.getUsed());
+
+        // Stream close failure after a full successful read must also release both ledgers.
+        StorageObject closeErrorObject = new StorageObject() {
+            private final StorageObject delegate = createRecordingSyncStorageObject(parquetData, new ArrayList<>(), "v-close-err", -1);
+
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                InputStream in = delegate.newStream(position, length);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        return in.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        return in.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        in.close();
+                        throw new IOException("injected close failure after full read");
+                    }
+                };
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://sync-footer-close-error.parquet");
+            }
+        };
+        expectThrows(IOException.class, () -> reader.metadata(closeErrorObject));
+        assertEquals("watermark must be released when stream close throws after full read", 0L, reader.ioWatermark().used());
+        assertEquals("breaker must be released when stream close throws after full read", 0L, breaker.getUsed());
+    }
+
+    /**
+     * Direct sync footer reads must charge {@link HeapFootprint#byteArrayBytes(long)} (including G1
+     * humongous region rounding) on the request breaker before allocating large arrays.
+     */
+    public void testSyncFooterReadChargesHeapFootprintForLargeArray() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 256 * 1024);
+        assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        assertThat(parquetData.length, lessThanOrEqualTo(ParquetStorageObjectAdapter.MAX_WINDOW_SIZE));
+        long expectedFootprint = HeapFootprint.byteArrayBytes(parquetData.length);
+        assertThat(expectedFootprint, greaterThan((long) parquetData.length));
+
+        var roomyBreaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
+        ParquetFormatReader roomyReader = new ParquetFormatReader(new BlockFactory(roomyBreaker, this.blockFactory.bigArrays()));
+        roomyReader.clearFooterCachesForTests();
+
+        AtomicLong usedDuringRead = new AtomicLong();
+        StorageObject probingObject = new StorageObject() {
+            private final StorageObject delegate = createRecordingSyncStorageObject(parquetData, new ArrayList<>());
+
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return delegate.version();
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return delegate.storageIdentity();
+            }
+
+            @Override
+            public InputStream newStream() throws IOException {
+                return delegate.newStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                InputStream in = delegate.newStream(position, length);
+                return new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        usedDuringRead.accumulateAndGet(roomyBreaker.getUsed(), Math::max);
+                        return in.read();
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        usedDuringRead.accumulateAndGet(roomyBreaker.getUsed(), Math::max);
+                        return in.read(b, off, len);
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        in.close();
+                    }
+                };
+            }
+
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified() throws IOException {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists() throws IOException {
+                return delegate.exists();
+            }
+
+            @Override
+            public StoragePath path() {
+                return delegate.path();
+            }
+        };
+
+        try (
+            CloseableIterator<Page> it = roomyReader.readRange(
+                probingObject,
+                new RangeReadContext(List.of(), 10, 0, parquetData.length, List.of(), ErrorPolicy.STRICT)
+            )
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        assertThat(
+            "direct read must charge HeapFootprint.byteArrayBytes before reading",
+            usedDuringRead.get(),
+            greaterThanOrEqualTo(expectedFootprint)
+        );
+        assertEquals(0L, roomyBreaker.getUsed());
+
+        var tightBreaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(expectedFootprint - 1));
+        ParquetFormatReader tightReader = new ParquetFormatReader(new BlockFactory(tightBreaker, this.blockFactory.bigArrays()));
+        tightReader.clearFooterCachesForTests();
+        StorageObject tightObject = createRecordingSyncStorageObject(parquetData, new ArrayList<>());
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> tightReader.readRange(
+                tightObject,
+                new RangeReadContext(List.of(), 10, 0, parquetData.length, List.of(), ErrorPolicy.STRICT)
+            )
+        );
+        assertEquals(0L, tightBreaker.getUsed());
+    }
+
+    /**
+     * When {@link FooterByteCache#maxEntryBytes()} is below {@link ParquetFormatReader#FOOTER_TAIL_PREFETCH_BYTES},
+     * a cold sync load whose exact {@code footer + 8} fits the cap must store the exact footer
+     * slice so a later parsed-cache miss hits the byte cache with 0 storage GETs.
+     */
+    public void testSyncFooterByteCacheStoresExactSliceWhenTailExceedsEntryCap() throws Exception {
+        byte[] parquetData = createPaddedParquet(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE + 128 * 1024);
+        int footerRegion = parquetFooterRegion(parquetData);
+        assertThat(footerRegion, lessThan(16 * 1024));
+
+        Settings settings = Settings.builder()
+            .put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "64kb")
+            .put(ExternalSourceCacheSettings.FOOTER_PARSED_CACHE_SIZE.getKey(), "1b")
+            .build();
+        ParquetFormatReader reader = new ParquetFormatReader(settings, blockFactory);
+        assertThat(reader.footerByteCacheForTests().maxEntryBytes(), equalTo(16L * 1024));
+
+        List<long[]> streamReads = new ArrayList<>();
+        StorageObject object = createRecordingSyncStorageObject(parquetData, streamReads);
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(object);
+
+        assertEquals(1, reader.metadata(object).schema().size());
+        assertEquals(1, streamReads.size());
+        assertEquals(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES, streamReads.getFirst()[1]);
+
+        byte[] cached = reader.footerByteCacheForTests().get(key);
+        assertNotNull("exact footer slice fitting entry cap must be cached", cached);
+        assertEquals(footerRegion, cached.length);
+        assertArrayEquals(Arrays.copyOfRange(parquetData, parquetData.length - footerRegion, parquetData.length), cached);
+
+        // Parsed cache has 1b budget (misses); FooterByteCache hit must serve metadata with 0 new GETs.
+        assertEquals(1, reader.metadata(object).schema().size());
+        assertEquals("byte-cache hit on exact footer slice must issue 0 additional GETs", 1, streamReads.size());
+    }
+
+    private static StorageObject createRecordingSyncStorageObject(byte[] data, List<long[]> streamReads) {
+        return createRecordingSyncStorageObject(data, streamReads, "v1", -1);
+    }
+
+    private static StorageObject createRecordingSyncStorageObject(
+        byte[] data,
+        List<long[]> streamReads,
+        @Nullable String version,
+        int maxBytesPerRead
+    ) {
+        return new StorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return version;
+            }
+
+            @Override
+            public StorageIdentity storageIdentity() {
+                return AbstractTestStorageObject.NOOP;
+            }
+
+            @Override
+            public InputStream newStream() {
+                throw new UnsupportedOperationException("Full GET not supported");
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                streamReads.add(new long[] { position, length });
+                int pos = (int) position;
+                int available = (int) Math.min(length, data.length - position);
+                int len = maxBytesPerRead >= 0 ? Math.min(available, maxBytesPerRead) : available;
+                return new ByteArrayInputStream(data, pos, len);
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.ofEpochMilli(0);
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("memory://sync-footer-test-" + data.length + ".parquet");
+            }
+        };
+    }
+
     private void assertFooterThenScanGetCount(byte[] parquetData, int expectedGets) throws Exception {
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         ExecutorService probePool = Executors.newFixedThreadPool(2);
@@ -1701,7 +2619,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
         int rows = 0;
         try (CloseableIterator<Page> iterator = reader.read(object, null, 10)) {
             while (iterator.hasNext()) {
-                rows += iterator.next().getPositionCount();
+                Page page = iterator.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
             }
         }
         return rows;
@@ -6118,21 +7038,16 @@ public class ParquetFormatReaderTests extends ESTestCase {
         IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> reader.metadata(storageObject));
         assertThat(
             ex.getMessage(),
-            allOf(
-                containsString("Could not read the Parquet file"),
-                containsString("is not a Parquet file. Expected magic number at tail, but found [")
-            )
+            startsWith("Could not read the Parquet file: file.parquet is not a Parquet file. Expected magic number at tail, but found [")
         );
+        assertThat(ex.getMessage(), not(containsString("Could not read the Parquet file: Could not read")));
     }
 
     public void testInvalidParquetOpenEmptyFile() throws Exception {
         StorageObject storageObject = createStorageObject(new byte[0], "memory://empty.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> reader.metadata(storageObject));
-        assertThat(
-            ex.getMessage(),
-            allOf(containsString("Could not read the Parquet file"), containsString("is not a Parquet file (length is too low: 0)"))
-        );
+        assertEquals("Could not read the Parquet file:  is not a Parquet file (length is too low: 0)", ex.getMessage());
     }
 
     public void testInvalidParquetOpenTruncated() throws Exception {
@@ -6148,8 +7063,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
         IllegalArgumentException ex = expectThrows(IllegalArgumentException.class, () -> reader.metadata(storageObject));
         // The object name (filename) is interpolated by parquet-mr into the error; the full storage
         // path is intentionally absent — only the object name is ever shown.
+        assertThat(ex.getMessage(), startsWith("Could not read the Parquet file: "));
         assertThat(ex.getMessage(), containsString("obj.parquet"));
         assertThat(ex.getMessage(), not(containsString("https://host")));
+        assertThat(ex.getMessage(), not(containsString("Could not read the Parquet file: Could not read")));
     }
 
     public void testCorruptDataPageIsClient400() throws Exception {

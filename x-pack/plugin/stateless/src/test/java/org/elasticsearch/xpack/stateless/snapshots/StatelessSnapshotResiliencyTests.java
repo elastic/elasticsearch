@@ -336,7 +336,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             .build();
     }
 
-    static class StatelessNodes extends TestClusterNodes {
+    class StatelessNodes extends TestClusterNodes {
 
         StatelessNodes(
             int masterNodes,
@@ -510,13 +510,9 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             @Override
-            protected boolean maybeExecuteTransportRunnable(Runnable runnable) {
-                // Inline execution for search node fetching data from index node
-                if (runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]")) {
-                    runnable.run();
-                    return true;
-                }
-                return false;
+            protected boolean shouldExecuteTransportRunnableInline(Runnable runnable) {
+                // Search→index VBCC chunk fetch can sit under a blocking wait; schedule on the DTQ would deadlock.
+                return runnable.toString().contains("[" + TransportGetVirtualBatchedCompoundCommitChunkAction.NAME + "[p]]");
             }
 
             @Override

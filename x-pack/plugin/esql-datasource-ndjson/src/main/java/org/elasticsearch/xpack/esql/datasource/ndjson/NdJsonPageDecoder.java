@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasource.ndjson;
 
 import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -62,6 +63,7 @@ import java.math.BigInteger;
 import java.nio.CharBuffer;
 import java.time.DateTimeException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -97,14 +99,14 @@ public class NdJsonPageDecoder implements Closeable {
 
     private InputStream input;
     /**
-     * Non-null when the decoder is reading from a fully buffered byte array (no {@link InputStream}
-     * indirection); in that case {@link #input} is {@code null} and recovery uses the byte-array
-     * fast path. Streaming-parallel parsing uses this path because every chunk is already a
-     * bounded {@code byte[]} region — going straight to Jackson's {@code createParser(byte[])}
-     * skips the per-call dispatch through {@link InputStream#read} and lets Jackson 2.16+ pick
-     * its small-input fast paths.
+     * The bytes the parser reads: the whole input on the byte-array fast path (then {@link #input} is {@code null}),
+     * or the rolling line-aligned chunk on the streaming path (then {@link #chunked} is set and the array is
+     * replaced as the stream is consumed). Either way recovery rescans inside this array. Streaming-parallel
+     * parsing uses the byte-array path because every chunk is already a bounded {@code byte[]} region — going
+     * straight to Jackson's {@code createParser(byte[])} skips the per-call dispatch through
+     * {@link InputStream#read} and lets Jackson 2.16+ pick its small-input fast paths.
      */
-    private final byte[] sourceBytes;
+    private byte[] sourceBytes;
     /** Factory used to create (and recreate after recovery) the underlying {@link JsonParser}. */
     private final JsonFactory jsonFactory;
     /**
@@ -112,7 +114,37 @@ public class NdJsonPageDecoder implements Closeable {
      * the half-open range {@code [parserSliceStart, sourceEnd)}; everything outside it must not
      * be touched (e.g. when the byte array is a large pooled buffer and only a prefix is data).
      */
-    private final int sourceEnd;
+    private int sourceEnd;
+
+    /**
+     * Default size of the line-aligned chunk the {@link InputStream} path hands the parser. Kept small so a LIMIT that
+     * closes the read early has consumed little of the stream.
+     */
+    static final int DEFAULT_CHUNK_SIZE = 64 * 1024;
+    /**
+     * True when {@link #sourceBytes} is a rolling buffer refilled from {@link #input}, as opposed to a caller-supplied
+     * array holding the whole input. The buffer always ends at a line terminator, so the parser never sees a partial
+     * line and a failed record can always be rescanned from its first byte.
+     */
+    private boolean chunked;
+    private boolean streamEof;
+    private int chunkSize = DEFAULT_CHUNK_SIZE;
+    /** Bytes of {@link #sourceBytes} filled, including the partial line carried after {@link #sourceEnd}. */
+    private int chunkFilled;
+    /** Stream offset of {@code sourceBytes[0]}. */
+    private long chunkBase;
+    /** Set when a line outgrew {@code external_max_record_size} before its terminator arrived. */
+    private boolean oversizedLinePending;
+    /** Bytes of the streaming chunk buffer charged to the circuit breaker, returned by {@link #close()}. */
+    private long chunkBytesCharged;
+    /**
+     * Index in {@link #sourceBytes} of the first byte of the record being decoded, or {@code -1} when the failure is
+     * at a token that is not yet part of a record. Recovery rescans for the line terminator from here, because the
+     * parser's own position is wherever it gave up, which may be lines later.
+     */
+    private int currentRecordStart = -1;
+    /** Where the scan for the record-opening token began, to tell a token location Jackson did not update. */
+    private int nextTokenScanStart;
     /**
      * Total readable bytes for the byte-array path ({@code sourceEnd - sourceOffset}), or {@code -1}
      * on the {@link InputStream} path. Used by {@link #setMaxRecordBytes(int)} to decide whether the
@@ -193,19 +225,18 @@ public class NdJsonPageDecoder implements Closeable {
      */
     private boolean capEnforced = false;
     /**
-     * Set when a non-strict policy stops the read at an oversized record on the {@link InputStream}
-     * (streaming / fallback) path. Unlike the byte-array path — where a fully-buffered oversized
-     * record can be dropped and decoding continues — a streaming oversized record has no cheap
-     * resumption point, so the read truncates at the failure (matching the segmentator's behavior).
-     * The records emitted before it are a partial prefix; {@link NdJsonPageIterator} surfaces a
+     * Set when a non-strict policy stops the read at a line so long that it does not fit the chunk buffer
+     * on the {@link InputStream} (streaming / fallback) path. A line that fits is dropped and decoding
+     * continues, as on the byte-array path; only a line that outgrows the buffer has no resumption point,
+     * so the read truncates there. The records emitted before it are a partial prefix; {@link NdJsonPageIterator} surfaces a
      * client warning and keeps the under-count out of the stats cache.
      */
     private boolean truncated = false;
     /** File-global byte offset where the oversized record that triggered {@link #truncated} began. */
     private long truncatedAtByte = -1L;
     /**
-     * Set when the BYTE-ARRAY path drops an oversized record and keeps decoding. Unlike {@link #truncated}
-     * (streaming, which stops at the record), the byte-array path recovers, so the emitted rows are complete
+     * Set when an oversized record is dropped and decoding continues, on the byte-array path or in a streaming
+     * chunk. Unlike {@link #truncated} (which stops at the line), this recovers, so the emitted rows are complete
      * EXCEPT the dropped one — a {@code external_max_record_size}-dependent under-count. Since {@code external_max_record_size}
      * is a query pragma and so is in no participant's declared keys, and therefore in no cache identity, a
      * warm aggregate under a different cap would count differently, so {@link NdJsonPageIterator} must keep
@@ -229,16 +260,6 @@ public class NdJsonPageDecoder implements Closeable {
      * a wrong answer.)
      */
     private boolean projectionDependentDrop = false;
-    /**
-     * Set when a lenient-mode parse-error recovery on the STREAMING ({@link InputStream}) path rebuilt the parser
-     * over the remaining stream ({@link #recoverFromParseException}'s {@code sourceBytes == null} branch): the new
-     * parser's byte offsets restart at the recovery point while {@link #parserSliceStart} stays 0, so every
-     * subsequent {@link #tokenStartOffset()} is short by the bytes consumed before recovery — record offsets are no
-     * longer file-global. Per-stripe attribution derived from them would commit records to EARLIER stripes, and
-     * NDJSON has no emit-time byte-exactness tripwire (unlike CSV), so {@link NdJsonPageIterator} must safe-miss
-     * stripe capture. The byte-array recovery path re-anchors {@link #parserSliceStart} exactly and is immune.
-     */
-    private boolean offsetBaselineLost = false;
 
     /** Page block layout: index {@code i} corresponds to {@code projectedAttributes().get(i)}. */
     List<Attribute> projectedAttributes() {
@@ -307,7 +328,7 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Backing array of the byte[] fast path, including any pooled prefix before
-     * {@link #initialSliceStart}, or {@code null} on the streaming path. Visible for tests.
+     * {@link #initialSliceStart}. On the streaming path this is the current chunk buffer. Visible for tests.
      */
     @Nullable
     byte[] sourceBytes() {
@@ -334,7 +355,7 @@ public class NdJsonPageDecoder implements Closeable {
      * one byte later. On the streaming path {@code initialSliceStart} is 0 and the subtract is a no-op.
      */
     private long tokenStartOffset() {
-        return statsBaseOffset + (parserSliceStart - initialSliceStart) + parser.getTokenLocation().getByteOffset();
+        return statsBaseOffset + chunkBase + (parserSliceStart - initialSliceStart) + parser.getTokenLocation().getByteOffset();
     }
 
     /** Per-record file-global start offsets of the last decoded page; valid for the first {@link #lastPageRecordCount()} rows. */
@@ -513,10 +534,9 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Buffered-bytes constructor for the streaming-parallel path: {@code data[offset .. offset+length)}
-     * is the entire input. Recovery from a whole-line parse failure stays inside the byte array
-     * (no buffered-bytes shuttling through {@link NdJsonUtils#moveToNextLine}) by scanning for the
-     * next {@code '\n'} anchored to the failing token's start byte (via
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} / {@code getTokenLocation()}).
+     * is the entire input. Recovery from a whole-line parse failure stays inside the byte array by scanning for
+     * the next line terminator anchored to the failing record's start byte (via
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}).
      */
     /** Test-only: back-compat overload for callers that don't need sink-routed warnings. */
     NdJsonPageDecoder(
@@ -768,30 +788,169 @@ public class NdJsonPageDecoder implements Closeable {
         if (sourceBytes != null) {
             this.parser = factory.createParser(sourceBytes, sourceOffset, sourceLength);
         } else {
-            // Wrap the stream so moveToNextLine can detect the invalid-bare-token overshoot
-            // (see NdJsonUtils.LineTerminatorTrackingStream and NdJsonUtils.moveToNextLine).
-            this.input = new NdJsonUtils.LineTerminatorTrackingStream(this.input);
-            this.parser = factory.createParser(this.input);
+            this.chunked = true;
+            this.sourceBytes = new byte[0];
+            this.parser = factory.createParser(this.sourceBytes, 0, 0);
+        }
+    }
+
+    /**
+     * Loads the next line-aligned chunk: every byte up to and including the last line terminator read, with the
+     * trailing partial line carried over to the following chunk. The final chunk holds whatever is left.
+     *
+     * @return false when the stream is exhausted and nothing is left to parse
+     */
+    private boolean refillChunk() throws IOException {
+        if (streamEof && chunkFilled == sourceEnd) {
+            return false;
+        }
+        if (sourceBytes.length == 0) {
+            chargeChunkBuffer(chunkSize);
+            sourceBytes = new byte[chunkSize];
+        }
+        chunkBase += sourceEnd;
+        int carry = chunkFilled - sourceEnd;
+        if (carry > 0) {
+            System.arraycopy(sourceBytes, sourceEnd, sourceBytes, 0, carry);
+        }
+        int len = carry;
+        int cut;
+        while (true) {
+            if (streamEof == false) {
+                int n = input.read(sourceBytes, len, sourceBytes.length - len);
+                if (n < 0) {
+                    streamEof = true;
+                } else {
+                    len += n;
+                }
+            }
+            if (streamEof) {
+                cut = len;
+                break;
+            }
+            if (len == sourceBytes.length) {
+                int i = len - 1;
+                while (i >= 0 && sourceBytes[i] != '\n' && sourceBytes[i] != '\r') {
+                    i--;
+                }
+                if (i >= 0) {
+                    cut = i + 1;
+                    break;
+                }
+                long limit = maxRecordBytes == Integer.MAX_VALUE ? Integer.MAX_VALUE - 8 : (long) maxRecordBytes + 3;
+                if (sourceBytes.length >= limit) {
+                    // Blanks around a record do not count towards its size, as in the byte-array decoder and the inferrer.
+                    int start = 0;
+                    while (start < len && (sourceBytes[start] == ' ' || sourceBytes[start] == '\t')) {
+                        start++;
+                    }
+                    if (start > 0) {
+                        chunkBase += start;
+                        System.arraycopy(sourceBytes, start, sourceBytes, 0, len - start);
+                        len -= start;
+                        continue;
+                    }
+                    int end = len;
+                    while (sourceBytes[end - 1] == ' ' || sourceBytes[end - 1] == '\t') {
+                        end--;
+                    }
+                    if (end < len) {
+                        cut = end;
+                        break;
+                    }
+                    oversizedLinePending = true;
+                    chunkFilled = len;
+                    sourceEnd = 0;
+                    return false;
+                }
+                int grown = (int) Math.min(limit, (long) sourceBytes.length * 2);
+                chargeChunkBuffer(grown - sourceBytes.length);
+                sourceBytes = Arrays.copyOf(sourceBytes, grown);
+            }
+        }
+        chunkFilled = len;
+        sourceEnd = cut;
+        return cut > 0;
+    }
+
+    /**
+     * A line grew past {@code external_max_record_size} with no terminator in sight, so it cannot be buffered. The
+     * stream has no resumption point after it: strict fails the query, lenient stops with a partial-results warning.
+     */
+    private void stopAtOversizedLine(long recordOffset) throws IOException {
+        if (errorPolicy.isStrict()) {
+            throw recordTooLarge();
+        }
+        skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial");
+        truncated = true;
+        truncatedAtByte = recordOffset;
+    }
+
+    /** Charges {@code bytes} of chunk buffer to the circuit breaker; released in {@link #close()}. */
+    private void chargeChunkBuffer(int bytes) {
+        blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "esql_ndjson_chunk");
+        chunkBytesCharged += bytes;
+    }
+
+    /** Test-only: sets the chunk size before the first {@link #decodePage()}. */
+    void setChunkSizeForTesting(int chunkSize) {
+        Check.isTrue(sourceBytes.length == 0, "chunk size must be set before the first read");
+        this.chunkSize = chunkSize;
+    }
+
+    private boolean advanceChunk() throws IOException {
+        if (chunked == false) {
+            return false;
+        }
+        parser.close();
+        if (refillChunk() == false) {
+            if (oversizedLinePending) {
+                oversizedLinePending = false;
+                stopAtOversizedLine(recordOffsetBase + chunkBase);
+            }
+            return false;
+        }
+        parserSliceStart = 0;
+        parser = jsonFactory.createParser(sourceBytes, 0, sourceEnd);
+        return true;
+    }
+
+    /**
+     * Notes where the record that is about to be decoded starts, for {@link #nextLineStartByteAfter}, and returns the
+     * parser's line number there.
+     */
+    private int beginRecord() {
+        JsonLocation start = parser.getTokenLocation();
+        currentRecordStart = parserSliceStart + (int) start.getByteOffset();
+        return start.getLineNr();
+    }
+
+    /**
+     * Enforces the framing {@link NdJsonRecordSplitter} relies on: one record per line. Jackson reads a line terminator
+     * as whitespace, so without this a value that runs onto the next line swallows the record there, and anything after
+     * the record on its own line is read as further records or charged to the next row.
+     */
+    private void requireSingleLineRecord(int startLine) throws JsonParseException {
+        JsonLocation end = parser.getCurrentLocation();
+        if (end.getLineNr() != startLine) {
+            throw new NdJsonFramingException(parser, "record continues past its line terminator");
+        }
+        for (int i = parserSliceStart + (int) end.getByteOffset(); i < sourceEnd; i++) {
+            byte b = sourceBytes[i];
+            if (b == '\n' || b == '\r') {
+                return;
+            }
+            if (b != ' ' && b != '\t') {
+                throw new NdJsonFramingException(parser, "unexpected content after the record on the same line");
+            }
         }
     }
 
     private void recoverFromParseException(JsonParser failedParser) throws IOException {
-        if (sourceBytes != null) {
-            int next = nextLineStartByteAfter(failedParser);
-            failedParser.close();
-            this.parserSliceStart = next;
-            this.parser = jsonFactory.createParser(sourceBytes, next, sourceEnd - next);
-        } else {
-            // moveToNextLine resets the LineTerminatorTrackingStream in-place and returns it,
-            // so this.input continues to be the same tracker (now reset to totalDelivered=0).
-            this.input = NdJsonUtils.moveToNextLine(failedParser, this.input);
-            this.parser = jsonFactory.createParser(this.input);
-            // The fresh parser's byte offsets restart at the recovery point while parserSliceStart stays 0, so
-            // every subsequent tokenStartOffset() is short by the pre-recovery bytes. Record offsets are no longer
-            // file-global — any per-stripe attribution derived from them is skewed; NdJsonPageIterator safe-misses
-            // stripe capture. (The byte-array branch above re-anchors parserSliceStart exactly, so it is immune.)
-            this.offsetBaselineLost = true;
-        }
+        int next = nextLineStartByteAfter(failedParser);
+        failedParser.close();
+        this.parserSliceStart = next;
+        this.parser = jsonFactory.createParser(sourceBytes, next, sourceEnd - next);
     }
 
     /**
@@ -800,8 +959,8 @@ public class NdJsonPageDecoder implements Closeable {
      * {@code '\r'}, or {@link #sourceEnd} on EOF). The new parser created from this offset will
      * not re-encounter the malformed line. {@code getByteOffset()} is added to
      * {@link #parserSliceStart} because it is relative to the slice the failed parser was created
-     * over, not to {@link #sourceBytes}. Both LF and CR terminate a line so the byte-array path
-     * handles the same record terminators as {@link NdJsonUtils#moveToNextLine}.
+     * over, not to {@link #sourceBytes}. Both LF and CR terminate a line, as they do for
+     * {@link NdJsonRecordSplitter}.
      * <p>
      * The scan is anchored to the <em>start</em> of the failing token ({@code getTokenLocation()})
      * rather than to wherever the parser stopped ({@code getCurrentLocation()}). Jackson sets the
@@ -813,7 +972,15 @@ public class NdJsonPageDecoder implements Closeable {
      * bare-number line — and restarts parsing at the right place.
      */
     private int nextLineStartByteAfter(JsonParser failedParser) {
+        if (currentRecordStart >= 0) {
+            return lineStartAfter(currentRecordStart);
+        }
         long tokenStartLong = failedParser.getTokenLocation().getByteOffset();
+        if (tokenStartLong >= 0 && parserSliceStart + tokenStartLong < nextTokenScanStart) {
+            // The scanner failed before it updated the token location, which still names the previous token. The
+            // current location is on the failing line, and the previous record's line must not be scanned again.
+            tokenStartLong = failedParser.getCurrentLocation().getByteOffset();
+        }
         // getByteOffset() returns -1 for non-byte-backed sources (never on this path); 0 is a
         // valid offset (the token may start at the very first byte of the slice). Fall back to
         // getCurrentLocation() only when the location is truly unavailable (-1).
@@ -821,7 +988,10 @@ public class NdJsonPageDecoder implements Closeable {
         // Defensive guard: sliceOffsetLong is -1 only when getByteOffset() is unavailable (non-byte-backed
         // sources, which cannot reach this path), so the condition is dead code in practice.
         int sliceOffset = sliceOffsetLong < 0 ? (sourceEnd - parserSliceStart) : Math.toIntExact(sliceOffsetLong);
-        int from = Math.min(parserSliceStart + sliceOffset, sourceEnd);
+        return lineStartAfter(Math.min(parserSliceStart + sliceOffset, sourceEnd));
+    }
+
+    private int lineStartAfter(int from) {
         for (int i = from; i < sourceEnd; i++) {
             byte b = sourceBytes[i];
             if (b == '\n') {
@@ -925,6 +1095,8 @@ public class NdJsonPageDecoder implements Closeable {
         return switch (e) {
             // Ordered before JsonParseException, which it extends.
             case JsonEOFException ignored -> "incomplete JSON";
+            // Valid JSON that is not framed as one record per line.
+            case NdJsonFramingException ignored -> "mis-framed record";
             // Well-formed JSON that exceeds one of StreamReadConstraints' limits -- number length, field-name
             // length or nesting depth -- so "malformed" would misdescribe it. Only the node log names which limit.
             case StreamConstraintsException ignored -> "JSON over a parser limit";
@@ -1039,7 +1211,7 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * True when a non-strict read stopped early at an oversized record on the streaming/fallback
+     * True when a non-strict read stopped early at a line that outgrew the chunk buffer on the streaming/fallback
      * path. The emitted rows are a partial prefix of the input.
      */
     boolean truncated() {
@@ -1052,7 +1224,7 @@ public class NdJsonPageDecoder implements Closeable {
     }
 
     /**
-     * True when the byte-array path dropped an oversized record and kept decoding — a
+     * True when an oversized record was dropped and decoding continued — a
      * {@code external_max_record_size}-dependent under-count that must not be cached. See {@link #capDropped}.
      */
     boolean capDropped() {
@@ -1062,11 +1234,6 @@ public class NdJsonPageDecoder implements Closeable {
     /** True when a lenient-mode drop was decided by the projection; see {@link #projectionDependentDrop}. */
     boolean projectionDependentDrop() {
         return projectionDependentDrop;
-    }
-
-    /** Whether a streaming-path recovery reset the parser byte baseline (record offsets no longer file-global). */
-    boolean offsetBaselineLost() {
-        return offsetBaselineLost;
     }
 
     /**
@@ -1096,7 +1263,7 @@ public class NdJsonPageDecoder implements Closeable {
      * the offset formula shared by the strict and lenient decode loops.
      */
     private long recordFileOffset(long startSliceOffset) {
-        return recordOffsetBase + (parserSliceStart - initialSliceStart) + startSliceOffset;
+        return recordOffsetBase + chunkBase + (parserSliceStart - initialSliceStart) + startSliceOffset;
     }
 
     Page decodePage() throws IOException {
@@ -1137,8 +1304,12 @@ public class NdJsonPageDecoder implements Closeable {
     private Page decodePageFailFast(Block.Builder[] blockBuilders) throws IOException {
         int lineCount = 0;
         while (lineCount < batchSize) {
+            currentRecordStart = -1;
             try {
                 if (parser.nextToken() == null) {
+                    if (advanceChunk()) {
+                        continue;
+                    }
                     break; // End of stream
                 }
             } catch (JsonParseException | StreamConstraintsException e) {
@@ -1158,8 +1329,10 @@ public class NdJsonPageDecoder implements Closeable {
             long startSliceOffset = trackOffset ? parserSliceByteOffset() : 0L;
             long recordOffset = trackOffset ? recordFileOffset(startSliceOffset) : 0L;
 
+            int startLine = beginRecord();
             try {
                 decoder.decodeObject(parser, ArrayEntry.NONE);
+                requireSingleLineRecord(startLine);
             } catch (JsonParseException | StreamConstraintsException e) {
                 onNdjsonLineParseError(e, totalRowCount, "decodeObject");
             }
@@ -1221,8 +1394,13 @@ public class NdJsonPageDecoder implements Closeable {
             // Reset before the record-opening token is read, not after: a constraint violation on that token
             // is already the next record's failure, and must not inherit the previous record's charge.
             this.recordChargedToBudget = false;
+            currentRecordStart = -1;
+            nextTokenScanStart = parserSliceStart + (int) Math.max(0L, parser.getCurrentLocation().getByteOffset());
             try {
                 if (parser.nextToken() == null) {
+                    if (advanceChunk()) {
+                        continue;
+                    }
                     break; // End of stream
                 }
             } catch (JsonParseException | StreamConstraintsException e) {
@@ -1250,8 +1428,10 @@ public class NdJsonPageDecoder implements Closeable {
                 // page-sized array (and reserve it on the breaker) per record — the whole cost of the lenient
                 // path — to hold a single value. Multivalued cells grow the scratch on demand.
                 decoder.setupBuilders(rowScratch, 1);
+                int startLine = beginRecord();
                 try {
                     decoder.decodeObject(parser, ArrayEntry.NONE);
+                    requireSingleLineRecord(startLine);
                 } catch (JsonParseException | StreamConstraintsException e) {
                     onNdjsonLineParseError(e, totalRowCount, "decodeObject");
                     recoverFromParseException(parser);
@@ -1273,18 +1453,8 @@ public class NdJsonPageDecoder implements Closeable {
                         // file offsets — the compaction in the old filter shifted _rowPosition /
                         // _file.record_ref for every row after a skip (issue 965 feedback).
                         totalRowCount--;
-                        if (sourceBytes == null) {
-                            // Streaming/fallback: no cheap resumption point, so stop at the oversized record.
-                            // Rows already in blockBuilders are a partial prefix. Emit a one-shot partial-results
-                            // warning (best-effort, via the same thread-bound HeaderWarning path as skip warnings);
-                            // NdJsonPageIterator keeps the under-count out of the stats cache (see truncated()).
-                            skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial");
-                            truncated = true;
-                            truncatedAtByte = recordOffset;
-                            break;
-                        }
-                        // Byte-array: the oversized record is fully buffered, so drop it and keep decoding. The
-                        // dropped record makes the row count external_max_record_size-dependent, so mark the scan
+                        // The oversized record is fully buffered (a whole array, or a line-aligned chunk), so drop it and
+                        // keep decoding. The dropped record makes the row count external_max_record_size-dependent, so mark the scan
                         // uncacheable (the iterator safe-misses on capDropped) — the cap is not fingerprinted.
                         // Track column presence even for dropped records so absent-column warnings reflect
                         // file-level absence, not just committed-record absence (same as the skip_row path).
@@ -1294,6 +1464,7 @@ public class NdJsonPageDecoder implements Closeable {
                             }
                         }
                         capDropped = true;
+                        skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; skipped");
                         continue;
                     }
                 }
@@ -1494,9 +1665,16 @@ public class NdJsonPageDecoder implements Closeable {
         // We also close `parser` so its internal buffers (small but real) are released on the byte-array
         // path, where there is no `input` to close. AUTO_CLOSE_SOURCE is disabled on the shared
         // JsonFactory, so closing the parser does not double-close the wrapping codec stream.
-        IOUtils.close(parser, input);
-        input = null;
-        parser = null;
+        try {
+            IOUtils.close(parser, input);
+        } finally {
+            input = null;
+            parser = null;
+            if (chunkBytesCharged > 0) {
+                blockFactory.breaker().addWithoutBreaking(-chunkBytesCharged);
+                chunkBytesCharged = 0;
+            }
+        }
     }
 
     /**

@@ -12,7 +12,6 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -3857,6 +3856,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FORK_DROP_MATERIALIZES_SIBLINGS,
 
         /**
+         * {@code FORK} unmapped-field alignment skips the right side of an {@code IndependentSubqueryJoin}, so unmapped fields mentioned
+         * or dropped only inside an IN subquery (or a {@code JOIN} on a subquery) do not leak into the {@code FORK} output or into
+         * sibling branches.
+         */
+        OPTIONAL_FIELDS_FORK_SKIP_SUBQUERY_SCOPE,
+
+        /**
          * _source and synthetic source with LOAD_ALL
          * Also, proper column ordering after loading all unmapped fields. This covers KEEP, DROP and EVAL generated columns.
          * See https://github.com/elastic/elasticsearch/issues/156381 and https://github.com/elastic/elasticsearch/issues/156433
@@ -4282,13 +4288,13 @@ public class EsqlCapabilities {
          * Enables {@code FROM index METADATA _slice}, {@code KEEP _slice}, and pushable
          * {@code WHERE _slice ==} / {@code LIKE} / {@code RLIKE} filters.
          */
-        METADATA_SLICE(SliceIndexing.SLICE_FEATURE_FLAG),
+        METADATA_SLICE,
 
         /**
          * A source reads the slices selected by a {@code _slice == <literal>} or {@code _slice IN (<literals>)} condition that
          * filters it before any {@code LIMIT} or {@code STATS}. A knn function fails on a slice-enabled index without one.
          */
-        SLICE_SELECTION_FROM_FILTER(SliceIndexing.SLICE_FEATURE_FLAG),
+        SLICE_SELECTION_FROM_FILTER,
 
         /**
          * Support for the {@code _class} and {@code _name} metadata fields: {@code _class} is the kind
@@ -4992,6 +4998,13 @@ public class EsqlCapabilities {
          * {@code date_range}, cannot be grouped on, even though the column is never part of the output.
          */
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
+
+        /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
 
         /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the

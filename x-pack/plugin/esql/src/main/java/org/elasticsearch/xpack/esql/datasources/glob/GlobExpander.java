@@ -99,7 +99,7 @@ public final class GlobExpander {
      * holds a directory prefix whose contents are drained via {@link StorageProvider#listObjects} on an executor
      * thread.
      */
-    private sealed interface Slot permits Slot.File, Slot.Folder {
+    public sealed interface Slot permits Slot.File, Slot.Folder {
         /** A single file entry found during the {@code listChildren} descent — no further I/O needed. */
         record File(StorageEntry entry) implements Slot {}
 
@@ -226,6 +226,8 @@ public final class GlobExpander {
         private final boolean midStream;
         @Nullable
         private final WalkDiagnostics walkDiagnostics;
+        @Nullable
+        private final AtomicInteger sharedListedCount;
 
         final List<StorageEntry> matched = new ArrayList<>();
         final List<StorageEntry> valueExcluded = new ArrayList<>();
@@ -259,6 +261,42 @@ public final class GlobExpander {
             int keptSoFar,
             int discoveredCapPrior
         ) {
+            this(
+                prefixStr,
+                matcher,
+                nameFilter,
+                valueFilter,
+                fileHints,
+                postFilter,
+                memory,
+                cancelled,
+                maxListedObjects,
+                maxDiscoveredFiles,
+                walkDiagnostics,
+                listedSoFar,
+                keptSoFar,
+                discoveredCapPrior,
+                null
+            );
+        }
+
+        ListingDrain(
+            String prefixStr,
+            GlobMatcher matcher,
+            ExclusionConfig.NameFilter nameFilter,
+            PartitionValueFilter valueFilter,
+            FileMetadataFilter fileHints,
+            FolderPostFilter postFilter,
+            PlanningMemory memory,
+            BooleanSupplier cancelled,
+            int maxListedObjects,
+            int maxDiscoveredFiles,
+            @Nullable WalkDiagnostics walkDiagnostics,
+            int listedSoFar,
+            int keptSoFar,
+            int discoveredCapPrior,
+            @Nullable AtomicInteger sharedListedCount
+        ) {
             this.prefixStr = prefixStr;
             this.matcher = matcher;
             this.nameFilter = nameFilter;
@@ -272,6 +310,7 @@ public final class GlobExpander {
             this.capPrior = discoveredCapPrior;
             this.midStream = listedSoFar > 0;
             this.walkDiagnostics = walkDiagnostics;
+            this.sharedListedCount = sharedListedCount;
             this.listed = listedSoFar;
             this.keptPrior = keptSoFar;
         }
@@ -286,7 +325,8 @@ public final class GlobExpander {
 
         void accept(StorageEntry entry) {
             listed++;
-            checkListedObjectsLimit(listed, maxListedObjects, walkDiagnostics, midStream);
+            int countForLimit = sharedListedCount != null ? sharedListedCount.incrementAndGet() : listed;
+            checkListedObjectsLimit(countForLimit, maxListedObjects, walkDiagnostics, midStream);
             String entryPath = entry.path().toString();
             String relativePath;
             if (entryPath.startsWith(prefixStr)) {
@@ -361,6 +401,49 @@ public final class GlobExpander {
         long keptSoFar,
         int discoveredCapPrior
     ) {
+        return filterListingEntries(
+            page.entries(),
+            page.nextToken(),
+            prefix,
+            glob,
+            hints,
+            partitionConfig,
+            nameFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            listedSoFar,
+            keptSoFar,
+            discoveredCapPrior,
+            null
+        );
+    }
+
+    /**
+     * Same per-entry filter as {@link #filterListingPage}, over raw entries with an optional shared
+     * {@code max_listed_objects} counter across concurrent fan-out slots. When
+     * {@code sharedListedCount} is non-null, callers must count {@link Slot.File} entries in
+     * {@code sharedListedCount} via {@link #buildFanOutSlots} rather than passing {@code skipCounting}
+     * — {@link Slot.File} batches pass {@code null} here because {@code buildSlots} already counted them.
+     */
+    public static FilteredListing filterListingEntries(
+        List<StorageEntry> entries,
+        @Nullable String nextToken,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar,
+        int discoveredCapPrior,
+        @Nullable AtomicInteger sharedListedCount
+    ) {
         FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
         ListingDrain drain = new ListingDrain(
             prefix.toString(),
@@ -376,9 +459,10 @@ public final class GlobExpander {
             null,
             Math.toIntExact(listedSoFar),
             Math.toIntExact(keptSoFar),
-            discoveredCapPrior
+            discoveredCapPrior,
+            sharedListedCount
         );
-        for (StorageEntry entry : page.entries()) {
+        for (StorageEntry entry : entries) {
             drain.accept(entry);
         }
         reserveRetained(memory, drain.matched.size() + drain.valueExcluded.size(), drain.reserved, true);
@@ -388,7 +472,27 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), List.of());
+        int reportedListed = sharedListedCount != null ? sharedListedCount.get() : drain.listed;
+        return new FilteredListing(kept, reportedListed, drain.keptFiles(), nextToken, List.of());
+    }
+
+    /**
+     * Attempts to build parallel fan-out {@link Slot}s for {@code root}/{@code glob}. Returns
+     * {@code null} when {@code listChildren} is unsupported or the slot budget is exhausted.
+     */
+    @Nullable
+    public static List<Slot> buildFanOutSlots(
+        StorageProvider provider,
+        StoragePath root,
+        String glob,
+        int maxListedObjects,
+        AtomicInteger sharedListedCount
+    ) throws IOException {
+        List<Slot> slots = buildSlots(provider, root, new GlobMatcher(glob), FAN_OUT_SLOT_BUDGET, sharedListedCount);
+        if (slots != null) {
+            checkListedObjectsLimit(sharedListedCount.get(), maxListedObjects);
+        }
+        return slots;
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */

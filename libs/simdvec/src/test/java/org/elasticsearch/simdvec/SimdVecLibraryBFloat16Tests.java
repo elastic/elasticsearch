@@ -13,7 +13,6 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.codec.vectors.BFloat16;
-import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.lang.foreign.MemorySegment;
@@ -57,11 +56,6 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         SimdVecLibraryTests.setup();
     }
 
-    @AfterClass
-    public static void afterClass() {
-        SimdVecLibraryTests.cleanup();
-    }
-
     public void testAllZeroValues() {
         testBFloat16Vectors(float[]::new);
     }
@@ -76,8 +70,8 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         final int numVecs = randomIntBetween(2, 101);
         var values = new float[numVecs][];
         // create both anyway, regardless of query type
-        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES);
-        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES);
+        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
+        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES, BFloat16.BYTES);
         for (int i = 0; i < numVecs; i++) {
             values[i] = vectorGeneratorFunc.apply(dims);
             MemorySegment.copy(values[i], 0, f32Segment, LAYOUT_LE_FLOAT, (long) i * dims * Float.BYTES, dims);
@@ -105,8 +99,8 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         final int numVecs = randomIntBetween(2, 101);
         var f32Values = new float[numVecs][];
         var bf16Values = new float[numVecs][];
-        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES);
-        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES);
+        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
+        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES, BFloat16.BYTES);
         for (int i = 0; i < numVecs; i++) {
             f32Values[i] = randomFloatArray(dims);
             bf16Values[i] = truncateFloatArray(f32Values[i]);
@@ -130,93 +124,41 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         float[] expectedScores = new float[numVecs];
         ScalarOperations.bulk(function, queryVector, bf16Values, expectedScores);
 
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulk(bf16Segment, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
 
-    public void testBFloat16BulkWithOffsets() {
+    // Exercises the heap-only typed-array bulk API: non-zero dataset and scores offsets, and counts
+    // that are not a multiple of the maxSim chunk size, must produce the same scores as the segment
+    // binding on an equivalent dataset.
+    public void testBFloat16BulkHeap() {
         assumeTrue(notSupportedMsg(), supported());
+        assumeTrue("heap bulk API is dot product only", function == SimdVecLibrary.SimilarityFunction.DOT_PRODUCT);
+        assumeTrue("heap bulk API is float32-query only", queryType == SimdVecLibrary.BFloat16QueryType.FLOAT32);
         final int dims = size;
-        final int numVecs = randomIntBetween(2, 101);
-        var offsets = new int[numVecs];
-        var offsetsSegment = arena.allocate((long) numVecs * Integer.BYTES);
-        var f32Values = new float[numVecs][];
-        var bf16Values = new float[numVecs][];
-        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES);
-        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES);
-        for (int i = 0; i < numVecs; i++) {
-            offsets[i] = randomInt(numVecs - 1);
-            offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, i, offsets[i]);
-            f32Values[i] = randomFloatArray(dims);
-            bf16Values[i] = truncateFloatArray(f32Values[i]);
-            MemorySegment.copy(f32Values[i], 0, f32Segment, LAYOUT_LE_FLOAT, (long) i * dims * Float.BYTES, dims);
-            copyToBFloat16Segment(bf16Values[i], bf16Segment, (long) i * dims * BFloat16.BYTES);
+        for (int numVecs : new int[] { 1, 31, 33, 70, randomIntBetween(2, 101) }) {
+            var f32Values = new float[numVecs][];
+            var bf16Values = new float[numVecs][];
+            for (int i = 0; i < numVecs; i++) {
+                f32Values[i] = randomFloatArray(dims);
+                bf16Values[i] = truncateFloatArray(f32Values[i]);
+            }
+            final int headBytes = randomIntBetween(1, dims) * BFloat16.BYTES;
+            byte[] dataset = new byte[headBytes + numVecs * dims * BFloat16.BYTES];
+            var datasetSeg = MemorySegment.ofArray(dataset);
+            for (int i = 0; i < numVecs; i++) {
+                copyToBFloat16Segment(bf16Values[i], datasetSeg, headBytes + (long) i * dims * BFloat16.BYTES);
+            }
+            int queryOrd = randomInt(numVecs - 1);
+            float[] expectedScores = new float[numVecs];
+            ScalarOperations.bulk(function, f32Values[queryOrd], bf16Values, expectedScores);
+
+            final int headScores = randomIntBetween(1, numVecs);
+            float[] scores = new float[headScores + numVecs];
+            getVectorDistance().dotProductDBF16QF32Bulk(dataset, headBytes, f32Values[queryOrd], dims, numVecs, scores, headScores);
+            assertArrayEquals(expectedScores, Arrays.copyOfRange(scores, headScores, scores.length), delta);
         }
-
-        int queryOrd = randomInt(numVecs - 1);
-        float[] queryVector;
-        MemorySegment nativeQuerySeg = switch (queryType) {
-            case BFLOAT16 -> {
-                queryVector = bf16Values[queryOrd];
-                yield bf16Segment.asSlice((long) queryOrd * dims * BFloat16.BYTES, (long) dims * BFloat16.BYTES);
-            }
-            case FLOAT32 -> {
-                queryVector = f32Values[queryOrd];
-                yield f32Segment.asSlice((long) queryOrd * dims * Float.BYTES, (long) dims * Float.BYTES);
-            }
-        };
-
-        float[] expectedScores = new float[numVecs];
-        ScalarOperations.bulkWithOffsets(function, queryVector, bf16Values, offsets, expectedScores);
-
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
-        similarityBulkWithOffsets(bf16Segment, nativeQuerySeg, dims, dims * BFloat16.BYTES, offsetsSegment, numVecs, bulkScoresSeg);
-        assertScoresEquals(expectedScores, bulkScoresSeg, delta);
-    }
-
-    public void testBFloat16BulkWithOffsetsAndPitch() {
-        assumeTrue(notSupportedMsg(), supported());
-        final int dims = size;
-        final int numVecs = randomIntBetween(2, 101);
-        var offsets = new int[numVecs];
-        var offsetsSegment = arena.allocate((long) numVecs * Integer.BYTES);
-
-        // Mimics extra data at the end
-        // f32 doesn't need to be pitched like this, as its only used for individual queries
-        var bf16Pitch = dims * BFloat16.BYTES + BFloat16.BYTES;
-        var f32Values = new float[numVecs][];
-        var bf16Values = new float[numVecs][];
-        var f32Segment = arena.allocate((long) numVecs * dims * Float.BYTES);
-        var bf16Segment = arena.allocate((long) numVecs * bf16Pitch);
-        for (int i = 0; i < numVecs; i++) {
-            offsets[i] = randomInt(numVecs - 1);
-            offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, i, offsets[i]);
-            f32Values[i] = randomFloatArray(dims);
-            bf16Values[i] = truncateFloatArray(f32Values[i]);
-            MemorySegment.copy(f32Values[i], 0, f32Segment, LAYOUT_LE_FLOAT, (long) i * dims * Float.BYTES, dims);
-            copyToBFloat16Segment(bf16Values[i], bf16Segment, (long) i * bf16Pitch);
-        }
-
-        int queryOrd = randomInt(numVecs - 1);
-        float[] queryVector;
-        MemorySegment nativeQuerySeg = switch (queryType) {
-            case BFLOAT16 -> {
-                queryVector = bf16Values[queryOrd];
-                yield bf16Segment.asSlice((long) queryOrd * bf16Pitch, (long) dims * BFloat16.BYTES);
-            }
-            case FLOAT32 -> {
-                queryVector = f32Values[queryOrd];
-                yield f32Segment.asSlice((long) queryOrd * dims * Float.BYTES, (long) dims * Float.BYTES);
-            }
-        };
-        float[] expectedScores = new float[numVecs];
-        ScalarOperations.bulkWithOffsets(function, queryVector, bf16Values, offsets, expectedScores);
-
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
-
-        similarityBulkWithOffsets(bf16Segment, nativeQuerySeg, dims, bf16Pitch, offsetsSegment, numVecs, bulkScoresSeg);
-        assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
 
     // Tests bulk sparse similarity where vector addresses are slices of a single contiguous segment,
@@ -228,8 +170,8 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         var ordinals = new int[numVecs];
         var f32Values = new float[numVecs][];
         var bf16Values = new float[numVecs][];
-        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES);
-        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES);
+        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
+        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES, BFloat16.BYTES);
         for (int i = 0; i < numVecs; i++) {
             ordinals[i] = randomInt(numVecs - 1);
             f32Values[i] = randomFloatArray(dims);
@@ -252,7 +194,7 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         };
 
         float[] expectedScores = new float[numVecs];
-        ScalarOperations.bulkWithOffsets(function, queryVector, bf16Values, ordinals, expectedScores);
+        ScalarOperations.bulkSparse(function, queryVector, bf16Values, ordinals, expectedScores);
 
         var addressesSeg = arena.allocate(ValueLayout.ADDRESS.byteSize() * numVecs, ValueLayout.ADDRESS.byteAlignment());
         for (int i = 0; i < numVecs; i++) {
@@ -262,7 +204,7 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
                 bf16Segment.asSlice((long) ordinals[i] * dims * BFloat16.BYTES, (long) dims * BFloat16.BYTES)
             );
         }
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
@@ -277,11 +219,11 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         var f32Values = new float[numVecs][];
         var bf16Values = new float[numVecs][];
         var bf16Segments = new MemorySegment[numVecs];
-        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES);
+        var f32Segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
         for (int i = 0; i < numVecs; i++) {
             f32Values[i] = randomFloatArray(dims);
             bf16Values[i] = truncateFloatArray(f32Values[i]);
-            bf16Segments[i] = arena.allocate((long) dims * BFloat16.BYTES);
+            bf16Segments[i] = arena.allocate((long) dims * BFloat16.BYTES, BFloat16.BYTES);
             copyToBFloat16Segment(bf16Values[i], bf16Segments[i], 0L);
             MemorySegment.copy(f32Values[i], 0, f32Segment, LAYOUT_LE_FLOAT, (long) i * dims * Float.BYTES, dims);
         }
@@ -303,13 +245,13 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         };
 
         float[] expectedScores = new float[numVecs];
-        ScalarOperations.bulkWithOffsets(function, queryVector, bf16Values, ordinals, expectedScores);
+        ScalarOperations.bulkSparse(function, queryVector, bf16Values, ordinals, expectedScores);
 
         var addressesSeg = arena.allocate(ValueLayout.ADDRESS.byteSize() * numVecs, ValueLayout.ADDRESS.byteAlignment());
         for (int i = 0; i < numVecs; i++) {
             addressesSeg.setAtIndex(ValueLayout.ADDRESS, i, bf16Segments[ordinals[i]]);
         }
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
@@ -343,18 +285,18 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
             }
         }
 
-        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES);
+        var bf16Segment = arena.allocate((long) dims * numVecs * BFloat16.BYTES, BFloat16.BYTES);
         for (int v = 0; v < numVecs; v++) {
             copyToBFloat16Segment(docs[v], bf16Segment, (long) v * dims * BFloat16.BYTES);
         }
         MemorySegment querySeg = switch (queryType) {
             case BFLOAT16 -> {
-                var seg = arena.allocate((long) dims * BFloat16.BYTES);
+                var seg = arena.allocate((long) dims * BFloat16.BYTES, BFloat16.BYTES);
                 copyToBFloat16Segment(base, seg, 0L);
                 yield seg;
             }
             case FLOAT32 -> {
-                var seg = arena.allocate((long) dims * Float.BYTES);
+                var seg = arena.allocate((long) dims * Float.BYTES, Float.BYTES);
                 MemorySegment.copy(base, 0, seg, LAYOUT_LE_FLOAT, 0L, dims);
                 yield seg;
             }
@@ -371,27 +313,19 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         int[] identity = new int[numVecs];
         Arrays.setAll(identity, IntUnaryOperator.identity());
         float[] expected = new float[numVecs];
-        ScalarOperations.bulkWithOffsets(function, base, docs, identity, expected);
-        var scores = arena.allocate((long) numVecs * Float.BYTES);
+        ScalarOperations.bulkSparse(function, base, docs, identity, expected);
+        var scores = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulk(bf16Segment, querySeg, dims, numVecs, scores);
         assertDistances("bulk", expected, scores);
 
-        // bulk with offsets (random ordinals)
+        // bulk sparse (random ordinals as addresses)
         int[] ordinals = new int[numVecs];
         for (int v = 0; v < numVecs; v++) {
             ordinals[v] = randomInt(numVecs - 1);
         }
         // Guarantee that every layout scores the exact duplicate (docs[0]) on every seed.
         ordinals[0] = 0;
-        ScalarOperations.bulkWithOffsets(function, base, docs, ordinals, expected);
-        var offsetsSeg = arena.allocate((long) numVecs * Integer.BYTES);
-        for (int v = 0; v < numVecs; v++) {
-            offsetsSeg.setAtIndex(ValueLayout.JAVA_INT, v, ordinals[v]);
-        }
-        similarityBulkWithOffsets(bf16Segment, querySeg, dims, dims * BFloat16.BYTES, offsetsSeg, numVecs, scores);
-        assertDistances("bulk offsets", expected, scores);
-
-        // bulk sparse (same ordinals as addresses)
+        ScalarOperations.bulkSparse(function, base, docs, ordinals, expected);
         var addressesSeg = arena.allocate(ValueLayout.ADDRESS.byteSize() * numVecs, ValueLayout.ADDRESS.byteAlignment());
         for (int v = 0; v < numVecs; v++) {
             addressesSeg.setAtIndex(
@@ -425,10 +359,10 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
             case BFLOAT16 -> BFloat16.BYTES;
             case FLOAT32 -> Float.BYTES;
         };
-        var query = arena.allocate((long) size * queryElementSize);
-        var scores = arena.allocate((long) count * Float.BYTES);
+        var query = arena.allocate((long) size * queryElementSize, queryElementSize);
+        var scores = arena.allocate((long) count * Float.BYTES, Float.BYTES);
 
-        var dummyVec = arena.allocate((long) size * BFloat16.BYTES);
+        var dummyVec = arena.allocate((long) size * BFloat16.BYTES, BFloat16.BYTES);
         var addresses = arena.allocate(ValueLayout.ADDRESS.byteSize() * count, ValueLayout.ADDRESS.byteAlignment());
         for (int i = 0; i < count; i++) {
             addresses.setAtIndex(ValueLayout.ADDRESS, i, dummyVec);
@@ -463,39 +397,11 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
         assertThat(ex.getMessage(), containsString("null"));
     }
 
-    // Verifies that individual offset values are bounds-checked against the data segment.
-    public void testBulkOffsetsOutOfRange() {
-        assumeTrue(notSupportedMsg(), supported());
-        final int dims = size;
-        final int numVecs = 3;
-        final int pitch = dims * BFloat16.BYTES;
-        var vectorsSegment = arena.allocate((long) pitch * numVecs);
-        var query = switch (queryType) {
-            case BFLOAT16 -> arena.allocate((long) dims * BFloat16.BYTES);
-            case FLOAT32 -> arena.allocate((long) dims * Float.BYTES);
-        };
-        var scores = arena.allocate((long) numVecs * Float.BYTES);
-        var offsetsSegment = arena.allocate((long) numVecs * Integer.BYTES);
-
-        offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, 0, 0);
-        offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, 1, numVecs);
-        offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, 2, 0);
-        Exception ex = expectThrows(
-            IOOBE,
-            () -> similarityBulkWithOffsets(vectorsSegment, query, dims, pitch, offsetsSegment, numVecs, scores)
-        );
-        assertThat(ex.getMessage(), containsString("out of bounds for length"));
-
-        offsetsSegment.setAtIndex(ValueLayout.JAVA_INT, 1, -1);
-        ex = expectThrows(IOOBE, () -> similarityBulkWithOffsets(vectorsSegment, query, dims, pitch, offsetsSegment, numVecs, scores));
-        assertThat(ex.getMessage(), containsString("out of bounds for length"));
-    }
-
     public void testBulkIllegalDims() {
         assumeTrue(notSupportedMsg(), supported());
-        var segA = arena.allocate((long) size * 3 * BFloat16.BYTES);
-        var segB = arena.allocate((long) size * 3 * BFloat16.BYTES);
-        var segS = arena.allocate((long) size * Float.BYTES);
+        var segA = arena.allocate((long) size * 3 * BFloat16.BYTES, BFloat16.BYTES);
+        var segB = arena.allocate((long) size * 3 * BFloat16.BYTES, BFloat16.BYTES);
+        var segS = arena.allocate((long) size * Float.BYTES, Float.BYTES);
 
         Exception ex = expectThrows(IOOBE, () -> similarityBulk(segA, segB, size, 4, segS));
         assertThat(ex.getMessage(), containsString("out of bounds for length"));
@@ -513,7 +419,7 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
 
     public void testIllegalDims() {
         assumeTrue(notSupportedMsg(), supported());
-        var segment = arena.allocate((long) size * 3 * Float.BYTES);
+        var segment = arena.allocate((long) size * 3 * Float.BYTES, Float.BYTES);
 
         int aSize = size * BFloat16.BYTES;
         int bSize = switch (queryType) {
@@ -592,49 +498,6 @@ public class SimdVecLibraryBFloat16Tests extends SimdVecLibraryTests {
                 switch (function) {
                     case DOT_PRODUCT -> getVectorDistance().dotProductDBF16QBF16Bulk(a, b, dims, count, result);
                     case SQUARE_DISTANCE -> getVectorDistance().squareDistanceDBF16QBF16Bulk(a, b, dims, count, result);
-                    case COSINE -> throw new UnsupportedOperationException(function.toString());
-                }
-            }
-        }
-    }
-
-    void similarityBulkWithOffsets(
-        MemorySegment a,
-        MemorySegment b,
-        int dims,
-        int pitch,
-        MemorySegment offsets,
-        int count,
-        MemorySegment result
-    ) {
-        switch (queryType) {
-            case FLOAT32 -> {
-                switch (function) {
-                    case DOT_PRODUCT -> getVectorDistance().dotProductDBF16QF32BulkWithOffsets(a, b, dims, pitch, offsets, count, result);
-                    case SQUARE_DISTANCE -> getVectorDistance().squareDistanceDBF16QF32BulkWithOffsets(
-                        a,
-                        b,
-                        dims,
-                        pitch,
-                        offsets,
-                        count,
-                        result
-                    );
-                    case COSINE -> throw new UnsupportedOperationException(function.toString());
-                }
-            }
-            case BFLOAT16 -> {
-                switch (function) {
-                    case DOT_PRODUCT -> getVectorDistance().dotProductDBF16QBF16BulkWithOffsets(a, b, dims, pitch, offsets, count, result);
-                    case SQUARE_DISTANCE -> getVectorDistance().squareDistanceDBF16QBF16BulkWithOffsets(
-                        a,
-                        b,
-                        dims,
-                        pitch,
-                        offsets,
-                        count,
-                        result
-                    );
                     case COSINE -> throw new UnsupportedOperationException(function.toString());
                 }
             }

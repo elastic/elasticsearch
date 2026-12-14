@@ -14,7 +14,6 @@ import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.license.LicenseSettings;
@@ -46,10 +45,8 @@ import static org.hamcrest.Matchers.greaterThan;
  * Nested (block-join) vector fields deliberately stay on the pre-filter path
  * ({@code DenseVectorFieldType#canPostFilter}), so the nested case below asserts pre-filter behaviour.
  *
- * <p>Post-filtering is dormant by default ({@code index.dense_vector.post_filter_selectivity_threshold}
- * defaults to 1.0). Each index lowers it to {@code 0.7} so the ~0.8-selectivity filters below take the
- * post-filter path. That setting is {@link org.elasticsearch.common.settings.Setting.Property#PrivateIndex},
- * so {@link #forbidPrivateIndexSettings()} is overridden to {@code false} to allow setting it explicitly.
+ * <p>Each index pins {@code index.dense_vector.post_filter_selectivity_threshold} to {@code 0.7} so the
+ * ~0.8-selectivity filters below take the post-filter path regardless of the default.
  *
  * <p>{@code default_visit_percentage: 100} forces the IVF search to scan every centroid; combined with the
  * single force-merged segment (doc counts stay below the 384 vectors-per-cluster default, so one cluster is
@@ -95,13 +92,6 @@ public class PostFilterIVFKnnSearchIT extends ESIntegTestCase {
             .build();
     }
 
-    @Override
-    protected boolean forbidPrivateIndexSettings() {
-        // The post-filter selectivity threshold is a PrivateIndex setting; allow it to be set
-        // explicitly at index-creation time so these tests can lower it from the dormant default.
-        return false;
-    }
-
     public void testIvfFloat() throws IOException {
         String indexName = "ivf_float_test";
         createIvfIndex(indexName);
@@ -123,7 +113,6 @@ public class PostFilterIVFKnnSearchIT extends ESIntegTestCase {
      * the filter ("common") and belong to the queried slice.
      */
     public void testIvfFloatSliced() throws IOException {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String indexName = "ivf_float_sliced_test";
         createSlicedIvfIndex(indexName);
         indexSlicedDocs(indexName);

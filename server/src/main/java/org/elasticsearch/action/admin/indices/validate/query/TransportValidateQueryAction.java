@@ -258,7 +258,7 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.nowInMillis(),
             request.filteringAliases(),
             null,
-            SplitShardCountSummary.UNSET,
+            SplitShardCountSummary.IRRELEVANT,
             request.sliceRouting()
         );
         try (SearchContext searchContext = searchService.createSearchContext(shardSearchLocalRequest, SearchService.NO_TIMEOUT)) {
@@ -279,9 +279,6 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
     }
 
     static String validateAndResolveSliceRouting(ValidateQueryRequest request, ProjectMetadata projectMetadata, String[] concreteIndices) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return request.routing();
-        }
         final boolean fromSlice = request.isRoutingFromSlice();
         final String requestedSlice = fromSlice ? request.searchSlice() : null;
         final boolean anySliceEnabled = Arrays.stream(concreteIndices)
@@ -297,8 +294,7 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.routing(),
             requestedSlice,
             "validate query request",
-            target,
-            false
+            target
         );
     }
 

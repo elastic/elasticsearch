@@ -20,16 +20,17 @@ import org.elasticsearch.gradle.VersionProperties;
 import org.elasticsearch.gradle.distribution.ElasticsearchDistributionTypes;
 import org.elasticsearch.gradle.internal.ElasticsearchJavaBasePlugin;
 import org.elasticsearch.gradle.internal.InternalDistributionDownloadPlugin;
+import org.elasticsearch.gradle.internal.docker.ServerLauncherNativeImage;
 import org.elasticsearch.gradle.internal.test.ClusterFeaturesMetadataPlugin;
 import org.elasticsearch.gradle.internal.test.ErrorReportingTestListener;
 import org.elasticsearch.gradle.plugin.BasePluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginPropertiesExtension;
 import org.elasticsearch.gradle.test.SystemPropertyCommandLineArgumentProvider;
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask;
 import org.elasticsearch.gradle.transform.UnzipTransform;
 import org.elasticsearch.gradle.util.GradleUtils;
 import org.gradle.api.Action;
+import org.gradle.api.Named;
 import org.gradle.api.NamedDomainObjectContainer;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
@@ -45,14 +46,21 @@ import org.gradle.api.file.FileCollection;
 import org.gradle.api.file.FileTree;
 import org.gradle.api.internal.artifacts.dependencies.ProjectDependencyInternal;
 import org.gradle.api.plugins.JvmToolchainsPlugin;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
+import org.gradle.api.services.BuildService;
+import org.gradle.api.services.BuildServiceParameters;
 import org.gradle.api.tasks.ClasspathNormalizer;
+import org.gradle.api.tasks.Input;
+import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.PathSensitivity;
+import org.gradle.api.tasks.testing.Test;
 import org.gradle.api.tasks.util.PatternFilterable;
 import org.gradle.jvm.toolchain.JavaLanguageVersion;
 import org.gradle.jvm.toolchain.JavaToolchainService;
 import org.gradle.jvm.toolchain.JavaToolchainSpec;
 import org.gradle.jvm.toolchain.JvmVendorSpec;
+import org.gradle.process.CommandLineArgumentProvider;
 
 import java.util.Collection;
 import java.util.Iterator;
@@ -72,6 +80,7 @@ import static org.elasticsearch.gradle.util.OsUtils.jdkIsIncompatibleWithOS;
 public class RestTestBasePlugin implements Plugin<Project> {
 
     private static final String TESTS_MAX_PARALLEL_FORKS_SYSPROP = "tests.max.parallel.forks";
+    private static final String TESTS_REST_MAX_PARALLEL_TASKS_SYSPROP = "tests.rest.maxParallelTasks";
     private static final String DEFAULT_DISTRIBUTION_SYSPROP = "tests.default.distribution";
     private static final String INTEG_TEST_DISTRIBUTION_SYSPROP = "tests.integ-test.distribution";
     private static final String BWC_SNAPSHOT_DISTRIBUTION_SYSPROP_PREFIX = "tests.snapshot.distribution.";
@@ -88,6 +97,18 @@ public class RestTestBasePlugin implements Plugin<Project> {
     private static final String DEFAULT_DISTRO_FEATURES_METADATA_CONFIGURATION = "defaultDistrofeaturesMetadataDeps";
     private static final String TESTS_FEATURES_METADATA_PATH = "tests.features.metadata.path";
     private static final String MINIMUM_WIRE_COMPATIBLE_VERSION_SYSPROP = "tests.minimum.wire.compatible";
+
+    /**
+     * Distribution files that are left out of the content fingerprint of REST test tasks because they are not reproducible.
+     * <p>
+     * The GraalVM {@code native-image} server launcher shipped in Linux distributions differs byte-for-byte on every build.
+     * Concurrent CI builds therefore push different binaries under the same build cache key of the producing task, and
+     * every test task consuming the distribution ends up with a new cache key. The binary is derived from the launcher
+     * jars in the same directory, which remain fingerprinted via the {@code -classpath} input. Whether the binary is present
+     * (it decides between the native and the JVM launcher) and the settings it is built with are fingerprinted instead by
+     * {@link NativeLauncherInput}.
+     */
+    static final List<String> NON_REPRODUCIBLE_DISTRIBUTION_FILES = List.of("**/lib/tools/server-launcher/server-launcher");
     public static final Action<JavaToolchainSpec> JAVA_TOOLCHAIN_JDK_ADOPTIUM_SPEC_ACTION = spec -> {
         spec.getVendor().set(JvmVendorSpec.ADOPTIUM);
         spec.getLanguageVersion().set(JavaLanguageVersion.of(17));
@@ -166,12 +187,32 @@ public class RestTestBasePlugin implements Plugin<Project> {
 
         });
 
-        project.getTasks().withType(StandaloneRestIntegTestTask.class).configureEach(task -> {
+        // Register the restTests project extension
+        RestIntegTestsExtension restTests = project.getExtensions().create("restTests", RestIntegTestsExtension.class, project);
+        Provider<RestIntegTestThrottle> restIntegTestThrottle = project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent("restIntegTestThrottle", RestIntegTestThrottle.class, spec -> {
+                int maxWorkers = project.getGradle().getStartParameter().getMaxWorkerCount();
+                spec.getMaxParallelUsages()
+                    .set(
+                        providerFactory.systemProperty(TESTS_REST_MAX_PARALLEL_TASKS_SYSPROP)
+                            .map(Integer::parseInt)
+                            .orElse(Math.max(1, maxWorkers * 3 / 8))
+                    );
+            });
+        // Apply standard REST integ-test configuration to all REST integ test tasks (plain Test tasks registered
+        // via restTests.register). restTests.configureEach uses a plain
+        // withType(Test).configureEach internally, registered here at apply time so it runs before the task's own
+        // register action and before any build-script restTests.tasks.configureEach closures.
+        restTests.configureEach(task -> {
             SystemPropertyCommandLineArgumentProvider nonInputSystemProperties = task.getExtensions()
                 .getByType(SystemPropertyCommandLineArgumentProvider.class);
 
             task.dependsOn(integTestDistro, modulesConfiguration);
             registerDistributionInputs(task, integTestDistro);
+
+            // Each task starts its own clusters; the configuration cache runs tasks of the same project in parallel
+            task.usesService(restIntegTestThrottle);
 
             // Pass feature metadata on to tests
             task.getInputs().files(featureMetadataConfig).withPathSensitivity(PathSensitivity.NONE);
@@ -300,7 +341,7 @@ public class RestTestBasePlugin implements Plugin<Project> {
      * 8.10.4 is the last version shipped with jdk < 21. We configure these cluster to run with jdk 17 adoptium as 17 was
      * the last LTS release before 21
      */
-    private static void handleJdkIncompatibleWithOS(Version version, Project project, StandaloneRestIntegTestTask task) {
+    private static void handleJdkIncompatibleWithOS(Version version, Project project, Test task) {
         if (jdkIsIncompatibleWithOS(version)) {
             var toolChainService = project.getExtensions().getByType(JavaToolchainService.class);
             var fallbackJdk17Launcher = toolChainService.launcherFor(JAVA_TOOLCHAIN_JDK_ADOPTIUM_SPEC_ACTION);
@@ -362,9 +403,9 @@ public class RestTestBasePlugin implements Plugin<Project> {
             .withNormalizer(ClasspathNormalizer.class);
     }
 
-    private void registerDistributionInputs(Task task, ElasticsearchDistribution distribution) {
+    private void registerDistributionInputs(Test task, ElasticsearchDistribution distribution) {
         task.getInputs()
-            .files(providerFactory.provider(() -> getDistributionFiles(distribution, filter -> filter.exclude("**/*.jar"))))
+            .files(providerFactory.provider(() -> getDistributionFiles(distribution, RestTestBasePlugin::distributionNonJarFiles)))
             .withPropertyName(distribution.getName() + "-files")
             .withPathSensitivity(PathSensitivity.RELATIVE);
 
@@ -372,6 +413,61 @@ public class RestTestBasePlugin implements Plugin<Project> {
             .files(providerFactory.provider(() -> getDistributionFiles(distribution, filter -> filter.include("**/*.jar"))))
             .withPropertyName(distribution.getName() + "-classpath")
             .withNormalizer(ClasspathNormalizer.class);
+
+        ConfigurableFileCollection nativeLauncher = task.getProject()
+            .getObjects()
+            .fileCollection()
+            .from(providerFactory.provider(() -> getDistributionFiles(distribution, f -> f.include(NON_REPRODUCIBLE_DISTRIBUTION_FILES))));
+        task.getJvmArgumentProviders().add(new NativeLauncherInput(distribution.getName() + "-native-launcher", nativeLauncher));
+    }
+
+    /**
+     * Stands in for the non-reproducible native launcher binary in the inputs of a REST test task, see
+     * {@link #NON_REPRODUCIBLE_DISTRIBUTION_FILES}. It is a no-op argument provider because only an argument provider's
+     * {@code @Input} getter is evaluated at execution time, once the distribution is extracted, also with the configuration
+     * cache.
+     */
+    static class NativeLauncherInput implements CommandLineArgumentProvider, Named {
+        private final String name;
+        private final FileCollection nativeLauncher;
+
+        NativeLauncherInput(String name, FileCollection nativeLauncher) {
+            this.name = name;
+            this.nativeLauncher = nativeLauncher;
+        }
+
+        @Override
+        @Internal
+        public String getName() {
+            return name;
+        }
+
+        /**
+         * Distinguishes runs against the native launcher from runs against the JVM fallback (the native-image build is
+         * skipped without Docker), and invalidates results when the native-image settings change.
+         * <p>
+         * shortcut: the settings are those of this checkout, also for BWC distributions built from another branch, so a
+         * settings-only change on a BWC branch does not invalidate upgrade tests here. That branch's own REST tests do pick
+         * it up. Ship the settings inside the distribution if upgrade tests need to track them.
+         */
+        @Input
+        public String getNativeLauncher() {
+            return nativeLauncher.isEmpty() ? "absent" : ServerLauncherNativeImage.settings();
+        }
+
+        @Override
+        public Iterable<String> asArguments() {
+            return List.of();
+        }
+    }
+
+    /**
+     * Selects the non-jar distribution files whose content is fingerprinted as a REST test input: everything except jars
+     * (fingerprinted separately with classpath normalization) and {@link #NON_REPRODUCIBLE_DISTRIBUTION_FILES}.
+     */
+    static void distributionNonJarFiles(PatternFilterable filter) {
+        filter.exclude("**/*.jar");
+        filter.exclude(NON_REPRODUCIBLE_DISTRIBUTION_FILES);
     }
 
     private Optional<String> findModulePath(Project project, String pluginName) {
@@ -452,4 +548,6 @@ public class RestTestBasePlugin implements Plugin<Project> {
             transformSpec.getParameters().setAsFiletreeOutput(false);
         });
     }
+
+    public abstract static class RestIntegTestThrottle implements BuildService<BuildServiceParameters.None> {}
 }

@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -22,10 +24,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -38,6 +42,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -140,7 +145,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         // Whole-file splits (no format registry), so one split per file and bytes == total file size.
         assertEquals(3, result.filesScanned());
         assertEquals(3, result.splitsScanned());
-        assertEquals(600L, result.bytesScanned());
+        assertEquals(600L, result.bytesPlanned());
     }
 
     /**
@@ -216,6 +221,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(1, guarded.size());
         assertEquals("a filtered limit leaves the relation with no demand at all", FormatReader.NO_LIMIT, guarded.get(0).rowLimit());
+        assertTrue("and marks the source so discovery can footer-plan a first wave", guarded.get(0).filteredLimit());
     }
 
     /**
@@ -254,6 +260,11 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(1, guarded.size());
         assertEquals("a projection cannot change how many rows arrive", 5, guarded.get(0).rowLimit());
+
+        LogicalPlan evaled = new Eval(SRC, relation, List.of(new Alias(SRC, "x", relation.output().get(0))));
+        assertTrue("EVAL is Streaming", evaled instanceof Streaming);
+        LogicalPlan evalFragment = new Limit(SRC, new Literal(SRC, 5, DataType.INTEGER), evaled);
+        assertEquals("an EVAL cannot change how many rows arrive", 5, SplitDiscoveryPhase.guardedRelations(evalFragment).get(0).rowLimit());
     }
 
     /**
@@ -275,6 +286,10 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
             FormatReader.NO_LIMIT,
             SplitDiscoveryPhase.guardedRelations(sorted).get(0).rowLimit()
         );
+        assertFalse(
+            "a sort is not a filtered LIMIT, so discovery still plans every file",
+            SplitDiscoveryPhase.guardedRelations(sorted).get(0).filteredLimit()
+        );
 
         LogicalPlan aggregated = new Limit(
             SRC,
@@ -286,6 +301,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
             FormatReader.NO_LIMIT,
             SplitDiscoveryPhase.guardedRelations(aggregated).get(0).rowLimit()
         );
+        assertFalse("an aggregate is not a filtered LIMIT", SplitDiscoveryPhase.guardedRelations(aggregated).get(0).filteredLimit());
     }
 
     /** Nested limits: the outer one cannot ask for more than the inner one produced, so the smaller wins. */
@@ -314,6 +330,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(1, guarded.size());
         assertEquals("an unfiltered limit is the case the budget exists for", 5, guarded.get(0).rowLimit());
+        assertFalse("an unfiltered limit is not a filtered LIMIT", guarded.get(0).filteredLimit());
     }
 
     /** The complement: with the filter <em>below</em> the limit, WHERE genuinely runs first and pruning is sound. */
@@ -351,6 +368,59 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         );
     }
 
+    /**
+     * The minimum transport version of the cluster must reach the split provider, which uses it to keep header-dependent files whole
+     * when an older node could not read a split of them. The overloads that do not take a version assume the current one.
+     */
+    public void testMinTransportVersionReachesTheProvider() {
+        TransportVersion minimum = TransportVersionUtils.randomVersionNotSupporting(
+            FileSplitProvider.ESQL_EXTERNAL_TEXT_HEADER_EVERY_SPLIT
+        );
+        ExternalSourceExec exec = createExternalSourceExec(createFileList(2), "parquet");
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(recorder));
+
+        SplitDiscoveryPhase.resolveExternalSplitsWithStats(
+            exec,
+            factories,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of(),
+            FormatReader.NO_LIMIT,
+            null,
+            0,
+            minimum
+        );
+        assertEquals("the cluster minimum is handed to the provider", minimum, recorder.lastContext.minTransportVersion());
+
+        // The coordinator plans through the async path, so that one has to carry the version as well.
+        recorder = new RecordingSplitProvider();
+        PlainActionFuture<SplitDiscoveryPhase.Result> future = new PlainActionFuture<>();
+        SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
+            exec,
+            Map.of("parquet", testFactory(recorder)),
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            List.of(),
+            FormatReader.NO_LIMIT,
+            PlanningMemory.NONE,
+            0,
+            minimum,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            future
+        );
+        future.actionGet(30, TimeUnit.SECONDS);
+        assertEquals("async: the cluster minimum is handed to the provider", minimum, recorder.lastContext.minTransportVersion());
+
+        recorder = new RecordingSplitProvider();
+        SplitDiscoveryPhase.resolveExternalSplits(exec, Map.of("parquet", testFactory(recorder)));
+        assertEquals(
+            "callers that do not know the cluster minimum assume the current version",
+            TransportVersion.current(),
+            recorder.lastContext.minTransportVersion()
+        );
+    }
+
     /** An unfiltered relation is guarded by nothing: every file must be read, and no conjunct may be invented. */
     public void testGuardedRelationsWithoutFilterHasEmptySeed() {
         ExternalRelation relation = externalRelation();
@@ -365,7 +435,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     private static ExternalRelation externalRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            ExternalSchema.fieldsOf(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,
@@ -388,7 +458,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /**
@@ -422,7 +492,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertTrue(resolved.splits().isEmpty());
         assertEquals(0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /**
@@ -462,7 +532,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame("a non-exhaustive empty result must fall through unchanged, not be swapped to EMPTY", exec, result.plan());
         assertEquals("the whole read that follows scans every file in the resolved list", 3, result.filesScanned());
         assertEquals("the whole read processes each file as one unit", 3, result.splitsScanned());
-        assertEquals("the whole read scans the listed bytes", 600L, result.bytesScanned());
+        assertEquals("the whole read scans the listed bytes", 600L, result.bytesPlanned());
     }
 
     public void testNonExhaustiveEmptyResultSkipsUnknownSizes() {
@@ -488,7 +558,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame(exec, result.plan());
         assertEquals(2, result.filesScanned());
         assertEquals(2, result.splitsScanned());
-        assertEquals("only the known size contributes to the byte sum", 100L, result.bytesScanned());
+        assertEquals("only the known size contributes to the byte sum", 100L, result.bytesPlanned());
     }
 
     /**
@@ -536,7 +606,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertSame("an already-empty glob needs no swap", exec, result.plan());
         assertEquals("an already-empty glob reads nothing", 0, result.filesScanned());
         assertEquals(0, result.splitsScanned());
-        assertEquals(0L, result.bytesScanned());
+        assertEquals(0L, result.bytesPlanned());
     }
 
     /** {@link ExternalRelation#withFileList} swaps only the fileList, preserving the rest of the relation. */
@@ -980,6 +1050,37 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(Set.of(), recorder.lastContext.retainedPartitionKeys());
     }
 
+    public void testRetainedPartitionKeysOmitDerivedLocation() throws Exception {
+        StoragePath path = StoragePath.of("s3://bucket/data/year=2024/a.parquet");
+        PartitionMetadata partitions = new PartitionMetadata(Map.of("year", DataType.INTEGER), Map.of(path, Map.of("year", 2024)));
+        FileList fileList = GlobExpander.fileListOf(
+            List.of(new StorageEntry(path, 100, Instant.EPOCH)),
+            "s3://bucket/data/year=*/a.parquet",
+            partitions
+        );
+        ExternalSourceExec exec = createExternalSourceExec(fileList, "parquet").withAttributes(
+            List.of(
+                fieldAttr("year", DataType.INTEGER),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.PATH, DataType.KEYWORD),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.NAME, DataType.KEYWORD),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.DIRECTORY, DataType.KEYWORD),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.SIZE, DataType.LONG),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.MODIFIED, DataType.DATETIME),
+                new ExternalMetadataAttribute(SRC, FileMetadataColumns.RECORD_REF, DataType.LONG)
+            )
+        );
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(recorder));
+
+        Set<String> expected = Set.of("year", FileMetadataColumns.SIZE, FileMetadataColumns.MODIFIED);
+        SplitDiscoveryPhase.resolveExternalSplits(exec, factories);
+        assertEquals(expected, recorder.lastContext.retainedPartitionKeys());
+
+        recorder.lastContext = null;
+        discoverAsync(exec, factories);
+        assertEquals(expected, recorder.lastContext.retainedPartitionKeys());
+    }
+
     /**
      * A query that projects only metadata leaves no data columns, which is the same shape
      * {@code COUNT(*)} already produces: the prune is skipped and {@code adaptSchema} short-circuits
@@ -1168,6 +1269,22 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(cpuNanos, async.cpuNanos());
     }
 
+    public void testEmptySplitsWithResumeKeepContinuation() {
+        FileList fileList = createFileList(3);
+        ExternalSourceExec exec = createExternalSourceExec(fileList, "parquet");
+        SplitDiscoveryResult paged = SplitDiscoveryResult.EMPTY.withResume(new ListingResume("tok-2", 2, 0));
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(new FixedSplitProvider(paged)));
+
+        PhysicalPlan result = SplitDiscoveryPhase.resolveExternalSplits(exec, factories);
+
+        assertTrue(result instanceof ExternalSourceExec);
+        ExternalSourceExec discovered = (ExternalSourceExec) result;
+        assertTrue(discovered.splits().isEmpty());
+        assertNotNull(discovered.listingContinuation());
+        assertEquals("tok-2", discovered.listingContinuation().resume().token());
+        assertEquals(fileList, discovered.fileList());
+    }
+
     // -- helpers --
 
     private static FileList createFileList(int fileCount) {
@@ -1199,7 +1316,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     }
 
     private static List<String> schemaNames(SplitDiscoveryContext context) {
-        return context.querySchema().attributes().stream().map(Attribute::name).toList();
+        return context.querySchema().attributes().stream().map(DatasetField::name).toList();
     }
 
     private static void discoverAsync(PhysicalPlan plan, Map<String, ExternalSourceFactory> factories) {

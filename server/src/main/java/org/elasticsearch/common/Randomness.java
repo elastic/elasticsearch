@@ -11,6 +11,7 @@ package org.elasticsearch.common;
 
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.SuppressForbidden;
 
 import java.lang.reflect.Method;
@@ -36,19 +37,26 @@ import java.util.concurrent.ThreadLocalRandom;
  * NodeEnvironment#NODE_ID_SEED_SETTING)).
  */
 public final class Randomness {
+    /** When {@code true}, {@link #get()} produces non-reproducible randomness even if the randomized testing runner is on the classpath. */
+    private static final String IGNORE_TEST_FRAMEWORK_PROPERTY = "es.randomness.ignore_test_framework";
+
     private static final Method currentMethod;
     private static final Method getRandomMethod;
 
     static {
-        Method maybeCurrentMethod;
-        Method maybeGetRandomMethod;
-        try {
-            Class<?> clazz = Class.forName("com.carrotsearch.randomizedtesting.RandomizedContext");
-            maybeCurrentMethod = clazz.getMethod("current");
-            maybeGetRandomMethod = clazz.getMethod("getRandom");
-        } catch (Exception e) {
-            maybeCurrentMethod = null;
-            maybeGetRandomMethod = null;
+        Method maybeCurrentMethod = null;
+        Method maybeGetRandomMethod = null;
+        // Benchmarks can have the test framework on their classpath, through the test artifacts of other projects, but never run
+        // under its runner. Their threads have no RandomizedContext, so they ask for the non-test behaviour.
+        if (Booleans.parseBoolean(System.getProperty(IGNORE_TEST_FRAMEWORK_PROPERTY), false) == false) {
+            try {
+                Class<?> clazz = Class.forName("com.carrotsearch.randomizedtesting.RandomizedContext");
+                maybeCurrentMethod = clazz.getMethod("current");
+                maybeGetRandomMethod = clazz.getMethod("getRandom");
+            } catch (Exception e) {
+                maybeCurrentMethod = null;
+                maybeGetRandomMethod = null;
+            }
         }
         currentMethod = maybeCurrentMethod;
         getRandomMethod = maybeGetRandomMethod;

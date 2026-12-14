@@ -9,9 +9,8 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -21,7 +20,7 @@ import java.util.Map;
 /**
  * Shares file-schema objects inside one path resolve.
  * <p>
- * {@code toAttributes()} mints a fresh {@link Attribute} per column per file; this interner keeps one instance
+ * Each file's metadata carries its own {@link DatasetField} per column; this interner keeps one instance
  * of each distinct column, shape, mapping, and file schema, and charges the breaker only for the overflow above
  * the listing credit ({@code SCHEMA_MAP_BYTES_PER_FILE} per file), which is already held until query close.
  * A later pin, shadowed mapping, or overlay does not refund what it replaced. Nothing here is written
@@ -32,12 +31,6 @@ import java.util.Map;
  * count is not known at construction.
  */
 public final class SchemaInterner {
-
-    /**
-     * First time a column key is kept. Allowance for a {@link org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute}
-     * plus its {@link org.elasticsearch.xpack.esql.core.expression.NameId}, not a measured deep size.
-     */
-    private static final long COLUMN_BYTES = 128L;
 
     /** First time a shape list is kept: list shell plus one pointer per column. */
     private static final long SHAPE_BASE_BYTES = 32L;
@@ -57,10 +50,10 @@ public final class SchemaInterner {
     private long retained;
     private long extraCharged;
 
-    private final Map<ColumnKey, Attribute> columns = new HashMap<>();
-    private final Map<List<Attribute>, List<Attribute>> shapes = new HashMap<>();
+    private final Map<DatasetField, DatasetField> columns = new HashMap<>();
+    private final Map<List<DatasetField>, List<DatasetField>> shapes = new HashMap<>();
     private final Map<ColumnMapping, ColumnMapping> mappings = new HashMap<>();
-    private final Map<List<Attribute>, ExternalSchema> schemas = new HashMap<>();
+    private final Map<List<DatasetField>, ExternalSchema> schemas = new HashMap<>();
 
     /**
      * @param reservation query reservation, or {@code null} to share without charging (unit tests, and resolvers
@@ -92,28 +85,33 @@ public final class SchemaInterner {
     }
 
     /**
-     * Bytes of one file's private attribute list: one column allowance per column, plus the list shell.
-     * Charged on a resolve-scoped run for the gather, not on {@code queryHeld}. Not a measured deep size.
+     * Bytes of one file's private attribute list: {@link HeapEstimates#columnBytes} per column, which includes the
+     * column name, plus the list shell. Charged on a resolve-scoped run for the gather, not on {@code queryHeld}.
+     * Not a measured deep size.
      */
-    static long privateListBytes(int columns) {
-        return COLUMN_BYTES * columns + SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns;
+    static long privateListBytes(List<DatasetField> columns) {
+        long bytes = SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns.size();
+        for (int i = 0; i < columns.size(); i++) {
+            bytes += HeapEstimates.columnBytes(columns.get(i).name().length());
+        }
+        return bytes;
     }
 
     /**
-     * Returns the canonical attribute list for {@code raw}: each column is the first instance kept for its key
-     * (name, type, nullability, synthetic — not {@code NameId}), and the sequence itself is the first list kept
+     * Returns the canonical attribute list for {@code raw}: each column is the first instance kept that equals it,
+     * and the sequence itself is the first list kept
      * for that series of instances.
      */
-    public synchronized List<Attribute> canonicalize(List<Attribute> raw) {
-        List<Attribute> existing = shapes.get(raw);
+    public synchronized List<DatasetField> canonicalize(List<DatasetField> raw) {
+        List<DatasetField> existing = shapes.get(raw);
         if (existing != null) {
             return existing;
         }
-        List<Attribute> interned = new ArrayList<>(raw.size());
+        List<DatasetField> interned = new ArrayList<>(raw.size());
         for (int i = 0; i < raw.size(); i++) {
             interned.add(internColumn(raw.get(i)));
         }
-        List<Attribute> candidate = List.copyOf(interned);
+        List<DatasetField> candidate = List.copyOf(interned);
         existing = shapes.get(candidate);
         if (existing != null) {
             return existing;
@@ -140,7 +138,7 @@ public final class SchemaInterner {
      * Returns the one {@link ExternalSchema} for {@code canonicalList}. {@code canonicalList} must be a list
      * already returned by {@link #canonicalize}.
      */
-    public synchronized ExternalSchema intern(List<Attribute> canonicalList) {
+    public synchronized ExternalSchema intern(List<DatasetField> canonicalList) {
         ExternalSchema existing = schemas.get(canonicalList);
         if (existing != null) {
             return existing;
@@ -151,14 +149,13 @@ public final class SchemaInterner {
         return candidate;
     }
 
-    private Attribute internColumn(Attribute raw) {
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic());
-        Attribute existing = columns.get(key);
+    private DatasetField internColumn(DatasetField raw) {
+        DatasetField existing = columns.get(raw);
         if (existing != null) {
             return existing;
         }
-        retain(COLUMN_BYTES);
-        columns.put(key, raw);
+        retain(HeapEstimates.columnBytes(raw.name().length()));
+        columns.put(raw, raw);
         return raw;
     }
 
@@ -189,6 +186,4 @@ public final class SchemaInterner {
         extraCharged += charge;
         retained += cost;
     }
-
-    private record ColumnKey(String name, DataType type, Nullability nullability, boolean synthetic) {}
 }

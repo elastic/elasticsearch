@@ -23,6 +23,7 @@ import org.apache.hadoop.hive.ql.io.sarg.PredicateLeaf;
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgument;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.apache.orc.BinaryColumnStatistics;
 import org.apache.orc.BooleanColumnStatistics;
 import org.apache.orc.ColumnStatistics;
 import org.apache.orc.DoubleColumnStatistics;
@@ -46,18 +47,14 @@ import org.elasticsearch.compute.data.LongVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
-import org.elasticsearch.xpack.esql.datasources.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
@@ -66,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnBlockConversions;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
@@ -165,6 +163,11 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     OrcTail parsedTailForTests(FooterByteCache.Key key) {
         return parsedFooters.get(key);
+    }
+
+    /** The footer byte cache shared by this reader and all readers derived from it. Test assertions only. */
+    FooterByteCache footerBytesForTests() {
+        return footerBytes;
     }
 
     private final BlockFactory blockFactory;
@@ -342,12 +345,30 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     }
 
     @Override
+    public OrcFormatReader withBlockFactory(@Nullable BlockFactory factory) {
+        if (factory == null || factory == blockFactory) {
+            return this;
+        }
+        // Footer caches stay the node instances created by the root constructor.
+        return new OrcFormatReader(
+            factory,
+            pushedFilter,
+            pushedExpressions,
+            dynamicThreshold,
+            declaredDateFormats,
+            declaredTypeColumns,
+            parsedFooters,
+            footerBytes
+        );
+    }
+
+    @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
         OrcStorageObjectAdapter fs = new OrcStorageObjectAdapter(object, footerBytes);
         Path path = new Path(object.path().toString());
         try (Reader reader = openReaderCached(fs, path)) {
             TypeDescription schema = reader.getSchema();
-            List<Attribute> attributes = convertOrcSchemaToAttributes(schema);
+            List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
             SourceStatistics statistics = extractStatistics(reader, schema);
             return new SimpleSourceMetadata(attributes, formatName(), object.path().toString(), statistics, null);
         }
@@ -375,7 +396,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     /**
      * Opens an ORC {@link Reader} using the shared {@link #parsedFooters} cache so that the
      * tail (postscript + footer + types + stripe directory) is deserialized at most once per
-     * {@code (path, length)} key. On a cache miss the loader parses the tail by opening a reader
+     * {@code (path, length, version)} key. On a cache miss the loader parses the tail by opening a reader
      * once and extracting the {@link OrcTail} from its serialized footer buffer; the parsed result
      * is then handed to subsequent {@code OrcFile.createReader} calls via
      * {@link OrcFile.ReaderOptions#orcTail}. When ORC sees a pre-supplied tail it skips
@@ -391,6 +412,24 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     }
 
     /**
+     * Opens a reader once, extracts the parsed tail, then closes the reader. The OrcTail itself retains the serialized
+     * buffer + parsed protobuf footer and is safe to share across threads (treated as immutable by all callers).
+     * <p>
+     * This deliberately parses the tail twice on a cache miss: once inside OrcFile.createReader (which calls the
+     * protected ReaderImpl.extractFileTail(FileSystem, Path, long) to fetch and parse from storage) and once via the
+     * public ReaderImpl.extractFileTail(ByteBuffer) to produce a shareable OrcTail. The single-parse alternative would
+     * require re-implementing ORC's tail-fetch protocol (variable-length postscript, optional metadata sections,
+     * version handling) outside the library — fragile across ORC versions. Since this only runs on the cold path
+     * (first producer per file per TTL window), the second parse is a small cost that pays off as every subsequent
+     * producer hits the cache and skips both the parse and the remote read entirely.
+     */
+    private OrcTail readTailFromStorage(OrcStorageObjectAdapter fs, Path path) throws IOException {
+        try (Reader r = OrcFile.createReader(path, orcReaderOptions(fs))) {
+            return ReaderImpl.extractFileTail(r.getSerializedFileFooter());
+        }
+    }
+
+    /**
      * Loads the parsed ORC tail for {@code fs} via the shared {@link #parsedFooters} cache,
      * parsing on a cache miss. The first call for a given key opens an ORC reader (which parses
      * the tail) and immediately closes it after extracting the {@link OrcTail}; subsequent calls
@@ -400,41 +439,40 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         // The loader runs only on a cache miss, so the flag distinguishes hit from miss.
         boolean[] missed = { false };
         try {
-            OrcTail tail = parsedFooters.getOrLoad(fs.cacheKey(), key -> {
+            OrcTail tail;
+            if (fs.cacheKey() == null) {
+                // An unversioned object has no key to cache under, so its tail is read from storage every time.
                 missed[0] = true;
-                // Open a reader once, extract the parsed tail, then close the reader. The
-                // OrcTail itself retains the serialized buffer + parsed protobuf footer and is
-                // safe to share across threads (treated as immutable by all callers).
-                //
-                // This deliberately parses the tail twice on a cache miss: once inside
-                // OrcFile.createReader (which calls the protected ReaderImpl.extractFileTail
-                // (FileSystem, Path, long) to fetch and parse from storage) and once via the
-                // public ReaderImpl.extractFileTail(ByteBuffer) to produce a shareable OrcTail.
-                // The single-parse alternative would require re-implementing ORC's tail-fetch
-                // protocol (variable-length postscript, optional metadata sections, version
-                // handling) outside the library — fragile across ORC versions. Since this only
-                // runs on the cold path (first producer per file per TTL window), the second
-                // parse is a small cost that pays off as every subsequent producer hits the
-                // cache and skips both the parse and the remote read entirely.
-                try (Reader r = OrcFile.createReader(path, orcReaderOptions(fs))) {
-                    return ReaderImpl.extractFileTail(r.getSerializedFileFooter());
+                try {
+                    tail = readTailFromStorage(fs, path);
+                } catch (IOException | RuntimeException e) {
+                    // Mapped exactly as a failed cache load is, by the catch below.
+                    throw new ExecutionException(e);
                 }
-            });
+            } else {
+                tail = parsedFooters.getOrLoad(fs.cacheKey(), key -> {
+                    missed[0] = true;
+                    return readTailFromStorage(fs, path);
+                });
+            }
             if (counters != null) {
                 counters.recordFooterCache(missed[0] == false);
             }
             return tail;
         } catch (ExecutionException e) {
-            // rethrowStructural handles Error/IOException/CircuitBreakingException/
-            // ElasticsearchException; anything else (typically a plain RuntimeException from
-            // orc-core indicating a corrupt tail) is returned for format-specific wrapping.
-            // Unlike Parquet there is no orc-tagged exception factory; surface a structurally
-            // tagged IOException so log lines clearly attribute the failure to ORC tail parsing.
-            Throwable other = ParsedFooterCache.rethrowStructural(e);
-            if (other instanceof RuntimeException re) {
-                throw re;
+            // The ORC library embeds the full storage URI in both its IOException ("Malformed ORC
+            // file <uri>. ...") and RuntimeException messages. Log the full cause for server-side
+            // diagnosis, but do not chain it: the caused_by chain is serialized into API responses
+            // and would expose the storage URI to the caller. Only the object name appears in the
+            // user-facing message.
+            LOGGER.debug(() -> "ORC tail parse failure for [" + path.getName() + "]", e);
+            Throwable re;
+            try {
+                re = ParsedFooterCache.rethrowStructural(e);
+            } catch (IOException io) {
+                throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + io.getClass().getSimpleName());
             }
-            throw new IOException("Failed to parse ORC tail for [" + path + "]", other);
+            throw new IOException("Failed to parse ORC tail for [" + path.getName() + "]: " + re.getClass().getSimpleName());
         }
     }
 
@@ -505,14 +543,22 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         ColumnStatistics cs = orcStats[colId];
         long totalValues = cs.getNumberOfValues();
         long nullCount = rowCount - totalValues;
+        // Primitive leaves: getNumberOfValues() is the row-level non-null count. LIST/MAP report
+        // element counts, which are not a valid COUNT(col) / matchableColumn value_count.
+        final OptionalLong valueCount = type.getCategory().isPrimitive() ? OptionalLong.of(totalValues) : OptionalLong.empty();
         Object minVal = extractOrcMin(cs);
         Object maxVal = extractOrcMax(cs);
-        long bytesOnDisk = cs.getBytesOnDisk();
+        long decodedBytes = decodedColumnBytes(cs);
 
         out.put(dottedPath, new SourceStatistics.ColumnStatistics() {
             @Override
             public OptionalLong nullCount() {
                 return OptionalLong.of(nullCount);
+            }
+
+            @Override
+            public OptionalLong valueCount() {
+                return valueCount;
             }
 
             @Override
@@ -532,16 +578,35 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
             @Override
             public OptionalLong sizeInBytes() {
-                return bytesOnDisk > 0 ? OptionalLong.of(bytesOnDisk) : OptionalLong.empty();
+                return decodedBytes >= 0 ? OptionalLong.of(decodedBytes) : OptionalLong.empty();
             }
         });
+    }
+
+    /**
+     * The column's bytes once decoded where ORC records them, rather than its bytes on disk: ORC compresses and encodes
+     * strings (dictionary, run-length), so the on-disk size can be a small fraction of the values a reader copies into
+     * blocks. Strings and binaries have their summed lengths (zero is a real size for empty or all-null values); other types
+     * fall back to the on-disk size, which the planner only uses as a floor for a fixed-width type, and {@code -1} when
+     * ORC recorded none.
+     */
+    static long decodedColumnBytes(ColumnStatistics cs) {
+        if (cs instanceof StringColumnStatistics strings) {
+            return strings.getSum();
+        }
+        if (cs instanceof BinaryColumnStatistics binaries) {
+            return binaries.getSum();
+        }
+        long bytesOnDisk = cs.getBytesOnDisk();
+        return bytesOnDisk > 0 ? bytesOnDisk : -1L;
     }
 
     private static Object extractOrcMin(ColumnStatistics cs) {
         if (cs instanceof IntegerColumnStatistics intStats) {
             return intStats.getMinimum();
         } else if (cs instanceof DoubleColumnStatistics dblStats) {
-            return dblStats.getMinimum();
+            double min = dblStats.getMinimum();
+            return Double.isNaN(min) ? null : (Object) min;
         } else if (cs instanceof StringColumnStatistics strStats) {
             return strStats.getMinimum();
         }
@@ -552,7 +617,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         if (cs instanceof IntegerColumnStatistics intStats) {
             return intStats.getMaximum();
         } else if (cs instanceof DoubleColumnStatistics dblStats) {
-            return dblStats.getMaximum();
+            double max = dblStats.getMaximum();
+            return Double.isNaN(max) ? null : (Object) max;
         } else if (cs instanceof StringColumnStatistics strStats) {
             return strStats.getMaximum();
         }
@@ -571,9 +637,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<Attribute> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
 
-        List<Attribute> projectedAttributes = resolveProjection(attributes, projectedColumns);
+        List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
         Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
@@ -586,23 +652,34 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         }
         RecordReader rows = reader.rows(readOptions);
 
-        CloseableIterator<Page> iter = new OrcPageIterator(
-            reader,
-            rows,
-            schema,
-            projectedAttributes,
-            batchSize,
-            blockFactory,
-            StripeSkipTable.build(reader, schema, dynamicThreshold, 0L, Long.MAX_VALUE, declaredDateFormats, declaredTypeColumns),
-            counters,
-            declaredDateFormats,
-            declaredTypeColumns,
-            // Messages and logs are the only readers of the iterator's location, so it is redacted here.
-            ExternalFailures.redactHttpUrl(object.path().toString()),
-            resolveErrorPolicy(context.errorPolicy()),
-            context.informationalWarningSink(),
-            context.sharedErrorBudget()
-        );
+        CloseableIterator<Page> iter;
+        long rowBatchBytes = 0;
+        try {
+            rowBatchBytes = chargeRowBatch(blockFactory, schema, batchSize);
+            iter = new OrcPageIterator(
+                reader,
+                rows,
+                schema,
+                projectedAttributes,
+                batchSize,
+                rowBatchBytes,
+                blockFactory,
+                StripeSkipTable.build(reader, schema, dynamicThreshold, 0L, Long.MAX_VALUE, declaredDateFormats, declaredTypeColumns),
+                counters,
+                declaredDateFormats,
+                declaredTypeColumns,
+                object.path().objectName(),
+                resolveErrorPolicy(context.errorPolicy()),
+                context.informationalWarningSink(),
+                context.sharedErrorBudget(),
+                0L,
+                Long.MAX_VALUE
+            );
+        } catch (Exception e) {
+            blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
+            IOUtils.closeWhileHandlingException(rows, reader);
+            throw e;
+        }
         return rowLimit != NO_LIMIT ? new RowLimitingIterator(iter, rowLimit) : iter;
     }
 
@@ -667,8 +744,12 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             long totalValues = cs.getNumberOfValues();
             long nullCount = stripe.getNumberOfRows() - totalValues;
             map.put(SourceStatisticsSerializer.columnNullCountKey(colName), nullCount);
-            if (cs.getBytesOnDisk() > 0) {
-                map.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), cs.getBytesOnDisk());
+            if (children.get(i).getCategory().isPrimitive()) {
+                map.put(SourceStatisticsSerializer.columnValueCountKey(colName), totalValues);
+            }
+            long columnSizeBytes = decodedColumnBytes(cs);
+            if (columnSizeBytes >= 0) {
+                map.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), columnSizeBytes);
             }
             Object minVal = extractOrcMin(cs);
             Object maxVal = extractOrcMax(cs);
@@ -694,7 +775,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long rangeEnd = context.rangeEnd();
         List<String> projectedColumns = context.projectedColumns();
         int batchSize = context.batchSize();
-        List<Attribute> resolvedAttributes = context.resolvedAttributes();
+        List<DatasetField> resolvedAttributes = context.resolvedAttributes();
         OrcReaderCounters counters = context.readCounters() instanceof OrcReaderCounters c ? c : null;
 
         if (rangeEnd <= rangeStart) {
@@ -706,7 +787,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         // 1. context.fileContext() — per-producer fast path, single-writer/single-reader, no map
         // lookup; carries the parsed tail across successive splits of the same file on one
         // thread.
-        // 2. parsedFooters: reader-shared cache keyed by (path, length); shared across producer
+        // 2. parsedFooters: reader-shared cache keyed by (path, length, version); shared across producer
         // threads and across queries within the access TTL.
         long footerStartNanos = System.nanoTime();
         OrcTail tail;
@@ -719,11 +800,11 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         Reader reader = OrcFile.createReader(path, orcReaderOptions(fs).orcTail(tail));
         TypeDescription schema = reader.getSchema();
 
-        final List<Attribute> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
+        final List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
             ? resolvedAttributes
             : convertOrcSchemaToAttributes(schema);
 
-        List<Attribute> projectedAttributes = resolveProjection(attributes, projectedColumns);
+        List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);
 
         Reader.Options readOptions = configureReadOptions(reader, batchSize, include, schema, counters);
@@ -738,23 +819,73 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         }
         RecordReader rows = reader.rows(readOptions);
 
-        return new OrcPageIterator(
-            reader,
-            rows,
-            schema,
-            projectedAttributes,
-            batchSize,
-            blockFactory,
-            StripeSkipTable.build(reader, schema, dynamicThreshold, rangeStart, rangeEnd, declaredDateFormats, declaredTypeColumns),
-            counters,
-            declaredDateFormats,
-            declaredTypeColumns,
-            // Messages and logs are the only readers of the iterator's location, so it is redacted here.
-            ExternalFailures.redactHttpUrl(object.path().toString()),
-            resolveErrorPolicy(context.errorPolicy()),
-            context.informationalWarningSink(),
-            context.sharedErrorBudget()
-        );
+        long rowBatchBytes = 0;
+        try {
+            rowBatchBytes = chargeRowBatch(blockFactory, schema, batchSize);
+            return new OrcPageIterator(
+                reader,
+                rows,
+                schema,
+                projectedAttributes,
+                batchSize,
+                rowBatchBytes,
+                blockFactory,
+                StripeSkipTable.build(reader, schema, dynamicThreshold, rangeStart, rangeEnd, declaredDateFormats, declaredTypeColumns),
+                counters,
+                declaredDateFormats,
+                declaredTypeColumns,
+                object.path().objectName(),
+                resolveErrorPolicy(context.errorPolicy()),
+                context.informationalWarningSink(),
+                context.sharedErrorBudget(),
+                rangeStart,
+                rangeEnd
+            );
+        } catch (Exception e) {
+            blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
+            IOUtils.closeWhileHandlingException(rows, reader);
+            throw e;
+        }
+    }
+
+    /**
+     * Charges the ORC row batch to the request breaker before it is allocated. ORC sizes the batch's column vectors for the
+     * file's whole schema, projected or not, so its size is {@code batchSize} times the schema's width, and a large
+     * {@code page_size} on a wide schema would otherwise allocate it untracked. The estimate counts the vector arrays
+     * (values, or offsets and lengths), not the data that ORC grows lazily while decoding. Returns the bytes charged.
+     */
+    private static long chargeRowBatch(BlockFactory blockFactory, TypeDescription schema, int batchSize) {
+        // The root struct has no vector of its own: its children are the batch's columns, next to a 4-byte selection index.
+        long perRow = Integer.BYTES;
+        if (schema.getCategory() == TypeDescription.Category.STRUCT) {
+            for (TypeDescription child : schema.getChildren()) {
+                perRow += estimateRowBatchBytesPerRow(child);
+            }
+        } else {
+            perRow += estimateRowBatchBytesPerRow(schema);
+        }
+        long bytes = Math.multiplyExact((long) batchSize, perRow);
+        blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "orc_row_batch");
+        return bytes;
+    }
+
+    /**
+     * Vector bytes one row occupies across {@code type} and its children: the value slot (8 bytes, 16 for references,
+     * list offsets and lengths, and timestamps, 48 for decimals' per-row objects, none for a nested struct, whose vector
+     * only has children) plus the null flag.
+     */
+    static long estimateRowBatchBytesPerRow(TypeDescription type) {
+        long bytes = switch (type.getCategory()) {
+            case DECIMAL -> 48L;
+            case STRING, VARCHAR, CHAR, BINARY, TIMESTAMP, TIMESTAMP_INSTANT, Geometry, Geography, LIST, MAP -> 16L;
+            case BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE -> 8L;
+            case UNION -> 4L;
+            case STRUCT -> 0L;
+        } + 1L;
+        for (TypeDescription child : type.getChildren() == null ? List.<TypeDescription>of() : type.getChildren()) {
+            bytes += estimateRowBatchBytesPerRow(child);
+        }
+        return bytes;
     }
 
     /** Returns {@code object.length()} if known, or 0 when unavailable. Best-effort sizing for
@@ -781,13 +912,13 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return n;
     }
 
-    private static List<Attribute> resolveProjection(List<Attribute> attributes, List<String> projectedColumns) {
+    private static List<DatasetField> resolveProjection(List<DatasetField> attributes, List<String> projectedColumns) {
         if (projectedColumns == null || projectedColumns.isEmpty()) {
             return attributes;
         }
-        List<Attribute> projected = new ArrayList<>();
-        Map<String, Attribute> attributeMap = new HashMap<>();
-        for (Attribute attr : attributes) {
+        List<DatasetField> projected = new ArrayList<>();
+        Map<String, DatasetField> attributeMap = new HashMap<>();
+        for (DatasetField attr : attributes) {
             attributeMap.put(attr.name(), attr);
         }
         for (String columnName : projectedColumns) {
@@ -798,10 +929,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 projected.add(SyntheticColumns.newRowPositionAttribute());
                 continue;
             }
-            Attribute attr = attributeMap.get(columnName);
-            projected.add(
-                attr != null ? attr : new ReferenceAttribute(Source.EMPTY, null, columnName, DataType.NULL, Nullability.TRUE, null, false)
-            );
+            DatasetField attr = attributeMap.get(columnName);
+            projected.add(attr != null ? attr : DatasetField.value(columnName, DataType.NULL, true));
         }
         return projected;
     }
@@ -1003,7 +1132,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     static final int MAX_STRUCT_FLATTENING_DEPTH = 64;
 
     /**
-     * Recursively converts an ORC {@link TypeDescription} into ESQL {@link Attribute}s, flattening
+     * Recursively converts an ORC {@link TypeDescription} into {@link DatasetField}s, flattening
      * nested STRUCT fields into dotted attribute names (e.g. {@code event.action}). Primitive and
      * LIST-of-primitive fields emit at their parent's dotted path; MAP, LIST&lt;STRUCT&gt;, UNION,
      * and anything else not understood surface as a single {@link DataType#UNSUPPORTED} attribute
@@ -1018,12 +1147,12 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      *
      * <p>ORC's {@link TypeDescription} carries no schema-level non-null guarantee — every column is
      * nullable at the schema level (per-file non-null observations live in footer column statistics,
-     * not in the type itself). Attributes are built as {@link Nullability#TRUE} so downstream planner
+     * not in the type itself). Fields are built nullable so downstream planner
      * rules (e.g. {@code Coalesce} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting)
      * don't drop legitimate null rows based on a wrong type-level assumption.
      */
-    private static List<Attribute> convertOrcSchemaToAttributes(TypeDescription schema) {
-        List<Attribute> attributes = new ArrayList<>();
+    private static List<DatasetField> convertOrcSchemaToAttributes(TypeDescription schema) {
+        List<DatasetField> attributes = new ArrayList<>();
         walkDottedLeaves(schema, (dottedPath, type, truncated) -> {
             if (truncated) {
                 LOGGER.debug(
@@ -1031,11 +1160,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     dottedPath,
                     MAX_STRUCT_FLATTENING_DEPTH
                 );
-                attributes.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
+                attributes.add(DatasetField.value(dottedPath, DataType.UNSUPPORTED, true));
             } else {
-                attributes.add(
-                    new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertOrcTypeToEsql(type), Nullability.TRUE, null, false)
-                );
+                attributes.add(DatasetField.value(dottedPath, convertOrcTypeToEsql(type), true));
             }
         });
         return attributes;
@@ -1355,7 +1482,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
     private static class OrcPageIterator implements CloseableIterator<Page> {
         private final Reader reader;
         private final RecordReader rows;
-        private final List<Attribute> attributes;
+        private final List<DatasetField> attributes;
         private final BlockFactory blockFactory;
         private final VectorizedRowBatch batch;
         private final StripeSkipTable stripeSkipTable;
@@ -1423,13 +1550,16 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
         @Nullable
         private final OrcReaderCounters counters;
+        /** Breaker bytes charged for {@link #batch}, released on close. */
+        private long rowBatchBytes;
 
         OrcPageIterator(
             Reader reader,
             RecordReader rows,
             TypeDescription schema,
-            List<Attribute> attributes,
+            List<DatasetField> attributes,
             int batchSize,
+            long rowBatchBytes,
             BlockFactory blockFactory,
             StripeSkipTable stripeSkipTable,
             OrcReaderCounters counters,
@@ -1438,7 +1568,9 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             String fileLocation,
             ErrorPolicy errorPolicy,
             @Nullable Consumer<String> warningSink,
-            @Nullable SharedErrorBudget sharedErrorBudget
+            @Nullable SharedErrorBudget sharedErrorBudget,
+            long rangeStart,
+            long rangeEnd
         ) {
             this.errorPolicy = errorPolicy;
             this.warningSink = warningSink;
@@ -1449,6 +1581,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             this.rows = rows;
             this.attributes = attributes;
             this.blockFactory = blockFactory;
+            this.rowBatchBytes = rowBatchBytes;
             this.batch = schema.createRowBatch(batchSize);
             this.stripeSkipTable = stripeSkipTable;
             this.counters = counters;
@@ -1466,7 +1599,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 topLevelToIndex.put(topLevelNames.get(i), i);
             }
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attr = attributes.get(col);
+                DatasetField attr = attributes.get(col);
                 String name = attr.name();
                 int[] path = fieldNameToPath.get(name);
                 if (path == null) {
@@ -1484,7 +1617,18 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     declaredFormatters[col] = DateFormatter.forPattern(pattern);
                 }
             }
-            validatePlannerTypesAgainstFile(fileLocation, declaredTypeColumns);
+            String dropReason = validatePlannerTypesAgainstFile(fileLocation, declaredTypeColumns);
+            if (dropReason != null) {
+                // Charged once, here, so no stripe of this file is decoded only to be dropped.
+                ColumnarRowDropHelper.dropWholeRead(
+                    sharedErrorBudget,
+                    errorPolicy,
+                    fileLocation,
+                    rowsInRange(reader, rangeStart, rangeEnd),
+                    dropReason
+                );
+                exhausted = true;
+            }
 
             // Collect columns absent from the ORC file. resolveProjection uses DataType.NULL as a
             // sentinel for columns not found in the file schema; those columns are null-filled
@@ -1537,11 +1681,23 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
          * The {@code DeclaredTypeCoercions#supports} escape — which admits lossy narrowing — is honored only for a column
          * in {@code declaredTypeColumns} (target type from an explicit declaration, so a per-value coerce is licensed).
          * For an INFERRED target the escape does not apply: a cross-file clash must widen-or-null, never downcast.
+         * <p>
+         * A declared column that is neither follows the read's error policy
+         * ({@link DeclaredTypeCoercions#onUncoercibleColumn}): {@code fail_fast} fails the read, {@code null_field} nulls
+         * the column as above, and {@code skip_row} drops every row of the file, which the caller does when this returns
+         * non-{@code null}.
+         *
+         * @return under {@code skip_row}, why every row of the file must be dropped; otherwise {@code null}
          */
-        private void validatePlannerTypesAgainstFile(String fileLocation, Set<String> declaredTypeColumns) {
-            SkipWarnings skipWarnings = null;
+        @Nullable
+        private String validatePlannerTypesAgainstFile(String fileLocation, Set<String> declaredTypeColumns) {
+            // Reported once the loop is done, and only if no declared column drops the file's rows: a column of rows
+            // that never reach the page does not read null.
+            List<String> nullDetails = null;
+            SkipWarnings dropWarnings = null;
+            String dropReason = null;
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attr = attributes.get(col);
+                DatasetField attr = attributes.get(col);
                 TypeDescription leafType = leafTypes[col];
                 if (leafType == null || col == rowPositionColumnIndex) {
                     continue;
@@ -1552,36 +1708,61 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 }
                 DataType actualInFile = convertOrcTypeToEsql(leafType);
                 DataType widened = EsqlDataTypeConverter.commonType(planner, actualInFile);
+                boolean declared = declaredTypeColumns.contains(attr.name());
                 boolean compatible = planner == actualInFile || (widened != null && widened == planner)
                 // Lossy-narrowing coercion escape is reserved for DECLARED columns; an inferred target may only widen.
-                    || (declaredTypeColumns.contains(attr.name()) && DeclaredTypeCoercions.supports(actualInFile, planner));
+                    || (declared && DeclaredTypeCoercions.supports(actualInFile, planner));
                 if (compatible == false) {
-                    if (skipWarnings == null) {
-                        skipWarnings = new SkipWarnings(
-                            "Some columns in [" + fileLocation + "] have a type the query cannot read; returning null",
-                            warningSink
-                        );
+                    String outcome = "returning null";
+                    if (declared && errorPolicy.isStrict()) {
+                        DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, planner, null);
+                    } else if (declared && errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW) {
+                        if (dropWarnings == null) {
+                            dropWarnings = new SkipWarnings(DeclaredTypeCoercions.uncoercibleColumnsDropSummary(fileLocation), warningSink);
+                        }
+                        DeclaredTypeCoercions.onUncoercibleColumn(attr.name(), fileLocation, actualInFile, planner, dropWarnings);
+                        if (dropReason == null) {
+                            dropReason = DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, planner);
+                        }
+                        outcome = "skipping the file's rows";
+                    } else {
+                        if (nullDetails == null) {
+                            nullDetails = new ArrayList<>();
+                        }
+                        nullDetails.add(DeclaredTypeCoercions.uncoercibleColumnDetail(attr.name(), actualInFile, planner));
                     }
-                    skipWarnings.add(
-                        "column ["
-                            + attr.name()
-                            + "]: ["
-                            + actualInFile.typeName()
-                            + "] in the file, ["
-                            + planner.typeName()
-                            + "] in the query"
-                    );
                     LOGGER.warn(
-                        "Column [{}] in [{}] is [{}] in the file, [{}] in the query; returning null",
+                        "Column [{}] in [{}] is [{}] in the file, [{}] in the query; {}",
                         attr.name(),
                         fileLocation,
                         actualInFile.typeName(),
-                        planner.typeName()
+                        planner.typeName(),
+                        outcome
                     );
                     fieldNameToPath.remove(attr.name());
                     leafTypes[col] = null;
                 }
             }
+            if (nullDetails != null && dropReason == null) {
+                SkipWarnings nullWarnings = new SkipWarnings(
+                    DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation),
+                    warningSink
+                );
+                nullDetails.forEach(nullWarnings::add);
+            }
+            return dropReason;
+        }
+
+        /** The rows of the stripes that start in {@code [rangeStart, rangeEnd)}: the stripes this read covers. */
+        private static long rowsInRange(Reader reader, long rangeStart, long rangeEnd) {
+            long rows = 0;
+            for (StripeInformation stripe : reader.getStripes()) {
+                long off = stripe.getOffset();
+                if (off >= rangeStart && off < rangeEnd) {
+                    rows += stripe.getNumberOfRows();
+                }
+            }
+            return rows;
         }
 
         /**
@@ -1617,7 +1798,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             String[] names = pendingAbsentWarnings;
             pendingAbsentWarnings = null;
             for (String name : names) {
-                sink.accept(SkipWarnings.absentDeclaredColumnMessage(name));
+                sink.accept(SkipWarnings.absentColumnMessage(name));
             }
         }
 
@@ -1710,7 +1891,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             Block[] blocks = new Block[attributes.size()];
 
             for (int col = 0; col < attributes.size(); col++) {
-                Attribute attribute = attributes.get(col);
+                DatasetField attribute = attributes.get(col);
                 String fieldName = attribute.name();
                 DataType dataType = attribute.dataType();
 
@@ -1841,10 +2022,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             // coercionWarnings()). Mirrors the Parquet readers so the two columnar formats cannot
             // drift.
             DataType fileType = leafType != null ? convertOrcTypeToEsql(leafType) : null;
-            if (fileType != null
-                && dataType != fileType
-                && DeclaredTypeCoercions.fusedInDecode(fileType, dataType, dateFormatter != null) == false
-                && DeclaredTypeCoercions.supports(fileType, dataType)) {
+            if (DeclaredTypeCoercions.needsBlockCast(fileType, dataType, dateFormatter != null)) {
                 Block physical = createBlockAs(vector, fileType, rowCount, ancestorNulls, leafType, dateFormatter, columnName, null);
                 try {
                     return DeclaredTypeCoercions.castBlock(
@@ -1876,10 +2054,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             }
             if (coercionWarnings == null) {
                 String outcome = errorPolicy.mode() == ErrorPolicy.Mode.SKIP_ROW ? "skipping their rows" : "returning null";
-                coercionWarnings = new SkipWarnings(
-                    "Some values in [" + fileLocation + "] cannot be read as their declared type; " + outcome,
-                    warningSink
-                );
+                String prefix = "Some values in [" + fileLocation + "] cannot be read as their declared type; ";
+                coercionWarnings = new SkipWarnings(prefix + outcome, prefix + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME, warningSink);
             }
             return coercionWarnings;
         }
@@ -2213,9 +2389,10 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
          * only defined elements); a row whose elements are all null (or an empty/null list) is a
          * null position. The string&rarr;datetime coercion arm parses each element via the shared
          * scalar with the declared format (ISO default); a parse failure follows the read's error
-         * policy with {@code castBlock}'s bulk semantics — the whole position nulls + warns, or
-         * propagates under {@code fail_fast} — so each row is gathered into a primitive scratch
-         * before appending.
+         * policy with {@code castBlock}'s multi-value rule — the element is removed and warned about,
+         * the readable ones kept (the entry opens lazily on the first, so a row with none is a null
+         * position), the row dropped under {@code skip_row}, or the failure propagates under
+         * {@code fail_fast}.
          */
         private Block createListDatetimeBlock(
             ListColumnVector listCol,
@@ -2230,7 +2407,6 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             // millis); integer elements declared `datetime` are already epoch millis (reinterpret).
             long scale = elementFileType == null || elementFileType.getCategory() == TypeDescription.Category.DATE ? MILLIS_PER_DAY : 1L;
             boolean skipRow = failedPositionSink != null;
-            long[] parsed = new long[8];
             try (var builder = blockFactory.newLongBlockBuilder(rowCount)) {
                 for (int i = 0; i < rowCount; i++) {
                     if (listCol.noNulls == false && listCol.isNull[i]) {
@@ -2239,20 +2415,17 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                     }
                     int start = (int) listCol.offsets[i];
                     int len = (int) listCol.lengths[i];
-                    if (parsed.length < len) {
-                        parsed = new long[len];
-                    }
-                    int count = 0;
-                    boolean failed = false;
-                    for (int j = 0; j < len && failed == false; j++) {
+                    boolean open = false;
+                    for (int j = 0; j < len; j++) {
                         int idx = start + j;
                         if (child.noNulls == false && child.isNull[idx]) {
                             continue; // null element: skip, like the Parquet list decode
                         }
+                        long millis;
                         if (child instanceof TimestampColumnVector ts) {
-                            parsed[count++] = ts.getTime(idx);
+                            millis = ts.getTime(idx);
                         } else if (child instanceof LongColumnVector lv) {
-                            parsed[count++] = lv.vector[idx] * scale;
+                            millis = lv.vector[idx] * scale;
                         } else if (child instanceof BytesColumnVector bv) {
                             String value = new String(
                                 bv.vector[idx],
@@ -2261,35 +2434,46 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                                 java.nio.charset.StandardCharsets.UTF_8
                             );
                             try {
-                                parsed[count++] = DeclaredTypeCoercions.parseDatetimeMillis(value, dateFormatter);
+                                millis = DeclaredTypeCoercions.parseDatetimeMillis(value, dateFormatter);
                             } catch (IllegalArgumentException | DateTimeException e) {
+                                if (skipRow) {
+                                    DeclaredTypeCoercions.onCoercionFailure(
+                                        columnName,
+                                        DataType.KEYWORD,
+                                        DataType.DATETIME,
+                                        e,
+                                        coercionWarnings()
+                                    );
+                                    failedPositionSink.accept(i);
+                                    break;
+                                }
                                 DeclaredTypeCoercions.onCoercionFailure(
                                     columnName,
                                     DataType.KEYWORD,
                                     DataType.DATETIME,
                                     e,
-                                    coercionWarnings()
+                                    coercionWarnings(),
+                                    true
                                 );
-                                failed = true;
+                                continue;
                             }
                         } else {
                             throw new IllegalArgumentException(
                                 "Unsupported list child type for DATETIME: " + child.getClass().getSimpleName()
                             );
                         }
+                        if (open == false) {
+                            builder.beginPositionEntry();
+                            open = true;
+                        }
+                        builder.appendLong(millis);
                     }
-                    if (failed || count == 0) {
-                        // failed: bulk semantics null the whole position (already warned above).
-                        // count == 0: empty list or all-null elements — a null position.
-                        if (failed && skipRow) failedPositionSink.accept(i);
+                    if (open) {
+                        builder.endPositionEntry();
+                    } else {
+                        // An empty list, all-null elements, or no element parsed: a null position.
                         builder.appendNull();
-                        continue;
                     }
-                    builder.beginPositionEntry();
-                    for (int v = 0; v < count; v++) {
-                        builder.appendLong(parsed[v]);
-                    }
-                    builder.endPositionEntry();
                 }
                 return builder.build();
             }
@@ -2548,7 +2732,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             try {
                 rows.close();
             } finally {
-                reader.close();
+                try {
+                    reader.close();
+                } finally {
+                    if (rowBatchBytes > 0) {
+                        blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
+                        rowBatchBytes = 0;
+                    }
+                }
             }
         }
     }

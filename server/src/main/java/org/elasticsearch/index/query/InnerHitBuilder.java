@@ -531,7 +531,7 @@ public final class InnerHitBuilder implements Writeable, ToXContentObject {
             builder.field(SearchSourceBuilder.HIGHLIGHT_FIELD.getPreferredName(), highlightBuilder, params);
         }
         if (innerCollapseBuilder != null) {
-            builder.field(COLLAPSE_FIELD.getPreferredName(), innerCollapseBuilder);
+            builder.field(COLLAPSE_FIELD.getPreferredName(), innerCollapseBuilder, params);
         }
         builder.endObject();
         return builder;

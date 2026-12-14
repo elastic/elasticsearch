@@ -38,6 +38,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.cluster.routing.allocation.AllocationDecisionMatcher.isNoDecisionWithExplanationMatching;
+import static org.elasticsearch.cluster.routing.allocation.AllocationDecisionMatcher.isNoDecisionWithNoExplanation;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -149,6 +151,11 @@ public class AbstractEstimatedHeapAllocationDeciderTests extends ESAllocationTes
             final var decision = decider.canAllocate(shard, node(false), allocation);
             assertThat(decision.toString(), decision.type(), equalTo(shardBytes > 50 ? Decision.Type.NO : Decision.Type.YES));
             assertThat(decider.canRemain(indexMetadata, shard, node(false), allocation).type(), equalTo(Decision.Type.YES));
+            if (shardBytes > 50) {
+                assertDecision(decision, Decision.Type.NO, true, "would add [" + shardBytes + "] bytes");
+                allocation.debugDecision(false);
+                assertDecision(decider.canAllocate(shard, node(false), allocation), Decision.Type.NO, false, null);
+            }
         }
     }
 
@@ -158,6 +165,41 @@ public class AbstractEstimatedHeapAllocationDeciderTests extends ESAllocationTes
 
     public void testExistingIndexOverheadIsNotCountedAgain() {
         assertIndexOverhead(true);
+    }
+
+    public void testFirstShardUsesLargestReportedIndexOverhead() {
+        assertLargestIndexOverhead(true, false);
+    }
+
+    public void testShardWithoutMetricsUsesLargestReportedIndexOverhead() {
+        assertLargestIndexOverhead(false, false);
+    }
+
+    public void testExistingIndexOverheadIsNotCountedAgainWhenShardsDisagree() {
+        assertLargestIndexOverhead(true, true);
+    }
+
+    private void assertLargestIndexOverhead(boolean hasShardMetrics, boolean alreadyHostsIndex) {
+        final var decider = new TestHeapDecider();
+        decider.usage = 800;
+        final var otherShardId = new ShardId(shard.index(), 1);
+        final var otherUsage = new ShardAndIndexHeapUsage(200, 60, 0);
+        final var staleUsage = new ShardAndIndexHeapUsage(20, 1, 0);
+        final var info = ClusterInfo.builder()
+            .nodeHeapMetrics(clusterInfo().getNodeHeapMetrics())
+            .estimatedShardHeapUsages(
+                hasShardMetrics ? Map.of(shard.shardId(), staleUsage, otherShardId, otherUsage) : Map.of(otherShardId, otherUsage)
+            )
+            .defaultShardHeapUsageForShardsWithoutMetrics(staleUsage)
+            .build();
+        final var allocation = allocation(decider, info);
+        // Shard heap stays at 20, but the index overhead is 60 even when this shard reports 1 or has no metrics yet.
+        // An empty target would reach 880, above its 850 low watermark. A target already hosting the index reaches only 820.
+        final var decision = decider.canAllocate(shard, node(alreadyHostsIndex), allocation);
+        assertThat(decision.toString(), decision.type(), equalTo(alreadyHostsIndex ? Decision.Type.YES : Decision.Type.NO));
+        if (alreadyHostsIndex == false) {
+            assertThat(decision.getExplanation(), containsString("would add [80] bytes"));
+        }
     }
 
     private void assertIndexOverhead(boolean alreadyHostsIndex) {
@@ -207,15 +249,25 @@ public class AbstractEstimatedHeapAllocationDeciderTests extends ESAllocationTes
         final var allocation = allocation(decider, info);
         for (boolean debug : new boolean[] { false, true }) {
             allocation.debugDecision(debug);
-            final var allocateDecision = decider.canAllocate(shard, node, allocation);
-            final var remainDecision = decider.canRemain(indexMetadata, shard, node, allocation);
-            assertThat(allocateDecision.toString(), allocateDecision.type(), equalTo(allocate));
-            assertThat(remainDecision.toString(), remainDecision.type(), equalTo(remain));
+            assertDecision(decider.canAllocate(shard, node, allocation), allocate, debug, explanation);
+            assertDecision(decider.canRemain(indexMetadata, shard, node, allocation), remain, debug, explanation);
+        }
+    }
+
+    private static void assertDecision(Decision decision, Decision.Type type, boolean debug, String explanation) {
+        if (type == Decision.Type.NO) {
+            // NO decisions keep their label without debug, but only carry an explanation with it
+            assertThat(
+                decision,
+                debug
+                    ? isNoDecisionWithExplanationMatching("test_heap", containsString(explanation))
+                    : isNoDecisionWithNoExplanation("test_heap")
+            );
+        } else {
+            assertThat(decision.toString(), decision.type(), equalTo(type));
             if (debug) {
-                assertThat(allocateDecision.label(), equalTo("test_heap"));
-                assertThat(remainDecision.label(), equalTo("test_heap"));
-                assertThat(allocateDecision.getExplanation(), containsString(explanation));
-                assertThat(remainDecision.getExplanation(), containsString(explanation));
+                assertThat(decision.label(), equalTo("test_heap"));
+                assertThat(decision.getExplanation(), containsString(explanation));
             }
         }
     }
@@ -248,7 +300,9 @@ public class AbstractEstimatedHeapAllocationDeciderTests extends ESAllocationTes
 
     private ClusterInfo clusterInfo(Map<ShardId, ShardAndIndexHeapUsage> shardUsages) {
         return ClusterInfo.builder()
-            .nodeHeapMetrics(Map.of(NODE_ID, new NodeHeapMetrics(NODE_ID, ByteSizeValue.ofGb(1).getBytes(), new NodeHeapEstimates(0, 0))))
+            .nodeHeapMetrics(
+                Map.of(NODE_ID, new NodeHeapMetrics(NODE_ID, ByteSizeValue.ofGb(1).getBytes(), new NodeHeapEstimates(0, 0, 0)))
+            )
             .estimatedShardHeapUsages(shardUsages)
             .build();
     }

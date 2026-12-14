@@ -30,16 +30,22 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
+import org.elasticsearch.lucene.queries.ScanningBinaryDocValuesTermInSetQuery;
+import org.elasticsearch.lucene.queries.ScanningBinaryDocValuesTermQuery;
 import org.elasticsearch.lucene.search.FuzzyQueries;
 import org.elasticsearch.lucene.search.cost.PointRangeQueryCostEstimator;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -207,6 +213,78 @@ public class MaxClauseCountQueryVisitorTests extends ESTestCase {
 
         assertEquals(second.getEstimatedBytes(), first.getEstimatedBytes());
         assertEquals(new PointRangeQueryCostEstimator(prq.getNumDims(), prq.getBytesPerDim()).estimate(), first.getEstimatedBytes());
+    }
+
+    public void testBooleanOfScanningBinaryDocValuesTermQueriesSumsPerClauseEstimates() {
+        MaxClauseCountQueryVisitor visitor = new MaxClauseCountQueryVisitor(IndexSearcher.getMaxClauseCount());
+        int clauses = randomIntBetween(2, 20);
+
+        BooleanQuery.Builder bool = new BooleanQuery.Builder();
+        long expected = 0L;
+        for (int i = 0; i < clauses; i++) {
+            Query fq = new ScanningBinaryDocValuesTermQuery("field", new BytesRef("value" + i), BinaryDocValuesFormat.SEPARATE_COUNT);
+            bool.add(fq, BooleanClause.Occur.SHOULD);
+            expected += RamUsageEstimator.shallowSizeOf(fq) + MaxClauseCountQueryVisitor.LEAF_BASE_BYTES;
+        }
+        bool.build().visit(visitor);
+
+        assertEquals(
+            "each binary DV scan clause must be accounted for and summed, not floored once for the whole tree",
+            expected,
+            visitor.getEstimatedBytes()
+        );
+        assertEquals(clauses, visitor.getNumClauses());
+    }
+
+    public void testScanningBinaryDocValuesTermInSetQueryAccountsForTermsAndAutomaton() {
+        int termCount = randomIntBetween(2, 500);
+        ScanningBinaryDocValuesTermInSetQuery small = termInSetQuery(1);
+        ScanningBinaryDocValuesTermInSetQuery large = termInSetQuery(termCount);
+
+        MaxClauseCountQueryVisitor smallVisitor = new MaxClauseCountQueryVisitor(IndexSearcher.getMaxClauseCount());
+        small.visit(smallVisitor);
+        MaxClauseCountQueryVisitor largeVisitor = new MaxClauseCountQueryVisitor(IndexSearcher.getMaxClauseCount());
+        large.visit(largeVisitor);
+
+        assertThat(
+            "ramBytesUsed must cover the packed terms and the automaton, not just the shallow query object",
+            large.ramBytesUsed(),
+            greaterThan(RamUsageEstimator.shallowSizeOf(large))
+        );
+        assertEquals("a TermInSet query must be charged its terms and automaton", large.ramBytesUsed(), largeVisitor.getEstimatedBytes());
+        assertEquals(1, largeVisitor.getNumClauses());
+        assertThat(
+            "the charge must grow with the number of terms in the set",
+            largeVisitor.getEstimatedBytes(),
+            greaterThan(smallVisitor.getEstimatedBytes())
+        );
+    }
+
+    private static ScanningBinaryDocValuesTermInSetQuery termInSetQuery(int termCount) {
+        List<BytesRef> terms = new ArrayList<>(termCount);
+        for (int i = 0; i < termCount; i++) {
+            terms.add(new BytesRef("value" + i));
+        }
+        return new ScanningBinaryDocValuesTermInSetQuery("field", terms, BinaryDocValuesFormat.SEPARATE_COUNT);
+    }
+
+    public void testLargeDisjunctionOfBinaryDocValuesScanClausesTripsBreakerBeforeSearch() {
+        long limit = 5_000L;
+        FakeCircuitBreaker breaker = new FakeCircuitBreaker(limit, 0L);
+        MaxClauseCountQueryVisitor visitor = new MaxClauseCountQueryVisitor(IndexSearcher.getMaxClauseCount(), breaker);
+
+        BooleanQuery.Builder bool = new BooleanQuery.Builder();
+        // One clause (~1 KB) fits under the limit, but ten clauses exceed it.
+        int clauses = 10;
+        for (int i = 0; i < clauses; i++) {
+            bool.add(
+                new ScanningBinaryDocValuesTermQuery("field", new BytesRef("value" + i), BinaryDocValuesFormat.SEPARATE_COUNT),
+                BooleanClause.Occur.SHOULD
+            );
+        }
+
+        expectThrows(CircuitBreakingException.class, () -> bool.build().visit(visitor));
+        assertTrue("a disjunction of binary DV scan clauses must trip the breaker", breaker.tripped);
     }
 
     public void testAccumulatesBytesAcrossAllLeavesInABooleanQuery() {
@@ -386,10 +464,7 @@ public class MaxClauseCountQueryVisitorTests extends ESTestCase {
     }
 
     public void testNoopCircuitBreakerNeverTrips() {
-        MaxClauseCountQueryVisitor visitor = new MaxClauseCountQueryVisitor(
-            IndexSearcher.getMaxClauseCount(),
-            new NoopCircuitBreaker(CircuitBreaker.REQUEST)
-        );
+        MaxClauseCountQueryVisitor visitor = new MaxClauseCountQueryVisitor(IndexSearcher.getMaxClauseCount(), NoopCircuitBreaker.INSTANCE);
         new AccountableTestQuery(Long.MAX_VALUE / 2).visit(visitor);
         assertEquals(Long.MAX_VALUE / 2, visitor.getEstimatedBytes());
     }

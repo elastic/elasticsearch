@@ -28,13 +28,31 @@ public class SecurityFeatures implements FeatureSpecification {
      */
     public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNTS = new NodeFeature("user_managed_service_accounts");
 
+    /**
+     * Gates recording who created or last changed a user-managed service account and when. The security index
+     * mapping is strict and gains the fields only once every node is on a version that declares them, so a write
+     * that carried them earlier would be rejected.
+     */
+    public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION = new NodeFeature("user_managed_service_account_attribution");
+
+    /**
+     * Gates storing the initials of a user-managed service account. As with attribution, the strict security index
+     * mapping gains the field only once every node declares it. Unlike attribution, the initials come from the caller,
+     * so a write that sets them is refused until then rather than stored without them. A full name is refused until
+     * then as well: its mapping already exists, but an older node replacing the account would leave it out of the
+     * update, so a full name set by a newer node would outlive the replacement.
+     */
+    public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_INITIALS = new NodeFeature("user_managed_service_account_initials");
+
     @Override
     public Set<NodeFeature> getFeatures() {
         return Set.of(
             QUERYABLE_BUILT_IN_ROLES_FEATURE,
             CERTIFICATE_IDENTITY_FIELD_FEATURE,
             SECURITY_STATS_ENDPOINT,
-            USER_MANAGED_SERVICE_ACCOUNTS
+            USER_MANAGED_SERVICE_ACCOUNTS,
+            USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION,
+            USER_MANAGED_SERVICE_ACCOUNT_INITIALS
         );
     }
 }

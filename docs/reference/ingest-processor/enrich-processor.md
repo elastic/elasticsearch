@@ -1,5 +1,8 @@
 ---
 navigation_title: "Enrich"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/enrich-processor.html
 ---
@@ -7,7 +10,7 @@ mapped_pages:
 # Enrich processor [enrich-processor]
 
 
-The `enrich` processor can enrich documents with data from another index. See [enrich data](docs-content://manage-data/ingest/transform-enrich/data-enrichment.md) section for more information about how to set this up.
+The `enrich` processor enriches documents with data from another index. Before using it in a pipeline, [create and run an enrich policy](docs-content://manage-data/ingest/transform-enrich/set-up-an-enrich-processor.md).
 
 $$$enrich-options$$$
 
@@ -26,3 +29,10 @@ $$$enrich-options$$$
 | `on_failure` | no | - | Handle failures for the processor. See [Handling pipeline failures](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md#handling-pipeline-failures). |
 | `tag` | no | - | Identifier for the processor. Useful for debugging and metrics. |
 
+::::{important}
+The enrich processor performs several operations and can affect the speed of your ingest pipeline. If you manage [node roles](/reference/elasticsearch/configuration-reference/node-settings.md) in {{stack}}, assign the ingest and data roles to the same nodes to minimize remote search operations.
+
+We strongly recommend testing and benchmarking your enrich processors before deploying them in production.
+
+We do not recommend using the enrich processor to append real-time data. The enrich processor works best with reference data that doesn’t change frequently.
+::::

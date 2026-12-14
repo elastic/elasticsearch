@@ -15,6 +15,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.SplittableDecompressionCodec;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Wraps a {@link StorageObject} and decompresses its stream via a {@link DecompressionCodec}.
@@ -45,9 +47,13 @@ final class DecompressingStorageObject implements StorageObject {
     private static final Logger logger = LogManager.getLogger(DecompressingStorageObject.class);
 
     /**
-     * Upper bound on the raw bytes {@link DecompressedStream} reads past the decoder's end-of-stream so the
-     * provider sees the end of the body, plus one byte to tell a longer tail apart. Matches the gzip codec's raw
-     * read buffer: a well-formed object has nothing left, so this only bounds the tail of a malformed one.
+     * Upper bound on leftover GET bytes that a provider {@code close()} still drains so the HTTP
+     * connection returns to the pool, and on the raw bytes {@link DecompressedStream} reads past the
+     * decoder's end-of-stream so the provider sees the end of the body (plus one byte to tell a longer
+     * tail apart). A larger leftover is aborted instead. Matches Hadoop S3A readahead and the gzip
+     * codec's raw read buffer: a well-formed object has nothing left, so the decoder drain only
+     * bounds the tail of a malformed one. Keep in sync with {@code TransientTypingInputStream}
+     * (different package; that class cannot import this package-private field).
      */
     static final int MAX_TRAILING_DRAIN_BYTES = 64 * 1024;
 
@@ -56,6 +62,10 @@ final class DecompressingStorageObject implements StorageObject {
 
     private final StorageObject delegate;
     private final DecompressionCodec codec;
+    /** Raw GET opened by {@link #newStream} before the decompressed wrapper is returned. */
+    private final AtomicReference<InputStream> inFlightRaw = new AtomicReference<>();
+    /** Set by {@link #close()}; a racing {@link #newStream} must drop the raw GET. */
+    private final AtomicBoolean closed = new AtomicBoolean();
     @Nullable
     private final CircuitBreaker breaker;
     private final int maxDecompressionRatio;
@@ -88,6 +98,16 @@ final class DecompressingStorageObject implements StorageObject {
             return splittable.decompressRange(range.rawDelegate(), range.offset(), range.offset() + range.length());
         }
         InputStream raw = delegate.newStream();
+        inFlightRaw.set(raw);
+        if (closed.get()) {
+            inFlightRaw.compareAndSet(raw, null);
+            try {
+                raw.close();
+            } catch (IOException e) {
+                throw new IOException("read cancelled", e);
+            }
+            throw new IOException("read cancelled");
+        }
         try {
             // Wrap raw in an uncloseable filter before handing it to the codec. The decompressor
             // (e.g. GZIPInputStream) cascades close() to the underlying stream; on providers like
@@ -97,17 +117,25 @@ final class DecompressingStorageObject implements StorageObject {
             UncloseableInputStream rawToCodec = new UncloseableInputStream(raw);
             InputStream decompressed = codec.decompress(rawToCodec, breaker);
             InputStream guarded = maxDecompressionRatio > 0
-                ? new LimitGuardInputStream(decompressed, delegate.knownLength(), rawToCodec, maxDecompressionRatio, codec.name())
+                ? new LimitGuardInputStream(
+                    decompressed,
+                    delegate.knownLength(),
+                    rawToCodec,
+                    maxDecompressionRatio,
+                    codec.name(),
+                    delegate.path()
+                )
                 : decompressed;
             return new DecompressedStream(guarded, raw, delegate, codec.name());
         } catch (IOException | RuntimeException e) {
             try {
-                // Abort rather than close so providers like S3 skip the draining connection teardown.
-                delegate.abortStream(raw);
+                raw.close();
             } catch (IOException suppressed) {
                 e.addSuppressed(suppressed);
             }
             throw e;
+        } finally {
+            inFlightRaw.compareAndSet(raw, null);
         }
     }
 
@@ -124,6 +152,44 @@ final class DecompressingStorageObject implements StorageObject {
                 + codec.name()
                 + ") does not support random access; use formats that read sequentially (e.g. CSV, NDJSON)"
         );
+    }
+
+    /** Gzip, zstd, lz4, brotli, snappy. bzip2 is splittable and keeps {@link #newStream()}. */
+    boolean streamOnlyCodec() {
+        return codec instanceof SplittableDecompressionCodec == false && codec instanceof IndexedDecompressionCodec == false;
+    }
+
+    /**
+     * Schema-sample open: a ranged prefix of the compressed object, decompressed from offset 0.
+     * {@link SchemaSampleStream#close()} drains the current compressed range; it does not inflate the tail.
+     */
+    InputStream openSchemaSample(long maxBytes) throws IOException {
+        if (closed.get()) {
+            throw new IOException("read cancelled");
+        }
+        RangedPrefixInputStream prefix = new RangedPrefixInputStream(delegate, maxBytes, () -> closed.get() == false);
+        try {
+            UncloseableInputStream rawToCodec = new UncloseableInputStream(prefix);
+            InputStream decompressed = codec.decompress(rawToCodec, breaker);
+            InputStream guarded = maxDecompressionRatio > 0
+                ? new LimitGuardInputStream(
+                    decompressed,
+                    delegate.knownLength(),
+                    rawToCodec,
+                    maxDecompressionRatio,
+                    codec.name(),
+                    delegate.path()
+                )
+                : decompressed;
+            return SchemaSampleStream.wrapping(guarded, prefix);
+        } catch (IOException | RuntimeException e) {
+            try {
+                prefix.abort();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
     }
 
     @Override
@@ -143,9 +209,27 @@ final class DecompressingStorageObject implements StorageObject {
         return READ_TO_END;
     }
 
+    /**
+     * Compressed delegate size when already known, else {@link StorageObject#READ_TO_END}.
+     * Streaming fill-buffer hint only — not decompressed EOF and not a substitute for {@link #knownLength()}.
+     */
+    long delegateKnownLength() {
+        return delegate.knownLength();
+    }
+
     @Override
     public String contentGeneration() {
         return delegate.contentGeneration();
+    }
+
+    @Override
+    public String version() {
+        return delegate.version();
+    }
+
+    @Override
+    public String probedVersion() {
+        return delegate.probedVersion();
     }
 
     @Override
@@ -179,44 +263,69 @@ final class DecompressingStorageObject implements StorageObject {
     }
 
     @Override
-    public void abortStream(InputStream stream) throws IOException {
-        if (stream instanceof DecompressedStream ds) {
-            // Close the decompressor first to release its small in-memory buffers (Inflater
-            // for gzip, ZstdInputStream native handle, etc.). Because the codec was given an
-            // UncloseableInputStream over raw, this close does not propagate to raw — so the
-            // subsequent delegate.abortStream(raw) can take the abort path (e.g. S3
-            // ResponseInputStream.abort()) instead of a draining close().
-            ds.releaseRaw(delegate);
+    public void close() throws IOException {
+        closed.set(true);
+        // Abort the GET first. gzip header init can be parked in raw.read() with leftover
+        // ≤64 KiB; closing that body would drain the stalled socket and delay the abort.
+        try {
+            delegate.close();
+        } finally {
+            InputStream raw = inFlightRaw.getAndSet(null);
+            if (raw != null) {
+                raw.close();
+            }
+        }
+    }
+
+    /**
+     * Aborts the raw GET without closing the decoder. Parse close runs on a different thread
+     * than the segmentator {@code read()}; closing gzip/zstd from that thread is a use-after-free.
+     * The segmentator's {@code close()}/{@link #abortStream} then releases the decoder on the
+     * thread that owns it. Does not claim {@link DecompressedStream}'s closed CAS.
+     */
+    void abortTransport(InputStream stream) throws IOException {
+        if (isDecompressedStream(stream)) {
+            abortRawTransport(stream);
             return;
         }
-        // Streams produced by splittable/indexed codecs (via decompressRange/decompressFrame)
-        // are opaque to us; their close() already releases whatever the codec opened internally.
-        // Splittable reads are bounded ranges, so drain-on-close is naturally bounded.
-        stream.close();
+        abortStream(stream);
+    }
+
+    /** True when {@code stream} is this class's decoder wrapper. Parse close must not {@code close()} it. */
+    static boolean isDecompressedStream(InputStream stream) {
+        return stream instanceof DecompressedStream;
+    }
+
+    /**
+     * Abort the raw GET of a {@link DecompressedStream} without closing the decoder. No-op when
+     * {@code stream} is not that wrapper. Safe when parse close has no {@link StorageObject}: the
+     * wrapper still owns the raw stream.
+     */
+    static void abortRawTransport(InputStream stream) throws IOException {
+        if (stream instanceof DecompressedStream ds) {
+            ds.abortRawOnly();
+        }
     }
 
     /**
      * Bundles the decompressed stream with the raw delegate stream it was built from so
-     * {@link #abortStream(InputStream)} can route the abort to the raw stream — which is where
-     * providers like S3 perform the connection-discard via {@code Abortable.abort()}.
+     * {@link #close()} can close the raw stream — the leaf decides drain vs drop.
      * <p>
-     * Release always ends with an abort of the raw GET, but what that abort does depends on how the
+     * Release always ends with close of the raw GET, but what that close does depends on how the
      * read ended:
      * <ul>
      *   <li>Stopped early (LIMIT, cancellation, schema sample, error): the raw body still has unread
      *   bytes. Gzip/zstd/lz4/brotli text files are one whole-object GET, so discarding the connection
      *   is cheaper than draining them.</li>
      *   <li>Read to the decoder's end-of-stream: the raw body is (normally) exhausted, but whether the
-     *   provider has seen its end depends on the decoder. Zstd reads its input until {@code -1}. The JDK
-     *   gzip decoder depends on the JDK version: on JDK 21, 22 and 27+ it only probes for a next member when
-     *   {@code available() > 0}, so at the end of a network body it stops after the trailer without that
-     *   read, Apache HttpClient still holds the connection, and the abort would destroy it. JDK 23 to 26
-     *   always probe, which reads the body to {@code -1} themselves. Reading raw to its end first (bounded
-     *   by {@link #MAX_TRAILING_DRAIN_BYTES}) returns the connection to the pool and turns the abort into a
-     *   no-op whichever JDK runs, so do not drop it because the gzip tests pass without it on JDK 23 to
-     *   26.</li>
+     *   provider has seen its end depends on the decoder. Zstd and the gzip codec (which does not use the JDK
+     *   {@code GZIPInputStream}, see elastic/esql-planning#2121) read their input until {@code -1}. A decoder that
+     *   stops without that read leaves Apache HttpClient holding the connection, and the abort would destroy it.
+     *   Reading raw to its end first (bounded by {@link #MAX_TRAILING_DRAIN_BYTES}) returns the connection to the
+     *   pool and turns the abort into a no-op for any decoder, so do not drop it because the gzip and zstd tests
+     *   pass without it.</li>
      * </ul>
-     * Idempotent with {@link DecompressingStorageObject#abortStream(InputStream)}.
+     * Idempotent with {@link DecompressedStream#close()}.
      */
     private static final class DecompressedStream extends FilterInputStream {
         private final InputStream raw;
@@ -269,6 +378,14 @@ final class DecompressingStorageObject implements StorageObject {
         }
 
         /**
+         * Aborts the raw GET without closing the decoder or claiming {@link #closed}. Safe to
+         * call from parse close while the segmentator is still in {@code in.read()}.
+         */
+        void abortRawOnly() throws IOException {
+            rawOwner.abortStream(raw);
+        }
+
+        /**
          * Closes the codec then aborts {@code raw} through {@code owner}. No-op after the first
          * successful call so {@code close()} and {@code abortStream} are interchangeable.
          */
@@ -290,7 +407,7 @@ final class DecompressingStorageObject implements StorageObject {
             try {
                 // Unconditional: after a drain that reached the end of the body the provider has already
                 // pooled the connection and this is a no-op; otherwise it discards the connection.
-                owner.abortStream(raw);
+                raw.close();
             } catch (Exception e) {
                 if (primary == null) {
                     if (e instanceof IOException ioe) {
@@ -347,16 +464,15 @@ final class DecompressingStorageObject implements StorageObject {
                 // The drain is best effort, but an Error must not skip the abort: the raw stream would never be
                 // closed and its concurrency permit would never be released.
                 try {
-                    owner.abortStream(raw);
+                    raw.close();
                 } catch (Exception abortFailure) {
                     e.addSuppressed(abortFailure);
                 }
                 throw e;
             }
             if (trailing > 0) {
-                // Bytes after the decoder's end-of-stream are not decoded. For gzip this is either trailing
-                // padding/garbage or further members the JDK decoder did not detect because its next-member probe
-                // only runs when the raw stream reports available() > 0.
+                // Bytes after the decoder's end-of-stream are not decoded. The gzip codec rejects them itself (apart
+                // from zero padding), so this is reached by codecs that do not read their input to its end.
                 logger.debug(
                     "[{}] has [{}]{} undecoded bytes after the [{}] decoder's end of stream",
                     rawOwner.path(),
@@ -381,10 +497,18 @@ final class DecompressingStorageObject implements StorageObject {
         private final UncloseableInputStream raw;
         private final int maxRatio;
         private final String settingKey;
+        private final StoragePath path;
         private long decompressedRead = 0;
         private long limit = INITIAL_LIMIT;
 
-        LimitGuardInputStream(InputStream decompressed, long compressedSize, UncloseableInputStream raw, int maxRatio, String codecName) {
+        LimitGuardInputStream(
+            InputStream decompressed,
+            long compressedSize,
+            UncloseableInputStream raw,
+            int maxRatio,
+            String codecName,
+            StoragePath path
+        ) {
             super(decompressed);
             Check.isTrue(maxRatio > 0, "LimitGuardInputStream requires a positive ratio; use the plain stream for unlimited decompression");
             this.compressedSize = compressedSize;
@@ -393,6 +517,7 @@ final class DecompressingStorageObject implements StorageObject {
             this.settingKey = "zstd".equals(codecName)
                 ? ExternalSourceSettings.MAX_DECOMPRESSION_RATIO_ZSTD.getKey()
                 : ExternalSourceSettings.MAX_DECOMPRESSION_RATIO.getKey();
+            this.path = path;
         }
 
         @Override
@@ -434,15 +559,24 @@ final class DecompressingStorageObject implements StorageObject {
                 }
                 limit = effective * maxRatio;
                 if (decompressedRead > limit) {
-                    throw new ExternalClientException(
-                        "decompression limit exceeded: decompressed {} bytes, limit is {} bytes "
-                            + "(ratio limit {}:1 × compressed bytes); reduce the object's compression ratio "
-                            + "or set [{}] to a higher value or 0 to disable",
-                        decompressedRead,
-                        limit,
-                        maxRatio,
-                        settingKey
+                    ExternalClientException ex = new ExternalClientException(
+                        ExternalException.Condition.MALFORMED_DATA,
+                        path,
+                        "decompression-limit",
+                        ""
                     );
+                    ex.setDetail(
+                        String.format(
+                            java.util.Locale.ROOT,
+                            "decompressed %d bytes, limit is %d bytes (ratio limit %d:1 × compressed bytes); "
+                                + "reduce the object's compression ratio or set [%s] to a higher value or 0 to disable",
+                            decompressedRead,
+                            limit,
+                            maxRatio,
+                            settingKey
+                        )
+                    );
+                    throw ex;
                 }
             }
         }
@@ -458,7 +592,7 @@ final class DecompressingStorageObject implements StorageObject {
      * {@code InflaterInputStream.close()} ends the {@code Inflater} and only then calls
      * {@code in.close()}. Because the underlying {@code close()} here is a no-op, codec
      * cleanup still runs; only connection release is deferred to the owner via
-     * {@link DecompressingStorageObject#abortStream(InputStream)} or {@link DecompressedStream#close()}.
+     * {@link DecompressedStream#close()}.
      * <p>
      * Also counts the compressed bytes the codec consumes, which {@link LimitGuardInputStream}
      * uses when the object's size is not known up front.

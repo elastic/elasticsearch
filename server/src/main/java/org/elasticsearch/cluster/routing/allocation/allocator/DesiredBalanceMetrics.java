@@ -13,12 +13,12 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.NodeAllocationStatsAndWeightsCalculator.NodeAllocationStatsAndWeight;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
-import org.elasticsearch.telemetry.metric.DoubleWithAttributes;
+import org.elasticsearch.telemetry.metric.DoubleAsyncMeasurement;
+import org.elasticsearch.telemetry.metric.LongAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.LongGauge;
-import org.elasticsearch.telemetry.metric.LongWithAttributes;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -114,6 +114,63 @@ public class DesiredBalanceMetrics {
     public static final String COMPUTATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.computations.time";
     public static final String RECONCILIATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.reconciliations.time";
 
+    // Per-computation histograms, each recorded with an "es_computation_reason" attribute (see DesiredBalance.ComputationFinishReason).
+    public static final String COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME = "es.allocator.desired_balance.computation.duration.histogram";
+    public static final String COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME =
+        "es.allocator.desired_balance.computation.iterations.histogram";
+    public static final String COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME =
+        "es.allocator.desired_balance.computation.shard_moves.histogram";
+    public static final String COMPUTATION_REASON_ATTRIBUTE = "es_computation_reason";
+    /**
+     * Explicit shard move buckets so that computations that made no moves (0) are distinguishable from those that made one. Computations
+     * are not expected to exceed 50,000 moves.
+     */
+    static final List<Long> COMPUTATION_SHARD_MOVES_BUCKETS = List.of(
+        0L,
+        1L,
+        2L,
+        5L,
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_500L,
+        5_000L,
+        10_000L,
+        25_000L,
+        50_000L
+    );
+    /**
+     * Explicit duration buckets because the default ladder tops out at about 131 seconds
+     * Upper bounds in ms: 10ms to 6h, denser below 60s where most computations finish.
+     */
+    static final List<Long> COMPUTATION_DURATION_BUCKETS_MILLIS = List.of(
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_000L,
+        5_000L,
+        10_000L,
+        20_000L,
+        30_000L,
+        45_000L,
+        60_000L,
+        120_000L,
+        300_000L,
+        600_000L,
+        1_800_000L,
+        3_600_000L,
+        10_800_000L,
+        21_600_000L
+    );
+
     // Desired balance node metrics.
     public static final String DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME = "es.allocator.desired_balance.allocations.node_weight.current";
     public static final String DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME =
@@ -152,6 +209,9 @@ public class DesiredBalanceMetrics {
         Map.of()
     );
     private final LongGauge writeLoadDeciderMaxQueueLatencyGauge;
+    private final LongHistogram computationDurationHistogram;
+    private final LongHistogram computationIterationsHistogram;
+    private final LongHistogram computationShardMovesHistogram;
 
     private volatile DesiredBalanceStats desiredBalanceStats = DesiredBalanceStats.ZERO;
 
@@ -178,129 +238,158 @@ public class DesiredBalanceMetrics {
             "max latency for write load decider",
             "ms"
         );
-        meterRegistry.registerLongsAsyncGauge(
+        this.computationDurationHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            "Wall-clock time of a desired balance computation, by the reason it finished",
+            "ms",
+            COMPUTATION_DURATION_BUCKETS_MILLIS
+        );
+        this.computationIterationsHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            "Number of iterations of a desired balance computation, by the reason it finished",
+            "unit"
+        );
+        this.computationShardMovesHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            "Number of shard moves a desired balance computation made relative to the previous desired balance, "
+                + "by the reason it finished",
+            "unit",
+            COMPUTATION_SHARD_MOVES_BUCKETS
+        );
+        meterRegistry.registerLongAsyncGauge(
             UNASSIGNED_SHARDS_METRIC_NAME,
             "Current number of unassigned shards",
             "{shard}",
-            this::getUnassignedShardsMetrics
+            this::recordUnassignedShardsMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             TOTAL_SHARDS_METRIC_NAME,
             "Total number of shards",
             "{shard}",
-            this::getTotalAllocationsMetrics
+            this::recordTotalAllocationsMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             UNDESIRED_ALLOCATION_COUNT_METRIC_NAME,
             "Total number of shards allocated on undesired nodes excluding shutting down nodes",
             "{shard}",
-            this::getUndesiredAllocationsExcludingShuttingDownNodesMetrics
+            this::recordUndesiredAllocationsExcludingShuttingDownNodesMetrics
         );
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             UNDESIRED_ALLOCATION_RATIO_METRIC_NAME,
             "Ratio of undesired allocations to shard count excluding shutting down nodes",
             "1",
-            this::getUndesiredAllocationsRatioMetrics
+            this::recordUndesiredAllocationsRatioMetrics
         );
 
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             COMPUTATIONS_SUBMITTED_METRIC_NAME,
             "Total number of desired balance computations submitted on this elected master",
             "unit",
-            this::getComputationSubmittedMetrics
+            this::recordComputationSubmittedMetrics
         );
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             COMPUTATIONS_EXECUTED_METRIC_NAME,
             "Total number of desired balance computations executed on this elected master",
             "unit",
-            this::getComputationExecutedMetrics
+            this::recordComputationExecutedMetrics
         );
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             COMPUTATIONS_CONVERGED_METRIC_NAME,
             "Total number of desired balance computations that converged on this elected master",
             "unit",
-            this::getComputationConvergedMetrics
+            this::recordComputationConvergedMetrics
         );
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             COMPUTATIONS_ITERATIONS_METRIC_NAME,
             "Total iterations across desired balance computations on this elected master",
             "unit",
-            this::getComputationIterationsMetrics
+            this::recordComputationIterationsMetrics
         );
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             COMPUTATIONS_TIME_METRIC_NAME,
             "Cumulative wall-clock time spent in desired balance computation on this elected master",
             "ms",
-            this::getCumulativeComputationTimeMillisMetrics
+            this::recordCumulativeComputationTimeMillisMetrics
         );
-        meterRegistry.registerLongsAsyncCounter(
+        meterRegistry.registerLongAsyncCounter(
             RECONCILIATIONS_TIME_METRIC_NAME,
             "Cumulative wall-clock time spent reconciling toward the desired balance on this elected master",
             "ms",
-            this::getCumulativeReconciliationTimeMillisMetrics
+            this::recordCumulativeReconciliationTimeMillisMetrics
         );
 
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME,
             "Weight of nodes in the computed desired balance",
             "unit",
-            this::getDesiredBalanceNodeWeightMetrics
+            this::recordDesiredBalanceNodeWeightMetrics
         );
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             DESIRED_BALANCE_NODE_WRITE_LOAD_METRIC_NAME,
             "Write load of nodes in the computed desired balance",
             "threads",
-            this::getDesiredBalanceNodeWriteLoadMetrics
+            this::recordDesiredBalanceNodeWriteLoadMetrics
         );
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             DESIRED_BALANCE_NODE_DISK_USAGE_METRIC_NAME,
             "Disk usage of nodes in the computed desired balance",
             "bytes",
-            this::getDesiredBalanceNodeDiskUsageMetrics
+            this::recordDesiredBalanceNodeDiskUsageMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME,
             "Shard count of nodes in the computed desired balance",
             "unit",
-            this::getDesiredBalanceNodeShardCountMetrics
+            this::recordDesiredBalanceNodeShardCountMetrics
         );
 
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             CURRENT_NODE_WEIGHT_METRIC_NAME,
             "The weight of nodes based on the current allocation state",
             "unit",
-            this::getCurrentNodeWeightMetrics
+            this::recordCurrentNodeWeightMetrics
         );
-        meterRegistry.registerDoublesAsyncGauge(
+        meterRegistry.registerDoubleAsyncGauge(
             CURRENT_NODE_WRITE_LOAD_METRIC_NAME,
             "The current write load of nodes",
             "threads",
-            this::getCurrentNodeWriteLoadMetrics
+            this::recordCurrentNodeWriteLoadMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             CURRENT_NODE_DISK_USAGE_METRIC_NAME,
             "The current disk usage of nodes",
             "bytes",
-            this::getCurrentNodeDiskUsageMetrics
+            this::recordCurrentNodeDiskUsageMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             CURRENT_NODE_SHARD_COUNT_METRIC_NAME,
             "The current shard count of nodes",
             "unit",
-            this::getCurrentNodeShardCountMetrics
+            this::recordCurrentNodeShardCountMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             CURRENT_NODE_FORECASTED_DISK_USAGE_METRIC_NAME,
             "The current forecasted disk usage of nodes",
             "bytes",
-            this::getCurrentNodeForecastedDiskUsageMetrics
+            this::recordCurrentNodeForecastedDiskUsageMetrics
         );
-        meterRegistry.registerLongsAsyncGauge(
+        meterRegistry.registerLongAsyncGauge(
             CURRENT_NODE_UNDESIRED_SHARD_COUNT_METRIC_NAME,
             "The current undesired shard count of nodes",
             "unit",
-            this::getCurrentNodeUndesiredShardCountMetrics
+            this::recordCurrentNodeUndesiredShardCountMetrics
         );
+    }
+
+    /**
+     * Records the outcome of one desired balance computation, attributed with the reason it finished so that the distributions can be
+     * broken down by it.
+     */
+    void recordComputation(DesiredBalance.ComputationFinishReason reason, long durationMillis, long iterations, long shardMoves) {
+        final var attributes = Map.<String, Object>of(COMPUTATION_REASON_ATTRIBUTE, reason.name());
+        computationDurationHistogram.record(durationMillis, attributes);
+        computationIterationsHistogram.record(iterations, attributes);
+        computationShardMovesHistogram.record(shardMoves, attributes);
     }
 
     public LongGauge getWriteLoadDeciderMaxQueueLatencyGauge() {
@@ -335,188 +424,164 @@ public class DesiredBalanceMetrics {
         return desiredBalanceStats;
     }
 
-    private List<LongWithAttributes> getUnassignedShardsMetrics() {
-        return getIfPublishing(AllocationStats::unassignedShards);
+    private void recordUnassignedShardsMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishing(AllocationStats::unassignedShards, measurement);
     }
 
-    private List<DoubleWithAttributes> getDesiredBalanceNodeWeightMetrics() {
+    private void recordDesiredBalanceNodeWeightMetrics(DoubleAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = weightStatsPerNodeRef.get();
-        List<DoubleWithAttributes> doubles = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            var stat = stats.get(node);
-            doubles.add(new DoubleWithAttributes(stat.nodeWeight(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).nodeWeight(), getNodeAttributes(node));
         }
-        return doubles;
     }
 
-    private List<DoubleWithAttributes> getDesiredBalanceNodeWriteLoadMetrics() {
+    private void recordDesiredBalanceNodeWriteLoadMetrics(DoubleAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = weightStatsPerNodeRef.get();
-        List<DoubleWithAttributes> doubles = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            doubles.add(new DoubleWithAttributes(stats.get(node).writeLoad(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).writeLoad(), getNodeAttributes(node));
         }
-        return doubles;
     }
 
-    private List<DoubleWithAttributes> getDesiredBalanceNodeDiskUsageMetrics() {
+    private void recordDesiredBalanceNodeDiskUsageMetrics(DoubleAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = weightStatsPerNodeRef.get();
-        List<DoubleWithAttributes> doubles = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            doubles.add(new DoubleWithAttributes(stats.get(node).diskUsageInBytes(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).diskUsageInBytes(), getNodeAttributes(node));
         }
-        return doubles;
     }
 
-    private List<LongWithAttributes> getDesiredBalanceNodeShardCountMetrics() {
+    private void recordDesiredBalanceNodeShardCountMetrics(LongAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = weightStatsPerNodeRef.get();
-        List<LongWithAttributes> values = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            values.add(new LongWithAttributes(stats.get(node).shardCount(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).shardCount(), getNodeAttributes(node));
         }
-        return values;
     }
 
-    private List<LongWithAttributes> getCurrentNodeDiskUsageMetrics() {
+    private void recordCurrentNodeDiskUsageMetrics(LongAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<LongWithAttributes> values = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            values.add(new LongWithAttributes(stats.get(node).currentDiskUsage(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).currentDiskUsage(), getNodeAttributes(node));
         }
-        return values;
     }
 
-    private List<DoubleWithAttributes> getCurrentNodeWriteLoadMetrics() {
+    private void recordCurrentNodeWriteLoadMetrics(DoubleAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<DoubleWithAttributes> doubles = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            doubles.add(new DoubleWithAttributes(stats.get(node).forecastedIngestLoad(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).forecastedIngestLoad(), getNodeAttributes(node));
         }
-        return doubles;
     }
 
-    private List<LongWithAttributes> getCurrentNodeShardCountMetrics() {
+    private void recordCurrentNodeShardCountMetrics(LongAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<LongWithAttributes> values = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            values.add(new LongWithAttributes(stats.get(node).shards(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).shards(), getNodeAttributes(node));
         }
-        return values;
     }
 
-    private List<LongWithAttributes> getCurrentNodeForecastedDiskUsageMetrics() {
+    private void recordCurrentNodeForecastedDiskUsageMetrics(LongAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<LongWithAttributes> values = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            values.add(new LongWithAttributes(stats.get(node).forecastedDiskUsage(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).forecastedDiskUsage(), getNodeAttributes(node));
         }
-        return values;
     }
 
-    private List<LongWithAttributes> getCurrentNodeUndesiredShardCountMetrics() {
+    private void recordCurrentNodeUndesiredShardCountMetrics(LongAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<LongWithAttributes> values = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            values.add(new LongWithAttributes(stats.get(node).undesiredShards(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).undesiredShards(), getNodeAttributes(node));
         }
-        return values;
     }
 
-    private List<DoubleWithAttributes> getCurrentNodeWeightMetrics() {
+    private void recordCurrentNodeWeightMetrics(DoubleAsyncMeasurement measurement) {
         if (nodeIsMaster == false) {
-            return List.of();
+            return;
         }
         var stats = allocationStatsPerNodeRef.get();
-        List<DoubleWithAttributes> doubles = new ArrayList<>(stats.size());
         for (var node : stats.keySet()) {
-            doubles.add(new DoubleWithAttributes(stats.get(node).currentNodeWeight(), getNodeAttributes(node)));
+            measurement.record(stats.get(node).currentNodeWeight(), getNodeAttributes(node));
         }
-        return doubles;
     }
 
     private Map<String, Object> getNodeAttributes(DiscoveryNode node) {
         return Map.of("node_id", node.getId(), "node_name", node.getName());
     }
 
-    private List<LongWithAttributes> getTotalAllocationsMetrics() {
-        return getIfPublishing(AllocationStats::totalAllocations);
+    private void recordTotalAllocationsMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishing(AllocationStats::totalAllocations, measurement);
     }
 
-    private List<LongWithAttributes> getUndesiredAllocationsExcludingShuttingDownNodesMetrics() {
-        return getIfPublishing(AllocationStats::undesiredAllocationsExcludingShuttingDownNodes);
+    private void recordUndesiredAllocationsExcludingShuttingDownNodesMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishing(AllocationStats::undesiredAllocationsExcludingShuttingDownNodes, measurement);
     }
 
-    private List<LongWithAttributes> getIfPublishing(ToLongFunction<AllocationStats> value) {
+    private void recordIfPublishing(ToLongFunction<AllocationStats> value, LongAsyncMeasurement measurement) {
         var currentStats = lastReconciliationAllocationStats;
         if (nodeIsMaster && currentStats != EMPTY_ALLOCATION_STATS) {
-            return List.of(new LongWithAttributes(value.applyAsLong(currentStats)));
+            measurement.record(value.applyAsLong(currentStats));
         }
-        return List.of();
     }
 
-    private List<DoubleWithAttributes> getUndesiredAllocationsRatioMetrics() {
+    private void recordUndesiredAllocationsRatioMetrics(DoubleAsyncMeasurement measurement) {
         var currentStats = lastReconciliationAllocationStats;
         if (nodeIsMaster && currentStats != EMPTY_ALLOCATION_STATS) {
-            return List.of(new DoubleWithAttributes(currentStats.undesiredAllocationsRatio()));
+            measurement.record(currentStats.undesiredAllocationsRatio());
         }
-        return List.of();
     }
 
-    private List<LongWithAttributes> getComputationSubmittedMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationSubmitted);
+    private void recordComputationSubmittedMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationSubmitted, measurement);
     }
 
-    private List<LongWithAttributes> getComputationExecutedMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationExecuted);
+    private void recordComputationExecutedMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationExecuted, measurement);
     }
 
-    private List<LongWithAttributes> getComputationConvergedMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationConverged);
+    private void recordComputationConvergedMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationConverged, measurement);
     }
 
-    private List<LongWithAttributes> getComputationIterationsMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationIterations);
+    private void recordComputationIterationsMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::computationIterations, measurement);
     }
 
-    private List<LongWithAttributes> getCumulativeComputationTimeMillisMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::cumulativeComputationTime);
+    private void recordCumulativeComputationTimeMillisMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::cumulativeComputationTime, measurement);
     }
 
-    private List<LongWithAttributes> getCumulativeReconciliationTimeMillisMetrics() {
-        return getIfPublishingDesiredBalanceStats(DesiredBalanceStats::cumulativeReconciliationTime);
+    private void recordCumulativeReconciliationTimeMillisMetrics(LongAsyncMeasurement measurement) {
+        recordIfPublishingDesiredBalanceStats(DesiredBalanceStats::cumulativeReconciliationTime, measurement);
     }
 
-    private List<LongWithAttributes> getIfPublishingDesiredBalanceStats(ToLongFunction<DesiredBalanceStats> value) {
+    private void recordIfPublishingDesiredBalanceStats(ToLongFunction<DesiredBalanceStats> value, LongAsyncMeasurement measurement) {
         if (nodeIsMaster && lastReconciliationAllocationStats != EMPTY_ALLOCATION_STATS) {
-            return List.of(new LongWithAttributes(value.applyAsLong(desiredBalanceStats)));
+            measurement.record(value.applyAsLong(desiredBalanceStats));
         }
-        return List.of();
     }
 
     /**

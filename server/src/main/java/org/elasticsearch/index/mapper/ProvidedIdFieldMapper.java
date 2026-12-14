@@ -22,9 +22,12 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.FieldDataContext;
@@ -50,6 +53,7 @@ import org.elasticsearch.sourcebatch.MappedColumns;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -65,44 +69,66 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
             + "If you require sorting or aggregating on this field you should also include the id in the "
             + "body of your documents, and map this field as a keyword field that has [doc_values] enabled";
 
-    public static final ProvidedIdFieldMapper DOCUMENT_ID = new ProvidedIdFieldMapper(Mode.DOCUMENT, false);
-    static final ProvidedIdFieldMapper DOCUMENT_ID_DEFAULT_COLUMNAR = new ProvidedIdFieldMapper(Mode.DOCUMENT, true);
-    static final ProvidedIdFieldMapper COLUMNAR_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR, false);
-    static final ProvidedIdFieldMapper COLUMNAR_ID_DEFAULT_COLUMNAR = new ProvidedIdFieldMapper(Mode.COLUMNAR, true);
+    public static final ProvidedIdFieldMapper DOCUMENT_ID = new ProvidedIdFieldMapper(Mode.DOCUMENT);
+    static final ProvidedIdFieldMapper COLUMNAR_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR);
 
     /**
-     * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} mapping parameter.
+     * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} and {@code bloom_filter} mapping parameters.
      */
     public static class Builder extends MetadataFieldMapper.Builder {
 
         private final Parameter<Mode> mode;
-        private final boolean columnarIdByDefault;
+        // Null if not set. The codec then selects the default.
+        private final Parameter<Boolean> bloomFilter = new Parameter<Boolean>(
+            "bloom_filter",
+            false,
+            () -> null,
+            (n, c, o) -> XContentMapValues.nodeBooleanValue(o),
+            (b, n, v) -> b.field(n, v),
+            v -> v == null ? "unset" : v.toString()
+        ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
+            .requiresFeatures(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
 
         Builder(boolean columnarIdByDefault) {
             super(NAME);
             mode = Parameter.enumParam(
                 "mode",
                 false,
-                m -> ((ProvidedIdFieldMapper) m).mode,
                 (Supplier<Mode>) () -> columnarIdByDefault ? Mode.COLUMNAR : Mode.DOCUMENT,
                 Mode.class
             );
-            this.columnarIdByDefault = columnarIdByDefault;
         }
 
         @Override
         protected Parameter<?>[] getParameters() {
-            return new Parameter<?>[] { mode };
+            return new Parameter<?>[] { mode, bloomFilter };
+        }
+
+        @Override
+        protected void mergeFromBuilder(FieldMapper.Builder incoming, Conflicts conflicts, MapperMergeContext mergeContext) {
+            // A mapping update keeps the current value of each parameter that it omits.
+            Builder incomingId = (Builder) incoming;
+            if (incomingId.mode.isSet() == false) {
+                incomingId.mode.setValue(mode.getValue());
+            }
+            if (incomingId.bloomFilter.isSet() == false) {
+                incomingId.bloomFilter.setValue(bloomFilter.getValue());
+            }
+            super.mergeFromBuilder(incoming, conflicts, mergeContext);
         }
 
         @Override
         public MetadataFieldMapper build() {
             var mode = this.mode.getValue();
+            var bloomFilter = this.bloomFilter.getValue();
+            if (bloomFilter != null) {
+                return new ProvidedIdFieldMapper(mode, bloomFilter);
+            }
             switch (mode) {
                 case COLUMNAR:
-                    return columnarIdByDefault ? COLUMNAR_ID_DEFAULT_COLUMNAR : COLUMNAR_ID;
+                    return COLUMNAR_ID;
                 case DOCUMENT:
-                    return columnarIdByDefault ? DOCUMENT_ID_DEFAULT_COLUMNAR : DOCUMENT_ID;
+                    return DOCUMENT_ID;
                 default:
                     throw new IllegalArgumentException("Unsupported id field mode [" + mode + "]");
             }
@@ -312,12 +338,17 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     }
 
     private final Mode mode;
-    private final boolean columnarIdByDefault;
+    @Nullable
+    private final Boolean bloomFilter;
 
-    public ProvidedIdFieldMapper(Mode mode, boolean columnarIdByDefault) {
+    public ProvidedIdFieldMapper(Mode mode) {
+        this(mode, null);
+    }
+
+    private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter) {
         super(mode == Mode.COLUMNAR ? new ColumnarIdFieldType() : new IdFieldType());
         this.mode = mode;
-        this.columnarIdByDefault = columnarIdByDefault;
+        this.bloomFilter = bloomFilter;
     }
 
     @Override
@@ -326,7 +357,17 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    public StringColumnOptions columnarStringOptions() {
+        return mode == Mode.COLUMNAR ? COLUMNAR_STRING_OPTIONS : null;
+    }
+
+    @Override
+    public Boolean bloomFilter() {
+        return bloomFilter;
+    }
+
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return true;
     }
 
@@ -339,16 +380,14 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     }
 
     @Override
-    public void postColumnarParse(BatchMappingContext context) throws IOException {
-        super.postColumnarParse(context);
-        // TODO: Need to implement the id propagation to non-root documents when we support nested fields.
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        Builder builder = new Builder(columnarIdByDefault);
-        builder.init(this);
-        return builder;
+    public void postColumnarParseNested(BatchMappingContext nestedChildren) {
+        // Mirror createNestedContext and postParse: a nested document has the id as an indexed term, so that an update or a delete of
+        // the root document by _id reaches its children, and in columnar mode also as binary doc values, as Lucene needs the same
+        // fields in all the documents of a block.
+        nestedChildren.addColumn(MappedColumns.binaryColumn(nestedChildren.uids(), NAME, StringField.TYPE_NOT_STORED));
+        if (mode == Mode.COLUMNAR) {
+            nestedChildren.addColumn(MappedColumns.binaryColumn(nestedChildren.uids(), NAME, BinaryDocValuesField.TYPE));
+        }
     }
 
     @Override

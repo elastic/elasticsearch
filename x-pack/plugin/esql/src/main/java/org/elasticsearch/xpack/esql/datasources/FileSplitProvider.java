@@ -8,18 +8,25 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -27,24 +34,42 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.AbstractStringPattern;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.core.util.Check;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.glob.DiscoveredFilesLimitException;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
+import org.elasticsearch.xpack.esql.datasources.spi.Configured;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.FrameIndex;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader.SplitRange;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
@@ -54,7 +79,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplittableDecompressionCodec
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
-import org.elasticsearch.xpack.esql.datasources.spi.ThreadCpuTimer;
 import org.elasticsearch.xpack.esql.datasources.utils.BoundedParallelGather;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -62,6 +86,11 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGrea
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.AutomataMatch;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -74,6 +103,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -104,6 +134,8 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntPredicate;
+import java.util.function.Supplier;
 
 /**
  * Default {@link SplitProvider} for file-based sources.
@@ -143,6 +175,14 @@ import java.util.function.BooleanSupplier;
 public class FileSplitProvider implements SplitProvider {
 
     private static final Logger LOGGER = LogManager.getLogger(FileSplitProvider.class);
+
+    /**
+     * A node before this version cannot bind a headered CSV/TSV split past the file's first byte by the file's header,
+     * so below it such files stay one whole-file split.
+     */
+    static final TransportVersion ESQL_EXTERNAL_TEXT_HEADER_EVERY_SPLIT = TransportVersion.fromName(
+        "esql_external_text_header_every_split"
+    );
 
     /**
      * In-flight {@link FileTask} shells for this provider. One discovery runs at a time.
@@ -224,7 +264,7 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema
+        @Nullable List<DatasetField> readSchema
     ) {
         return FileSplit.withReadSchema(
             "file",
@@ -239,8 +279,52 @@ public class FileSplitProvider implements SplitProvider {
         );
     }
 
+    /**
+     * How many survivors get a footer/probe plan under a filtered LIMIT. The rest become whole-file
+     * splits with no object-store I/O. Wave size is {@code taskConcurrency}: that is how many
+     * drivers the planner will start, so extra footers would not add parallelism. Text has no
+     * footer to skip, so a wave would only collapse range splits and cut drivers; text keeps the
+     * full survivor count. Splittable compressed text (bzip2) still waves: planning scans each
+     * object end to end for block boundaries. A null reader (unresolved format) also skips the
+     * wave, which is the conservative direction: everything gets planned, as before #165532.
+     */
+    static int filteredLimitPlanWave(SplitDiscoveryContext context, int survivorCount, FormatReader reader) {
+        if (context.filteredLimit() == false || survivorCount <= 0) {
+            return survivorCount;
+        }
+        boolean wave = reader instanceof RangeAwareFormatReader
+            || reader instanceof CompressionDelegatingFormatReader wrapping && wrapping.codec() instanceof SplittableDecompressionCodec;
+        if (wave == false) {
+            return survivorCount;
+        }
+        return Math.min(survivorCount, Math.max(1, context.taskConcurrency()));
+    }
+
+    private PlanResult wholeFilePlanResult(SurvivorBatch batch, int slot) {
+        ResolvedFile file = resolveSurvivor(batch, slot);
+        return new PlanResult.Splits(
+            List.of(
+                wholeFileSplit(
+                    file.filePath(),
+                    file.fileLength(),
+                    file.format(),
+                    file.config(),
+                    file.partitionValues(),
+                    file.columnMapping(),
+                    file.readSchema()
+                )
+            )
+        );
+    }
+
     static final String RANGE_SPLIT_KEY = "_range_split";
     static final String FILE_LENGTH_KEY = "_file_length";
+    /**
+     * The object version the listing reported for the split's file, carried in the split's config as the file length
+     * is. A reader on a data node addresses the same footer-cache entry as the coordinator through it. An absent key
+     * means unversioned, which is correct on its own: the footer is then read from storage and not cached.
+     */
+    static final String FILE_VERSION_KEY = "_file_version";
     public static final String CONFIG_TARGET_SPLIT_SIZE = "target_split_size";
 
     /**
@@ -250,7 +334,8 @@ public class FileSplitProvider implements SplitProvider {
      * records outgrow the default raises it here and every query over that dataset resolves the offsets the
      * default lost.
      * <p>
-     * It bounds the probes of a strided scan (NDJSON, plain CSV/TSV). Quoted or escaped CSV/TSV is not probed at
+     * It bounds the probes of a strided scan (NDJSON, plain CSV/TSV, and quoted or escaped CSV/TSV not declared
+     * {@code multiline_fields: true}). Quoted or escaped CSV/TSV declared {@code multiline_fields: true} is not probed at
      * a fixed offset at all but walked, and what bounds that walk is the splitter's own convergence window
      * together with {@code external_max_record_size}; neither of those is this key.
      * <p>
@@ -373,6 +458,12 @@ public class FileSplitProvider implements SplitProvider {
      */
     private final NodeWarningThrottle warnings;
     private final AtomicLong splitDiscoveryCpuNanos = new AtomicLong();
+    private final AtomicInteger splitDiscoveryProbes = new AtomicInteger();
+    /**
+     * Strided files whose probe grid was cut short because of {@code rowLimit}. Shortfall accounting must not
+     * treat unprobed offsets as missing or warn that the file was read whole.
+     */
+    private final Set<DeferredNewlineSplits> demandTruncatedFiles = Collections.newSetFromMap(new IdentityHashMap<>());
     /**
      * What this discovery has to tell the query's author. Held per discovery, like
      * {@link #splitDiscoveryCpuNanos}: one discovery runs on a provider at a time, and the result is built after
@@ -451,7 +542,8 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         boolean exhaustivelyPruned,
         long cpuNanos,
-        List<String> warnings
+        List<String> warnings,
+        int splitDiscoveryProbes
     ) {
         return new SplitDiscoveryResult(
             splits,
@@ -460,7 +552,8 @@ public class FileSplitProvider implements SplitProvider {
             cpuNanos,
             context.fileList(),
             context.schemaMap(),
-            warnings
+            warnings,
+            splitDiscoveryProbes
         );
     }
 
@@ -487,24 +580,87 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
+     * After phase-2 planning, empty splits on a complete listing mean every survivor was a stats MISS
+     * (phase-1 certified skips already returned earlier). Truncated listings retry the whole dataset
+     * instead of claiming a prune — a later file might still match.
+     */
+    private static boolean exhaustivelyPrunedAfterPlanning(FileList fileList, List<ExternalSplit> splits) {
+        return splits.isEmpty() && fileList.fileCount() > 0 && fileList.isTruncated() == false;
+    }
+
+    /**
      * The files this query must read. Resolution lists a dataset for the schema, which under some modes is a prefix
      * of it and under others the whole of it; when what it established does not cover the query's needs, this
      * discovers the rest for itself, with the query's own filters applied.
      * <p>
      * One place answers this so no caller has to ask whether the listing it was handed happens to be complete. A
      * complete one — {@code union_by_name}, {@code strict}, whose schemas span every file — is the query's file set
-     * already and is returned unchanged. A prefix — {@code first_file_wins}, whose schema needed one file — is not,
-     * so this lists the dataset with the query's own filters. Continuing from the prefix rather than listing again
-     * is the obvious refinement and is not done yet: the page the schema read is listed twice, one request against
-     * the full listing's many.
+     * already and is returned unchanged. An inference-anchor listing is a schema stash, not a scan set, so this
+     * swaps in empty rather than listing again. A prefix — {@code first_file_wins}, whose schema needed one file —
+     * is not complete, so this lists the dataset with the query's own filters. Continuing from the prefix rather
+     * than listing again is the obvious refinement and is not done yet: the page the schema read is listed twice,
+     * one request against the full listing's many. Paged listing does not consult the shared listing cache, so a
+     * later paged {@code LIMIT} still pays one LIST for page 1.
      */
-    private SplitDiscoveryContext overTheQuerysFileSet(SplitDiscoveryContext handed, ListingExtents extents) throws Exception {
-        DatasetDiscovery discovery = DatasetDiscovery.shared(handed.fileList());
-        if (discovery.schemaListingIsComplete()) {
-            // The listing is the query's file set, so there is nothing to swap and nothing derived from it to move.
+    private SplitDiscoveryContext overTheQuerysFileSet(SplitDiscoveryContext handed, ListingExtents extents, boolean forceRelist)
+        throws Exception {
+        SplitDiscoveryContext known = queryFileSetIfAlreadyKnown(handed, forceRelist);
+        return known != null ? known : reboundOverListed(handed, listForQuery(handed, extents));
+    }
+
+    /**
+     * Async counterpart of {@link #overTheQuerysFileSet}. Same complete-listing / inference-anchor /
+     * {@code forceRelist} rules. Listing is listener-style: the caller never joins the fan-out pool.
+     */
+    private void overTheQuerysFileSetAsync(
+        SplitDiscoveryContext handed,
+        ListingExtents extents,
+        boolean forceRelist,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryContext> listener
+    ) {
+        SplitDiscoveryContext known = queryFileSetIfAlreadyKnown(handed, forceRelist);
+        if (known != null) {
+            listener.onResponse(known);
+            return;
+        }
+        listForQueryAsync(
+            handed,
+            extents,
+            requestedExecutor,
+            listener.delegateFailureAndWrap((l, listed) -> l.onResponse(reboundOverListed(handed, listed)))
+        );
+    }
+
+    /**
+     * The query's file set when listing is not required: a paged/resume page, an inference-anchor stash,
+     * or a schema listing that already spans every file. {@code null} means the scan must list.
+     */
+    @Nullable
+    private static SplitDiscoveryContext queryFileSetIfAlreadyKnown(SplitDiscoveryContext handed, boolean forceRelist) {
+        if (handed.pagedListing() || handed.resume() != null) {
+            // The page is already the file set. Do not re-list, and do not take the complete-listing shortcut.
             return handed;
         }
-        FileList listed = listForQuery(handed, extents);
+        if (forceRelist == false) {
+            if (handed.fileList().isInferenceAnchor()) {
+                // The leftover file is a schema stash. A re-list with the same hints is another anchor (cache hit);
+                // skip it and scan nothing. Certified skip of that one file would also yield zero rows.
+                return handed.withScanFileSet(FileList.EMPTY);
+            }
+            if (DatasetDiscovery.shared(handed.fileList()).schemaListingIsComplete()) {
+                // The listing is the query's file set, so there is nothing to swap and nothing derived from it to move.
+                return handed;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Charges, format-checks, and warns over a listing that is now this query's file set — the work both
+     * {@link #overTheQuerysFileSet} and {@link #overTheQuerysFileSetAsync} share after the files are known.
+     */
+    private SplitDiscoveryContext reboundOverListed(SplitDiscoveryContext handed, FileList listed) {
         rejectConflictingFormatsPastTheSchemasListing(handed, listed);
         // Everything phase 2 sizes per file is sized from this count, and the coordinator could not charge for it:
         // it ran before this listing existed and stood down because the list it had was a prefix. So this is the one
@@ -517,7 +673,7 @@ public class FileSplitProvider implements SplitProvider {
         LOGGER.debug(
             () -> Strings.format(
                 "the schema's listing held %d files of [%s]; discovered %d for the query",
-                discovery.schemaListing().fileCount(),
+                handed.fileList().fileCount(),
                 handed.metadata() == null ? "?" : handed.metadata().location(),
                 listed.fileCount()
             )
@@ -564,6 +720,9 @@ public class FileSplitProvider implements SplitProvider {
      * {@link NodeWarningThrottle} window, not on every query that reads the dataset.
      */
     private List<String> warnIfPartitionValuesDoNotFit(SplitDiscoveryContext handed, FileList listed, SplitDiscoveryContext rebound) {
+        if (listed.fileCount() == 0) {
+            return List.of();
+        }
         PartitionMetadata conformed = rebound.partitionInfo();
         if (conformed == null || conformed.isEmpty()) {
             return List.of();
@@ -618,8 +777,25 @@ public class FileSplitProvider implements SplitProvider {
         }
         // Keyed on the columns rather than the example values: a dataset with many folders that do not fit would
         // otherwise pick a different example on each query and defeat the throttle.
+        // A declared column was not sampled, so a wider sample is not its answer; the detector's notice only covers
+        // the paths resolution listed.
+        Map<String, Object> declaredExamples = new LinkedHashMap<>(examples);
+        declaredExamples.keySet().retainAll(partitionConfig.declaredTypes().keySet());
+        examples.keySet().removeAll(declaredExamples.keySet());
+        List<String> responses = new ArrayList<>(2);
+        if (declaredExamples.isEmpty() == false) {
+            String response = Strings.format(
+                "partition values do not fit the type [%s] declares for them, so those rows read null for them: %s.",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                declaredExamples
+            );
+            if (warnings.firstInWindow(location + "|does-not-fit-declared|" + declaredExamples.keySet())) {
+                LOGGER.warn("[{}]: {}", location, response);
+            }
+            responses.add(response);
+        }
         if (examples.isEmpty()) {
-            return List.of();
+            return responses;
         }
         String response = Strings.format(
             "partition values outside the sampled paths do not fit the type the sample produced, so those rows read "
@@ -636,7 +812,8 @@ public class FileSplitProvider implements SplitProvider {
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
             );
         }
-        return List.of(response);
+        responses.add(response);
+        return responses;
     }
 
     /**
@@ -694,11 +871,179 @@ public class FileSplitProvider implements SplitProvider {
      */
 
     private FileList listForQuery(SplitDiscoveryContext context, ListingExtents extents) throws Exception {
+        QueryListing listing = openQueryListing(context, extents);
+        try {
+            if (extents.boundsFileSet()) {
+                // Not the cache, though the key would hold it correctly now: the extent joins the listing cache
+                // identity (GlobExpander#listingCacheDiscriminator), so a prefix is addressed as a prefix and two
+                // queries asking one bound are asking one question. What stops it is the synchronous rail's
+                // follower handling, not the key. getOrComputeListing goes through Cache#computeIfAbsent, where a
+                // follower blocks on the leader's future and is handed the leader's exception, so a cancelled
+                // leader fails a query nobody cancelled - and a bounded scan is exactly the key many concurrent
+                // LIMIT queries would share. cachedListingAsync retries a follower past a leader's cancellation;
+                // this rail does not, and sharing here is worth nothing until it does. A read path left listing
+                // privately pays its own walk, which is slower and correct.
+                return listingService.expand(
+                    listing.pattern,
+                    listing.provider,
+                    listing.narrowing,
+                    listing.config,
+                    listing.storagePath,
+                    extents,
+                    scanMemory(context),
+                    context.isCancelled(),
+                    listing.folderRange
+                );
+            }
+            // The whole pattern either way, so it is cacheable: the query's file set is the dataset's, narrowed by
+            // filters the cache key already distinguishes. Without this a warm second query over the same dataset
+            // pays the listing again, where resolution's own listing would have been served from the cache.
+            return listingService.isCacheable(listing.provider)
+                ? listingService.cachedListing(
+                    listing.pattern,
+                    listing.storagePath,
+                    listing.provider,
+                    listing.storageIdentity,
+                    listing.secretIdentity,
+                    listing.narrowing,
+                    listing.config,
+                    scanMemory(context),
+                    context.isCancelled(),
+                    listing.folderRange
+                )
+                : listingService.expand(
+                    listing.pattern,
+                    listing.provider,
+                    listing.narrowing,
+                    listing.config,
+                    listing.storagePath,
+                    ListingExtents.UNBOUNDED,
+                    scanMemory(context),
+                    context.isCancelled(),
+                    listing.folderRange
+                );
+        } finally {
+            StorageProviderCache.closeLease(listing.provider);
+        }
+    }
+
+    /**
+     * Async counterpart of {@link #listForQuery}. Same provider identity, hints, folder-range, and
+     * cacheability split. A bound still lists uncached ({@code expandAsync}: fan-out already declines a
+     * bound). Unbounded cacheable listings go through {@link DatasetListingService#cachedListingAsync}
+     * so a cancelled leader does not fail a follower. The provider lease closes when {@code listener}
+     * completes, not on the calling thread.
+     */
+    private void listForQueryAsync(
+        SplitDiscoveryContext context,
+        ListingExtents extents,
+        Executor requestedExecutor,
+        ActionListener<FileList> listener
+    ) {
+        final QueryListing listing;
+        try {
+            listing = openQueryListing(context, extents);
+        } catch (Exception e) {
+            listener.onFailure(ExceptionsHelper.convertToRuntime(e));
+            return;
+        }
+        ActionListener<FileList> completing = ActionListener.notifyOnce(
+            ActionListener.runAfter(listener, () -> StorageProviderCache.closeLease(listing.provider))
+        );
+        boolean started = false;
+        try {
+            int concurrency = listingFanOutConcurrency();
+            Executor fanOut = recordingDiscoveryCpu(
+                withStorageRetryCancellation(discoveryFanOutExecutor(requestedExecutor), context.isCancelled())
+            );
+            if (extents.boundsFileSet()) {
+                listingService.expandAsync(
+                    listing.pattern,
+                    listing.provider,
+                    listing.narrowing,
+                    listing.config,
+                    listing.storagePath,
+                    extents,
+                    scanMemory(context),
+                    context.isCancelled(),
+                    concurrency,
+                    fanOut,
+                    completing,
+                    listing.folderRange
+                );
+                started = true;
+                return;
+            }
+            if (listingService.isCacheable(listing.provider)) {
+                listingService.cachedListingAsync(
+                    listing.pattern,
+                    listing.storagePath,
+                    listing.provider,
+                    listing.storageIdentity,
+                    listing.secretIdentity,
+                    listing.narrowing,
+                    listing.config,
+                    scanMemory(context),
+                    context.isCancelled(),
+                    concurrency,
+                    fanOut,
+                    unused -> {},
+                    ListingExtents.UNBOUNDED,
+                    completing,
+                    listing.folderRange
+                );
+                started = true;
+                return;
+            }
+            listingService.expandAsync(
+                listing.pattern,
+                listing.provider,
+                listing.narrowing,
+                listing.config,
+                listing.storagePath,
+                ListingExtents.UNBOUNDED,
+                scanMemory(context),
+                context.isCancelled(),
+                concurrency,
+                fanOut,
+                completing,
+                listing.folderRange
+            );
+            started = true;
+        } catch (Exception e) {
+            completing.onFailure(e);
+        } finally {
+            // Flag is set after expandAsync returns, as FileSourceFactory does: an Error during slot
+            // build never marks started, so the lease still closes. runAfter already closed if the
+            // listener ran. closeLease is idempotent.
+            if (started == false) {
+                StorageProviderCache.closeLease(listing.provider);
+            }
+        }
+    }
+
+    /**
+     * Provider, identities, hints, and folder-range for this query's listing. The caller owns the
+     * provider lease and must {@link StorageProviderCache#closeLease} it.
+     */
+    private QueryListing openQueryListing(SplitDiscoveryContext context, ListingExtents extents) {
         String pattern = context.metadata() == null ? null : context.metadata().location();
         Map<String, Object> config = context.config();
         StorageProvider provider = null;
+        // Take the identities the registry reports when it makes the provider, rather than letting the listing key
+        // default them: resolution's listing is cached under what its provider reported, and a scan that listed the
+        // same pattern under a different identity would cache a second copy and never be served the first.
+        String storageIdentity = "";
+        String secretIdentity = "";
         if (pattern != null && storageRegistry != null) {
-            provider = storageRegistry.createProvider(StoragePath.of(pattern).scheme(), settings, config);
+            Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
+                StoragePath.of(pattern).scheme(),
+                settings,
+                config
+            );
+            provider = resolved.value();
+            storageIdentity = resolved.identity();
+            secretIdentity = resolved.secretIdentity();
         }
         if (provider == null) {
             // Returning what we were handed would turn a prefix of the dataset into the query's file set, and the
@@ -711,54 +1056,107 @@ public class FileSplitProvider implements SplitProvider {
                     + "list the rest"
             );
         }
-        StoragePath storagePath = StoragePath.of(pattern);
+        boolean handedOff = false;
         try {
-            List<PartitionFilterHintExtractor.PartitionFilterHint> hints = PartitionFilterHintExtractor.fromConjuncts(
+            // The resolver listed and keyed the normalized pattern; the scan must address the same cache entries.
+            StoragePath storagePath = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
+            PartitionMetadata partitionInfo = context.partitionInfo();
+            Set<String> partitionKeys = partitionInfo == null ? Set.of() : partitionInfo.partitionColumns().keySet();
+            List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
                 context.filterHints(),
-                context.metadataColumnNames()
+                context.metadataColumnNames(),
+                partitionKeys,
+                PartitionSpec.fromConfig(config)
             );
             List<PartitionFilterHintExtractor.PartitionFilterHint> narrowing = hints.isEmpty() ? null : hints;
-            if (extents.boundsFileSet()) {
-                // Never the cache: what comes back is a prefix of the dataset, and the cache's entries are answers
-                // other queries are served whole. This query may read a prefix because its own demand is covered by
-                // one; the next query's demand is not this one's.
-                return listingService.expand(
-                    pattern,
-                    provider,
-                    narrowing,
-                    config,
-                    storagePath,
-                    extents,
-                    scanMemory(context),
-                    context.isCancelled()
-                );
-            }
-            // The whole pattern either way, so it is cacheable: the query's file set is the dataset's, narrowed by
-            // filters the cache key already distinguishes. Without this a warm second query over the same dataset
-            // pays the listing again, where resolution's own listing would have been served from the cache.
-            return listingService.isCacheable(provider)
-                ? listingService.cachedListing(
-                    pattern,
-                    storagePath,
-                    provider,
-                    narrowing,
-                    config,
-                    scanMemory(context),
-                    context.isCancelled()
-                )
-                : listingService.expand(
-                    pattern,
-                    provider,
-                    narrowing,
-                    config,
-                    storagePath,
-                    ListingExtents.UNBOUNDED,
-                    scanMemory(context),
-                    context.isCancelled()
-                );
+            // Resolution (bounded sample) cannot hit the discovered-files cap; skip the predicate there.
+            FolderRangePredicate folderRange = extents.boundsFileSet()
+                ? null
+                : folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
+            QueryListing listing = new QueryListing(
+                pattern,
+                config,
+                provider,
+                storageIdentity,
+                secretIdentity,
+                storagePath,
+                narrowing,
+                folderRange
+            );
+            handedOff = true;
+            return listing;
         } finally {
-            StorageProviderCache.closeLease(provider);
+            if (handedOff == false) {
+                StorageProviderCache.closeLease(provider);
+            }
         }
+    }
+
+    private record QueryListing(
+        String pattern,
+        Map<String, Object> config,
+        StorageProvider provider,
+        String storageIdentity,
+        String secretIdentity,
+        StoragePath storagePath,
+        List<PartitionFilterHintExtractor.PartitionFilterHint> narrowing,
+        FolderRangePredicate folderRange
+    ) {}
+
+    /**
+     * Listing-cache hints: hive keys and requested {@code _file.*} from the LISTING
+     * extract, plus spec-projected {@code year IN} / identity remaps. Data columns
+     * such as {@code @timestamp} never join the listing cache identity.
+     */
+    static List<PartitionFilterHintExtractor.PartitionFilterHint> listingHintsForQuery(
+        List<Expression> filters,
+        Set<String> requestedMetadata,
+        Set<String> partitionKeys,
+        PartitionSpec spec
+    ) {
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = PartitionFilterHintExtractor.fromConjuncts(
+            filters,
+            requestedMetadata,
+            partitionKeys
+        );
+        if (spec == null || spec.isEmpty()) {
+            return PartitionSpec.EMPTY.projectListingHints(hints);
+        }
+        List<PartitionFilterHintExtractor.PartitionFilterHint> merged = new ArrayList<>(hints);
+        merged.addAll(
+            PartitionFilterHintExtractor.fromConjuncts(filters, Set.of(), spec.boundColumns(), PartitionFilterHintExtractor.TEMPORAL)
+        );
+        return dropNonListingKeys(spec.projectListingHints(merged), partitionKeys, requestedMetadata);
+    }
+
+    /**
+     * TEMPORAL extract as a folder-range predicate, before {@link #dropNonListingKeys}. Null when the spec is
+     * empty or no temporal group has a usable bound. Does not put {@code @timestamp} / {@code NOW()} in the
+     * hint list.
+     */
+    static FolderRangePredicate folderRangePredicateForQuery(List<Expression> filters, PartitionSpec spec) {
+        if (spec == null || spec.isEmpty() || filters == null || filters.isEmpty()) {
+            return null;
+        }
+        return spec.folderRangePredicate(
+            PartitionFilterHintExtractor.fromConjuncts(filters, Set.of(), spec.boundColumns(), PartitionFilterHintExtractor.TEMPORAL)
+        );
+    }
+
+    static List<PartitionFilterHintExtractor.PartitionFilterHint> dropNonListingKeys(
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        Set<String> partitionKeys,
+        Set<String> requestedMetadata
+    ) {
+        List<PartitionFilterHintExtractor.PartitionFilterHint> kept = new ArrayList<>(hints.size());
+        for (PartitionFilterHintExtractor.PartitionFilterHint hint : hints) {
+            String column = hint.columnName();
+            if (partitionKeys.contains(column)
+                || (FileMetadataColumns.isFileMetadataColumn(column) && requestedMetadata.contains(column))) {
+                kept.add(hint);
+            }
+        }
+        return kept;
     }
 
     @Override
@@ -766,8 +1164,1008 @@ public class FileSplitProvider implements SplitProvider {
         if (handedContext.fileList() == null || handedContext.fileList().isResolved() == false) {
             return SplitDiscoveryResult.EMPTY;
         }
+        if ((handedContext.pagedListing() || handedContext.resume() != null) && shouldReuseCompleteListing(handedContext) == false) {
+            return discoverPagedSplits(handedContext);
+        }
+        SplitDiscoveryContext effective = handedContext.pagedListing() ? handedContext.withPagedListing(false) : handedContext;
+        try {
+            return discoverSplitsOnce(effective, false);
+        } catch (RuntimeException e) {
+            if (shouldRelistStaleObject(effective, e) == false) {
+                throw e;
+            }
+            LOGGER.debug(
+                () -> Strings.format(
+                    "an external object was missing or rewritten during split discovery of [%s]; listing again",
+                    effective.metadata() == null ? "?" : effective.metadata().location()
+                )
+            );
+            invalidateListingsFor(effective);
+            return discoverSplitsOnce(effective, true);
+        }
+    }
+
+    /**
+     * One LIST page of split discovery. Falls back to the eager path when the listing shape is ineligible
+     * or the provider has no {@code listObjectsPage}. A refill ({@code resume != null}) never relists
+     * and never takes the complete-listing short-circuit.
+     */
+    private SplitDiscoveryResult discoverPagedSplits(SplitDiscoveryContext handedContext) {
+        boolean refill = handedContext.resume() != null;
+        if (refill == false && listingShapeAllowsPaging(handedContext) == false) {
+            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+        }
+        try {
+            return listAndPlanOnePage(handedContext);
+        } catch (PagedListingUnsupported e) {
+            LOGGER.debug("paged listing declined: {}, using eager listing", e.getMessage());
+            return discoverSplitsOnce(handedContext.withPagedListing(false), false);
+        } catch (RuntimeException e) {
+            if (refill || shouldRelistStaleObject(handedContext, e) == false) {
+                throw e;
+            }
+            LOGGER.debug(
+                () -> Strings.format(
+                    "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
+                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                )
+            );
+            invalidateListingsFor(handedContext);
+            return discoverSplitsOnce(handedContext.withPagedListing(false), true);
+        } catch (Exception e) {
+            throw ExceptionsHelper.convertToRuntime(e);
+        }
+    }
+
+    /**
+     * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
+     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
+     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
+     */
+    boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
+        Map<String, Object> config = context.config();
+        if (FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
+            LOGGER.debug("paged listing declined: file order is not list/asc");
+            return false;
+        }
+        // Overlay of extra columns on CSV/TSV upgrades provenance to DECLARED. That is not
+        // dynamic:false. Page only first_file_wins; union_by_name stays eager even after overlay.
+        if (ExternalSourceResolver.effectiveSchemaResolution(config) != FormatReader.SchemaResolution.FIRST_FILE_WINS) {
+            LOGGER.debug("paged listing declined: not first_file_wins");
+            return false;
+        }
+        String pattern = context.metadata() == null ? null : context.metadata().location();
+        if (pattern == null) {
+            LOGGER.debug("paged listing declined: no location");
+            return false;
+        }
+        if (GlobExpander.isCommaSeparatedList(pattern)) {
+            LOGGER.debug("paged listing declined: comma-separated list");
+            return false;
+        }
+        StoragePath storagePath = StoragePath.of(pattern);
+        if (storagePath.isPattern() == false) {
+            LOGGER.debug("paged listing declined: not a glob");
+            return false;
+        }
+        String glob = storagePath.globPart();
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+            context.filterHints(),
+            context.metadataColumnNames(),
+            context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(config)
+        );
+        if (hints.isEmpty() == false) {
+            LOGGER.debug("paged listing declined: listing hints");
+            return false;
+        }
+        FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
+        if (folderRange != null) {
+            LOGGER.debug("paged listing declined: folder range");
+            return false;
+        }
+        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints, partitionConfig, folderRange)) {
+            LOGGER.debug("paged listing declined: would walk or fan out");
+            return false;
+        }
+        String formatName = FormatNameResolver.resolve(config, pattern);
+        String extension = FormatNameResolver.extractCleanExtension(pattern);
+        String sourceType = context.metadata() == null ? null : context.metadata().sourceType();
+        if (isRangeAwareFormat(formatName) || isRangeAwareFormat(extension) || isRangeAwareFormat(sourceType)) {
+            LOGGER.debug("paged listing declined: range-aware format [{}/{}/{}]", formatName, extension, sourceType);
+            return false;
+        }
+        if (rangeAwareReader(context) instanceof RangeAwareFormatReader) {
+            LOGGER.debug("paged listing declined: range-aware reader");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Provider has no {@code listObjectsPage} (GCS/Azure, tests). Async discovery must not join
+     * {@link #discoverSplitsOnce} on {@code esql_external_io}; it falls through to
+     * {@link #discoverSplitsAsyncOnce} instead.
+     */
+    private static final class PagedListingUnsupported extends RuntimeException {
+        PagedListingUnsupported(String reason) {
+            super(reason);
+        }
+    }
+
+    private static boolean isRangeAwareFormat(String name) {
+        return "parquet".equals(name) || "orc".equals(name);
+    }
+
+    /**
+     * The format reader this glob would use, resolved from the first listed file or the pattern
+     * itself. Empty {@code fileList} is the first-file-wins case: the schema listing is a prefix
+     * (or already swapped to empty), so paging must still see parquet/ORC and stay eager.
+     */
+    @Nullable
+    private FormatReader rangeAwareReader(SplitDiscoveryContext context) {
+        StoragePath path = null;
+        if (context.fileList() != null && context.fileList().fileCount() > 0) {
+            path = context.fileList().path(0);
+        } else if (context.metadata() != null && context.metadata().location() != null) {
+            path = StoragePath.of(context.metadata().location());
+        }
+        if (path == null) {
+            return null;
+        }
+        return resolveConfiguredReader(path, context.config());
+    }
+
+    private SplitDiscoveryResult listAndPlanOnePage(SplitDiscoveryContext handedContext) throws Exception {
+        ListedPage listed = listListingPage(handedContext);
+        return planListedPage(handedContext, listed);
+    }
+
+    /**
+     * One LIST+filter page, no {@link #planSurvivor}. Prefetch uses this so a cancelled or
+     * already-satisfied LIMIT can drop the page without planning.
+     */
+    record ListedPage(FileList files, @Nullable ListingResume nextResume, List<String> warnings, @Nullable Releasable listingReservation) {
+        ListedPage {
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        }
+
+        ListedPage(FileList files, @Nullable String nextToken, long listed, long keptCount, List<String> warnings) {
+            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, null);
+        }
+
+        ListedPage(
+            FileList files,
+            @Nullable String nextToken,
+            long listed,
+            long keptCount,
+            List<String> warnings,
+            @Nullable Releasable listingReservation
+        ) {
+            this(files, nextToken == null ? null : new ListingResume(nextToken, listed, keptCount), warnings, listingReservation);
+        }
+
+        ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
+            return new ExternalSliceQueue.PrefetchedPage(files, nextResume, warnings, listedFrom, listingReservation);
+        }
+    }
+
+    /**
+     * Negative {@code residentUnclaimed}: count {@code keptSoFar} toward {@code max_discovered_files}
+     * (eager listing and paged LIMIT). Non-negative: streamed reducers, resident unclaimed files.
+     */
+    static final int CUMULATIVE_DISCOVERED_CAP = -1;
+
+    ListedPage listListingPage(SplitDiscoveryContext handedContext) throws Exception {
+        return listListingPage(handedContext, CUMULATIVE_DISCOVERED_CAP);
+    }
+
+    /**
+     * {@code residentUnclaimed} is files still sitting in the slice queue (page N remainder plus
+     * an in-flight refill page once appended). Streamed reducers pass that count toward
+     * {@code max_discovered_files}. Eager and paged LIMIT pass {@link #CUMULATIVE_DISCOVERED_CAP}
+     * and keep the cumulative {@code keptSoFar} from the resume.
+     */
+    ListedPage listListingPage(SplitDiscoveryContext handedContext, int residentUnclaimed) throws Exception {
+        String pattern = handedContext.metadata().location();
+        Map<String, Object> config = handedContext.config();
+        StorageProvider provider = null;
+        if (pattern != null && storageRegistry != null) {
+            Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
+                StoragePath.of(pattern).scheme(),
+                settings,
+                config
+            );
+            provider = resolved.value();
+        }
+        if (provider == null) {
+            if (handedContext.resume() != null) {
+                throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
+            }
+            throw new PagedListingUnsupported("no storage provider");
+        }
+        StoragePath storagePath = StoragePath.of(pattern);
+        StoragePath prefix = storagePath.patternPrefix();
+        String glob = storagePath.globPart();
+        String namePrefix = storagePath.literalNamePrefix();
+        boolean recursive = GlobExpander.needsRecursiveListing(glob);
+        ListingResume resume = handedContext.resume();
+        String token = resume == null ? null : resume.token();
+        long listedSoFar = resume == null ? 0L : resume.listedSoFar();
+        long keptSoFar = resume == null ? 0L : resume.keptSoFar();
+        PageScopedListingMemory pageListing = null;
+        boolean handedOff = false;
+        try {
+            StorageProvider.ListingPage page = provider.listObjectsPage(prefix, namePrefix, recursive, token);
+            if (page == null) {
+                if (resume != null) {
+                    throw new IllegalStateException("paged refill of [" + pattern + "] got a null listObjectsPage");
+                }
+                throw new PagedListingUnsupported("listObjectsPage returned null");
+            }
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+                handedContext.filterHints(),
+                handedContext.metadataColumnNames(),
+                handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
+                PartitionSpec.fromConfig(config)
+            );
+            ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+            boolean streamedResidentCap = residentUnclaimed >= 0;
+            int discoveredCapPrior = streamedResidentCap ? residentUnclaimed : Math.toIntExact(keptSoFar);
+            pageListing = streamedResidentCap ? new PageScopedListingMemory(scanMemory(handedContext)) : null;
+            GlobExpander.FilteredListing filtered = GlobExpander.filterListingPage(
+                page,
+                prefix,
+                glob,
+                hints.isEmpty() ? null : hints,
+                partitionConfig,
+                nameFilter,
+                pageListing != null ? pageListing : scanMemory(handedContext),
+                handedContext.isCancelled(),
+                ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
+                ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
+                listedSoFar,
+                keptSoFar,
+                discoveredCapPrior
+            );
+            FileList pageFiles = GlobExpander.pageFileListOf(
+                filtered.kept(),
+                pattern,
+                handedContext.partitionInfo(),
+                partitionConfig,
+                filtered.nextToken() != null
+            );
+            LOGGER.debug(
+                () -> Strings.format(
+                    "paged listing of [%s]: %d kept this page, listed=%d kept=%d resume=%s",
+                    pattern,
+                    filtered.kept().size(),
+                    filtered.listed(),
+                    filtered.keptCount(),
+                    filtered.nextToken() != null
+                )
+            );
+            List<String> warnings = new ArrayList<>(filtered.warnings());
+            warnings.addAll(pageFiles.listingWarnings());
+            ListedPage listed = new ListedPage(
+                pageFiles,
+                filtered.nextToken(),
+                filtered.listed(),
+                filtered.keptCount(),
+                warnings,
+                pageListing == null ? null : pageListing.take()
+            );
+            handedOff = true;
+            return listed;
+        } finally {
+            if (handedOff == false && pageListing != null) {
+                Releasables.close(pageListing.take());
+            }
+            StorageProviderCache.closeLease(provider);
+        }
+    }
+
+    /**
+     * Streamed reducers: listing-floor bytes are page-scoped because the queue does not keep the
+     * page {@link FileList}. {@link #reserve} would pin {@code LISTING_BYTES_PER_ENTRY} for every
+     * file a long STATS listed.
+     */
+    private static final class PageScopedListingMemory implements PlanningMemory {
+        private final PlanningMemory inner;
+        private Releasable held = () -> {};
+
+        PageScopedListingMemory(PlanningMemory inner) {
+            this.inner = inner;
+        }
+
+        @Override
+        public void reserve(long bytes) {
+            Releasable extra = inner.reservePage(bytes);
+            Releasable prev = held;
+            held = () -> {
+                extra.close();
+                prev.close();
+            };
+        }
+
+        Releasable take() {
+            Releasable snapshot = held;
+            AtomicBoolean released = new AtomicBoolean();
+            return () -> {
+                if (released.compareAndSet(false, true)) {
+                    snapshot.close();
+                }
+            };
+        }
+    }
+
+    /**
+     * Parallel slot fan-out coordinator for paged reducing scans (Slice B of #2909).
+     * Dispatches up to {@code concurrency} {@link GlobExpander.Slot.Folder} prefix listings in
+     * parallel ahead of {@code nextEmitSlot}, buffers out-of-order completions, and emits
+     * {@link ListedPage}s strictly in slot-index order. Implements {@link Releasable} so queue
+     * close, drop, or failure aborts unstarted slots and releases buffered page reservations.
+     */
+    private static final class SlotListingCoordinator implements Releasable {
+        private static final int FILE_SLOT_BATCH_SIZE = 1000;
+
+        private static final class SlotState {
+            boolean inFlight;
+            @Nullable
+            String readyToken;
+            @Nullable
+            ListedPage readyPage;
+            @Nullable
+            String nextToken;
+            boolean exhausted;
+            @Nullable
+            Exception failure;
+        }
+
+        private record Waiter(
+            int slotIndex,
+            @Nullable String expectedToken,
+            ActionListener<ListedPage> listener,
+            int fileBatchStart,
+            int fileBatchEnd,
+            @Nullable PlanningMemory fileBatchMemory,
+            @Nullable BooleanSupplier fileBatchCancelled
+        ) {}
+
+        private record DispatchTask(int slotIndex, @Nullable String token) {}
+
+        private final FileSplitProvider owner;
+        private final String pattern;
+        private final StoragePath rootPrefix;
+        private final String glob;
+        private final boolean recursive;
+        private final Map<String, Object> config;
+        @Nullable
+        private final PartitionMetadata partitionInfo;
+        @Nullable
+        private final List<PartitionFilterHintExtractor.PartitionFilterHint> hints;
+        private final PartitionConfig partitionConfig;
+        private final ExclusionConfig.NameFilter nameFilter;
+        private final GlobExpander.Slot[] slots;
+        private final SlotState[] slotStates;
+        private final Releasable slotTableReservation;
+        private final int maxListedObjects;
+        private final int maxDiscoveredFiles;
+        private final AtomicInteger sharedListedCount;
+        private final int concurrency;
+        private final int firstFolderSlot;
+        private final Object lock = new Object();
+
+        private int nextEmitSlot;
+        private int nextDispatchSlot;
+        private int inFlightCount;
+        @Nullable
+        private Waiter activeWaiter;
+        private volatile boolean pageOneEmitted;
+        private volatile boolean closed;
+        @Nullable
+        private volatile Exception fatalFailure;
+
+        private PlanningMemory liveMemory = PlanningMemory.NONE;
+        private BooleanSupplier liveCancelled = () -> false;
+        private Executor liveExecutor = Runnable::run;
+        @Nullable
+        private Supplier<ThreadContext.StoredContext> liveRestorable;
+        @Nullable
+        private ExternalPlanningIo livePlanningIo;
+
+        SlotListingCoordinator(
+            FileSplitProvider owner,
+            String pattern,
+            StoragePath rootPrefix,
+            String glob,
+            Map<String, Object> config,
+            @Nullable PartitionMetadata partitionInfo,
+            @Nullable List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+            PartitionConfig partitionConfig,
+            ExclusionConfig.NameFilter nameFilter,
+            List<GlobExpander.Slot> slots,
+            Releasable slotTableReservation,
+            int maxListedObjects,
+            int maxDiscoveredFiles,
+            AtomicInteger sharedListedCount,
+            int concurrency
+        ) {
+            this.owner = owner;
+            this.pattern = pattern;
+            this.rootPrefix = rootPrefix;
+            this.glob = glob;
+            this.recursive = GlobExpander.needsRecursiveListing(glob);
+            this.config = config;
+            this.partitionInfo = partitionInfo;
+            this.hints = hints;
+            this.partitionConfig = partitionConfig;
+            this.nameFilter = nameFilter;
+            this.slots = slots.toArray(GlobExpander.Slot[]::new);
+            this.slotStates = new SlotState[this.slots.length];
+            this.slotTableReservation = slotTableReservation;
+            int foundFirstFolder = -1;
+            for (int i = 0; i < slotStates.length; i++) {
+                this.slotStates[i] = new SlotState();
+                if (foundFirstFolder < 0 && this.slots[i] instanceof GlobExpander.Slot.Folder) {
+                    foundFirstFolder = i;
+                }
+            }
+            this.firstFolderSlot = foundFirstFolder;
+            this.maxListedObjects = maxListedObjects;
+            this.maxDiscoveredFiles = maxDiscoveredFiles;
+            this.sharedListedCount = sharedListedCount;
+            this.concurrency = Math.max(1, concurrency);
+        }
+
+        void nextPage(
+            int slotIndex,
+            @Nullable String expectedToken,
+            SplitDiscoveryContext ctx,
+            Executor io,
+            @Nullable Supplier<ThreadContext.StoredContext> restorable,
+            @Nullable ExternalPlanningIo planningIo,
+            ActionListener<ListedPage> listener
+        ) {
+            ListedPage immediate = null;
+            Exception failImmediate = null;
+            List<DispatchTask> dispatches = new ArrayList<>();
+            int fileEnd = -1;
+            List<StorageEntry> fileBatchEntries = null;
+            PlanningMemory memory = FileSplitProvider.scanMemory(ctx);
+            BooleanSupplier cancelled = ctx.isCancelled();
+            synchronized (lock) {
+                this.liveMemory = memory;
+                this.liveCancelled = cancelled;
+                this.liveExecutor = owner.discoveryFanOutExecutor(io);
+                this.liveRestorable = restorable;
+                this.livePlanningIo = planningIo;
+                if (closed || cancelled.getAsBoolean()) {
+                    failImmediate = new TaskCancelledException("listing cancelled");
+                } else if (fatalFailure != null) {
+                    failImmediate = fatalFailure;
+                } else if (slotIndex < 0 || slotIndex >= slots.length) {
+                    failImmediate = new IllegalStateException("slotIndex out of range [" + slotIndex + "] for [" + pattern + "]");
+                } else if (slots[slotIndex] == null) {
+                    failImmediate = new IllegalStateException("slot [" + slotIndex + "] already consumed for [" + pattern + "]");
+                } else if (slots[slotIndex] instanceof GlobExpander.Slot.File) {
+                    int end = slotIndex;
+                    while (end < slots.length && end - slotIndex < FILE_SLOT_BATCH_SIZE && slots[end] instanceof GlobExpander.Slot.File) {
+                        end++;
+                    }
+                    // Probe the first folder's listObjectsPage before emitting page 1's root file batch so
+                    // PagedListingUnsupported still falls back cleanly on page 1 (delays root-file TTFR by one LIST).
+                    if (pageOneEmitted == false && firstFolderSlot >= 0) {
+                        SlotState probe = slotStates[firstFolderSlot];
+                        if (probe.failure != null) {
+                            failImmediate = probe.failure;
+                        } else if (probe.readyPage == null && probe.exhausted == false) {
+                            if (activeWaiter != null) {
+                                failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                            } else {
+                                activeWaiter = new Waiter(firstFolderSlot, null, listener, slotIndex, end, memory, cancelled);
+                                nextEmitSlot = Math.max(nextEmitSlot, end);
+                                nextDispatchSlot = Math.max(nextDispatchSlot, end);
+                                if (probe.inFlight == false && inFlightCount < concurrency) {
+                                    probe.inFlight = true;
+                                    inFlightCount++;
+                                    dispatches.add(new DispatchTask(firstFolderSlot, null));
+                                    nextDispatchSlot = Math.max(nextDispatchSlot, firstFolderSlot + 1);
+                                }
+                                collectDispatchesLocked(dispatches);
+                            }
+                        } else {
+                            fileEnd = end;
+                            fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
+                            pageOneEmitted = true;
+                            nextEmitSlot = Math.max(nextEmitSlot, end);
+                            nextDispatchSlot = Math.max(nextDispatchSlot, end);
+                            collectDispatchesLocked(dispatches);
+                        }
+                    } else {
+                        fileEnd = end;
+                        fileBatchEntries = extractFileSlotEntriesLocked(slotIndex, end);
+                        pageOneEmitted = true;
+                        nextEmitSlot = Math.max(nextEmitSlot, end);
+                        nextDispatchSlot = Math.max(nextDispatchSlot, end);
+                        collectDispatchesLocked(dispatches);
+                    }
+                } else {
+                    SlotState state = slotStates[slotIndex];
+                    if (state.failure != null) {
+                        failImmediate = state.failure;
+                    } else if (state.readyPage != null) {
+                        if (Objects.equals(state.readyToken, expectedToken) == false) {
+                            failImmediate = new IllegalStateException(
+                                "unexpected token for buffered slot [" + slotIndex + "] in [" + pattern + "]"
+                            );
+                        } else {
+                            immediate = state.readyPage;
+                            state.readyPage = null;
+                            state.readyToken = null;
+                            pageOneEmitted = true;
+                            if (state.nextToken == null) {
+                                state.exhausted = true;
+                                nextEmitSlot = Math.max(nextEmitSlot, slotIndex + 1);
+                            }
+                            collectDispatchesLocked(dispatches);
+                        }
+                    } else if (state.exhausted) {
+                        failImmediate = new IllegalStateException("slot [" + slotIndex + "] already exhausted for [" + pattern + "]");
+                    } else {
+                        if (activeWaiter != null) {
+                            failImmediate = new IllegalStateException("concurrent nextPage waiter on slot [" + slotIndex + "]");
+                        } else {
+                            activeWaiter = new Waiter(slotIndex, expectedToken, listener, -1, -1, null, null);
+                            if (state.inFlight == false) {
+                                state.inFlight = true;
+                                inFlightCount++;
+                                dispatches.add(new DispatchTask(slotIndex, expectedToken));
+                                nextDispatchSlot = Math.max(nextDispatchSlot, slotIndex + 1);
+                            }
+                            collectDispatchesLocked(dispatches);
+                        }
+                    }
+                }
+            }
+            if (failImmediate != null) {
+                listener.onFailure(failImmediate);
+                return;
+            }
+            submitDispatches(dispatches);
+            if (fileEnd >= 0) {
+                try {
+                    immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
+                } catch (Exception e) {
+                    recordFatalFailure(e);
+                    listener.onFailure(e);
+                    return;
+                }
+            }
+            if (immediate != null) {
+                listener.onResponse(immediate);
+            }
+        }
+
+        private List<StorageEntry> extractFileSlotEntriesLocked(int start, int end) {
+            List<StorageEntry> entries = new ArrayList<>(end - start);
+            for (int i = start; i < end; i++) {
+                entries.add(((GlobExpander.Slot.File) slots[i]).entry());
+                slots[i] = null;
+            }
+            return entries;
+        }
+
+        private ListedPage buildFileSlotBatch(List<StorageEntry> entries, int end, PlanningMemory memory, BooleanSupplier cancelled) {
+            PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
+            boolean handedOff = false;
+            try {
+                GlobExpander.FilteredListing filtered = GlobExpander.filterListingEntries(
+                    entries,
+                    null,
+                    rootPrefix,
+                    glob,
+                    hints,
+                    partitionConfig,
+                    nameFilter,
+                    pageListing,
+                    cancelled,
+                    Integer.MAX_VALUE,
+                    maxDiscoveredFiles,
+                    0L,
+                    0L,
+                    0,
+                    null
+                );
+                boolean hasMore = end < slots.length;
+                FileList pageFiles = GlobExpander.pageFileListOf(filtered.kept(), pattern, partitionInfo, partitionConfig, hasMore);
+                List<String> warnings = new ArrayList<>(filtered.warnings());
+                warnings.addAll(pageFiles.listingWarnings());
+                ListingResume nextResume = hasMore
+                    ? new ListingResume(null, sharedListedCount.get(), filtered.keptCount(), end, this)
+                    : null;
+                ListedPage page = new ListedPage(pageFiles, nextResume, warnings, pageListing.take());
+                handedOff = true;
+                return page;
+            } finally {
+                if (handedOff == false) {
+                    Releasables.close(pageListing.take());
+                }
+            }
+        }
+
+        private void collectDispatchesLocked(List<DispatchTask> dispatches) {
+            if (closed || fatalFailure != null) {
+                return;
+            }
+            if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
+                SlotState active = slotStates[nextEmitSlot];
+                if (active.inFlight == false && active.readyPage == null && active.exhausted == false && active.failure == null) {
+                    if (inFlightCount < concurrency) {
+                        active.inFlight = true;
+                        inFlightCount++;
+                        dispatches.add(new DispatchTask(nextEmitSlot, active.nextToken));
+                        nextDispatchSlot = Math.max(nextDispatchSlot, nextEmitSlot + 1);
+                    }
+                }
+            }
+            int limit = Math.min(slots.length, nextEmitSlot + concurrency);
+            while (inFlightCount < concurrency && nextDispatchSlot < limit) {
+                int idx = nextDispatchSlot++;
+                if (slots[idx] instanceof GlobExpander.Slot.Folder == false) {
+                    continue;
+                }
+                SlotState s = slotStates[idx];
+                if (s.inFlight == false && s.readyPage == null && s.exhausted == false && s.failure == null) {
+                    s.inFlight = true;
+                    inFlightCount++;
+                    dispatches.add(new DispatchTask(idx, null));
+                }
+            }
+        }
+
+        private void submitDispatches(List<DispatchTask> dispatches) {
+            if (dispatches.isEmpty()) {
+                return;
+            }
+            final Executor executor;
+            final Supplier<ThreadContext.StoredContext> restorable;
+            final BooleanSupplier cancelled;
+            final PlanningMemory memory;
+            final ExternalPlanningIo planningIo;
+            synchronized (lock) {
+                if (closed || fatalFailure != null) {
+                    for (DispatchTask task : dispatches) {
+                        inFlightCount--;
+                        slotStates[task.slotIndex()].inFlight = false;
+                    }
+                    return;
+                }
+                executor = liveExecutor;
+                restorable = liveRestorable;
+                cancelled = liveCancelled;
+                memory = liveMemory;
+                planningIo = livePlanningIo;
+            }
+            BooleanSupplier taskCancelled = () -> closed || fatalFailure != null || cancelled.getAsBoolean();
+            Executor restoring = ExternalIoExecutors.restoring(executor, restorable, taskCancelled);
+            for (DispatchTask task : dispatches) {
+                try {
+                    restoring.execute(new AbstractRunnable() {
+                        private boolean slotAccounted;
+
+                        @Override
+                        protected void doRun() throws Exception {
+                            try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                                ListedPage listed = fetchFolderPage(task.slotIndex(), task.token(), memory, taskCancelled);
+                                slotAccounted = true;
+                                onSlotSuccess(task.slotIndex(), task.token(), listed);
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            if (slotAccounted) {
+                                recordFatalFailure(e);
+                            } else {
+                                onSlotFailure(task.slotIndex(), e);
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    onSlotFailure(task.slotIndex(), e);
+                }
+            }
+        }
+
+        private ListedPage fetchFolderPage(int slotIndex, @Nullable String token, PlanningMemory memory, BooleanSupplier cancelled)
+            throws IOException {
+            if (cancelled.getAsBoolean()) {
+                throw new TaskCancelledException("listing cancelled");
+            }
+            StorageProvider provider = owner.openProviderForPaging(pattern, config);
+            if (provider == null) {
+                if (token == null && pageOneEmitted == false) {
+                    throw new PagedListingUnsupported("no storage provider");
+                }
+                throw new IllegalStateException("cannot page-list [" + pattern + "]: no storage provider");
+            }
+            GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slots[slotIndex];
+            PageScopedListingMemory pageListing = new PageScopedListingMemory(memory);
+            boolean handedOff = false;
+            try {
+                StorageProvider.ListingPage page = provider.listObjectsPage(folder.prefix(), folder.namePrefix(), recursive, token);
+                if (page == null) {
+                    if (token == null && pageOneEmitted == false) {
+                        throw new PagedListingUnsupported("listObjectsPage returned null");
+                    }
+                    throw new IllegalStateException("paged refill of [" + pattern + "] got a null listObjectsPage");
+                }
+                GlobExpander.FilteredListing filtered = GlobExpander.filterListingEntries(
+                    page.entries(),
+                    page.nextToken(),
+                    rootPrefix,
+                    glob,
+                    hints,
+                    partitionConfig,
+                    nameFilter,
+                    pageListing,
+                    cancelled,
+                    maxListedObjects,
+                    maxDiscoveredFiles,
+                    (pageOneEmitted || token != null) ? Math.max(1L, sharedListedCount.get()) : 0L,
+                    0L,
+                    0,
+                    sharedListedCount
+                );
+                boolean hasMoreInSlot = filtered.nextToken() != null;
+                boolean hasMoreAfter = hasMoreInSlot || slotIndex + 1 < slots.length;
+                FileList pageFiles = GlobExpander.pageFileListOf(filtered.kept(), pattern, partitionInfo, partitionConfig, hasMoreAfter);
+                List<String> warnings = new ArrayList<>(filtered.warnings());
+                warnings.addAll(pageFiles.listingWarnings());
+                ListingResume nextResume = hasMoreInSlot
+                    ? new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), slotIndex, this)
+                    : (slotIndex + 1 < slots.length
+                        ? new ListingResume(null, filtered.listed(), filtered.keptCount(), slotIndex + 1, this)
+                        : null);
+                ListedPage listed = new ListedPage(pageFiles, nextResume, warnings, pageListing.take());
+                handedOff = true;
+                return listed;
+            } finally {
+                if (handedOff == false) {
+                    Releasables.close(pageListing.take());
+                }
+                StorageProviderCache.closeLease(provider);
+            }
+        }
+
+        private void onSlotSuccess(int slotIndex, @Nullable String requestToken, ListedPage page) {
+            Waiter waiterToComplete = null;
+            Waiter waiterToFail = null;
+            List<StorageEntry> fileBatchEntries = null;
+            Exception tokenMismatch = null;
+            ListedPage dropped = null;
+            List<Releasable> toClose = new ArrayList<>();
+            List<DispatchTask> dispatches = new ArrayList<>();
+            synchronized (lock) {
+                inFlightCount--;
+                SlotState s = slotStates[slotIndex];
+                s.inFlight = false;
+                if (closed || fatalFailure != null) {
+                    dropped = page;
+                } else {
+                    String nextToken = page.nextResume() != null && page.nextResume().slotIndex() == slotIndex
+                        ? page.nextResume().token()
+                        : null;
+                    s.nextToken = nextToken;
+                    if (activeWaiter != null && activeWaiter.slotIndex() == slotIndex) {
+                        if (activeWaiter.fileBatchEnd() >= 0) {
+                            s.readyPage = page;
+                            s.readyToken = requestToken;
+                            fileBatchEntries = extractFileSlotEntriesLocked(activeWaiter.fileBatchStart(), activeWaiter.fileBatchEnd());
+                            waiterToComplete = activeWaiter;
+                            activeWaiter = null;
+                            pageOneEmitted = true;
+                            collectDispatchesLocked(dispatches);
+                        } else if (Objects.equals(activeWaiter.expectedToken(), requestToken) == false) {
+                            dropped = page;
+                            waiterToFail = activeWaiter;
+                            activeWaiter = null;
+                            tokenMismatch = new IllegalStateException("unexpected token for slot [" + slotIndex + "] in [" + pattern + "]");
+                            if (fatalFailure == null) {
+                                fatalFailure = tokenMismatch;
+                            }
+                            drainBufferedReservationsLocked(toClose);
+                        } else {
+                            waiterToComplete = activeWaiter;
+                            activeWaiter = null;
+                            pageOneEmitted = true;
+                            if (nextToken == null) {
+                                s.exhausted = true;
+                                nextEmitSlot = Math.max(nextEmitSlot, slotIndex + 1);
+                            }
+                            collectDispatchesLocked(dispatches);
+                        }
+                    } else {
+                        s.readyPage = page;
+                        s.readyToken = requestToken;
+                        collectDispatchesLocked(dispatches);
+                    }
+                }
+            }
+            Releasables.close(toClose);
+            if (dropped != null) {
+                Releasables.close(dropped.listingReservation());
+            }
+            if (waiterToFail != null) {
+                waiterToFail.listener().onFailure(tokenMismatch);
+                return;
+            }
+            submitDispatches(dispatches);
+            if (waiterToComplete != null) {
+                if (waiterToComplete.fileBatchEnd() >= 0) {
+                    ListedPage fileBatch;
+                    try {
+                        fileBatch = buildFileSlotBatch(
+                            fileBatchEntries,
+                            waiterToComplete.fileBatchEnd(),
+                            waiterToComplete.fileBatchMemory(),
+                            waiterToComplete.fileBatchCancelled()
+                        );
+                    } catch (Exception e) {
+                        recordFatalFailure(e);
+                        waiterToComplete.listener().onFailure(e);
+                        return;
+                    }
+                    waiterToComplete.listener().onResponse(fileBatch);
+                } else {
+                    waiterToComplete.listener().onResponse(page);
+                }
+            }
+        }
+
+        private void onSlotFailure(int slotIndex, Exception e) {
+            Waiter waiterToFail = null;
+            List<Releasable> toClose = new ArrayList<>();
+            synchronized (lock) {
+                inFlightCount--;
+                SlotState s = slotStates[slotIndex];
+                s.inFlight = false;
+                s.failure = e;
+                if (fatalFailure == null) {
+                    fatalFailure = e;
+                }
+                if (activeWaiter != null) {
+                    waiterToFail = activeWaiter;
+                    activeWaiter = null;
+                }
+                drainBufferedReservationsLocked(toClose);
+            }
+            Releasables.close(toClose);
+            if (waiterToFail != null) {
+                waiterToFail.listener().onFailure(e);
+            }
+        }
+
+        private void recordFatalFailure(Exception e) {
+            Waiter waiterToFail;
+            List<Releasable> toClose = new ArrayList<>();
+            synchronized (lock) {
+                if (fatalFailure == null) {
+                    fatalFailure = e;
+                }
+                waiterToFail = activeWaiter;
+                activeWaiter = null;
+                drainBufferedReservationsLocked(toClose);
+            }
+            Releasables.close(toClose);
+            if (waiterToFail != null) {
+                waiterToFail.listener().onFailure(e);
+            }
+        }
+
+        private void drainBufferedReservationsLocked(List<Releasable> toClose) {
+            for (SlotState s : slotStates) {
+                if (s.readyPage != null) {
+                    toClose.add(s.readyPage.listingReservation());
+                    s.readyPage = null;
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            Waiter waiterToFail;
+            List<Releasable> toClose = new ArrayList<>();
+            synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                waiterToFail = activeWaiter;
+                activeWaiter = null;
+                drainBufferedReservationsLocked(toClose);
+                toClose.add(slotTableReservation);
+            }
+            Releasables.close(toClose);
+            if (waiterToFail != null) {
+                waiterToFail.listener().onFailure(new TaskCancelledException("listing cancelled"));
+            }
+        }
+    }
+
+    /**
+     * Prefetch LIST uses prior 0 so page N remainder does not trip the cap before planning.
+     * Planning then checks remainder plus this page against {@code max_discovered_files}.
+     */
+    void enforceResidentDiscoveredCap(int residentUnclaimed, int pageFiles) {
+        if (residentUnclaimed < 0) {
+            return;
+        }
+        int cap = ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings);
+        long total = (long) residentUnclaimed + pageFiles;
+        if (total > cap) {
+            throw new DiscoveredFilesLimitException((int) Math.min(Integer.MAX_VALUE, total), cap, true);
+        }
+    }
+
+    /**
+     * Plans survivors for a page that {@link #listListingPage} already listed. Partition-value
+     * warnings are produced here because they need the scan file set.
+     */
+    SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ListedPage listed) {
+        Releasable pageReservation = null;
+        try {
+            FileList pageFiles = listed.files();
+            SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
+            rejectConflictingFormatsPastTheSchemasListing(handedContext, pageFiles);
+            long bytes = Phase2Reservation.bytesForDiscovered(
+                handedContext.querySchema(),
+                handedContext.metadataColumnNames(),
+                pageFiles,
+                pageFiles.fileCount()
+            );
+            pageReservation = scanMemory(handedContext).reservePage(bytes);
+            List<String> partitionWarnings = warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext);
+            if (listed.warnings().isEmpty()) {
+                discoveryWarnings.set(partitionWarnings);
+            } else {
+                List<String> all = new ArrayList<>(listed.warnings());
+                all.addAll(partitionWarnings);
+                discoveryWarnings.set(all);
+            }
+            Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
+            SplitDiscoveryResult result = attempt.result();
+            if (listed.nextResume() != null) {
+                result = result.withResume(listed.nextResume());
+            }
+            return result.withPlanningReservation(pageReservation);
+        } catch (Exception e) {
+            if (pageReservation != null) {
+                pageReservation.close();
+            }
+            throw e;
+        } finally {
+            Releasables.close(listed.listingReservation());
+        }
+    }
+
+    SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
+        ListedPage listed = new ListedPage(page.files(), page.resume(), page.warnings(), page.listingReservation());
+        return planListedPage(handedContext, listed);
+    }
+
+    /**
+     * One discovery, optionally forcing a live listing even when the handed schema listing looked complete. The
+     * complete-listing short-circuit is what a stale cached file set rides on, so a retry after a missing or rewritten
+     * object has to skip it. Extents stay the query's demand: a LIMIT that a bound can answer must not jump to an
+     * unbounded walk that can trip {@code max_discovered_files}.
+     */
+    private SplitDiscoveryResult discoverSplitsOnce(SplitDiscoveryContext handedContext, boolean forceRelist) {
         ListingExtents extents = listingExtentsForTheDemand(handedContext);
-        Attempt attempt = discoverSplitsOver(handedContext, extents);
+        Attempt attempt = discoverSplitsOver(handedContext, extents, forceRelist);
         // Only a listing that actually stopped short can have missed rows. Asking for a bound and getting the whole
         // dataset back - a dataset smaller than the bound - leaves nothing to list again, and retrying there would
         // plan every file a second time for no reason.
@@ -789,7 +2187,7 @@ public class FileSplitProvider implements SplitProvider {
                 handedContext.rowLimit()
             )
         );
-        return discoverSplitsOver(handedContext, ListingExtents.UNBOUNDED).result();
+        return discoverSplitsOver(handedContext, ListingExtents.UNBOUNDED, forceRelist).result();
     }
 
     /**
@@ -799,10 +2197,10 @@ public class FileSplitProvider implements SplitProvider {
      */
     private record Attempt(SplitDiscoveryResult result, boolean listingStoppedShort, boolean coveredTheDemand) {}
 
-    private Attempt discoverSplitsOver(SplitDiscoveryContext handedContext, ListingExtents extents) {
+    private Attempt discoverSplitsOver(SplitDiscoveryContext handedContext, ListingExtents extents, boolean forceRelist) {
         final SplitDiscoveryContext context;
         try {
-            context = overTheQuerysFileSet(handedContext, extents);
+            context = overTheQuerysFileSet(handedContext, extents, forceRelist);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } catch (Exception e) {
@@ -835,7 +2233,7 @@ public class FileSplitProvider implements SplitProvider {
                 // No rows were planned, so a demand above zero was not covered. Over a prefix that sends the caller
                 // back for the whole dataset; over a complete listing the flag is never read.
                 return new Attempt(
-                    resultOver(context, List.of(), exhaustivelyPruned, 0L, discoveryWarnings.get()),
+                    resultOver(context, List.of(), exhaustivelyPruned, 0L, discoveryWarnings.get(), 0),
                     fileList.isTruncated(),
                     false
                 );
@@ -850,16 +2248,25 @@ public class FileSplitProvider implements SplitProvider {
             warnIfStrideWidened(requestedStrideBytes, strideBytes, maxSplitProbes, probedFileBytes);
             // Only single split discovery is performed on each FileSplitProvider at a time
             splitDiscoveryCpuNanos.set(0L);
+            splitDiscoveryProbes.set(0);
+            demandTruncatedFiles.clear();
             List<PlanResult> planResults;
             int survivorCount = batch.size();
             // A file is planned only while the rows already covered fall short of what the query asked for; see
             // RowBudget for the three ways that arithmetic fails closed.
-            RowBudget budget = RowBudget.of(context, resolveConfiguredReader(fileList.path(0), config));
+            FormatReader reader = resolveConfiguredReader(fileList.path(0), config);
+            RowBudget budget = RowBudget.of(context, reader);
+            int planWave = filteredLimitPlanWave(context, survivorCount, reader);
             try {
-                if (executor != null && survivorCount > 1) {
+                // Paged discovery already occupies esql_external_io. BoundedParallelGather.gather
+                // on that same pool deadlocks: workers cannot run while this task joins. Stay serial.
+                if (executor != null && survivorCount > 1 && context.pagedListing() == false) {
                     planResults = BoundedParallelGather.gather(slotList(survivorCount), slot -> {
                         long cpuStart = ThreadCpuTimer.currentNanos();
                         try {
+                            if (slot >= planWave) {
+                                return wholeFilePlanResult(batch, slot);
+                            }
                             if (budget.satisfied()) {
                                 return new PlanResult.Splits(List.of());
                             }
@@ -873,6 +2280,10 @@ public class FileSplitProvider implements SplitProvider {
                 } else {
                     planResults = new ArrayList<>(survivorCount);
                     for (int slot = 0; slot < survivorCount; slot++) {
+                        if (slot >= planWave) {
+                            planResults.add(wholeFilePlanResult(batch, slot));
+                            continue;
+                        }
                         if (budget.satisfied()) {
                             planResults.add(new PlanResult.Splits(List.of()));
                             continue;
@@ -886,24 +2297,38 @@ public class FileSplitProvider implements SplitProvider {
                 throw ExternalFailures.surface(e, "Failed to discover splits");
             }
 
-            // Phase 3: probe the deferred files' record boundaries. Every deferred file's stride offsets go into one
-            // flat batch under a single concurrency budget, so the number of in-flight probe reads is bounded by that
-            // budget no matter how many files are being probed. Probing per file instead would multiply the per-file
-            // budget by the number of files in flight.
+            // Phase 3: spend one demand-sized cut budget in listing order. Files past that budget stay
+            // whole-file. Unlimited quoted files already walked in Phase 2.
+            List<PlanResult> planned = new ArrayList<>(planResults);
+            int remainingCuts = remainingDemandCuts(context, planned);
+            try {
+                remainingCuts = walkDeferredQuoted(planned, remainingCuts, isCancelled);
+            } catch (Exception e) {
+                throw ExternalFailures.surface(e, "Failed to discover splits");
+            }
             Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> probedOutcomes = probeDeferredBoundaries(
-                planResults,
+                planned,
                 probeWindowBytes,
-                isCancelled
+                isCancelled,
+                remainingCuts,
+                context.pagedListing()
             );
 
             // Phase 4: turn the plan results into splits, now that every boundary either was known at planning time
             // or has been probed.
-            List<ExternalSplit> splits = splitsFromPlanResults(planResults, probedOutcomes);
+            List<ExternalSplit> splits = splitsFromPlanResults(planned, probedOutcomes);
 
             // Each surviving file produces at least one split, so the survivor count is the number of
             // distinct files that are actually scanned after coordinator-side pruning.
             return new Attempt(
-                resultOver(context, splits, false, splitDiscoveryCpuNanos.get(), discoveryWarnings.get()),
+                resultOver(
+                    context,
+                    splits,
+                    exhaustivelyPrunedAfterPlanning(fileList, splits),
+                    splitDiscoveryCpuNanos.get(),
+                    discoveryWarnings.get(),
+                    splitDiscoveryProbes.get()
+                ),
                 fileList.isTruncated(),
                 budget.satisfied()
             );
@@ -918,8 +2343,8 @@ public class FileSplitProvider implements SplitProvider {
      * Production wires {@code esql_external_io} as {@code requestedExecutor}.
      * <p>
      * When the listing we were handed answered the schema rather than the scan, discovering the query's own file
-     * set is object-store IO, so that and everything after it move to {@code requestedExecutor} — the calling
-     * thread still does none.
+     * set is object-store IO ({@link #listForQueryAsync} / {@code expandAsync}), so that and everything after it
+     * move to {@code requestedExecutor} — the calling thread still does none, and the listing is never joined.
      */
     @Override
     public void discoverSplitsAsync(
@@ -931,7 +2356,304 @@ public class FileSplitProvider implements SplitProvider {
             listener.onResponse(SplitDiscoveryResult.EMPTY);
             return;
         }
-        if (DatasetDiscovery.shared(handedContext.fileList()).schemaListingIsComplete()) {
+        ListingResume handedResume = handedContext.resume();
+        if (handedResume != null && handedResume.hasFanOut()) {
+            Supplier<ThreadContext.StoredContext> restorable = restorableThreadContext();
+            ExternalPlanningIo planningIo = ExternalPlanningIo.current();
+            listListingPageAsync(handedContext, 0, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
+                try {
+                    Executor restoring = ExternalIoExecutors.restoring(requestedExecutor, restorable, handedContext.isCancelled());
+                    restoring.execute(new AbstractRunnable() {
+                        @Override
+                        protected void doRun() throws Exception {
+                            try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                                listener.onResponse(planListedPage(handedContext, listed));
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            Releasables.close(listed.listingReservation());
+                            listener.onFailure(e);
+                        }
+                    });
+                } catch (Exception e) {
+                    Releasables.close(listed.listingReservation());
+                    listener.onFailure(e);
+                }
+            }, listener::onFailure));
+            return;
+        }
+        if (handedResume != null
+            || (handedContext.pagedListing()
+                && shouldReuseCompleteListing(handedContext) == false
+                && listingShapeAllowsPaging(handedContext))) {
+            if (handedResume == null && isReducingPagedScan(handedContext) && splitDiscoveryConcurrency() > 1) {
+                Supplier<ThreadContext.StoredContext> restorable = restorableThreadContext();
+                ExternalPlanningIo planningIo = ExternalPlanningIo.current();
+                Executor fanOut = ExternalIoExecutors.restoring(
+                    discoveryFanOutExecutor(requestedExecutor),
+                    restorable,
+                    handedContext.isCancelled()
+                );
+                fanOut.execute(ActionRunnable.wrap(listener, l -> {
+                    try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                        startPagedOrFanOut(handedContext, requestedExecutor, restorable, planningIo, l);
+                    }
+                }));
+                return;
+            }
+            requestedExecutor.execute(ActionRunnable.wrap(listener, l -> {
+                SplitDiscoveryResult result;
+                try {
+                    result = listAndPlanOnePage(handedContext);
+                } catch (PagedListingUnsupported e) {
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, l);
+                    return;
+                } catch (RuntimeException e) {
+                    if (handedContext.resume() != null || shouldRelistStaleObject(handedContext, e) == false) {
+                        throw e;
+                    }
+                    LOGGER.debug(
+                        () -> Strings.format(
+                            "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
+                            handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                        )
+                    );
+                    invalidateListingsFor(handedContext);
+                    discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, l);
+                    return;
+                }
+                l.onResponse(result);
+            }));
+            return;
+        }
+        SplitDiscoveryContext eager = handedContext.withPagedListing(false);
+        discoverSplitsAsyncOnce(eager, requestedExecutor, false, ActionListener.wrap(listener::onResponse, e -> {
+            if (shouldRelistStaleObject(eager, e) == false) {
+                listener.onFailure(e);
+                return;
+            }
+            LOGGER.debug(
+                () -> Strings.format(
+                    "an external object was missing or rewritten during split discovery of [%s]; listing again",
+                    eager.metadata() == null ? "?" : eager.metadata().location()
+                )
+            );
+            invalidateListingsFor(eager);
+            discoverSplitsAsyncOnce(eager, requestedExecutor, true, listener);
+        }));
+    }
+
+    static boolean isReducingPagedScan(SplitDiscoveryContext context) {
+        // Uses the explicit reducingScan signal from ExternalDistributionStrategy so unpushed
+        // LIMIT plans (e.g. MV_EXPAND | LIMIT) stay serial and keep cumulative max_discovered_files.
+        return context.reducingScan() && context.rowLimit() == FormatReader.NO_LIMIT && context.filteredLimit() == false;
+    }
+
+    /**
+     * Reuses Phase 1's complete listing on cold or warm reducing paged scans instead of re-listing every page in
+     * Phase 2. Excludes {@code FileList.EMPTY}, inference anchors, {@code resume != null} refills, and pushed or
+     * filtered {@code LIMIT} queries ({@link #isReducingPagedScan}). Callers clear {@code pagedListing} before invoking
+     * {@code discoverSplitsOnce} / {@code discoverSplitsAsyncOnce} rather than reordering {@link #queryFileSetIfAlreadyKnown},
+     * because {@code planListedPage} calls into {@code discoverSplitsOver} with {@code pagedListing == true}.
+     */
+    static boolean shouldReuseCompleteListing(SplitDiscoveryContext handed) {
+        return handed.resume() == null
+            && isReducingPagedScan(handed)
+            && handed.fileList() != null
+            && handed.fileList().isResolved()
+            && handed.fileList().isEmpty() == false
+            && DatasetDiscovery.shared(handed.fileList()).schemaListingIsComplete();
+    }
+
+    @Nullable
+    private Supplier<ThreadContext.StoredContext> restorableThreadContext() {
+        if (storageRegistry == null || storageRegistry.threadContext() == null) {
+            return null;
+        }
+        return storageRegistry.threadContext().newRestorableContext(true);
+    }
+
+    private void startPagedOrFanOut(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        @Nullable Supplier<ThreadContext.StoredContext> restorable,
+        @Nullable ExternalPlanningIo planningIo,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        String pattern = handedContext.metadata().location();
+        StoragePath storagePath = StoragePath.of(pattern);
+        String glob = storagePath.globPart();
+        if (GlobExpander.needsRecursiveListing(glob) == false) {
+            runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
+            return;
+        }
+        Map<String, Object> config = handedContext.config();
+        StorageProvider provider = openProviderForPaging(pattern, config);
+        if (provider == null) {
+            discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, listener);
+            return;
+        }
+        AtomicInteger sharedListedCount = new AtomicInteger();
+        List<GlobExpander.Slot> slots;
+        try {
+            if (provider.listsInKeyOrder() == false) {
+                slots = null;
+            } else {
+                slots = GlobExpander.buildFanOutSlots(
+                    provider,
+                    storagePath.patternPrefix(),
+                    glob,
+                    ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
+                    sharedListedCount
+                );
+            }
+        } catch (Exception e) {
+            if (shouldRelistStaleObject(handedContext, e)) {
+                invalidateListingsFor(handedContext);
+                discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, listener);
+            } else {
+                listener.onFailure(e);
+            }
+            return;
+        } finally {
+            StorageProviderCache.closeLease(provider);
+        }
+        if (slots == null || hasFolderSlot(slots) == false) {
+            runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
+            return;
+        }
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+            handedContext.filterHints(),
+            handedContext.metadataColumnNames(),
+            handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(config)
+        );
+        ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
+        Releasable slotTableReservation = scanMemory(handedContext).reservePage((long) slots.size() * FileList.LISTING_BYTES_PER_ENTRY);
+        SlotListingCoordinator coordinator;
+        try {
+            coordinator = new SlotListingCoordinator(
+                this,
+                pattern,
+                storagePath.patternPrefix(),
+                glob,
+                config,
+                handedContext.partitionInfo(),
+                hints.isEmpty() ? null : hints,
+                partitionConfig,
+                nameFilter,
+                slots,
+                slotTableReservation,
+                ExternalSourceSettings.MAX_LISTED_OBJECTS.get(settings),
+                ExternalSourceSettings.MAX_DISCOVERED_FILES.get(settings),
+                sharedListedCount,
+                splitDiscoveryConcurrency()
+            );
+        } catch (Exception e) {
+            Releasables.close(slotTableReservation);
+            listener.onFailure(e);
+            return;
+        }
+        coordinator.nextPage(0, null, handedContext, requestedExecutor, restorable, planningIo, ActionListener.wrap(listed -> {
+            try {
+                if (listed.nextResume() == null) {
+                    Releasables.close(coordinator);
+                }
+                listener.onResponse(planListedPage(handedContext, listed));
+            } catch (Exception e) {
+                Releasables.close(coordinator);
+                handlePageOneFailure(handedContext, requestedExecutor, e, listener);
+            }
+        }, e -> {
+            Releasables.close(coordinator);
+            handlePageOneFailure(handedContext, requestedExecutor, e, listener);
+        }));
+    }
+
+    private void runSinglePrefixPageOne(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        try {
+            listener.onResponse(listAndPlanOnePage(handedContext));
+        } catch (Exception e) {
+            handlePageOneFailure(handedContext, requestedExecutor, e, listener);
+        }
+    }
+
+    private void handlePageOneFailure(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        Exception e,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        if (e instanceof PagedListingUnsupported) {
+            discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, listener);
+            return;
+        }
+        if (e instanceof RuntimeException runtime && shouldRelistStaleObject(handedContext, runtime)) {
+            LOGGER.debug(
+                () -> Strings.format(
+                    "an external object was missing or rewritten during paged split discovery of [%s]; listing again",
+                    handedContext.metadata() == null ? "?" : handedContext.metadata().location()
+                )
+            );
+            invalidateListingsFor(handedContext);
+            discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, true, listener);
+            return;
+        }
+        listener.onFailure(e);
+    }
+
+    @Nullable
+    private StorageProvider openProviderForPaging(String pattern, Map<String, Object> config) {
+        if (pattern == null || storageRegistry == null) {
+            return null;
+        }
+        Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
+            StoragePath.of(pattern).scheme(),
+            settings,
+            config
+        );
+        return resolved.value();
+    }
+
+    private static boolean hasFolderSlot(List<GlobExpander.Slot> slots) {
+        for (GlobExpander.Slot slot : slots) {
+            if (slot instanceof GlobExpander.Slot.Folder) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void listListingPageAsync(
+        SplitDiscoveryContext handedContext,
+        int residentUnclaimed,
+        Executor io,
+        @Nullable Supplier<ThreadContext.StoredContext> restorable,
+        @Nullable ExternalPlanningIo planningIo,
+        ActionListener<ListedPage> listener
+    ) {
+        ListingResume resume = handedContext.resume();
+        if (resume != null && resume.fanOut() instanceof SlotListingCoordinator coordinator) {
+            coordinator.nextPage(resume.slotIndex(), resume.token(), handedContext, io, restorable, planningIo, listener);
+            return;
+        }
+        ActionListener.run(listener, l -> l.onResponse(listListingPage(handedContext, residentUnclaimed)));
+    }
+
+    private void discoverSplitsAsyncOnce(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        boolean forceRelist,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        if (forceRelist == false && DatasetDiscovery.shared(handedContext.fileList()).schemaListingIsComplete()) {
             // The listing is the query's file set already: nothing to discover, so nothing leaves this thread that
             // did not leave it before. Taking the same decision as the sync path through the same helper below is
             // what keeps the two entry points on one rule; this branch only decides which thread asks.
@@ -942,7 +2664,7 @@ public class FileSplitProvider implements SplitProvider {
         // waits for no such thing. The same bounded first attempt and the same retry as discoverSplits: this is the
         // path production takes, so a rule that only the sync path applied would be a rule production never runs.
         ListingExtents extents = listingExtentsForTheDemand(handedContext);
-        attemptAsync(handedContext, extents, requestedExecutor, listener.delegateFailureAndWrap((l, attempt) -> {
+        attemptAsync(handedContext, extents, forceRelist, requestedExecutor, listener.delegateFailureAndWrap((l, attempt) -> {
             if (attempt.listingStoppedShort() == false || attempt.coveredTheDemand()) {
                 l.onResponse(attempt.result());
                 return;
@@ -956,23 +2678,79 @@ public class FileSplitProvider implements SplitProvider {
                     handedContext.rowLimit()
                 )
             );
-            attemptAsync(handedContext, ListingExtents.UNBOUNDED, requestedExecutor, l.map(Attempt::result));
+            attemptAsync(handedContext, ListingExtents.UNBOUNDED, forceRelist, requestedExecutor, l.map(Attempt::result));
         }));
     }
 
-    /** One async pass: list under {@code extents} off the calling thread, then plan over what was listed. */
+    /**
+     * One async pass: hop off the calling thread, list under {@code extents} without joining, then plan
+     * over what was listed. The hop stays: {@code ComputeService.startSplitDiscovery} invokes
+     * {@link #discoverSplitsAsync} on {@code SEARCH} with {@code esql_external_io} as the requested
+     * executor, and slot {@code listChildren} must not run on {@code SEARCH}. The hop is only to start
+     * the listing; {@link #overTheQuerysFileSetAsync} is listener-style and must not block the fan-out
+     * pool.
+     */
     private void attemptAsync(
         SplitDiscoveryContext handedContext,
         ListingExtents extents,
+        boolean forceRelist,
         Executor requestedExecutor,
         ActionListener<Attempt> listener
     ) {
         discoveryFanOutExecutor(requestedExecutor).execute(
             ActionRunnable.wrap(
                 listener,
-                attempted -> planSplitsAsync(overTheQuerysFileSet(handedContext, extents), requestedExecutor, attempted)
+                attempted -> overTheQuerysFileSetAsync(
+                    handedContext,
+                    extents,
+                    forceRelist,
+                    requestedExecutor,
+                    attempted.delegateFailureAndWrap((planned, context) -> planSplitsAsync(context, requestedExecutor, planned))
+                )
             )
         );
+    }
+
+    /**
+     * Drops every cached listing of the dataset this discovery is reading, so a retry lists the store rather than
+     * the stale set. No-op when this provider has no cache, which is what unit tests that list live want. Identity
+     * is the same one {@link #listForQuery} cached under, so another endpoint that shares the bucket name keeps
+     * its listings.
+     */
+    private void invalidateListingsFor(SplitDiscoveryContext context) {
+        ExternalSourceCacheService cache = listingService.cacheService();
+        if (cache == null || cache.isEnabled() == false) {
+            return;
+        }
+        String pattern = context.metadata() == null ? null : context.metadata().location();
+        if (pattern == null || pattern.isEmpty()) {
+            return;
+        }
+        StoragePath location = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
+        String storageIdentity = "";
+        if (storageRegistry != null) {
+            Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(
+                location.scheme(),
+                settings,
+                context.config()
+            );
+            try {
+                storageIdentity = resolved.identity();
+            } finally {
+                StorageProviderCache.closeLease(resolved.value());
+            }
+        }
+        cache.invalidateListingsAt(location, storageIdentity);
+    }
+
+    private static boolean shouldRelistStaleObject(SplitDiscoveryContext context, Exception e) {
+        if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
+            return false;
+        }
+        if (context.isCancelled().getAsBoolean()) {
+            return false;
+        }
+        return ExternalException.isStaleCachedObject(e);
     }
 
     /**
@@ -1022,7 +2800,7 @@ public class FileSplitProvider implements SplitProvider {
                 // No rows were planned, so a demand above zero was not covered; see the sync path's same exit.
                 listener.onResponse(
                     new Attempt(
-                        resultOver(context, List.of(), exhaustivelyPruned, 0L, discoveryWarnings.get()),
+                        resultOver(context, List.of(), exhaustivelyPruned, 0L, discoveryWarnings.get(), 0),
                         fileList.isTruncated(),
                         false
                     )
@@ -1035,6 +2813,8 @@ public class FileSplitProvider implements SplitProvider {
             final long strideBytes = strideBoundedByProbeBudget(requestedStrideBytes, batch.probedFileBytes(), maxSplitProbes);
             warnIfStrideWidened(requestedStrideBytes, strideBytes, maxSplitProbes, batch.probedFileBytes());
             splitDiscoveryCpuNanos.set(0L);
+            splitDiscoveryProbes.set(0);
+            demandTruncatedFiles.clear();
             Executor fanOut = recordingDiscoveryCpu(withStorageRetryCancellation(discoveryFanOutExecutor(requestedExecutor), isCancelled));
             ActionListener<Attempt> completion = ActionListener.runAfter(listener, () -> StorageProviderCache.closeLease(hoistedProvider));
             gatherSkippingCachedFooters(
@@ -1043,33 +2823,49 @@ public class FileSplitProvider implements SplitProvider {
                 strideBytes,
                 isCancelled,
                 fanOut,
-                ActionListener.<List<PlanResult>>wrap(
-                    planResults -> probeDeferredBoundariesAsync(
-                        planResults,
+                ActionListener.<List<PlanResult>>wrap(planResults -> {
+                    List<PlanResult> planned = new ArrayList<>(planResults);
+                    int remainingCuts;
+                    try {
+                        remainingCuts = remainingDemandCuts(context, planned);
+                        remainingCuts = walkDeferredQuoted(planned, remainingCuts, isCancelled);
+                    } catch (Exception e) {
+                        completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits"));
+                        return;
+                    }
+                    probeDeferredBoundariesAsync(
+                        planned,
                         probeWindowBytes,
                         isCancelled,
                         fanOut,
+                        remainingCuts,
                         ActionListener.wrap(probedOutcomes -> {
                             try {
                                 if (isCancelled.getAsBoolean()) {
                                     completion.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
                                     return;
                                 }
-                                List<ExternalSplit> splits = splitsFromPlanResults(planResults, probedOutcomes);
+                                List<ExternalSplit> splits = splitsFromPlanResults(planned, probedOutcomes);
                                 completion.onResponse(
                                     new Attempt(
-                                        resultOver(context, splits, false, splitDiscoveryCpuNanos.get(), discoveryWarnings.get()),
+                                        resultOver(
+                                            context,
+                                            splits,
+                                            exhaustivelyPrunedAfterPlanning(fileList, splits),
+                                            splitDiscoveryCpuNanos.get(),
+                                            discoveryWarnings.get(),
+                                            splitDiscoveryProbes.get()
+                                        ),
                                         fileList.isTruncated(),
-                                        coversTheDemand(context, planResults)
+                                        coversTheDemand(context, planned)
                                     )
                                 );
                             } catch (Exception e) {
                                 completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits"));
                             }
                         }, e -> completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits")))
-                    ),
-                    e -> completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits"))
-                )
+                    );
+                }, e -> completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits")))
             );
             asyncStarted = true;
         } catch (Exception e) {
@@ -1101,7 +2897,10 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, DataType> reconciledTypes,
         Map<ColumnMapping, ColumnMapping> mappingCache,
         boolean anchorPinnedFirstFileWins,
-        ExternalSchema fileBackedQuerySchema
+        ExternalSchema fileBackedQuerySchema,
+        // Data-column conjuncts only. Partition / _file.* / metadata stay out: footer stats treat an
+        // absent column as all-null, which would drop files that match on a path-derived value.
+        List<Expression> statsFilter
     ) {
         int size() {
             return fileIndices.length;
@@ -1118,14 +2917,15 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         int maxRecordBytes,
         DeclaredReadSpec declaredReadSpec,
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable SourceStatistics statistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        TransportVersion minTransportVersion
     ) {
         private FileTask toTask() {
             return new FileTask(
@@ -1142,16 +2942,19 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 statistics,
                 foldedSourceMetadata,
-                unknownNativeTypes
+                unknownNativeTypes,
+                minTransportVersion
             );
         }
     }
 
     /**
      * Phase 1: sequential in-memory filter. No object-store IO. The filter loop reuses one scratch map
-     * (hive values copied by reference, {@code _file.*} written in place) so hints see every listing key.
-     * The map stored on the survivor is never that scratch: files in one directory share one unmodifiable
-     * tuple of directory-constant keys, and per-file keys sit on a {@link LayeredPartitionMap}. No {@link FileTask}.
+     * (hive values copied by reference, {@code _file.*} written in place) so a bound filter can see the
+     * listing keys it names. Path, name, and directory are written only when such a filter reads them.
+     * The map stored on the survivor is never that scratch and never keeps those three keys: files in one
+     * directory share one unmodifiable tuple of directory-constant keys, and per-file keys sit on a
+     * {@link LayeredPartitionMap}. No {@link FileTask}.
      */
     private SurvivorBatch buildSurvivors(SplitDiscoveryContext context, long requestedStrideBytes) {
         FileList fileList = context.fileList();
@@ -1169,6 +2972,7 @@ public class FileSplitProvider implements SplitProvider {
         );
         Set<String> metadataColumnNames = context.metadataColumnNames();
         Set<String> retainedPartitionKeys = context.retainedPartitionKeys();
+        PartitionSpec spec = PartitionSpec.fromConfig(config);
         PartitionValueLayout layout = PartitionValueLayout.of(retainedPartitionKeys, partitionInfo);
 
         int fileCount = fileList.fileCount();
@@ -1176,12 +2980,10 @@ public class FileSplitProvider implements SplitProvider {
         long probedFileBytes = 0;
         int[] fileIndices = new int[fileCount];
         ArrayList<Map<String, Object>> partitionValues = new ArrayList<>(fileCount);
-        // Intern only when a survivor will keep {@code _file.directory}. A known projection that does not
-        // retain it, including an empty retain set, must not hold every parent BytesRef until this method
-        // returns. Full path URIs are never interned. Filters that read directory still see a per-file value.
+        // Survivor maps never store path, name, or directory. A bound filter still reads them from the
+        // scratch. Directory BytesRefs are interned for that scan only, one per parent, and die with this
+        // method. Full path URIs are never interned.
         boolean knownProjectionWithoutFilter = retainedPartitionKeys != null && filterHints.isEmpty();
-        boolean keepDirectory = layout.directoryKeys().contains(FileMetadataColumns.DIRECTORY);
-        Map<String, BytesRef> directoryIntern = keepDirectory ? new HashMap<>() : null;
         Map<String, Integer> hiveColumnIndex = hiveColumnIndex(partitionInfo);
         Map<String, Map<String, Object>> directoryTuples = new HashMap<>();
         LinkedHashMap<String, Object> scratch = new LinkedHashMap<>();
@@ -1191,8 +2993,10 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, DataType> reconciledTypes = unifiedSchema == null ? null : Map.copyOf(attributesToTypeMap(unifiedSchema.attributes()));
         // Hive / _file.* listing values live in the temporary map the filter reads. Copy and strip
         // unbound _file.* (or overlay engine per-file constants) only when a hint names one of those keys.
-        boolean overlayPerFileConstants = filterHints.isEmpty() == false
-            && hintsReferencePerFileConstants(filterHints, metadataColumnNames);
+        boolean overlayPerFileConstants = referencedNames(
+            filterHints,
+            namesInBoth(metadataColumnNames, ExternalMetadataColumns.PER_FILE_CONSTANT_NAMES)
+        ).isEmpty() == false;
         Set<String> unboundFileMetadataNames = Set.of();
         if (filterHints.isEmpty() == false) {
             unboundFileMetadataNames = new LinkedHashSet<>();
@@ -1202,7 +3006,12 @@ public class FileSplitProvider implements SplitProvider {
                 }
             }
         }
-        boolean copyFilterValues = overlayPerFileConstants || hintsReferenceUnboundFileMetadata(filterHints, unboundFileMetadataNames);
+        boolean copyFilterValues = overlayPerFileConstants || referencedNames(filterHints, unboundFileMetadataNames).isEmpty() == false;
+        // Only the location names a bound filter actually reads. A hive-only filter, or a name-only
+        // filter, does not allocate the other location strings.
+        Set<String> locationToWrite = referencedNames(filterHints, namesInBoth(metadataColumnNames, FileMetadataColumns.LOCATION_NAMES));
+        Map<String, BytesRef> filterDirectoryIntern = locationToWrite.contains(FileMetadataColumns.DIRECTORY) ? new HashMap<>() : null;
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata = new IdentityHashMap<>();
         for (int i = 0; i < fileCount; i++) {
             StoragePath filePath = fileList.path(i);
             Map<String, Object> frozen;
@@ -1210,16 +3019,7 @@ public class FileSplitProvider implements SplitProvider {
                 // No hint reads the listing map, so only the retained keys are built. An empty set is Map.of().
                 frozen = layout.isEmpty()
                     ? Map.of()
-                    : composeSurvivorPartitionMap(
-                        filePath,
-                        fileList,
-                        i,
-                        partitionInfo,
-                        layout,
-                        hiveColumnIndex,
-                        directoryIntern,
-                        directoryTuples
-                    );
+                    : composeSurvivorPartitionMap(filePath, fileList, i, partitionInfo, layout, hiveColumnIndex, directoryTuples);
             } else {
                 scratch.clear();
                 if (partitionInfo != null && partitionInfo.isEmpty() == false) {
@@ -1228,16 +3028,23 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 long modifiedMillis = fileList.lastModifiedMillis(i);
                 Instant modified = modifiedMillis == 0L ? null : Instant.ofEpochMilli(modifiedMillis);
-                FileMetadataColumns.putValues(scratch, filePath, fileList.size(i), modified, directoryIntern);
+                FileMetadataColumns.putValues(scratch, filePath, fileList.size(i), modified, filterDirectoryIntern, locationToWrite);
+                spec.aliasIdentityValues(scratch, filePath, partitionInfo == null ? Map.of() : partitionInfo.partitionColumns());
                 // Filter against the scratch. The survivor map is the shared tuple or the overlay view, never this map.
                 Map<String, Object> listingValues = Collections.unmodifiableMap(scratch);
                 SchemaReconciliation.FileSchemaInfo fileSchemaInfo = schemaInfo.get(filePath);
 
+                // Read errors and warnings apply only to files the query actually reads (same rule as literal
+                // partition filters): pruned files are skipped here before any split or format reader runs.
                 if (filterHints.isEmpty() == false) {
                     Map<String, Object> filterValues = copyFilterValues
                         ? discoveryFilterValues(listingValues, metadataColumnNames, overlayPerFileConstants, unboundFileMetadataNames)
                         : listingValues;
-                    if (filterValues.isEmpty() == false && matchesPartitionFilters(filterValues, filterHints) == false) {
+                    if (filterValues.isEmpty() == false && matchesPartitionFilters(filterValues, filterHints, regexAutomata) == false) {
+                        certifiedSkips++;
+                        continue;
+                    }
+                    if (spec.overlapsExpressions(scratch, filterHints) == false) {
                         certifiedSkips++;
                         continue;
                     }
@@ -1257,16 +3064,7 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 frozen = layout.isEmpty()
                     ? Map.of()
-                    : composeSurvivorPartitionMap(
-                        filePath,
-                        fileList,
-                        i,
-                        partitionInfo,
-                        layout,
-                        hiveColumnIndex,
-                        directoryIntern,
-                        directoryTuples
-                    );
+                    : composeSurvivorPartitionMap(filePath, fileList, i, partitionInfo, layout, hiveColumnIndex, directoryTuples);
             }
 
             long fileLength = fileList.size(i);
@@ -1290,7 +3088,8 @@ public class FileSplitProvider implements SplitProvider {
             reconciledTypes,
             mappingCache,
             anchorPinnedFirstFileWins,
-            fileBackedQuerySchema
+            fileBackedQuerySchema,
+            dataColumnStatsFilter(context)
         );
     }
 
@@ -1310,7 +3109,6 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable PartitionMetadata partitionInfo,
         PartitionValueLayout layout,
         Map<String, Integer> hiveColumnIndex,
-        @Nullable Map<String, BytesRef> directoryIntern,
         Map<String, Map<String, Object>> directoryTuples
     ) {
         boolean keepNulls = layout.keepNulls();
@@ -1322,19 +3120,10 @@ public class FileSplitProvider implements SplitProvider {
         String parentKey = parent == null ? null : parent.toString();
         Map<String, Object> existing = directoryTuples.get(parentKey);
         Map<String, Object> shared = existing != null
-            && sameDirectoryTuple(existing, filePath, resolved, partitionInfo, layout, hiveColumnIndex, directoryIntern, keepNulls)
+            && sameDirectoryTuple(existing, resolved, partitionInfo, layout, hiveColumnIndex, keepNulls)
                 ? existing
-                : publishDirectoryTuple(
-                    filePath,
-                    resolved,
-                    partitionInfo,
-                    layout,
-                    hiveColumnIndex,
-                    directoryIntern,
-                    keepNulls,
-                    directoryTuples
-                );
-        Map<String, Object> overlay = perFileOverlay(filePath, fileList, index, layout, keepNulls);
+                : publishDirectoryTuple(filePath, resolved, partitionInfo, layout, hiveColumnIndex, keepNulls, directoryTuples);
+        Map<String, Object> overlay = perFileOverlay(fileList, index, layout, keepNulls);
         if (shared.isEmpty() && overlay.isEmpty()) {
             return Map.of();
         }
@@ -1349,17 +3138,15 @@ public class FileSplitProvider implements SplitProvider {
 
     private static boolean sameDirectoryTuple(
         Map<String, Object> existing,
-        StoragePath filePath,
         int resolved,
         @Nullable PartitionMetadata partitionInfo,
         PartitionValueLayout layout,
         Map<String, Integer> hiveColumnIndex,
-        @Nullable Map<String, BytesRef> directoryIntern,
         boolean keepNulls
     ) {
         int included = 0;
         for (String key : layout.directoryKeys()) {
-            Object value = directoryKeyValue(key, filePath, resolved, partitionInfo, hiveColumnIndex, keepNulls, directoryIntern);
+            Object value = directoryKeyValue(key, resolved, partitionInfo, hiveColumnIndex, keepNulls);
             if (value == ABSENT) {
                 if (existing.containsKey(key)) {
                     return false;
@@ -1380,7 +3167,6 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable PartitionMetadata partitionInfo,
         PartitionValueLayout layout,
         Map<String, Integer> hiveColumnIndex,
-        @Nullable Map<String, BytesRef> directoryIntern,
         boolean keepNulls,
         Map<String, Map<String, Object>> directoryTuples
     ) {
@@ -1390,7 +3176,7 @@ public class FileSplitProvider implements SplitProvider {
         }
         LinkedHashMap<String, Object> directory = Maps.newLinkedHashMapWithExpectedSize(keys.size());
         for (String key : keys) {
-            Object value = directoryKeyValue(key, filePath, resolved, partitionInfo, hiveColumnIndex, keepNulls, directoryIntern);
+            Object value = directoryKeyValue(key, resolved, partitionInfo, hiveColumnIndex, keepNulls);
             if (value != ABSENT) {
                 directory.put(key, value);
             }
@@ -1401,35 +3187,14 @@ public class FileSplitProvider implements SplitProvider {
         return internDirectoryTuple(filePath, directory, directoryTuples);
     }
 
-    /**
-     * The value {@code key} would take on this file, or {@link #ABSENT} when the key is not stored.
-     * Directory {@link BytesRef}s are interned as a side effect so a later comparison reuses them.
-     */
+    /** The hive value {@code key} would take on this file, or {@link #ABSENT} when the key is not stored. */
     private static Object directoryKeyValue(
         String key,
-        StoragePath filePath,
         int resolved,
         @Nullable PartitionMetadata partitionInfo,
         Map<String, Integer> hiveColumnIndex,
-        boolean keepNulls,
-        @Nullable Map<String, BytesRef> directoryIntern
+        boolean keepNulls
     ) {
-        if (key.equals(FileMetadataColumns.DIRECTORY)) {
-            StoragePath parent = filePath.parentDirectory();
-            if (parent == null) {
-                return keepNulls ? null : ABSENT;
-            }
-            String parentText = parent.toString();
-            if (directoryIntern == null) {
-                return new BytesRef(parentText);
-            }
-            BytesRef directoryRef = directoryIntern.get(parentText);
-            if (directoryRef == null) {
-                directoryRef = new BytesRef(parentText);
-                directoryIntern.put(parentText, directoryRef);
-            }
-            return directoryRef;
-        }
         if (resolved < 0) {
             return ABSENT;
         }
@@ -1444,13 +3209,7 @@ public class FileSplitProvider implements SplitProvider {
         return value;
     }
 
-    private static Map<String, Object> perFileOverlay(
-        StoragePath filePath,
-        FileList fileList,
-        int index,
-        PartitionValueLayout layout,
-        boolean keepNulls
-    ) {
+    private static Map<String, Object> perFileOverlay(FileList fileList, int index, PartitionValueLayout layout, boolean keepNulls) {
         List<String> keys = layout.perFileKeys();
         if (keys.isEmpty()) {
             return Map.of();
@@ -1458,8 +3217,6 @@ public class FileSplitProvider implements SplitProvider {
         LinkedHashMap<String, Object> overlay = Maps.newLinkedHashMapWithExpectedSize(keys.size());
         for (String key : keys) {
             switch (key) {
-                case FileMetadataColumns.PATH -> overlay.put(key, new BytesRef(filePath.toString()));
-                case FileMetadataColumns.NAME -> overlay.put(key, new BytesRef(filePath.objectName()));
                 case FileMetadataColumns.SIZE -> overlay.put(key, fileList.size(index));
                 case FileMetadataColumns.MODIFIED -> {
                     long modifiedMillis = fileList.lastModifiedMillis(index);
@@ -1565,7 +3322,10 @@ public class FileSplitProvider implements SplitProvider {
             if (isCancelled.getAsBoolean()) {
                 throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
             }
-            return processFileForSplits(task, hoistedProvider, strideBytes, isCancelled);
+            return dropStatsMisses(
+                processFileForSplits(task, hoistedProvider, strideBytes, isCancelled, batch.context().rowLimit()),
+                batch.statsFilter()
+            );
         } finally {
             releaseFileTask();
         }
@@ -1579,7 +3339,7 @@ public class FileSplitProvider implements SplitProvider {
         long fileLength = fileList.size(fileIndex);
         SchemaReconciliation.FileSchemaInfo fileSchemaInfo = context.schemaMap().get(filePath);
         ColumnMapping columnMapping = null;
-        List<Attribute> readSchema = null;
+        List<DatasetField> readSchema = null;
         Map<String, DataType> inferredFileTypes = null;
         SourceStatistics fileStatistics = null;
         ExternalSchema unifiedSchema = context.unifiedSchema();
@@ -1600,7 +3360,7 @@ public class FileSplitProvider implements SplitProvider {
             filePath,
             fileLength,
             extensionFormat(filePath),
-            context.config(),
+            withFileVersion(context.config(), fileList.version(fileIndex)),
             batch.partitionValues().get(slot),
             columnMapping,
             readSchema,
@@ -1610,7 +3370,8 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes,
             fileStatistics,
             context.metadata() == null ? null : context.metadata().sourceMetadata(),
-            unknownNativeTypes
+            unknownNativeTypes,
+            context.minTransportVersion()
         );
     }
 
@@ -1649,7 +3410,12 @@ public class FileSplitProvider implements SplitProvider {
      * backoff the same way sync {@link #processFileForSplits} wraps {@link #computeFileSplits}.
      */
     private static Executor withStorageRetryCancellation(Executor executor, BooleanSupplier isCancelled) {
-        return command -> executor.execute(() -> StorageRetryCancellation.runWithCancellation(isCancelled, command::run));
+        ExternalPlanningIo planningIo = ExternalPlanningIo.current();
+        return ExternalIoExecutors.preserving(ExternalIoExecutors.restoring(executor, null, isCancelled), command -> {
+            try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
+                command.run();
+            }
+        });
     }
 
     /**
@@ -1658,7 +3424,7 @@ public class FileSplitProvider implements SplitProvider {
      * Nested executes on the same thread share one interval so {@code DIRECT} does not double-count.
      */
     private Executor recordingDiscoveryCpu(Executor inner) {
-        return command -> inner.execute(() -> runRecordingDiscoveryCpu(command));
+        return ExternalIoExecutors.preserving(inner, this::runRecordingDiscoveryCpu);
     }
 
     private void runRecordingDiscoveryCpu(Runnable work) {
@@ -1762,27 +3528,30 @@ public class FileSplitProvider implements SplitProvider {
             int[] missCount = new int[1];
             FileList fileList = batch.context().fileList();
             Map<String, Object> config = batch.context().config();
+            FormatReader reader = fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null;
+            int planWave = filteredLimitPlanWave(batch.context(), n, reader);
             runRecordingDiscoveryCpu(() -> {
                 for (int i = 0; i < n; i++) {
                     if (isCancelled.getAsBoolean()) {
                         throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
                     }
+                    if (i >= planWave) {
+                        slots[i] = wholeFilePlanResult(batch, i);
+                        continue;
+                    }
                     int fileIndex = batch.fileIndices()[i];
                     StoragePath path = fileList.path(fileIndex);
                     long length = fileList.size(fileIndex);
-                    List<SplitRange> cached = peekCachedSplitRanges(path, length, config, hoistedProvider);
+                    List<SplitRange> cached = peekCachedSplitRanges(path, length, fileList.version(fileIndex), config, hoistedProvider);
                     if (cached != null) {
-                        slots[i] = planResultFromCachedRanges(resolveSurvivor(batch, i), cached);
+                        slots[i] = dropStatsMisses(planResultFromCachedRanges(resolveSurvivor(batch, i), cached), batch.statsFilter());
                     } else {
                         missSlots[missCount[0]++] = i;
                     }
                 }
             });
             // Cached ranges cost nothing to plan, so they count towards the demand before any file is opened.
-            RowBudget budget = RowBudget.of(
-                batch.context(),
-                fileList.fileCount() > 0 ? resolveConfiguredReader(fileList.path(0), config) : null
-            );
+            RowBudget budget = RowBudget.of(batch.context(), reader);
             for (int i = 0; i < n; i++) {
                 if (slots[i] != null) {
                     budget.account(slots[i]);
@@ -1823,8 +3592,9 @@ public class FileSplitProvider implements SplitProvider {
 
                     @Override
                     public void onResponse(PlanResult result) {
-                        budget.account(result);
-                        finish(() -> itemListener.onResponse(result));
+                        PlanResult pruned = dropStatsMisses(result, batch.statsFilter());
+                        budget.account(pruned);
+                        finish(() -> itemListener.onResponse(pruned));
                     }
 
                     @Override
@@ -1837,7 +3607,17 @@ public class FileSplitProvider implements SplitProvider {
                         released.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
                         return;
                     }
-                    fanOut.execute(() -> processFileForSplitsAsync(task, hoistedProvider, strideBytes, isCancelled, fanOut, released));
+                    fanOut.execute(
+                        () -> processFileForSplitsAsync(
+                            task,
+                            hoistedProvider,
+                            strideBytes,
+                            isCancelled,
+                            fanOut,
+                            batch.context().rowLimit(),
+                            released
+                        )
+                    );
                 } catch (Exception e) {
                     released.onFailure(e);
                 }
@@ -1860,6 +3640,7 @@ public class FileSplitProvider implements SplitProvider {
     private List<SplitRange> peekCachedSplitRanges(
         StoragePath path,
         long length,
+        @Nullable String version,
         Map<String, Object> config,
         @Nullable StorageProvider hoistedProvider
     ) {
@@ -1867,7 +3648,7 @@ public class FileSplitProvider implements SplitProvider {
             FormatReader reader = resolveConfiguredReader(path, config);
             if (reader instanceof RangeAwareFormatReader rangeReader) {
                 StorageProvider provider = resolveProvider(path, config, hoistedProvider);
-                StorageObject object = provider.newObject(path, length);
+                StorageObject object = newObject(provider, path, length, 0L, version);
                 return rangeReader.cachedSplitRanges(object);
             }
             return null;
@@ -1882,6 +3663,30 @@ public class FileSplitProvider implements SplitProvider {
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
         if (ranges.isEmpty()) {
+            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
+            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
+            if (zeroRows(file.statistics())) {
+                return new PlanResult.Splits(
+                    List.of(
+                        harvestSplit(
+                            file.filePath(),
+                            file.fileLength(),
+                            file.format(),
+                            file.config(),
+                            file.partitionValues(),
+                            file.columnMapping(),
+                            file.readSchema(),
+                            file.reconciledTypes(),
+                            file.declaredReadSpec(),
+                            file.inferredFileTypes(),
+                            file.statistics(),
+                            file.foldedSourceMetadata(),
+                            implicitNullsFor(file),
+                            file.unknownNativeTypes()
+                        )
+                    )
+                );
+            }
             return new PlanResult.Splits(
                 List.of(
                     wholeFileSplit(
@@ -1929,7 +3734,7 @@ public class FileSplitProvider implements SplitProvider {
      * Splits come out in file order: walking the plan results keeps a probed file's macro-splits in the position
      * its file occupied in the file list.
      */
-    private static List<ExternalSplit> splitsFromPlanResults(
+    private List<ExternalSplit> splitsFromPlanResults(
         List<PlanResult> planResults,
         Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> probedOutcomes
     ) {
@@ -1947,9 +3752,14 @@ public class FileSplitProvider implements SplitProvider {
                         throw new IllegalStateException("no probed boundaries for deferred file " + deferred.task().filePath());
                     }
                     List<Long> starts = RecordBoundaryProbe.reduce(outcomes);
-                    shortfall.recordProbed(deferred, outcomes, starts);
+                    if (demandTruncatedFiles.contains(deferred) == false) {
+                        shortfall.recordProbed(deferred, outcomes, starts);
+                    }
                     splits.addAll(buildNewlineMacroSplits(deferred, starts));
                 }
+                case PlanResult.NeedsWalk needsWalk -> throw new IllegalStateException(
+                    "quoted walk still pending for " + needsWalk.deferred().task().filePath()
+                );
                 case PlanResult.Walked walked -> {
                     shortfall.recordWalk(walked);
                     splits.addAll(buildNewlineMacroSplits(walked.deferred(), walked.starts()));
@@ -2086,88 +3896,49 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Probes the record boundaries of every deferred file, keyed by the descriptor they belong to.
+     * Probes the record boundaries of deferred files, keyed by the descriptor they belong to.
      * <p>
-     * With an executor, all files' stride offsets are gathered into one flat batch so a single concurrency budget
-     * ({@link #splitDiscoveryConcurrency()}) bounds the in-flight probe reads across the whole query, rather than
-     * one budget per file multiplied by the files in flight. Without one, each file is walked serially. Both
-     * produce the same per-offset outcomes; the caller reduces them to split starts.
+     * Under demand, only a leading prefix of offsets is probed, in listing order, from the leftover
+     * cut budget after quoted walks. Files past that budget become whole-file splits with no probes.
+     * If the wave finds no boundary for a file, the rest of that file's grid is probed so a run of
+     * NONE cannot collapse it.
      * <p>
-     * Keying on the descriptor's identity rather than on a file's position in {@code planResults} is what keeps
-     * the two phases from having to agree on an ordering: a probe task already carries the descriptor it
-     * contributes to, so filtering or reordering the plan results between planning and probing cannot hand one
-     * file another file's boundaries.
+     * With an executor, selected offsets share {@link #splitDiscoveryConcurrency()}. Without one, they run
+     * serially. Both produce the same per-offset outcomes; the caller reduces them to split starts.
      *
      * @param probeWindowBytes the bytes each of these probes may read, from {@link #CONFIG_SPLIT_PROBE_WINDOW}
      */
     private Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> probeDeferredBoundaries(
         List<PlanResult> planResults,
         long probeWindowBytes,
-        BooleanSupplier isCancelled
+        BooleanSupplier isCancelled,
+        int remainingCuts,
+        boolean serial
     ) {
-        List<DeferredNewlineSplits> deferredFiles = new ArrayList<>();
-        int probeCount = 0;
-        for (PlanResult planResult : planResults) {
-            if (planResult instanceof PlanResult.NeedsProbing needsProbing) {
-                deferredFiles.add(needsProbing.deferred());
-                probeCount += needsProbing.deferred().positions().size();
-            }
-        }
-        if (probeCount == 0) {
+        Map<DeferredNewlineSplits, List<Long>> remainingPositions = new IdentityHashMap<>();
+        List<ProbeTask> wave = selectLeadingProbeTasks(planResults, remainingCuts, remainingPositions);
+        if (wave.isEmpty()) {
             return Map.of();
         }
-        // Every file's stride was widened to fit the query's probe budget, which MAX_SPLIT_PROBES_CEILING bounds,
-        // so the pooled count cannot approach the range of the int it is held in.
-        assert probeCount <= MAX_SPLIT_PROBES_CEILING : "pooled probe count [" + probeCount + "] above the ceiling";
-        // A cancel between planning and probing should be seen before any probe read is issued.
         if (isCancelled.getAsBoolean()) {
             throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
         }
         try {
-            Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> outcomesByFile = new IdentityHashMap<>(deferredFiles.size());
-            if (executor == null) {
-                for (DeferredNewlineSplits deferred : deferredFiles) {
-                    outcomesByFile.put(
-                        deferred,
-                        RecordBoundaryProbe.stridedOutcomes(
-                            deferred.splitter(),
-                            deferred.storageObject(),
-                            deferred.task().fileLength(),
-                            deferred.positions(),
-                            deferred.minSegment(),
-                            deferred.strideBytes(),
-                            deferred.task().maxRecordBytes(),
-                            probeWindowBytes,
-                            isCancelled
-                        )
-                    );
-                }
-            } else {
-                List<ProbeTask> probeTasks = new ArrayList<>(probeCount);
-                for (DeferredNewlineSplits deferred : deferredFiles) {
-                    for (long position : deferred.positions()) {
-                        probeTasks.add(new ProbeTask(deferred, position));
-                    }
-                }
-
-                List<RecordBoundaryProbe.Outcome> outcomes = runGather(
-                    probeTasks,
-                    probe -> runProbe(probe, probeWindowBytes, isCancelled),
-                    splitDiscoveryConcurrency(),
-                    executor
-                );
-
-                // Results come back in input order, and each file's offsets were added in ascending order, so
-                // grouping by file preserves the ascending order the reduction requires.
-                for (int i = 0; i < probeTasks.size(); i++) {
-                    outcomesByFile.computeIfAbsent(probeTasks.get(i).deferred(), k -> new ArrayList<>()).add(outcomes.get(i));
-                }
-            }
-            // A cancel landing after the last probe has read is seen by no probe, so check once more here rather
-            // than returning a split set the caller will discard.
+            List<RecordBoundaryProbe.Outcome> waveOutcomes = runProbeTasks(wave, probeWindowBytes, isCancelled, serial);
+            List<ProbeTask> fallback = fallbackProbeTasks(wave, waveOutcomes, remainingPositions);
+            List<RecordBoundaryProbe.Outcome> fallbackOutcomes = fallback.isEmpty()
+                ? List.of()
+                : runProbeTasks(fallback, probeWindowBytes, isCancelled, serial);
             if (isCancelled.getAsBoolean()) {
                 throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
             }
+            recordPooledProbeCount(wave.size() + fallback.size());
+            Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> outcomesByFile = groupProbeOutcomes(
+                wave,
+                waveOutcomes,
+                fallback,
+                fallbackOutcomes
+            );
             return outcomesByFile;
         } catch (Exception e) {
             throw ExternalFailures.surface(e, "Failed to discover splits");
@@ -2179,32 +3950,257 @@ public class FileSplitProvider implements SplitProvider {
         long probeWindowBytes,
         BooleanSupplier isCancelled,
         Executor fanOut,
+        int remainingCuts,
         ActionListener<Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>>> listener
     ) {
-        List<DeferredNewlineSplits> deferredFiles = new ArrayList<>();
-        int probeCount = 0;
-        for (PlanResult planResult : planResults) {
-            if (planResult instanceof PlanResult.NeedsProbing needsProbing) {
-                deferredFiles.add(needsProbing.deferred());
-                probeCount += needsProbing.deferred().positions().size();
-            }
-        }
-        if (probeCount == 0) {
+        Map<DeferredNewlineSplits, List<Long>> remainingPositions = new IdentityHashMap<>();
+        List<ProbeTask> wave = selectLeadingProbeTasks(planResults, remainingCuts, remainingPositions);
+        if (wave.isEmpty()) {
             listener.onResponse(Map.of());
             return;
         }
-        assert probeCount <= MAX_SPLIT_PROBES_CEILING : "pooled probe count [" + probeCount + "] above the ceiling";
         if (isCancelled.getAsBoolean()) {
             listener.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
             return;
         }
-        List<ProbeTask> probeTasks = new ArrayList<>(probeCount);
-        for (DeferredNewlineSplits deferred : deferredFiles) {
-            for (long position : deferred.positions()) {
-                probeTasks.add(new ProbeTask(deferred, position));
+        runProbeTasksAsync(wave, probeWindowBytes, isCancelled, fanOut, ActionListener.wrap(waveOutcomes -> {
+            List<ProbeTask> fallback = fallbackProbeTasks(wave, waveOutcomes, remainingPositions);
+            if (fallback.isEmpty()) {
+                finishProbeAsync(wave, waveOutcomes, List.of(), List.of(), isCancelled, listener);
+                return;
+            }
+            runProbeTasksAsync(
+                fallback,
+                probeWindowBytes,
+                isCancelled,
+                fanOut,
+                ActionListener.wrap(
+                    fallbackOutcomes -> finishProbeAsync(wave, waveOutcomes, fallback, fallbackOutcomes, isCancelled, listener),
+                    listener::onFailure
+                )
+            );
+        }, listener::onFailure));
+    }
+
+    private void finishProbeAsync(
+        List<ProbeTask> wave,
+        List<RecordBoundaryProbe.Outcome> waveOutcomes,
+        List<ProbeTask> fallback,
+        List<RecordBoundaryProbe.Outcome> fallbackOutcomes,
+        BooleanSupplier isCancelled,
+        ActionListener<Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>>> listener
+    ) {
+        if (isCancelled.getAsBoolean()) {
+            listener.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
+            return;
+        }
+        recordPooledProbeCount(wave.size() + fallback.size());
+        listener.onResponse(groupProbeOutcomes(wave, waveOutcomes, fallback, fallbackOutcomes));
+    }
+
+    /**
+     * Stride cuts a demand-limited scan may still issue, counting each planned file as a starting
+     * point. {@link FormatReader#NO_LIMIT} is unbounded. Zero means every file stays whole-file.
+     */
+    private int remainingDemandCuts(SplitDiscoveryContext context, List<PlanResult> planned) {
+        long stride = firstStride(planned);
+        return ExternalLimitSplits.demandCuts(
+            context.rowLimit(),
+            context.taskConcurrency(),
+            planned.size(),
+            stride > 0 ? stride : DEFAULT_TARGET_SPLIT_SIZE,
+            rowBytes(context)
+        );
+    }
+
+    private static long firstStride(List<PlanResult> planned) {
+        for (PlanResult planResult : planned) {
+            if (planResult instanceof PlanResult.NeedsProbing needsProbing) {
+                return needsProbing.deferred().strideBytes();
+            }
+            if (planResult instanceof PlanResult.NeedsWalk needsWalk) {
+                return needsWalk.deferred().strideBytes();
             }
         }
-        gatherAsync(probeTasks, (ProbeTask probe, ActionListener<RecordBoundaryProbe.Outcome> itemListener) -> {
+        return 0L;
+    }
+
+    /**
+     * Bytes per row used to size {@code ceil(rowLimit * rowBytes / stride)}. Declared mappings keep
+     * {@link ExternalLimitSplits#DEFAULT_ROW_BYTES}; inferred schemas use the sample width when present.
+     */
+    static long rowBytes(SplitDiscoveryContext context) {
+        if (context.declaredReadSpec() != null && context.declaredReadSpec().isEmpty() == false) {
+            return ExternalLimitSplits.DEFAULT_ROW_BYTES;
+        }
+        SourceMetadata metadata = context.metadata();
+        if (metadata != null) {
+            long sampleBytes = metadata.sampleBytes();
+            int sampleRows = metadata.sampleRows();
+            if (sampleBytes > 0 && sampleRows > 0) {
+                return Math.max(1L, Math.ceilDiv(sampleBytes, (long) sampleRows));
+            }
+        }
+        return ExternalLimitSplits.DEFAULT_ROW_BYTES;
+    }
+
+    /**
+     * How many leading strided probe offsets a demand-limited scan may issue for one file.
+     * Under demand this is {@link ExternalLimitSplits#demandCuts}, not a concurrency floor:
+     * a single-driver LIMIT issues zero cuts. Gated on {@code rowLimit !=} {@link FormatReader#NO_LIMIT}.
+     */
+    int probeWaveSize(int rowLimit, long strideBytes, int positionCount) {
+        return probeWaveSize(rowLimit, strideBytes, positionCount, ExternalLimitSplits.defaultTaskConcurrency(Settings.EMPTY), 1);
+    }
+
+    int probeWaveSize(int rowLimit, long strideBytes, int positionCount, int taskConcurrency, int fileCount) {
+        if (positionCount <= 0) {
+            return 0;
+        }
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
+        if (cuts == Integer.MAX_VALUE) {
+            return positionCount;
+        }
+        return Math.min(positionCount, cuts);
+    }
+
+    /**
+     * Cap on proven-walk starts under demand, including the file start at 0.
+     * {@link #probeWaveSize} counts remaining cuts (0 is implicit in {@link RecordBoundaryProbe#reduce}).
+     * The walk's {@code maxBoundaries} includes 0, so the cap is cuts+1.
+     */
+    int provenBoundaryCap(int rowLimit, long strideBytes) {
+        return provenBoundaryCap(rowLimit, strideBytes, ExternalLimitSplits.defaultTaskConcurrency(Settings.EMPTY), 1);
+    }
+
+    int provenBoundaryCap(int rowLimit, long strideBytes, int taskConcurrency, int fileCount) {
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
+        if (cuts == Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        return cuts + 1;
+    }
+
+    /**
+     * Takes a listing-order prefix of strided offsets totalling the leftover cut budget, and rewrites files
+     * past that budget to whole-file splits with no probes. Partial files keep their leftover positions for
+     * {@link #fallbackProbeTasks}. Files rewritten to whole-file never re-enter fallback: leftover offsets
+     * on a later file would spend GETs the demand already decided not to spend, and would cut a file the
+     * query will not read past the LIMIT (2174-safe).
+     */
+    private List<ProbeTask> selectLeadingProbeTasks(
+        List<PlanResult> planResults,
+        int remainingCuts,
+        Map<DeferredNewlineSplits, List<Long>> remainingPositions
+    ) {
+        int totalPositions = 0;
+        for (PlanResult planResult : planResults) {
+            if (planResult instanceof PlanResult.NeedsProbing needsProbing) {
+                totalPositions += needsProbing.deferred().positions().size();
+            }
+        }
+        int waveSize = remainingCuts == Integer.MAX_VALUE ? totalPositions : Math.min(totalPositions, Math.max(0, remainingCuts));
+        List<ProbeTask> wave = new ArrayList<>(waveSize);
+        int remainingBudget = waveSize;
+        for (int i = 0; i < planResults.size(); i++) {
+            if (planResults.get(i) instanceof PlanResult.NeedsProbing needsProbing) {
+                DeferredNewlineSplits deferred = needsProbing.deferred();
+                List<Long> positions = deferred.positions();
+                if (remainingBudget == 0) {
+                    planResults.set(i, new PlanResult.Splits(buildNewlineMacroSplits(deferred, List.of(0L))));
+                    continue;
+                }
+                int take = Math.min(remainingBudget, positions.size());
+                for (int p = 0; p < take; p++) {
+                    wave.add(new ProbeTask(deferred, positions.get(p)));
+                }
+                remainingBudget -= take;
+                if (take < positions.size()) {
+                    remainingPositions.put(deferred, positions.subList(take, positions.size()));
+                    demandTruncatedFiles.add(deferred);
+                }
+            }
+        }
+        return wave;
+    }
+
+    private void recordPooledProbeCount(int issued) {
+        assert issued <= MAX_SPLIT_PROBES_CEILING : "pooled probe count [" + issued + "] above the ceiling";
+        splitDiscoveryProbes.addAndGet(issued);
+    }
+
+    /**
+     * When a truncated file's wave found no boundary, probe the rest of that file's grid so a run of NONE
+     * cannot collapse it into a single whole-file split. Files past the listing-order budget are rewritten
+     * to whole-file splits before this runs, so they never appear in {@code remainingPositions}.
+     */
+    private List<ProbeTask> fallbackProbeTasks(
+        List<ProbeTask> wave,
+        List<RecordBoundaryProbe.Outcome> waveOutcomes,
+        Map<DeferredNewlineSplits, List<Long>> remainingPositions
+    ) {
+        if (remainingPositions.isEmpty()) {
+            return List.of();
+        }
+        Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> byFile = new IdentityHashMap<>();
+        for (int i = 0; i < wave.size(); i++) {
+            byFile.computeIfAbsent(wave.get(i).deferred(), k -> new ArrayList<>()).add(waveOutcomes.get(i));
+        }
+        List<ProbeTask> fallback = new ArrayList<>();
+        for (Map.Entry<DeferredNewlineSplits, List<Long>> entry : remainingPositions.entrySet()) {
+            DeferredNewlineSplits deferred = entry.getKey();
+            List<Long> starts = RecordBoundaryProbe.reduce(byFile.getOrDefault(deferred, List.of()));
+            if (starts.size() <= 1) {
+                demandTruncatedFiles.remove(deferred);
+                for (long position : entry.getValue()) {
+                    fallback.add(new ProbeTask(deferred, position));
+                }
+            }
+        }
+        return fallback;
+    }
+
+    private static Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> groupProbeOutcomes(
+        List<ProbeTask> wave,
+        List<RecordBoundaryProbe.Outcome> waveOutcomes,
+        List<ProbeTask> fallback,
+        List<RecordBoundaryProbe.Outcome> fallbackOutcomes
+    ) {
+        Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> outcomesByFile = new IdentityHashMap<>();
+        for (int i = 0; i < wave.size(); i++) {
+            outcomesByFile.computeIfAbsent(wave.get(i).deferred(), k -> new ArrayList<>()).add(waveOutcomes.get(i));
+        }
+        for (int i = 0; i < fallback.size(); i++) {
+            outcomesByFile.computeIfAbsent(fallback.get(i).deferred(), k -> new ArrayList<>()).add(fallbackOutcomes.get(i));
+        }
+        return outcomesByFile;
+    }
+
+    private List<RecordBoundaryProbe.Outcome> runProbeTasks(
+        List<ProbeTask> tasks,
+        long probeWindowBytes,
+        BooleanSupplier isCancelled,
+        boolean serial
+    ) throws Exception {
+        // Paged discovery already occupies esql_external_io. Gather on that pool deadlocks.
+        if (executor == null || serial) {
+            List<RecordBoundaryProbe.Outcome> outcomes = new ArrayList<>(tasks.size());
+            for (ProbeTask task : tasks) {
+                outcomes.add(runProbe(task, probeWindowBytes, isCancelled));
+            }
+            return outcomes;
+        }
+        return runGather(tasks, probe -> runProbe(probe, probeWindowBytes, isCancelled), splitDiscoveryConcurrency(), executor);
+    }
+
+    private void runProbeTasksAsync(
+        List<ProbeTask> tasks,
+        long probeWindowBytes,
+        BooleanSupplier isCancelled,
+        Executor fanOut,
+        ActionListener<List<RecordBoundaryProbe.Outcome>> listener
+    ) {
+        gatherAsync(tasks, (ProbeTask probe, ActionListener<RecordBoundaryProbe.Outcome> itemListener) -> {
             try {
                 fanOut.execute(() -> {
                     try {
@@ -2216,17 +4212,7 @@ public class FileSplitProvider implements SplitProvider {
             } catch (Exception e) {
                 itemListener.onFailure(e);
             }
-        }, splitDiscoveryConcurrency(), fanOut, ActionListener.<List<RecordBoundaryProbe.Outcome>>wrap(outcomes -> {
-            Map<DeferredNewlineSplits, List<RecordBoundaryProbe.Outcome>> outcomesByFile = new IdentityHashMap<>(deferredFiles.size());
-            for (int i = 0; i < probeTasks.size(); i++) {
-                outcomesByFile.computeIfAbsent(probeTasks.get(i).deferred(), k -> new ArrayList<>()).add(outcomes.get(i));
-            }
-            if (isCancelled.getAsBoolean()) {
-                listener.onFailure(new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE));
-                return;
-            }
-            listener.onResponse(outcomesByFile);
-        }, listener::onFailure));
+        }, splitDiscoveryConcurrency(), fanOut, listener);
     }
 
     private <T, R> List<R> runGather(List<T> items, CheckedFunction<T, R, Exception> task, int concurrency, Executor executor)
@@ -2293,6 +4279,15 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
+     * Prefix-fan-out LIST slots. Same clamp as schema {@code listingConcurrency} and
+     * {@link #splitDiscoveryConcurrency}: {@code blobStoreConcurrency} vs
+     * {@link #MAX_PARALLEL_SPLIT_DISCOVERY} 16.
+     */
+    private int listingFanOutConcurrency() {
+        return splitDiscoveryConcurrency();
+    }
+
+    /**
      * Planning {@link #gatherAsync} concurrency: when every miss is Parquet
      * ({@link FormatNameResolver#resolveFormatName} equals {@link FormatNameResolver#FORMAT_PARQUET},
      * so {@code .parq} counts) and
@@ -2325,7 +4320,13 @@ public class FileSplitProvider implements SplitProvider {
                     continue;
                 }
                 StorageProvider provider = resolveProvider(path, config, hoistedProvider);
-                StorageObject object = provider.newObject(path, fileList.size(fileIndex));
+                StorageObject object = newObject(
+                    provider,
+                    path,
+                    fileList.size(fileIndex),
+                    fileList.lastModifiedMillis(fileIndex),
+                    fileList.version(fileIndex)
+                );
                 if (object.readBytesAsyncReleasesExecutor() == false) {
                     return splitDiscoveryConcurrency();
                 }
@@ -2361,7 +4362,7 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         int maxRecordBytes,
         DeclaredReadSpec declaredReadSpec,
@@ -2380,7 +4381,9 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, Object> foldedSourceMetadata,
         // True when this FIRST_FILE_WINS glob file has no native-type snapshot. Column statistics
         // must be withheld before alignment can interpret them against the pinned read schema.
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        // The cluster's minimum transport version, for ESQL_EXTERNAL_TEXT_HEADER_EVERY_SPLIT.
+        TransportVersion minTransportVersion
     ) {}
 
     /**
@@ -2418,8 +4421,11 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * The outcome of planning one file: its final splits, a descriptor whose record boundaries still need
-     * probing, or a sequential walk that has already resolved them. Deferring the probing lets every strided file's
-     * probes share a single concurrency budget.
+     * probing, a quoted file waiting for the listing-order walk, or a sequential walk that has already
+     * resolved them. Deferring strided probing lets every strided file's probes share a single concurrency
+     * budget. Deferring quoted walks under demand lets every quoted file share one W of cuts in listing
+     * order; unlimited quoted files still walk in Phase 2 so the fan-out stays parallel. Mixed
+     * strided+quoted queries spend a separate W on each path.
      */
     private sealed interface PlanResult {
         /** A file whose splits are settled, because planning already did whatever reading they needed. */
@@ -2427,6 +4433,12 @@ public class FileSplitProvider implements SplitProvider {
 
         /** A file whose macro-splits can only be built once the probe phase has resolved its record boundaries. */
         record NeedsProbing(DeferredNewlineSplits deferred) implements PlanResult {}
+
+        /**
+         * A quoted or escaped file whose sequential walk is deferred until the listing-order budget pass.
+         * Unlimited scans never produce this: they walk in Phase 2.
+         */
+        record NeedsWalk(DeferredNewlineSplits deferred) implements PlanResult {}
 
         /**
          * A file the sequential walk has already resolved. It carries its starts rather than its splits so that
@@ -2521,9 +4533,9 @@ public class FileSplitProvider implements SplitProvider {
     /** One stride offset to probe, tied back to the file whose boundaries it contributes to. */
     private record ProbeTask(DeferredNewlineSplits deferred, long position) {}
 
-    private static Map<String, DataType> attributesToTypeMap(List<Attribute> attributes) {
+    private static Map<String, DataType> attributesToTypeMap(List<DatasetField> attributes) {
         Map<String, DataType> types = new HashMap<>(attributes.size());
-        for (Attribute a : attributes) {
+        for (DatasetField a : attributes) {
             types.put(a.name(), a.dataType());
         }
         return types;
@@ -2536,7 +4548,7 @@ public class FileSplitProvider implements SplitProvider {
      * retyped this file.
      */
     private static Map<String, DataType> undeclaredStatsFileTypes(
-        List<Attribute> readSchema,
+        List<DatasetField> readSchema,
         @Nullable Map<String, DataType> inferredFileTypes
     ) {
         return inferredFileTypes != null ? inferredFileTypes : attributesToTypeMap(readSchema);
@@ -2551,7 +4563,8 @@ public class FileSplitProvider implements SplitProvider {
         FileTask task,
         @Nullable StorageProvider hoistedProvider,
         long strideBytes,
-        BooleanSupplier isCancelled
+        BooleanSupplier isCancelled,
+        int rowLimit
     ) throws IOException {
         if (isCancelled.getAsBoolean()) {
             throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
@@ -2560,7 +4573,7 @@ public class FileSplitProvider implements SplitProvider {
         // backoff inside the footer reads below can abort a parked sleep on cancel.
         return StorageRetryCancellation.callWithCancellation(
             isCancelled,
-            () -> computeFileSplits(task, hoistedProvider, strideBytes, isCancelled)
+            () -> computeFileSplits(task, hoistedProvider, strideBytes, isCancelled, rowLimit)
         );
     }
 
@@ -2570,6 +4583,7 @@ public class FileSplitProvider implements SplitProvider {
         long strideBytes,
         BooleanSupplier isCancelled,
         Executor fanOut,
+        int rowLimit,
         ActionListener<PlanResult> listener
     ) {
         try {
@@ -2581,7 +4595,7 @@ public class FileSplitProvider implements SplitProvider {
             if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
                 configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
             }
-            if (requiresSequentialWholeFileRead(configuredReader)) {
+            if (requiresSequentialWholeFileRead(configuredReader, task.minTransportVersion())) {
                 listener.onResponse(
                     new PlanResult.Splits(
                         List.of(
@@ -2628,7 +4642,7 @@ public class FileSplitProvider implements SplitProvider {
                         listener.onResponse(
                             StorageRetryCancellation.callWithCancellation(
                                 isCancelled,
-                                () -> planTextOrWholeFile(task, hoistedProvider, strideBytes, isCancelled, readerForText)
+                                () -> planTextOrWholeFile(task, hoistedProvider, strideBytes, isCancelled, readerForText, rowLimit)
                             )
                         );
                     } catch (Exception e) {
@@ -2645,15 +4659,15 @@ public class FileSplitProvider implements SplitProvider {
         FileTask task,
         @Nullable StorageProvider hoistedProvider,
         long strideBytes,
-        BooleanSupplier isCancelled
+        BooleanSupplier isCancelled,
+        int rowLimit
     ) throws IOException {
         List<ExternalSplit> fileSplits = new ArrayList<>();
 
         // Resolve the config-aware reader once and reuse it for both the sequential-whole-file gate and the
         // newline-aligned macro-split attempt below, which would otherwise each resolve it independently. The
-        // declared-name binding bit rides the typed DeclaredReadSpec (NOT the config map), so it must be applied
-        // here too, or the split-side reader's declaredNameBindingNeedsFileStart() is silently false and the gate
-        // below never fires — the read-side reader would then hit a chunk with no header line to bind against.
+        // declared-name binding bit rides the typed DeclaredReadSpec (NOT the config map), so it is applied here too,
+        // keeping the split-side reader configured exactly as the read-side one is.
         FormatReader configuredReader = resolveConfiguredReader(task.filePath(), task.config());
         if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
             configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
@@ -2664,7 +4678,7 @@ public class FileSplitProvider implements SplitProvider {
         // splitting is safe: not newline-aligned macro-splits, nor compressed block/frame-aligned splits.
         // Emit a single whole-file split (identical to the fallback below); the reader consumes it as one
         // sequential stream and finds boundaries quote/escape-aware.
-        if (requiresSequentialWholeFileRead(configuredReader)) {
+        if (requiresSequentialWholeFileRead(configuredReader, task.minTransportVersion())) {
             fileSplits.add(
                 wholeFileSplit(
                     task.filePath(),
@@ -2716,7 +4730,7 @@ public class FileSplitProvider implements SplitProvider {
             return new PlanResult.Splits(fileSplits);
         }
 
-        return planTextOrWholeFile(task, hoistedProvider, strideBytes, isCancelled, configuredReader);
+        return planTextOrWholeFile(task, hoistedProvider, strideBytes, isCancelled, configuredReader, rowLimit);
     }
 
     private PlanResult planTextOrWholeFile(
@@ -2724,7 +4738,8 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable StorageProvider hoistedProvider,
         long strideBytes,
         BooleanSupplier isCancelled,
-        @Nullable FormatReader configuredReader
+        @Nullable FormatReader configuredReader,
+        int rowLimit
     ) throws IOException {
         List<ExternalSplit> fileSplits = new ArrayList<>();
         DeferredNewlineSplits deferred = newlineMacroSplitCandidate(task, strideBytes, hoistedProvider, configuredReader);
@@ -2745,8 +4760,49 @@ public class FileSplitProvider implements SplitProvider {
         if (deferred.positions().isEmpty() == false) {
             return new PlanResult.NeedsProbing(deferred);
         }
-        RecordBoundaryProbe.ProvenWalk walk = provenMacroSplitStarts(deferred, isCancelled);
+        // Unlimited quoted files walk here so Phase 2's fan-out stays parallel. Under demand, defer so
+        // every quoted file in listing order spends one shared W of cuts.
+        if (rowLimit != FormatReader.NO_LIMIT) {
+            return new PlanResult.NeedsWalk(deferred);
+        }
+        RecordBoundaryProbe.ProvenWalk walk = provenMacroSplitStarts(deferred, isCancelled, Integer.MAX_VALUE);
         return new PlanResult.Walked(deferred, walk.boundaries(), walk.stoppedBeforeEndOfFile());
+    }
+
+    /**
+     * Spends the leftover demand-sized cut budget across quoted files in listing order. Files past
+     * the budget become whole-file splits and never walk, matching the strided path. Unlimited scans
+     * never reach here: they walk in Phase 2. Mixed strided+quoted queries share one remainingCuts
+     * across this walk then the strided wave.
+     */
+    private int walkDeferredQuoted(List<PlanResult> planResults, int remainingCuts, BooleanSupplier isCancelled) throws IOException {
+        boolean anyWalk = false;
+        for (PlanResult planResult : planResults) {
+            if (planResult instanceof PlanResult.NeedsWalk) {
+                anyWalk = true;
+                break;
+            }
+        }
+        if (anyWalk == false) {
+            return remainingCuts;
+        }
+        for (int i = 0; i < planResults.size(); i++) {
+            if (planResults.get(i) instanceof PlanResult.NeedsWalk needsWalk) {
+                DeferredNewlineSplits deferred = needsWalk.deferred();
+                if (remainingCuts <= 0) {
+                    planResults.set(i, new PlanResult.Splits(buildNewlineMacroSplits(deferred, List.of(0L))));
+                    continue;
+                }
+                if (isCancelled.getAsBoolean()) {
+                    throw new TaskCancelledException(RecordBoundaryProbe.CANCELLED_MESSAGE);
+                }
+                int cap = remainingCuts == Integer.MAX_VALUE ? Integer.MAX_VALUE : remainingCuts + 1;
+                RecordBoundaryProbe.ProvenWalk walk = provenMacroSplitStarts(deferred, isCancelled, cap);
+                remainingCuts -= Math.max(0, walk.boundaries().size() - 1);
+                planResults.set(i, new PlanResult.Walked(deferred, walk.boundaries(), walk.stoppedBeforeEndOfFile()));
+            }
+        }
+        return remainingCuts;
     }
 
     /**
@@ -2756,7 +4812,7 @@ public class FileSplitProvider implements SplitProvider {
      * to a whole-file split upstream; if one arrives here that gate failed, so fail loud rather than emit
      * mis-aligned macro-splits that silently mis-count rows.
      */
-    private static RecordBoundaryProbe.ProvenWalk provenMacroSplitStarts(DeferredNewlineSplits deferred, BooleanSupplier isCancelled)
+    private RecordBoundaryProbe.ProvenWalk provenMacroSplitStarts(DeferredNewlineSplits deferred, BooleanSupplier isCancelled, int cap)
         throws IOException {
         RecordSplitter splitter = deferred.splitter();
         if (splitter.supportsProvenProbing() == false) {
@@ -2766,14 +4822,17 @@ public class FileSplitProvider implements SplitProvider {
                     + "] supports neither strided nor proven probing and cannot be macro-split"
             );
         }
-        return RecordBoundaryProbe.provenBoundaries(
+        RecordBoundaryProbe.ProvenWalk walk = RecordBoundaryProbe.provenBoundaries(
             splitter,
             deferred.storageObject(),
             deferred.task().fileLength(),
             deferred.strideBytes(),
             deferred.minSegment(),
-            isCancelled
+            isCancelled,
+            cap
         );
+        splitDiscoveryProbes.addAndGet(walk.getsIssued());
+        return walk;
     }
 
     /**
@@ -2807,19 +4866,26 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Whether the file's config-resolved record splitter forces one sequential whole-file stream instead of any
-     * start-anywhere split. A strided splitter (plain CSV/TSV, NDJSON) is always splittable. A non-strided
-     * splitter (quoted or escaped CSV/TSV, whose records may span a raw newline) is splittable only when it can
+     * start-anywhere split. A strided splitter (plain CSV/TSV, NDJSON, CSV not declared
+     * {@code multiline_fields: true}) is always splittable. A non-strided
+     * splitter (other quoted or escaped CSV/TSV, whose records may span a raw newline) is splittable only when it can
      * <em>prove</em> a record start at an arbitrary offset ({@link RecordSplitter#supportsProvenProbing()}) and it
      * is not a compression-delegating reader (a quoted {@code .csv.bz2} stays whole-file: the probe would run
-     * against compressed bytes). Returns {@code false} (splitting allowed) when the reader could not be resolved,
-     * so an unresolvable reader is treated as splittable.
+     * against compressed bytes; a strided one is cut at compressed block offsets and its reader drops the partial
+     * leading record). Returns {@code false} (splitting allowed) when the reader could not be resolved, so an
+     * unresolvable reader is treated as splittable.
+     * <p>
+     * A file with a header line ({@link FormatReader#readsHeaderLine()}) is also kept whole while
+     * {@code minTransportVersion} predates {@link #ESQL_EXTERNAL_TEXT_HEADER_EVERY_SPLIT}.
      */
-    private boolean requiresSequentialWholeFileRead(@Nullable FormatReader reader) {
+    private static boolean requiresSequentialWholeFileRead(@Nullable FormatReader reader, TransportVersion minTransportVersion) {
         if (reader == null) {
             return false;
         }
-        if (reader.declaredNameBindingNeedsFileStart()) {
-            // Binding is resolved against the header, which only a split starting at byte 0 can read.
+        // Old data nodes cannot bind a split by columns read elsewhere, so the file stays whole. Over the same window a new
+        // data node binds headered files as the old ones do (see FileSourceFactory#bindsHeaderByProvenance), whichever
+        // coordinator planned the query, so one result never mixes the two bindings.
+        if (reader.readsHeaderLine() && minTransportVersion.supports(ESQL_EXTERNAL_TEXT_HEADER_EVERY_SPLIT) == false) {
             return true;
         }
         SegmentableFormatReader seg = AsyncExternalSourceOperatorFactory.resolveSegmentableReader(reader);
@@ -2844,7 +4910,13 @@ public class FileSplitProvider implements SplitProvider {
      * bind (file-leading bytes, not the split window), and range-leaf / batch reads.
      */
     static StorageObject newObjectForFile(StorageProvider storageProvider, FileSplit fileSplit) {
-        return newObject(storageProvider, fileSplit.path(), fileLengthHint(fileSplit), fileMtimeHint(fileSplit));
+        return newObject(
+            storageProvider,
+            fileSplit.path(),
+            fileLengthHint(fileSplit),
+            fileMtimeHint(fileSplit),
+            fileVersionHint(fileSplit)
+        );
     }
 
     /**
@@ -2852,12 +4924,54 @@ public class FileSplitProvider implements SplitProvider {
      * size {@code 0} is a known empty object; mtime {@code 0} is unknown.
      */
     static StorageObject newObject(StorageProvider storageProvider, StoragePath path, @Nullable Long length, long mtimeMillis) {
+        return newObject(storageProvider, path, length, mtimeMillis, null);
+    }
+
+    /**
+     * As {@link #newObject(StorageProvider, StoragePath, Long, long)}, with the object {@code version} when the listing
+     * reported one. A versioned object is created through the versioned overload even when its mtime is unknown, so
+     * the version is never dropped. The exception is a split without a length: the SPI creates a version only together
+     * with a length, so that object is unversioned. Its footer is read from storage and not cached, which costs a read
+     * but cannot answer from a footer of another version.
+     */
+    static StorageObject newObject(
+        StorageProvider storageProvider,
+        StoragePath path,
+        @Nullable Long length,
+        long mtimeMillis,
+        @Nullable String version
+    ) {
         if (length == null) {
             return storageProvider.newObject(path);
+        }
+        if (version != null) {
+            // An unknown mtime stays unknown, so the object probes it when asked rather than reporting the epoch.
+            return storageProvider.newObject(path, length, mtimeMillis > 0 ? Instant.ofEpochMilli(mtimeMillis) : null, version);
         }
         return mtimeMillis > 0
             ? storageProvider.newObject(path, length, Instant.ofEpochMilli(mtimeMillis))
             : storageProvider.newObject(path, length);
+    }
+
+    /** The per-file config for a file the listing reported a version for; the query's config otherwise. */
+    static Map<String, Object> withFileVersion(Map<String, Object> config, @Nullable String version) {
+        if (version == null) {
+            return config;
+        }
+        Map<String, Object> versioned = new HashMap<>(config);
+        versioned.put(FILE_VERSION_KEY, version);
+        return versioned;
+    }
+
+    @Nullable
+    private static String fileVersionHint(FileSplit fileSplit) {
+        return fileVersion(fileSplit.config());
+    }
+
+    /** The file's version from a per-file config, or {@code null} when the listing reported none. */
+    @Nullable
+    static String fileVersion(Map<String, Object> config) {
+        return config.get(FILE_VERSION_KEY) instanceof String version ? version : null;
     }
 
     /**
@@ -2925,7 +5039,7 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         List<ExternalSplit> splits,
         @Nullable StorageProvider hoistedProvider
     ) {
@@ -2963,7 +5077,7 @@ public class FileSplitProvider implements SplitProvider {
             // Use the hoisted provider when available to avoid constructing a new cloud client
             // per file. Fall back to the registry for zero-config or legacy callers.
             StorageProvider provider = resolveProvider(filePath, config, hoistedProvider);
-            StorageObject object = provider.newObject(filePath, fileLength);
+            StorageObject object = newObject(provider, filePath, fileLength, 0L, fileVersion(config));
             long[] boundaries = splittableCodec.findBlockBoundaries(object, 0, fileLength, splitDiscoveryCpuNanos::addAndGet);
 
             if (boundaries.length == 0) {
@@ -3043,7 +5157,7 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
         @Nullable Map<String, DataType> inferredFileTypes,
@@ -3057,81 +5171,132 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
 
+        FormatReader base;
         FormatReader reader;
         try {
-            reader = FormatNameResolver.resolveReader(config, filePath.objectName(), formatRegistry).withConfig(config);
+            base = FormatNameResolver.resolveReader(config, filePath.objectName(), formatRegistry);
+            reader = base.withConfig(config);
         } catch (Exception e) {
             return false;
         }
 
-        if (reader instanceof RangeAwareFormatReader == false) {
-            return false;
-        }
-        RangeAwareFormatReader rangeReader = (RangeAwareFormatReader) reader;
-
-        // One independently readable unit (one Parquet row group / ORC stripe): discovery would
-        // reopen the same footer only to emit a single range. The file-level harvest is that
-        // unit's extrema only when it carries column statistics. A slim record still reports
-        // readableUnitCount == 1 but has no per-column map; skipping would stamp an empty harvest
-        // and filtered MIN/MAX would scan. Those files fall through to discoverSplitRanges.
-        if (singleUnitHarvest(fileStatistics)) {
-            Map<String, Object> stats = normalizeSplitStats(
-                SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
-                readSchema,
-                reconciledTypes,
-                declaredReadSpec,
-                inferredFileTypes,
-                foldedSourceMetadata,
-                implicitNullsFor(reader),
-                unknownNativeTypes
-            );
-            splits.add(
-                FileSplit.withStatisticsAndReadSchema(
-                    "file",
-                    filePath,
-                    0,
-                    fileLength,
-                    format,
-                    wholeFileSplitConfig(config),
-                    partitionValues,
-                    columnMapping,
-                    stats,
-                    readSchema
-                )
-            );
-            return true;
-        }
-
         try {
-            StorageProvider provider = resolveProvider(filePath, config, hoistedProvider);
-            StorageObject object = provider.newObject(filePath, fileLength);
-
-            List<SplitRange> ranges = rangeReader.discoverSplitRanges(object);
-            if (ranges.isEmpty()) {
+            if (reader instanceof RangeAwareFormatReader == false) {
                 return false;
             }
-            addRangeAwareSplits(
-                filePath,
-                fileLength,
-                format,
-                config,
-                partitionValues,
-                columnMapping,
-                readSchema,
-                reconciledTypes,
-                declaredReadSpec,
-                inferredFileTypes,
-                ranges,
-                splits,
-                foldedSourceMetadata,
-                implicitNullsFor(reader),
-                unknownNativeTypes
-            );
-            return true;
-        } catch (IOException e) {
-            LOGGER.warn("Failed to discover split ranges for [{}], falling back to single split", filePath, e);
-            return false;
+            RangeAwareFormatReader rangeReader = (RangeAwareFormatReader) reader;
+
+            // One independently readable unit (one Parquet row group / ORC stripe): discovery would
+            // reopen the same footer only to emit a single range. The file-level harvest is that
+            // unit's extrema only when it carries column statistics. A slim record still reports
+            // readableUnitCount == 1 but has no per-column map; skipping would stamp an empty harvest
+            // and filtered MIN/MAX would scan. Those files fall through to discoverSplitRanges.
+            // A harvest of 0 rows is final too: a footer open would only return an empty range list.
+            if (singleUnitHarvest(fileStatistics) || zeroRows(fileStatistics)) {
+                splits.add(
+                    harvestSplit(
+                        filePath,
+                        fileLength,
+                        format,
+                        config,
+                        partitionValues,
+                        columnMapping,
+                        readSchema,
+                        reconciledTypes,
+                        declaredReadSpec,
+                        inferredFileTypes,
+                        fileStatistics,
+                        foldedSourceMetadata,
+                        implicitNullsFor(reader),
+                        unknownNativeTypes
+                    )
+                );
+                return true;
+            }
+
+            try {
+                StorageProvider provider = resolveProvider(filePath, config, hoistedProvider);
+                StorageObject object = newObject(provider, filePath, fileLength, 0L, fileVersion(config));
+
+                List<SplitRange> ranges = rangeReader.discoverSplitRanges(object);
+                if (ranges.isEmpty()) {
+                    return false;
+                }
+                addRangeAwareSplits(
+                    filePath,
+                    fileLength,
+                    format,
+                    config,
+                    partitionValues,
+                    columnMapping,
+                    readSchema,
+                    reconciledTypes,
+                    declaredReadSpec,
+                    inferredFileTypes,
+                    ranges,
+                    splits,
+                    foldedSourceMetadata,
+                    implicitNullsFor(reader),
+                    unknownNativeTypes
+                );
+                return true;
+            } catch (IOException e) {
+                LOGGER.warn("Failed to discover split ranges for [{}], falling back to single split", filePath, e);
+                return false;
+            }
+        } finally {
+            FormatReaders.closeDistinctFrom(reader, base);
         }
+    }
+
+    /**
+     * A footer with no row groups reports row count 0. Range discovery returns nothing for it, so the
+     * harvest has to stay on the split: a stat-less whole-file split cannot tell an aggregate that the
+     * file's partition value does not occur.
+     */
+    private static boolean zeroRows(@Nullable SourceStatistics fileStatistics) {
+        return fileStatistics != null && fileStatistics.rowCount().orElse(-1L) == 0L;
+    }
+
+    /** The whole file as one split that carries the file-level harvest as its statistics. */
+    private static FileSplit harvestSplit(
+        StoragePath filePath,
+        long fileLength,
+        String format,
+        Map<String, Object> config,
+        Map<String, Object> partitionValues,
+        @Nullable ColumnMapping columnMapping,
+        @Nullable List<DatasetField> readSchema,
+        @Nullable Map<String, DataType> reconciledTypes,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable Map<String, DataType> inferredFileTypes,
+        SourceStatistics fileStatistics,
+        @Nullable Map<String, Object> foldedSourceMetadata,
+        boolean implicitNulls,
+        boolean unknownNativeTypes
+    ) {
+        Map<String, Object> stats = normalizeSplitStats(
+            SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
+            readSchema,
+            reconciledTypes,
+            declaredReadSpec,
+            inferredFileTypes,
+            foldedSourceMetadata,
+            implicitNulls,
+            unknownNativeTypes
+        );
+        return FileSplit.withStatisticsAndReadSchema(
+            "file",
+            filePath,
+            0,
+            fileLength,
+            format,
+            wholeFileSplitConfig(config),
+            partitionValues,
+            columnMapping,
+            stats,
+            readSchema
+        );
     }
 
     /** A one-unit harvest can skip a second footer open only when it still carries column stats. */
@@ -3153,26 +5318,54 @@ public class FileSplitProvider implements SplitProvider {
             listener.onResponse(null);
             return;
         }
+        FormatReader base;
         FormatReader reader;
         try {
-            reader = FormatNameResolver.resolveReader(task.config(), task.filePath().objectName(), formatRegistry)
-                .withConfig(task.config());
+            base = FormatNameResolver.resolveReader(task.config(), task.filePath().objectName(), formatRegistry);
+            reader = base.withConfig(task.config());
         } catch (Exception e) {
             listener.onResponse(null);
             return;
         }
+        ActionListener<List<ExternalSplit>> closing = ActionListener.runAfter(
+            listener,
+            () -> FormatReaders.closeDistinctFrom(reader, base)
+        );
         if (reader instanceof RangeAwareFormatReader == false) {
-            listener.onResponse(null);
+            closing.onResponse(null);
             return;
         }
         RangeAwareFormatReader rangeReader = (RangeAwareFormatReader) reader;
+        if (zeroRows(task.statistics())) {
+            closing.onResponse(
+                List.of(
+                    harvestSplit(
+                        task.filePath(),
+                        task.fileLength(),
+                        task.format(),
+                        task.config(),
+                        task.partitionValues(),
+                        task.columnMapping(),
+                        task.readSchema(),
+                        task.reconciledTypes(),
+                        task.declaredReadSpec(),
+                        task.inferredFileTypes(),
+                        task.statistics(),
+                        task.foldedSourceMetadata(),
+                        implicitNullsFor(reader),
+                        task.unknownNativeTypes()
+                    )
+                )
+            );
+            return;
+        }
         try {
             StorageProvider provider = resolveProvider(task.filePath(), task.config(), hoistedProvider);
-            StorageObject object = provider.newObject(task.filePath(), task.fileLength());
+            StorageObject object = newObject(provider, task.filePath(), task.fileLength(), 0L, fileVersion(task.config()));
             rangeReader.discoverSplitRangesAsync(object, fanOut, ActionListener.wrap(ranges -> {
                 runRecordingDiscoveryCpu(() -> {
                     if (ranges == null || ranges.isEmpty()) {
-                        listener.onResponse(null);
+                        closing.onResponse(null);
                         return;
                     }
                     try {
@@ -3194,22 +5387,22 @@ public class FileSplitProvider implements SplitProvider {
                             implicitNullsFor(reader),
                             task.unknownNativeTypes()
                         );
-                        listener.onResponse(splits);
+                        closing.onResponse(splits);
                     } catch (Exception e) {
-                        listener.onFailure(e);
+                        closing.onFailure(e);
                     }
                 });
             }, e -> {
                 if (ExceptionsHelper.unwrap(e, IllegalArgumentException.class) == null
                     && ExceptionsHelper.unwrap(e, IOException.class) != null) {
                     LOGGER.warn("Failed to discover split ranges for [{}], falling back to single split", task.filePath(), e);
-                    listener.onResponse(null);
+                    closing.onResponse(null);
                 } else {
-                    listener.onFailure(e);
+                    closing.onFailure(e);
                 }
             }));
         } catch (Exception e) {
-            listener.onFailure(e);
+            closing.onFailure(e);
         }
     }
 
@@ -3220,7 +5413,7 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
         @Nullable Map<String, DataType> inferredFileTypes,
@@ -3235,17 +5428,40 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
         for (SplitRange range : ranges) {
-            Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
-            rangeStats = normalizeSplitStats(
-                rangeStats,
+            Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
+            // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
+            // read states this file's own types, which is what its stats are in, so interpret them like a warm
+            // sibling's. Other paths keep their captured (or deliberately absent) types.
+            Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
+            Map<String, Object> normalized = normalizeSplitStats(
+                rawStats,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
-                inferredFileTypes,
+                fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes
+                unknownNativeTypes && fileTypes == null
             );
+            // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
+            // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
+            if (normalized == rawStats && range.splitStats() instanceof org.elasticsearch.xpack.esql.datasources.SplitStats compact) {
+                splits.add(
+                    FileSplit.withSplitStats(
+                        "file",
+                        filePath,
+                        range.offset(),
+                        range.length(),
+                        format,
+                        splitConfig,
+                        partitionValues,
+                        columnMapping,
+                        compact,
+                        readSchema
+                    )
+                );
+                continue;
+            }
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
                     "file",
@@ -3256,7 +5472,7 @@ public class FileSplitProvider implements SplitProvider {
                     splitConfig,
                     partitionValues,
                     columnMapping,
-                    rangeStats,
+                    normalized,
                     readSchema
                 )
             );
@@ -3274,7 +5490,7 @@ public class FileSplitProvider implements SplitProvider {
     @Nullable
     private static Map<String, Object> normalizeSplitStats(
         @Nullable Map<String, Object> rawStats,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         @Nullable Map<String, DataType> reconciledTypes,
         DeclaredReadSpec declaredReadSpec,
         @Nullable Map<String, DataType> inferredFileTypes,
@@ -3316,9 +5532,11 @@ public class FileSplitProvider implements SplitProvider {
         } else {
             // S1 boundary, split edition. Rekey the `path` renames (a pure move changes no value, so rekeyed
             // stats stay exact) and poison declared-retyped / date-format columns (the scan's per-value
-            // coercion makes pre-coercion stats untrustworthy), BEFORE unit-normalizing.
+            // coercion makes pre-coercion stats untrustworthy), BEFORE unit-normalizing. Exact epoch_second /
+            // epoch_millis on INTEGER/LONG are rescaled into the declared unit and unpoisoned.
             Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec.renames());
             Set<String> poison = new HashSet<>(declaredReadSpec.dateFormats().keySet());
+            Set<String> unpoisoned = Set.of();
             if (inferredFileTypes != null) {
                 Map<String, DataType> overlaidTypes = attributesToTypeMap(readSchema); // logical, declared types
                 for (String logical : declaredReadSpec.declaredTypeColumns()) {
@@ -3330,19 +5548,47 @@ public class FileSplitProvider implements SplitProvider {
                         poison.add(logical);
                     }
                 }
+                SourceStatisticsSerializer.EpochRescale rescale = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
+                    stats,
+                    physicalToLogical,
+                    SourceStatisticsSerializer.epochScales(declaredReadSpec.dateFormats(), overlaidTypes),
+                    inferredFileTypes
+                );
+                stats = rescale.stats();
+                unpoisoned = rescale.unpoisoned();
+                poison.removeAll(unpoisoned);
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
                 // Inferred file types, rekeyed to logical so they align with the rekeyed stats + reconciledTypes.
                 statsFileTypes = new HashMap<>(inferredFileTypes.size());
                 for (Map.Entry<String, DataType> e : inferredFileTypes.entrySet()) {
                     statsFileTypes.put(physicalToLogical.getOrDefault(e.getKey(), e.getKey()), e.getValue());
                 }
+                // Pin unpoisoned names to the declared type so DATETIME+DATE_NANOS union conversion sees
+                // DATETIME (millis→nanos ×1e6), not LONG (identity fallthrough, millis served as nanos).
+                for (String logical : unpoisoned) {
+                    DataType declaredType = overlaidTypes.get(logical);
+                    if (declaredType != null) {
+                        statsFileTypes.put(logical, declaredType);
+                    }
+                }
             } else {
-                // Declared read but no captured inference (strict paths skip inference): the declared-vs-inferred
-                // comparison is impossible, so conservatively poison EVERY declared column. row_count survives.
+                // No captured inference: cannot prove INTEGER/LONG, so every declared column stays poisoned.
                 poison.addAll(declaredReadSpec.declaredTypeColumns());
                 stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
                 statsFileTypes = attributesToTypeMap(readSchema);
             }
+            stats = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, statsFileTypes, reconciledTypes);
+            stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
+                stats,
+                statsFileTypes,
+                attributesToTypeMap(readSchema),
+                implicitNulls,
+                declaredReadSpec.declaredTypeColumns()
+            );
+            Map<String, Object> beforeFold = stats;
+            stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+            // Dataset-level poison must not wipe per-split epoch bounds and counts this file independently verified.
+            return SourceStatisticsSerializer.restoreVerifiedColumnStats(stats, beforeFold, unpoisoned);
         }
         // Footer stats are in each file's LOCAL unit/representation (footer or inferred types, not a
         // pinned or unified type); normalize to the reconciled query type so the split-filter classifier
@@ -3426,7 +5672,7 @@ public class FileSplitProvider implements SplitProvider {
             return null;
         }
         StorageProvider provider = resolveProvider(task.filePath(), task.config(), hoistedProvider);
-        StorageObject object = provider.newObject(task.filePath(), fileLength);
+        StorageObject object = newObject(provider, task.filePath(), fileLength, 0L, fileVersion(task.config()));
         return new DeferredNewlineSplits(task, object, splitter, minSegment, targetStrideBytes, positions);
     }
 
@@ -3584,13 +5830,13 @@ public class FileSplitProvider implements SplitProvider {
         Map<String, Object> config,
         Map<String, Object> partitionValues,
         @Nullable ColumnMapping columnMapping,
-        @Nullable List<Attribute> readSchema,
+        @Nullable List<DatasetField> readSchema,
         List<ExternalSplit> splits,
         @Nullable StorageProvider hoistedProvider
     ) {
         try {
             StorageProvider provider = resolveProvider(filePath, config, hoistedProvider);
-            StorageObject object = provider.newObject(filePath, fileLength);
+            StorageObject object = newObject(provider, filePath, fileLength, 0L, fileVersion(config));
 
             if (indexedCodec.hasIndex(object) == false) {
                 return false;
@@ -3662,10 +5908,18 @@ public class FileSplitProvider implements SplitProvider {
         if (hoistedProvider != null) {
             return hoistedProvider;
         }
-        if (config != null && config.isEmpty() == false) {
+        if (config != null && carriesQueryConfig(config)) {
             throw new AssertionError("inline-config split discovery requires a hoisted storage provider");
         }
         return storageRegistry.provider(filePath);
+    }
+
+    /**
+     * Whether a config carries query options. A file's version is internal bookkeeping, not an option: a query with no
+     * {@code WITH} options has no hoisted provider, and its files must still resolve through the registry default.
+     */
+    static boolean carriesQueryConfig(Map<String, Object> config) {
+        return config.size() > (config.containsKey(FILE_VERSION_KEY) ? 1 : 0);
     }
 
     /**
@@ -3867,8 +6121,8 @@ public class FileSplitProvider implements SplitProvider {
         if (partitionColumns.isEmpty()) {
             return querySchema;
         }
-        List<Attribute> filtered = new ArrayList<>(querySchema.size());
-        for (Attribute attr : querySchema) {
+        List<DatasetField> filtered = new ArrayList<>(querySchema.size());
+        for (DatasetField attr : querySchema) {
             if (partitionColumns.contains(attr.name()) == false) {
                 filtered.add(attr);
             }
@@ -3884,10 +6138,10 @@ public class FileSplitProvider implements SplitProvider {
      * partition map (hive partitions and {@code _file.*} listing values). Unbound {@code _file.*}
      * keys are dropped, because those names are ordinary data columns and must not prune the
      * listing by storage stat or block a missing-column skip. Bound per-file constants (the
-     * all-null standard names) are overlaid only when a hint names one of them, and only for
-     * names bound as metadata in the relation's output, matching the reader. Data columns retain
-     * their physical values or missing-column null-fill. The frozen map itself carries hive and
-     * {@code _file.*} only.
+     * standard names, all but {@code _score} null) are overlaid only when a hint names one of
+     * them, and only for names bound as metadata in the relation's output, matching the reader.
+     * Data columns retain their physical values or missing-column null-fill. The frozen map
+     * itself carries hive and {@code _file.*} only.
      */
     private static Map<String, Object> discoveryFilterValues(
         Map<String, Object> partitionValues,
@@ -3910,29 +6164,44 @@ public class FileSplitProvider implements SplitProvider {
         return filterValues;
     }
 
-    private static boolean hintsReferencePerFileConstants(List<Expression> filterHints, Set<String> metadataColumnNames) {
+    /**
+     * Names from {@code candidates} that a filter references. Empty when nothing matches. Callers pass a
+     * set that is already limited to the names this scan should treat as bound.
+     */
+    private static Set<String> referencedNames(List<Expression> filterHints, Set<String> candidates) {
+        if (filterHints.isEmpty() || candidates.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> matched = null;
         for (Expression hint : filterHints) {
-            if (hint.references()
-                .stream()
-                .anyMatch(
-                    a -> metadataColumnNames.contains(a.name()) && ExternalMetadataColumns.PER_FILE_CONSTANT_NAMES.contains(a.name())
-                )) {
-                return true;
+            for (Attribute attribute : hint.references()) {
+                String name = attribute.name();
+                if (candidates.contains(name)) {
+                    if (matched == null) {
+                        matched = new LinkedHashSet<>();
+                    }
+                    matched.add(name);
+                }
             }
         }
-        return false;
+        return matched == null ? Set.of() : matched;
     }
 
-    private static boolean hintsReferenceUnboundFileMetadata(List<Expression> filterHints, Set<String> unboundFileMetadataNames) {
-        if (unboundFileMetadataNames.isEmpty()) {
-            return false;
+    /** Members of {@code candidates} that are also in {@code bound}. */
+    private static Set<String> namesInBoth(Set<String> bound, Set<String> candidates) {
+        if (bound.isEmpty() || candidates.isEmpty()) {
+            return Set.of();
         }
-        for (Expression hint : filterHints) {
-            if (hint.references().stream().anyMatch(a -> unboundFileMetadataNames.contains(a.name()))) {
-                return true;
+        Set<String> both = null;
+        for (String name : candidates) {
+            if (bound.contains(name)) {
+                if (both == null) {
+                    both = new LinkedHashSet<>();
+                }
+                both.add(name);
             }
         }
-        return false;
+        return both == null ? Set.of() : both;
     }
 
     /**
@@ -3940,7 +6209,8 @@ public class FileSplitProvider implements SplitProvider {
      * column absent from the file and evaluates to UNKNOWN (which becomes FALSE in WHERE context).
      * <p>
      * Only simple leaf predicates are checked: comparisons ({@code =, !=, <, >, <=, >=}),
-     * {@link In}, and {@link IsNotNull}. These all evaluate to UNKNOWN/FALSE for a missing column.
+     * {@link In}, {@link IsNotNull}, {@link StartsWith}, {@link WildcardLike}, and {@link RLike}.
+     * These all evaluate to UNKNOWN/FALSE for a missing column.
      * {@link IsNull} on a missing column evaluates to TRUE (all rows match), so it does NOT
      * trigger a skip.
      * <p>
@@ -3968,6 +6238,80 @@ public class FileSplitProvider implements SplitProvider {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Filter conjuncts that footer min/max may classify. Partition, metadata, and virtual columns are
+     * excluded: a payload-absent column reads as all-null in {@link SplitFilterClassifier}, which would
+     * drop files that match on a Hive path value or {@code _file.*}. Mixed OR of partition+data is
+     * dropped as a whole (conservative keep) rather than classified.
+     */
+    static List<Expression> dataColumnStatsFilter(SplitDiscoveryContext context) {
+        List<Expression> hints = context.filterHints();
+        if (hints.isEmpty()) {
+            return List.of();
+        }
+        Set<String> skipNames = new HashSet<>();
+        PartitionMetadata partitionInfo = context.partitionInfo();
+        if (partitionInfo != null && partitionInfo.isEmpty() == false) {
+            skipNames.addAll(partitionInfo.partitionColumns().keySet());
+        }
+        skipNames.addAll(context.metadataColumnNames());
+        List<Expression> data = new ArrayList<>(hints.size());
+        for (Expression hint : hints) {
+            if (skipForStatsClassification(hint, skipNames)) {
+                continue;
+            }
+            data.add(hint);
+        }
+        return data.isEmpty() ? List.of() : List.copyOf(data);
+    }
+
+    private static boolean skipForStatsClassification(Expression conjunct, Set<String> skipNames) {
+        for (Attribute attr : conjunct.references()) {
+            if (skipNames.contains(attr.name()) || PushdownPredicates.isVirtualColumn(attr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static PlanResult dropStatsMisses(PlanResult result, List<Expression> statsFilter) {
+        if (statsFilter.isEmpty() || result instanceof PlanResult.Splits == false) {
+            return result;
+        }
+        PlanResult.Splits planned = (PlanResult.Splits) result;
+        List<ExternalSplit> kept = dropStatsMisses(planned.splits(), statsFilter);
+        return kept == planned.splits() ? result : new PlanResult.Splits(kept);
+    }
+
+    /**
+     * Drops splits whose min/max cannot overlap {@code statsFilter}. Splits without statistics stay
+     * (AMBIGUOUS). Footer formats treat an absent column as all-null ({@code implicitNulls=true});
+     * text splits typically have no stats and are kept. Package-visible for tests.
+     */
+    static List<ExternalSplit> dropStatsMisses(List<ExternalSplit> splits, List<Expression> statsFilter) {
+        if (statsFilter.isEmpty() || splits.isEmpty()) {
+            return splits;
+        }
+        Expression rewritten = PushdownLiteralConversion.rewrite(
+            statsFilter.size() == 1 ? statsFilter.getFirst() : Predicates.combineAnd(statsFilter)
+        );
+        List<ExternalSplit> kept = null;
+        for (int i = 0; i < splits.size(); i++) {
+            ExternalSplit split = splits.get(i);
+            SplitStats stats = split.splitStats();
+            boolean miss = stats != null
+                && SplitFilterClassifier.classifyRewritten(rewritten, stats, true) == SplitFilterClassifier.SplitMatch.MISS;
+            if (miss) {
+                if (kept == null) {
+                    kept = new ArrayList<>(splits.subList(0, i));
+                }
+            } else if (kept != null) {
+                kept.add(split);
+            }
+        }
+        return kept == null ? splits : kept;
     }
 
     /** Whether the operand is a literal that is not null, which is what makes a missing column answer false. */
@@ -4018,12 +6362,29 @@ public class FileSplitProvider implements SplitProvider {
         if (expr instanceof MvCompare mvCompare) {
             return isNonNullLiteral(mvCompare.bound()) ? extractColumnName(mvCompare.field()) : null;
         }
+        if (expr instanceof StartsWith startsWith) {
+            return extractColumnName(startsWith.str());
+        }
+        if (expr instanceof WildcardLike like) {
+            return extractColumnName(like.field());
+        }
+        if (expr instanceof RLike rlike) {
+            return extractColumnName(rlike.field());
+        }
         return null;
     }
 
     static boolean matchesPartitionFilters(Map<String, Object> partitionValues, List<Expression> filters) {
+        return matchesPartitionFilters(partitionValues, filters, new IdentityHashMap<>());
+    }
+
+    static boolean matchesPartitionFilters(
+        Map<String, Object> partitionValues,
+        List<Expression> filters,
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata
+    ) {
         for (Expression filter : filters) {
-            Boolean result = evaluateFilter(filter, partitionValues);
+            Boolean result = evaluateFilter(filter, partitionValues, regexAutomata);
             if (result != null && result == false) {
                 return false;
             }
@@ -4032,36 +6393,40 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     static Boolean evaluateFilter(Expression filter, Map<String, Object> partitionValues) {
+        return evaluateFilter(filter, partitionValues, new IdentityHashMap<>());
+    }
+
+    /**
+     * Three-valued evaluation of {@code filter} against constant partition values.
+     * {@code true} and {@code false} are exact. {@code null} means the matcher cannot decide: SQL UNKNOWN
+     * (a null partition value) or a shape it does not evaluate. {@code regexAutomata} caches compiled
+     * LIKE/RLIKE runs for one filter instance shared across splits.
+     */
+    public static Boolean evaluateFilter(
+        Expression filter,
+        Map<String, Object> partitionValues,
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata
+    ) {
         return switch (filter) {
-            case Equals eq -> evaluateComparison(eq.left(), eq.right(), partitionValues, PartitionValueMatcher::compareEquals);
+            case Equals eq -> evaluateComparison(eq.left(), eq.right(), partitionValues, PartitionValueMatcher::equalIfComparable);
             case NotEquals neq -> {
-                Boolean result = evaluateComparison(neq.left(), neq.right(), partitionValues, PartitionValueMatcher::compareEquals);
+                Boolean result = evaluateComparison(neq.left(), neq.right(), partitionValues, PartitionValueMatcher::equalIfComparable);
                 yield result != null ? result == false : null;
             }
             case GreaterThanOrEqual gte -> evaluateComparison(
                 gte.left(),
                 gte.right(),
                 partitionValues,
-                (a, b) -> PartitionValueMatcher.compareValues(a, b) >= 0
+                (a, b) -> ordered(a, b, cmp -> cmp >= 0)
             );
-            case GreaterThan gt -> evaluateComparison(
-                gt.left(),
-                gt.right(),
-                partitionValues,
-                (a, b) -> PartitionValueMatcher.compareValues(a, b) > 0
-            );
+            case GreaterThan gt -> evaluateComparison(gt.left(), gt.right(), partitionValues, (a, b) -> ordered(a, b, cmp -> cmp > 0));
             case LessThanOrEqual lte -> evaluateComparison(
                 lte.left(),
                 lte.right(),
                 partitionValues,
-                (a, b) -> PartitionValueMatcher.compareValues(a, b) <= 0
+                (a, b) -> ordered(a, b, cmp -> cmp <= 0)
             );
-            case LessThan lt -> evaluateComparison(
-                lt.left(),
-                lt.right(),
-                partitionValues,
-                (a, b) -> PartitionValueMatcher.compareValues(a, b) < 0
-            );
+            case LessThan lt -> evaluateComparison(lt.left(), lt.right(), partitionValues, (a, b) -> ordered(a, b, cmp -> cmp < 0));
             case In in -> {
                 String columnName = extractColumnName(in.value());
                 if (columnName == null || partitionValues.containsKey(columnName) == false) {
@@ -4076,9 +6441,14 @@ public class FileSplitProvider implements SplitProvider {
                     if (listItem instanceof Literal lit) {
                         if (zerosOfOppositeSign(partitionValue, lit.value())) {
                             found = null;
-                        } else if (PartitionValueMatcher.compareEquals(partitionValue, lit.value())) {
-                            found = true;
-                            break;
+                        } else {
+                            Boolean eq = PartitionValueMatcher.equalIfComparable(partitionValue, lit.value());
+                            if (eq == null) {
+                                found = null;
+                            } else if (eq) {
+                                found = true;
+                                break;
+                            }
                         }
                     } else {
                         yield null;
@@ -4107,7 +6477,7 @@ public class FileSplitProvider implements SplitProvider {
                 mvContains.left(),
                 mvContains.right(),
                 partitionValues,
-                PartitionValueMatcher::compareEquals
+                PartitionValueMatcher::equalIfComparable
             );
             case MvIntersects mvIntersects -> evaluateMvIntersects(mvIntersects, partitionValues);
             case MvInRange mvInRange -> {
@@ -4129,9 +6499,32 @@ public class FileSplitProvider implements SplitProvider {
                 partitionValues,
                 (v, b) -> below(v, b, onTheBound(mvLess.options(), false))
             );
-            case And and -> nullableAnd(evaluateFilter(and.left(), partitionValues), evaluateFilter(and.right(), partitionValues));
-            case Or or -> nullableOr(evaluateFilter(or.left(), partitionValues), evaluateFilter(or.right(), partitionValues));
-            case Not not -> nullableNot(evaluateFilter(not.field(), partitionValues));
+            case And and -> nullableAnd(
+                evaluateFilter(and.left(), partitionValues, regexAutomata),
+                evaluateFilter(and.right(), partitionValues, regexAutomata)
+            );
+            case Or or -> nullableOr(
+                evaluateFilter(or.left(), partitionValues, regexAutomata),
+                evaluateFilter(or.right(), partitionValues, regexAutomata)
+            );
+            case Not not -> nullableNot(evaluateFilter(not.field(), partitionValues, regexAutomata));
+            case StartsWith startsWith -> evaluateStartsWith(startsWith, partitionValues);
+            case WildcardLike like -> evaluateRegexMatch(
+                like,
+                like.field(),
+                like.pattern(),
+                like.caseInsensitive(),
+                partitionValues,
+                regexAutomata
+            );
+            case RLike rlike -> evaluateRegexMatch(
+                rlike,
+                rlike.field(),
+                rlike.pattern(),
+                rlike.caseInsensitive(),
+                partitionValues,
+                regexAutomata
+            );
             default -> null;
         };
     }
@@ -4143,11 +6536,7 @@ public class FileSplitProvider implements SplitProvider {
      * {@code IN} disagrees with {@code ==}, and would prune matching files under plain {@code IN} once the two agree.
      */
     private static boolean zerosOfOppositeSign(Object a, Object b) {
-        return a instanceof Number na
-            && b instanceof Number nb
-            && na.doubleValue() == 0.0
-            && nb.doubleValue() == 0.0
-            && Double.compare(na.doubleValue(), nb.doubleValue()) != 0;
+        return StatValueComparator.zerosOfOppositeSign(a, b);
     }
 
     private static Boolean nullableAnd(Boolean a, Boolean b) {
@@ -4249,15 +6638,22 @@ public class FileSplitProvider implements SplitProvider {
         }
         List<?> values = literalValue instanceof List<?> list ? list : List.of(literalValue);
         boolean sawValue = false;
+        boolean undecidable = false;
         for (Object value : values) {
             if (value != null) {
                 sawValue = true;
-                if (PartitionValueMatcher.compareEquals(partitionValue, value)) {
+                Boolean eq = PartitionValueMatcher.equalIfComparable(partitionValue, value);
+                if (eq == null) {
+                    undecidable = true;
+                } else if (eq) {
                     return true;
                 }
             }
         }
-        return sawValue ? false : null;
+        if (sawValue == false) {
+            return null;
+        }
+        return undecidable ? null : false;
     }
 
     /**
@@ -4276,21 +6672,35 @@ public class FileSplitProvider implements SplitProvider {
         return options == null ? defaultInclusive : null;
     }
 
-    /** TRUE strictly above {@code bound}, FALSE strictly below, {@code onBound} exactly on it. */
+    /** Ordered comparison that keeps the file when the values are not the same kind. */
+    private static Boolean ordered(Object a, Object b, IntPredicate pred) {
+        Integer cmp = PartitionValueMatcher.orderedCompare(a, b);
+        return cmp == null ? null : pred.test(cmp);
+    }
+
+    /** TRUE strictly above {@code bound}, FALSE strictly below, {@code onBound} exactly on it. Kind mismatch keeps. */
     private static Boolean above(Object value, Object bound, Boolean onBound) {
-        int cmp = PartitionValueMatcher.compareValues(value, bound);
+        Integer cmp = PartitionValueMatcher.orderedCompare(value, bound);
+        if (cmp == null) {
+            return null;
+        }
         return cmp > 0 ? Boolean.TRUE : cmp < 0 ? Boolean.FALSE : onBound;
     }
 
-    /** TRUE strictly below {@code bound}, FALSE strictly above, {@code onBound} exactly on it. */
+    /** TRUE strictly below {@code bound}, FALSE strictly above, {@code onBound} exactly on it. Kind mismatch keeps. */
     private static Boolean below(Object value, Object bound, Boolean onBound) {
-        int cmp = PartitionValueMatcher.compareValues(value, bound);
+        Integer cmp = PartitionValueMatcher.orderedCompare(value, bound);
+        if (cmp == null) {
+            return null;
+        }
         return cmp < 0 ? Boolean.TRUE : cmp > 0 ? Boolean.FALSE : onBound;
     }
 
     private static String extractColumnName(Expression expr) {
         return switch (expr) {
             case FieldAttribute fa -> fa.name();
+            // Metadata _score is per-row, not per-file; type-checked so a physical column named _score still prunes.
+            case NamedExpression ne when MetadataAttribute.isScoreAttribute(ne) -> null;
             case NamedExpression ne -> ne.name();
             default -> null;
         };
@@ -4301,6 +6711,74 @@ public class FileSplitProvider implements SplitProvider {
             case Literal lit -> lit.value();
             default -> null;
         };
+    }
+
+    /**
+     * Exact prefix match on a listing value. Missing key or a non-string value is unknown — the file
+     * is kept. Never rewritten to a GTE/LT range here; that conversion is a listing-hint superset only.
+     */
+    private static Boolean evaluateStartsWith(StartsWith startsWith, Map<String, Object> partitionValues) {
+        String columnName = extractColumnName(startsWith.str());
+        Object literalValue = extractLiteralValue(startsWith.prefix());
+        if (columnName == null || literalValue == null || partitionValues.containsKey(columnName) == false) {
+            return null;
+        }
+        BytesRef value = bytesOf(partitionValues.get(columnName));
+        BytesRef prefix = bytesOf(literalValue);
+        if (value == null || prefix == null) {
+            return null;
+        }
+        return ByteMatchers.startsWith(value, prefix);
+    }
+
+    /**
+     * Exact LIKE / RLIKE match on a listing value via {@link AutomataMatch}. Compiles the automaton
+     * once per expression identity in {@code regexAutomata} so a 10k-file listing does not
+     * determinize the same pattern 10k times. A missing key, a non-string value, or an automaton
+     * too complex to determinize is unknown.
+     */
+    private static Boolean evaluateRegexMatch(
+        Expression regexExpr,
+        Expression field,
+        AbstractStringPattern pattern,
+        boolean caseInsensitive,
+        Map<String, Object> partitionValues,
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata
+    ) {
+        String columnName = extractColumnName(field);
+        if (columnName == null || partitionValues.containsKey(columnName) == false) {
+            return null;
+        }
+        BytesRef value = bytesOf(partitionValues.get(columnName));
+        if (value == null) {
+            return null;
+        }
+        ByteRunAutomaton run;
+        if (regexAutomata.containsKey(regexExpr)) {
+            run = regexAutomata.get(regexExpr);
+        } else {
+            run = AutomataMatch.compile(pattern.createAutomaton(caseInsensitive));
+            regexAutomata.put(regexExpr, run);
+        }
+        if (run == null) {
+            return null;
+        }
+        return AutomataMatch.matches(value, run);
+    }
+
+    /**
+     * Listing values for {@code _file.name}/{@code path}/{@code directory} are {@link BytesRef};
+     * Hive string partitions are {@link String}. Anything else cannot be a string match.
+     */
+    @Nullable
+    private static BytesRef bytesOf(Object value) {
+        if (value instanceof BytesRef bytesRef) {
+            return bytesRef;
+        }
+        if (value instanceof String string) {
+            return new BytesRef(string);
+        }
+        return null;
     }
 
 }

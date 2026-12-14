@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
+import org.elasticsearch.xpack.esql.datasources.spi.RowGroupIo;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObjectMetrics;
@@ -107,6 +108,16 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
     }
 
     @Override
+    public String version() {
+        return delegate.version();
+    }
+
+    @Override
+    public String probedVersion() {
+        return delegate.probedVersion();
+    }
+
+    @Override
     public long lengthForFooterCacheKey() throws IOException {
         return delegate.lengthForFooterCacheKey();
     }
@@ -137,16 +148,13 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
     }
 
     @Override
-    public void abortStream(InputStream stream) throws IOException {
-        // Forward to the underlying StorageObject so providers like S3 can perform a
-        // non-draining abort (e.g. Abortable.abort()). Falling through to the SPI default
-        // stream.close() would drain the entire response body for partial reads.
-        delegate.abortStream(stream);
+    public void close() throws IOException {
+        delegate.close();
     }
 
     @Override
     public InputStream withoutResume(InputStream stream) {
-        // Streams pass through unwrapped, so route to the delegate the same way abortStream does.
+        // Streams pass through unwrapped, so route to the delegate the same way close does.
         return ResumeBypassingStorageObject.withoutResume(delegate, stream);
     }
 
@@ -169,6 +177,18 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
         Executor executor,
         ActionListener<DirectReadBuffer> listener
     ) {
+        return startReadBytesAsync(position, length, factory, executor, listener, false);
+    }
+
+    @Override
+    public Releasable startReadBytesAsync(
+        long position,
+        long length,
+        DirectBufferFactory factory,
+        Executor executor,
+        ActionListener<DirectReadBuffer> listener,
+        boolean barge
+    ) {
         if (position >= this.length) {
             // Allocate a zero-length buffer through the factory so the returned DirectReadBuffer
             // is direct and allocator-owned, consistent with the StorageObject.readBytesAsync
@@ -181,7 +201,7 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
             return () -> {};
         }
         long cappedLength = Math.min(length, this.length - position);
-        return delegate.startReadBytesAsync(Math.addExact(offset, position), cappedLength, factory, executor, listener);
+        return delegate.startReadBytesAsync(Math.addExact(offset, position), cappedLength, factory, executor, listener, barge);
     }
 
     @Override
@@ -225,6 +245,16 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
     @Override
     public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
         delegate.attachMetrics(metrics, scheme);
+    }
+
+    @Override
+    public void bindRowGroup(RowGroupIo io) {
+        delegate.bindRowGroup(io);
+    }
+
+    @Override
+    public long admissionWaitTimeoutMs() {
+        return delegate.admissionWaitTimeoutMs();
     }
 
     StorageObject rawDelegate() {

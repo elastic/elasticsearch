@@ -20,6 +20,8 @@ import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
+import java.util.function.UnaryOperator;
+
 final class ImmutableRoutingAllocation extends RoutingAllocation {
 
     /**
@@ -28,15 +30,17 @@ final class ImmutableRoutingAllocation extends RoutingAllocation {
      * @param clusterState cluster state before rerouting
      * @param clusterInfo {@link ClusterInfo} to use for allocation decisions
      * @param currentNanoTime the nano time to use for all delay allocation calculation (typically {@link System#nanoTime()})
+     * @param preserveDecisionLabels whether decisions retain their decider label when not in debug mode
      */
     ImmutableRoutingAllocation(
         AllocationDeciders deciders,
         ClusterState clusterState,
         ClusterInfo clusterInfo,
         SnapshotShardSizeInfo shardSizeInfo,
-        long currentNanoTime
+        long currentNanoTime,
+        boolean preserveDecisionLabels
     ) {
-        super(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime);
+        super(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime, preserveDecisionLabels);
     }
 
     @Override
@@ -98,6 +102,11 @@ final class ImmutableRoutingAllocation extends RoutingAllocation {
 
     @Override
     public void setSimulatedClusterInfo(ClusterInfo clusterInfo) {
+        assert false : "This should never be called on an immutable routing allocation";
+    }
+
+    @Override
+    public void setInlineShardStarter(UnaryOperator<ShardRouting> inlineShardStarter) {
         assert false : "This should never be called on an immutable routing allocation";
     }
 }

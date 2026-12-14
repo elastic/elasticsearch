@@ -19,6 +19,7 @@ import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
@@ -47,6 +48,7 @@ public abstract class BatchEncoder implements Releasable, Accountable {
      * Get a {@link Decoder} for the provided {@link ElementType}.
      */
     public static Decoder decoder(ElementType elementType) {
+        // Exhaustive so a new element type does not compile until it has a decoder.
         return switch (elementType) {
             case INT -> new IntsDecoder();
             case LONG -> new LongsDecoder();
@@ -55,7 +57,8 @@ public abstract class BatchEncoder implements Releasable, Accountable {
             case BYTES_REF -> new BytesRefsDecoder();
             case BOOLEAN -> new BooleansDecoder();
             case NULL -> new NullsDecoder();
-            default -> throw new IllegalArgumentException("can't decode " + elementType);
+            case FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE ->
+                throw new IllegalArgumentException("can't decode " + elementType);
         };
     }
 
@@ -361,6 +364,22 @@ public abstract class BatchEncoder implements Releasable, Accountable {
                     e.length -= Integer.BYTES;
                 }
             }
+        }
+    }
+
+    protected static final class DirectFloats extends DirectEncoder {
+        DirectFloats(FloatBlock block) {
+            super(block);
+        }
+
+        @Override
+        protected int readValueAtBlockIndex(int valueIndex, BreakingBytesRefBuilder dst) {
+            int before = dst.length();
+            int after = before + Integer.BYTES;
+            dst.grow(after);
+            intHandle.set(dst.bytes(), before, Float.floatToRawIntBits(((FloatBlock) block).getFloat(valueIndex)));
+            dst.setLength(after);
+            return Integer.BYTES;
         }
     }
 

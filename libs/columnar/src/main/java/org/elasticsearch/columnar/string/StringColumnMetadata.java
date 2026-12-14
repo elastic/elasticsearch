@@ -9,12 +9,14 @@
 
 package org.elasticsearch.columnar.string;
 
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
 import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
@@ -38,6 +40,9 @@ import java.io.IOException;
  * stores a null as a code of its own in its lengths, below every length. {@link Dictionary}
  * names a null with a reserved ordinal, which costs no table and keeps a null out of every term's ordinal
  * range — so a query answered from the ordinals alone is not also answering for the empty term.
+ *
+ * <p>From {@link FormatVersion#VERSION_NO_NULL_SLOTS} a column holds no null slot and records no null count.
+ * The null code and the null ordinal stay reserved, so every version decodes the same codes, but are never written.
  */
 public sealed interface StringColumnMetadata extends ColumnMetadata permits StringColumnMetadata.Plain, StringColumnMetadata.Dictionary {
 
@@ -102,7 +107,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
     StringColumnMetadata withSummary(Summary summary);
 
     /** Writes what this layout has, after the fields both layouts share. */
-    void writeBody(DataOutput out) throws IOException;
+    void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException;
 
     /** Whether this column recorded what it surveyed. */
     default boolean hasSummary() {
@@ -136,7 +141,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * What a column records of the terms it holds most, so a merge can work out a vocabulary from its
      * inputs instead of reading their values again. The counts are the survey's, and so are lower bounds.
      *
-     * <p>A dictionary column's summary terms are its dictionary; only the counts are written beside it.
+     * <p>Where a dictionary column's summary selects exactly the terms its dictionary holds, the terms are
+     * not written twice and only the counts are stored beside it. The two selections answer different
+     * quotas, so a dictionary column may equally carry summary terms of its own.
      *
      * @param terms        the summarised terms in term order, or null when they are the dictionary
      * @param countsOffset where the counts, one vlong per term, begin
@@ -144,7 +151,12 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * @param numValues    the values a dictionary would have to name, which the counts are a share of, so
      *                     null slots are not among them: a null is named by an ordinal of its own
      */
-    record Summary(ValueStream.Metadata terms, long countsOffset, long countsLength, long numValues) {}
+    record Summary(ValueStream.Metadata terms, long countsOffset, long countsLength, long numValues, BestCoverage bestCoverage) {
+
+        boolean hasTerms() {
+            return countsLength > 0;
+        }
+    }
 
     /**
      * A column that stores its values as they were written.
@@ -158,6 +170,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
+     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file;
+     *                     null for a column that wrote none
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -171,8 +185,74 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         PlainValues.Metadata values,
         boolean valuesSorted,
         boolean valuesWorthNaming,
+        Skipper skipper,
         Summary summary
     ) implements StringColumnMetadata {
+
+        /**
+         * Where the skip-index region of a column is: {@code kind} is the id of the {@link PlainSkipKind} that wrote it and
+         * so reads it, followed in the skip-index file by {@code entryCount} directory entries, then {@code payloadLength}
+         * bytes.
+         */
+        record Skipper(byte kind, long dataOffset, int entryCount, long payloadLength) {
+
+            static final byte NONE = 0;
+
+            /**
+             * The bytes of the region in the skip index file: a header, a directory with an entry for each of the
+             * {@code entryCount} entries, and the payload that the entries point into. Only the payload length is recorded.
+             */
+            long regionLength() {
+                return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
+            }
+
+            void writeTo(DataOutput out) throws IOException {
+                out.writeByte(kind);
+                out.writeVLong(dataOffset);
+                out.writeVInt(entryCount);
+                out.writeVLong(payloadLength);
+            }
+
+            static Skipper readOptionally(DataInput in, long numValues) throws IOException {
+                final byte kind = in.readByte();
+                return kind == NONE ? null : readFrom(kind, in, numValues);
+            }
+
+            static Skipper readFrom(DataInput in, long numValues) throws IOException {
+                return readFrom(in.readByte(), in, numValues);
+            }
+
+            private static Skipper readFrom(byte kind, DataInput in, long numValues) throws IOException {
+                try {
+                    PlainSkipKind.forId(kind);
+                } catch (IllegalArgumentException e) {
+                    throw new CorruptIndexException(e.getMessage(), in, e);
+                }
+                final Skipper skipper = new Skipper(kind, in.readVLong(), in.readVInt(), in.readVLong());
+                if (skipper.dataOffset < 0 || skipper.payloadLength < 0 || skipper.entryCount < 1 || skipper.entryCount > numValues) {
+                    throw new CorruptIndexException("invalid plain skipper " + skipper + " for [" + numValues + "] values", in);
+                }
+                return skipper;
+            }
+        }
+
+        public Plain withSkipper(Skipper skipper) {
+            return new Plain(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                values,
+                valuesSorted,
+                valuesWorthNaming,
+                skipper,
+                summary
+            );
+        }
 
         @Override
         public StringColumnLayout layout() {
@@ -193,14 +273,24 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 values,
                 valuesSorted,
                 valuesWorthNaming,
+                skipper,
                 summary
             );
         }
 
         @Override
-        public void writeBody(DataOutput out) throws IOException {
-            values.writeTo(out);
+        public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
+            values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
+                if (skipper == null) {
+                    out.writeByte(Skipper.NONE);
+                } else {
+                    skipper.writeTo(out);
+                }
+            } else if (skipper != null) {
+                throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
+            }
         }
     }
 
@@ -284,11 +374,11 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         }
 
         @Override
-        public void writeBody(DataOutput out) throws IOException {
+        public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVInt(dictionarySize);
-            dictionary.writeTo(out);
-            ordinals.writeTo(out);
-            escapes.writeTo(out);
+            dictionary.writeTo(out, formatVersion);
+            ordinals.writeTo(out, formatVersion);
+            escapes.writeTo(out, formatVersion);
             if (escapes.numValues() > 0) {
                 out.writeVInt(escapeRankBlockSize);
                 writeTable(out, escapeRanks);
@@ -326,6 +416,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             values,
             valuesSorted,
             valuesWorthNaming,
+            null,
             null
         );
     }
@@ -369,14 +460,53 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
     }
 
     @Override
-    default void writeTo(DataOutput out) throws IOException {
+    default void addSpans(DiskSpans spans) {
+        iterator().addSpans(spans);
+        if (numDocsWithField() == 0) {
+            return;
+        }
+        if (hasValueAddresses()) {
+            addressing().addSpans(spans);
+        }
+        if (summary() != null) {
+            if (summary().terms() != null) {
+                summary().terms().addSpans(spans);
+            }
+            spans.add(DiskSpans.File.DATA, summary().countsOffset(), summary().countsLength());
+        }
+        switch (this) {
+            case Plain plain -> {
+                plain.values().addSpans(spans);
+                if (plain.skipper() != null) {
+                    spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
+                }
+            }
+            case Dictionary dictionary -> {
+                dictionary.dictionary().addSpans(spans);
+                dictionary.ordinals().addSpans(spans);
+                if (dictionary.escapes() != null) {
+                    dictionary.escapes().addSpans(spans);
+                }
+                spans.add(DiskSpans.File.NAVIGATION, dictionary.escapeRanks());
+            }
+        }
+    }
+
+    @Override
+    default void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         iterator().writeTo(out);
         out.writeVInt(numDocsWithField());
         if (numDocsWithField() == 0) {
             return;
         }
         out.writeVLong(numValues());
-        out.writeVLong(numNullSlots());
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) == false) {
+            out.writeVLong(numNullSlots());
+        } else if (numNullSlots() != 0) {
+            throw new IllegalStateException(
+                "format version [" + formatVersion.version() + "] has no room for null slots, but the column holds " + numNullSlots()
+            );
+        }
         out.writeVLong(valueBytes());
         // Shifted by one, since a column holding only nulls has no length at all.
         out.writeVInt(minLength() + 1);
@@ -387,21 +517,23 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         // recorded is not shared, so that goes in the body.
         out.writeByte((byte) (hasValueAddresses() ? 1 : 0));
         if (hasValueAddresses()) {
-            addressing().writeTo(out);
+            addressing().writeTo(out, formatVersion);
         }
         out.writeByte(layout().id());
-        writeBody(out);
+        writeBody(out, formatVersion);
         final Summary summary = summary();
         out.writeByte((byte) (summary == null ? 0 : 1));
         if (summary != null) {
             // A dictionary column's summary terms are its dictionary, so only the counts are written.
             out.writeByte((byte) (summary.terms() == null ? 0 : 1));
             if (summary.terms() != null) {
-                summary.terms().writeTo(out);
+                summary.terms().writeTo(out, formatVersion);
             }
             out.writeVLong(summary.countsOffset());
             out.writeVLong(summary.countsLength());
             out.writeVLong(summary.numValues());
+            out.writeVLong(summary.bestCoverage().cap());
+            out.writeVLong(summary.bestCoverage().namedValues());
         }
     }
 
@@ -412,8 +544,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * {@link org.elasticsearch.columnar.substrate.ColumnarCodecUtil#checkHeader}. Fields added in a later
      * layout version are gated on it:
      * <pre>{@code
-     * if (formatVersion.onOrAfter(FormatVersion.V1_EXTRA_FLAGS)) {
-     *     flags = in.readVInt();
+     * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
+     *     skipper = Plain.Skipper.readOptionally(in, numValues);
      * }
      * }</pre>
      */
@@ -424,17 +556,20 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             return empty(iterator);
         }
         long numValues = in.readVLong();
-        long numNullSlots = in.readVLong();
+        long numNullSlots = formatVersion.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) ? 0 : in.readVLong();
         long valueBytes = in.readVLong();
         int minLength = in.readVInt() - 1;
         int maxLength = in.readVInt() - 1;
         boolean valuesSorted = in.readByte() == SORTED;
-        SlotAddressing addressing = in.readByte() != 0 ? SlotAddressing.readFrom(in) : SlotAddressing.NONE;
+        SlotAddressing addressing = in.readByte() != 0 ? SlotAddressing.readFrom(in, formatVersion) : SlotAddressing.NONE;
         StringColumnLayout layout = StringColumnLayout.fromId(in.readByte());
         final StringColumnMetadata column = switch (layout) {
             case PLAIN -> {
-                final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in);
+                final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in, formatVersion);
                 final boolean valuesWorthNaming = in.readByte() != 0;
+                final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
+                    ? Plain.Skipper.readOptionally(in, values.numValues())
+                    : null;
                 yield plain(
                     iterator,
                     numDocsWithField,
@@ -447,13 +582,13 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     values,
                     valuesSorted,
                     valuesWorthNaming
-                );
+                ).withSkipper(skipper);
             }
             case DICTIONARY -> {
                 final int dictionarySize = in.readVInt();
-                final ValueStream.Metadata dictionary = ValueStream.Metadata.readFrom(in);
+                final ValueStream.Metadata dictionary = ValueStream.Metadata.readFrom(in, formatVersion);
                 final NumericColumnMetadata ordinals = NumericColumnMetadata.readFrom(in, maxDoc, formatVersion);
-                final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in);
+                final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in, formatVersion);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
                 yield dictionary(
@@ -478,8 +613,21 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         if (in.readByte() == 0) {
             return column;
         }
-        final ValueStream.Metadata summaryTerms = in.readByte() == 0 ? null : ValueStream.Metadata.readFrom(in);
-        return column.withSummary(new Summary(summaryTerms, in.readVLong(), in.readVLong(), in.readVLong()));
+        final ValueStream.Metadata summaryTerms = in.readByte() == 0 ? null : ValueStream.Metadata.readFrom(in, formatVersion);
+        final long countsOffset = in.readVLong();
+        final long countsLength = in.readVLong();
+        final long summaryValues = in.readVLong();
+        final long bestCoverageCap = in.readVLong();
+        final long bestCoverageValues = in.readVLong();
+        return column.withSummary(
+            new Summary(
+                summaryTerms,
+                countsOffset,
+                countsLength,
+                summaryValues,
+                BestCoverage.of(bestCoverageValues, summaryValues, bestCoverageCap)
+            )
+        );
     }
 
     private static void writeTable(DataOutput out, MonotonicWriter.Table table) throws IOException {

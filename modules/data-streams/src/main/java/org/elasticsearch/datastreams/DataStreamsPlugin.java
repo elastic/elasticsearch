@@ -27,6 +27,7 @@ import org.elasticsearch.action.datastreams.lifecycle.ExplainDataStreamLifecycle
 import org.elasticsearch.action.datastreams.lifecycle.GetDataStreamLifecycleAction;
 import org.elasticsearch.action.datastreams.lifecycle.PutDataStreamLifecycleAction;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -84,7 +85,6 @@ import org.elasticsearch.datastreams.rest.RestUpdateDataStreamMappingsAction;
 import org.elasticsearch.datastreams.rest.RestUpdateDataStreamSettingsAction;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
-import org.elasticsearch.index.ColumnarCodecClusterSettingProvider;
 import org.elasticsearch.index.ES95CodecClusterSettingProvider;
 import org.elasticsearch.index.IndexSettingProvider;
 import org.elasticsearch.node.PluginComponentBinding;
@@ -96,6 +96,7 @@ import org.elasticsearch.rest.RestHandler;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -107,7 +108,7 @@ import static org.elasticsearch.cluster.metadata.DataStreamLifecycle.DATA_STREAM
 
 public class DataStreamsPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, HealthPlugin {
 
-    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 3;
+    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 1;
     public static final Setting<TimeValue> TIME_SERIES_POLL_INTERVAL = Setting.timeSetting(
         "time_series.poll_interval",
         TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT),
@@ -118,7 +119,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     );
 
     private static final TimeValue MAX_LOOK_AHEAD_TIME = TimeValue.timeValueHours(2);
-    public static final int LOOK_AHEAD_TIME_DEFAULT = 9;
+    public static final int LOOK_AHEAD_TIME_DEFAULT = 4;
     public static final Setting<TimeValue> LOOK_AHEAD_TIME = Setting.timeSetting(
         "index.look_ahead_time",
         TimeValue.timeValueMinutes(LOOK_AHEAD_TIME_DEFAULT),
@@ -138,6 +139,15 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
             lookAheadTime = DataStreamsPlugin.MAX_LOOK_AHEAD_TIME;
         }
         return lookAheadTime;
+    }
+
+    /**
+     * Calculates the end time of a time series backing index that is created or refreshed at {@code from}. The poll interval is
+     * included so that the effective look ahead time does not drop below the configured one before
+     * {@link UpdateTimeSeriesRangeService} runs again.
+     */
+    public static Instant calculateTimeSeriesEndTime(Instant from, TimeValue lookAheadTime, TimeValue pollInterval) {
+        return DataStream.getCanonicalTimestampBound(from.plusMillis(lookAheadTime.getMillis() + pollInterval.getMillis()));
     }
 
     public static final String LIFECYCLE_CUSTOM_INDEX_METADATA_KEY = "data_stream_lifecycle";
@@ -211,8 +221,8 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         pluginSettings.add(TIME_SERIES_POLL_INTERVAL);
         pluginSettings.add(LOOK_AHEAD_TIME);
         pluginSettings.add(LOOK_BACK_TIME);
-        pluginSettings.add(DataStreamIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED);
-        pluginSettings.add(DataStreamIndexSettingsProvider.SUPPORT_SYNTHETIC_ID);
+        pluginSettings.add(TimeSeriesIndexSettingsProvider.SUPPORT_SEQ_NO_DISABLED);
+        pluginSettings.add(TimeSeriesIndexSettingsProvider.SUPPORT_SYNTHETIC_ID);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_LIFECYCLE_POLL_INTERVAL_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FLOOR_SEGMENT_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TARGET_FACTOR_SETTING);
@@ -221,9 +231,6 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
         pluginSettings.add(TransportPastTimeSeriesIndexCreationAction.PAST_TSDB_INDEX_INTERVAL);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FACTOR_SETTING);
         pluginSettings.add(DataStreamLifecycleService.DATA_STREAM_MERGE_POLICY_TSDB_TARGET_FLOOR_SEGMENT_SETTING);
-        if (ColumnarCodecClusterSettingProvider.isFeatureFlagEnabled()) {
-            pluginSettings.add(ColumnarCodecClusterSettingProvider.COLUMNAR_CODEC_CLUSTER_ENABLED_SETTING);
-        }
         return pluginSettings;
     }
 
@@ -329,11 +336,14 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     @Override
     public Collection<IndexSettingProvider> getAdditionalIndexSettingProviders(IndexSettingProvider.Parameters parameters) {
         final List<IndexSettingProvider> providers = new ArrayList<>();
-        providers.add(new DataStreamIndexSettingsProvider(parameters.mapperServiceFactory(), settings));
+        providers.add(
+            TimeSeriesIndexSettingsProvider.create(
+                parameters.mapperServiceFactory(),
+                settings,
+                parameters.clusterService().getClusterSettings()
+            )
+        );
         providers.add(new ES95CodecClusterSettingProvider(parameters.clusterService().getClusterSettings()));
-        if (ColumnarCodecClusterSettingProvider.isFeatureFlagEnabled()) {
-            providers.add(new ColumnarCodecClusterSettingProvider(parameters.clusterService().getClusterSettings()));
-        }
         return providers;
     }
 

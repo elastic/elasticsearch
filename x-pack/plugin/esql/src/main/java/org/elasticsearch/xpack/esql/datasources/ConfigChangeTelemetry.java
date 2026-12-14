@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.service.MasterService;
@@ -29,6 +30,10 @@ public final class ConfigChangeTelemetry {
     public static final String OP_UPDATED = "updated";
     public static final String OP_DELETED = "deleted";
     public static final String OP_REJECTED = "rejected";
+    /** An open or close that actually changed the state; one onto the state a resource already has is not counted. */
+    public static final String OP_OPENED = "opened";
+    /** See {@link #OP_OPENED}. */
+    public static final String OP_CLOSED = "closed";
 
     public static final String REASON_VALIDATION = "validation";
     public static final String REASON_NOT_FOUND = "not_found";
@@ -87,10 +92,15 @@ public final class ConfigChangeTelemetry {
         return REASON_OTHER;
     }
 
+    /**
+     * Records a rejected change tagged with its {@link #rejectedReason reason} and the HTTP status the refusal is
+     * reported with, unless the failure is a publish retry (see {@link #rejectedReason}).
+     */
     public static void recordRejected(ExternalSourceMetrics metrics, String kind, String type, Exception e) {
         String reason = rejectedReason(e);
         if (reason != null) {
-            metrics.recordConfigChange(kind, OP_REJECTED, typeToken(type), reason);
+            String status = String.valueOf(ExceptionsHelper.status(ExceptionsHelper.unwrapCause(e)).getStatus());
+            metrics.recordConfigChange(kind, OP_REJECTED, typeToken(type), reason, status);
         }
     }
 }

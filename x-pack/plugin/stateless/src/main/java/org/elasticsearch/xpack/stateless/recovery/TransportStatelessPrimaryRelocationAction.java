@@ -45,6 +45,13 @@ public class TransportStatelessPrimaryRelocationAction extends TransportAction<
     public static final String START_RELOCATION_ACTION_NAME = TYPE.name() + "/start";
 
     public static final Setting<TimeValue> SLOW_RELOCATION_THRESHOLD_SETTING = Setting.timeSetting(
+        "stateless.cluster.primary_relocation.slow_relocation_warning_threshold",
+        TimeValue.timeValueSeconds(10),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<TimeValue> SLOW_HANDOFF_THRESHOLD_SETTING = Setting.timeSetting(
         "stateless.cluster.primary_relocation.slow_handoff_warning_threshold",
         TimeValue.timeValueSeconds(5),
         Setting.Property.Dynamic,
@@ -54,6 +61,17 @@ public class TransportStatelessPrimaryRelocationAction extends TransportAction<
     public static final Setting<TimeValue> ID_LOOKUP_RECENCY_THRESHOLD_SETTING = Setting.timeSetting(
         "stateless.cluster.primary_relocation.id_lookup_recency_threshold",
         TimeValue.timeValueMinutes(10),
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * The number of most recent segments whose {@code _id} terms the relocation target prewarms. {@code 0} disables the prewarming.
+     */
+    public static final Setting<Integer> ID_LOOKUP_PREWARM_MAX_SEGMENTS_SETTING = Setting.intSetting(
+        "stateless.cluster.primary_relocation.id_lookup_prewarm_max_segments",
+        5,
+        0,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );

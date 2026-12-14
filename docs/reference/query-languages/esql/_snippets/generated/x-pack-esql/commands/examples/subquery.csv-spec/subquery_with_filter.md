@@ -6,12 +6,12 @@ FROM employees,
       | WHERE client_ip == "172.21.3.15")
      metadata _index
 | WHERE (emp_no >= 10091 AND emp_no < 10094) OR emp_no IS NULL
-| EVAL _index = MV_LAST(SPLIT(_index, ":"))
+| EVAL index_name = MV_LAST(SPLIT(_index, ":"))
 | SORT emp_no
-| KEEP _index, emp_no, languages, client_ip
+| KEEP index_name, emp_no, languages, client_ip
 ```
 
-| _index:keyword | emp_no:integer | languages:integer | client_ip:ip |
+| index_name:keyword | emp_no:integer | languages:integer | client_ip:ip |
 | --- | --- | --- | --- |
 | employees | 10091 | 3 | null |
 | employees | 10092 | 1 | null |

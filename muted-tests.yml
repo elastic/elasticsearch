@@ -726,3 +726,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_expand.renameParentBeforeExpand}
   issue: https://github.com/elastic/elasticsearch/issues/170044
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
+  issue: https://github.com/elastic/elasticsearch/issues/170050

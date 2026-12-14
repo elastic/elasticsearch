@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.inference.InferenceException;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -118,18 +119,18 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
         boolean interceptedCcsRequest
     ) {
         this.originalQuery = Objects.requireNonNull(originalQuery, "original query must not be null");
-        // Map.copyOf returns the same instance when the map is already immutable
-        this.inferenceResultsMap = inferenceResultsMap != null ? Map.copyOf(inferenceResultsMap) : null;
+        // No need to copy the map here since this is only called internally. We can safely assume that the caller will not modify the map.
+        this.inferenceResultsMap = inferenceResultsMap;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.interceptedCcsRequest = interceptedCcsRequest;
     }
 
     /**
      * Returns coordinator inference results for query capture, keyed by cluster and inference endpoint.
-     * An empty map means no results are available. Consumers must treat the results as read-only.
+     * An empty map means no results are available. The returned map is an unmodifiable view, and the results must be treated as read-only.
      */
     public Map<FullyQualifiedInferenceId, InferenceResults> getInferenceResults() {
-        return inferenceResultsMap == null ? Map.of() : inferenceResultsMap;
+        return inferenceResultsMap == null ? Map.of() : Collections.unmodifiableMap(inferenceResultsMap);
     }
 
     /**

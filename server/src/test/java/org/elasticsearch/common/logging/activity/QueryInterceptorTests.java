@@ -20,6 +20,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -222,6 +223,86 @@ public class QueryInterceptorTests extends ESTestCase {
         assertThat(thrown, sameInstance(failure));
         assertThat(sink.accepted.size(), equalTo(1));
         assertFalse(sink.accepted.get(0).isSuccess());
+    }
+
+    public void testWrapAndRunWithSupplierDoesNotCreateBuilderWhenNoSinkIsEnabled() {
+        var sink = new RecordingSink(false);
+        var supplierCalls = new AtomicInteger();
+        var received = new ArrayList<ActionListener<String>>();
+        var receivedBuilders = new ArrayList<TestContextBuilder>();
+
+        interceptor(List.of(sink.sink)).wrapAndRun(listener, () -> {
+            supplierCalls.incrementAndGet();
+            return new TestContextBuilder();
+        }, (l, builder) -> {
+            received.add(l);
+            receivedBuilders.add(builder);
+        });
+
+        assertThat(supplierCalls.get(), equalTo(0));
+        assertThat(received.size(), equalTo(1));
+        assertThat(received.get(0), sameInstance(listener));
+        assertThat(receivedBuilders.size(), equalTo(1));
+        assertNull(receivedBuilders.get(0));
+    }
+
+    public void testWrapAndRunWithSupplierCreatesBuilderOnceWhenASinkIsEnabled() {
+        var sink = new RecordingSink(true);
+        var supplierCalls = new AtomicInteger();
+        var supplied = new ArrayList<TestContextBuilder>();
+        var received = new ArrayList<ActionListener<String>>();
+        var receivedBuilders = new ArrayList<TestContextBuilder>();
+
+        interceptor(List.of(sink.sink)).wrapAndRun(listener, () -> {
+            supplierCalls.incrementAndGet();
+            var builder = new TestContextBuilder();
+            supplied.add(builder);
+            return builder;
+        }, (l, builder) -> {
+            received.add(l);
+            receivedBuilders.add(builder);
+        });
+
+        assertThat(supplierCalls.get(), equalTo(1));
+        assertThat(received.size(), equalTo(1));
+        assertThat(received.get(0), not(sameInstance(listener)));
+        assertThat(receivedBuilders, contains(sameInstance(supplied.get(0))));
+        received.get(0).onResponse("done");
+        assertThat(sink.accepted.size(), equalTo(1));
+        assertTrue(sink.accepted.get(0).isSuccess());
+        assertThat(responses, contains("done"));
+    }
+
+    public void testWrapAndRunWithSupplierReportsExceptionToSinkAndRethrows() {
+        var sink = new RecordingSink(true);
+        var failure = new IllegalStateException("thrown by the action");
+
+        var thrown = expectThrows(
+            IllegalStateException.class,
+            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> {
+                throw failure;
+            })
+        );
+
+        assertThat(thrown, sameInstance(failure));
+        assertThat(sink.accepted.size(), equalTo(1));
+        assertFalse(sink.accepted.get(0).isSuccess());
+        assertThat(sink.accepted.get(0).getErrorMessage(), equalTo("thrown by the action"));
+    }
+
+    public void testWrapAndRunWithSupplierDoesNotCaptureWhenNoSinkIsEnabledAndActionThrows() {
+        var sink = new RecordingSink(false);
+        var failure = new IllegalStateException("thrown by the action");
+
+        var thrown = expectThrows(
+            IllegalStateException.class,
+            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> {
+                throw failure;
+            })
+        );
+
+        assertThat(thrown, sameInstance(failure));
+        assertThat(sink.accepted, empty());
     }
 
     public void testRegistryPreservesLoggerWithoutProviders() {

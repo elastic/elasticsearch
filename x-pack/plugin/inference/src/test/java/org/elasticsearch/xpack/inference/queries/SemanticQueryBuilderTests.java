@@ -568,6 +568,9 @@ public class SemanticQueryBuilderTests extends AbstractQueryTestCase<SemanticQue
         var rewritten = (SemanticQueryBuilder) rewriteAndFetch(original, createQueryRewriteContext());
         assertFalse(rewritten.getInferenceResults().isEmpty());
         assertTrue(original.getInferenceResults().isEmpty());
+        // Capture consumers cannot modify the query builder's own map
+        expectThrows(UnsupportedOperationException.class, () -> rewritten.getInferenceResults().clear());
+        expectThrows(UnsupportedOperationException.class, () -> original.getInferenceResults().clear());
         // Logging still uses the query text; capture consumers access the inference results directly.
         assertEquals(original.toString(), rewritten.toString());
     }

@@ -140,16 +140,16 @@ public class ShardIndexingBenchmarkTests extends ESTestCase {
 
     public void testBenchmarkLifecycle() throws IOException {
         // Each state dry-runs its shapes against their Expect, and the catalog's Expect values are the stages reached with the
-        // simdjson ESCF encoder; benchmarks/build.gradle enables it. Where simdjson is unavailable the Jackson encoder makes
-        // floating arrays plain DOUBLE rather than UNION, so the floating mv1to4 shapes would map instead of falling back.
+        // simdjson ESCF encoder; benchmarks/build.gradle enables it.
         assumeTrue("shape expectations assume the simdjson ESCF encoder", EscfEncoder.isSimdEnabled());
         ShardIndexingBenchmark bench = new ShardIndexingBenchmark();
-        runLifecycles(ColumnState.class, (shape, docsPerRequest) -> {
+        BiFunction<String, Integer, ColumnState> columnFactory = (shape, docsPerRequest) -> {
             ColumnState state = new ColumnState();
             state.shape = shape;
             state.docsPerRequest = docsPerRequest;
             return state;
-        }, List.of(s -> bench.column(s, new PageCounters())));
+        };
+        runLifecycles(ColumnState.class, columnFactory, List.of(s -> bench.column(s, new PageCounters())));
         runLifecycles(RowState.class, (shape, docsPerRequest) -> {
             RowState state = new RowState();
             state.shape = shape;
@@ -163,9 +163,9 @@ public class ShardIndexingBenchmarkTests extends ESTestCase {
             return state;
         };
         runLifecycles(FallbackState.class, fallbackFactory, List.of(bench::columnThenRow));
-        // double.mv1to4 is opt-in, because it falls back only with the simdjson encoder, so check it explicitly.
-        runLifecycle(fallbackFactory, "double.mv1to4", ALTERNATE_SOURCE_MODE, ShardIndexingBenchmark.DOCS_PER_INVOCATION, List.of());
-        runLifecycle(fallbackFactory, "double.mv1to4", SOURCE_MODE, ALTERNATE_DOCS_PER_REQUEST, List.of());
+        // double.mv1to4 is opt-in, and its arrays mix float-exact and spelled values, so check it explicitly.
+        runLifecycle(columnFactory, "double.mv1to4", ALTERNATE_SOURCE_MODE, ShardIndexingBenchmark.DOCS_PER_INVOCATION, List.of());
+        runLifecycle(columnFactory, "double.mv1to4", SOURCE_MODE, ALTERNATE_DOCS_PER_REQUEST, List.of());
         ColumnState column = new ColumnState();
         column.shape = "scaled_float.nullexplicit";
         column.docsPerRequest = ShardIndexingBenchmark.DOCS_PER_INVOCATION;

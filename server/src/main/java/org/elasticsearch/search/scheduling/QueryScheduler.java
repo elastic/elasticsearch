@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.scheduling;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
@@ -16,22 +17,33 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.RemovedTaskListener;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.threadpool.Scheduler;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -48,6 +60,8 @@ import java.util.function.LongSupplier;
  * Each query charges its memory through {@link QueryPart#breaker()}, one breaker for all its parts on the node.
  */
 public final class QueryScheduler {
+
+    private static final Logger logger = LogManager.getLogger(QueryScheduler.class);
 
     /**
      * Accumulates the search waiting of one shard.
@@ -72,11 +86,55 @@ public final class QueryScheduler {
      */
     record Shard(Object id, SearchWaitingAccumulator searchWaiting, BooleanSupplier hasWork) {}
 
+    /**
+     * Schedules admission timeouts for {@link #admitAsync}. Decouples the scheduler from {@code ThreadPool}.
+     */
+    @FunctionalInterface
+    public interface TimeoutScheduler {
+        Scheduler.Cancellable schedule(Runnable command, TimeValue delay);
+    }
+
+    private static final TimeoutScheduler UNCONFIGURED_TIMEOUT_SCHEDULER = (command, delay) -> {
+        throw new IllegalStateException("timeout scheduler not configured");
+    };
+
+    private static final Scheduler.Cancellable CANCELLED_HANDLE = new Scheduler.Cancellable() {
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return true;
+        }
+    };
+
+    private static final Scheduler.Cancellable COMPLETED_HANDLE = new Scheduler.Cancellable() {
+        @Override
+        public boolean cancel() {
+            return false;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return false;
+        }
+    };
+
     private final LongSupplier clock;
     private final CircuitBreaker requestBreaker;
+    private final TimeoutScheduler timeoutScheduler;
+    private final LongPredicate isOwnerLive;
     private final ConcurrentHashMap<TaskId, Query> queries = new ConcurrentHashMap<>();
     /** Sum of the bytes charged through each query's {@link QueryCircuitBreaker}. */
-    private final LongAdder totalMemory = new LongAdder();
+    private final LongAdder totalMemory;
+    /**
+     * Sum across all queries of {@code max(ticketBytes, usedBytes)}, updated atomically per query in
+     * {@link QueryCircuitBreaker} so bytes moving between a ticket and real breaker charges never drop out of
+     * {@link #effectiveMemoryLocked()}.
+     */
+    private final LongAdder effectiveMemory = new LongAdder();
     /** Queries this node coordinates, admitted or exempt, whose coordination part is still open. */
     private final AtomicInteger coordinatingQueries = new AtomicInteger();
     /** {@code -1} does not limit how many coordinating queries may be reserved. */
@@ -85,12 +143,30 @@ public final class QueryScheduler {
     private volatile long maxQueryMemory = -1;
     /** The open parts owned by a task, by the id of the task on this node. */
     private final ConcurrentHashMap<Long, List<QueryPart>> partsByOwner = new ConcurrentHashMap<>();
+    /** The parked admission waiters owned by a task, by the id of the task on this node. */
+    private final ConcurrentHashMap<Long, List<MemoryWaiter>> waitersByOwner = new ConcurrentHashMap<>();
+    private final Object admissionLock = new Object();
+    /**
+     * Published under {@link #admissionLock} before reading {@link #maxQueryMemory} or effective memory,
+     * and read after releasing memory or raising the limit (Dekker publish-before-check).
+     */
+    private volatile int waiterCount;
+    private final ArrayDeque<MemoryWaiter> waiters = new ArrayDeque<>();
+    private final Set<Query> ticketedQueries = new HashSet<>();
+    private final ThreadLocal<ArrayDeque<Delivery>> pendingDeliveries = new ThreadLocal<>();
+    private boolean closed;
+    /** Test only; {@code null} in production. */
+    volatile Runnable beforeEnqueueCheck;
+    /** Test only; {@code null} in production. */
+    volatile Runnable beforeListenerRegistration;
+    /** Test only; {@code null} in production. */
+    volatile Runnable beforePartRegistration;
 
     /**
      * @param clock the clock waiting is measured with, like {@link System#nanoTime()}
      */
     public QueryScheduler(LongSupplier clock) {
-        this(clock, new NoopCircuitBreaker(CircuitBreaker.REQUEST));
+        this(clock, new NoopCircuitBreaker(CircuitBreaker.REQUEST), UNCONFIGURED_TIMEOUT_SCHEDULER);
     }
 
     /**
@@ -98,8 +174,44 @@ public final class QueryScheduler {
      * @param requestBreaker the breaker the queries charge their memory to
      */
     public QueryScheduler(LongSupplier clock, CircuitBreaker requestBreaker) {
+        this(clock, requestBreaker, UNCONFIGURED_TIMEOUT_SCHEDULER);
+    }
+
+    /**
+     * @param clock            the clock waiting is measured with, like {@link System#nanoTime()}
+     * @param requestBreaker   the breaker the queries charge their memory to
+     * @param timeoutScheduler schedules wait timeouts for {@link #admitAsync}
+     */
+    public QueryScheduler(LongSupplier clock, CircuitBreaker requestBreaker, TimeoutScheduler timeoutScheduler) {
+        this(clock, requestBreaker, timeoutScheduler, id -> true, new LongAdder());
+    }
+
+    /**
+     * @param clock            the clock waiting is measured with, like {@link System#nanoTime()}
+     * @param requestBreaker   the breaker the queries charge their memory to
+     * @param timeoutScheduler schedules wait timeouts for {@link #admitAsync}
+     * @param isOwnerLive      returns whether an owner task id is still live at admission
+     */
+    public QueryScheduler(LongSupplier clock, CircuitBreaker requestBreaker, TimeoutScheduler timeoutScheduler, LongPredicate isOwnerLive) {
+        this(clock, requestBreaker, timeoutScheduler, isOwnerLive, new LongAdder());
+    }
+
+    QueryScheduler(LongSupplier clock, CircuitBreaker requestBreaker, TimeoutScheduler timeoutScheduler, LongAdder totalMemory) {
+        this(clock, requestBreaker, timeoutScheduler, id -> true, totalMemory);
+    }
+
+    QueryScheduler(
+        LongSupplier clock,
+        CircuitBreaker requestBreaker,
+        TimeoutScheduler timeoutScheduler,
+        LongPredicate isOwnerLive,
+        LongAdder totalMemory
+    ) {
         this.clock = clock;
         this.requestBreaker = requestBreaker;
+        this.timeoutScheduler = timeoutScheduler;
+        this.isOwnerLive = isOwnerLive;
+        this.totalMemory = totalMemory;
     }
 
     /**
@@ -144,7 +256,7 @@ public final class QueryScheduler {
      * Removing the owner after the part opened closes it too.
      */
     public QueryPart part(TaskId queryId, long ownerId) {
-        return openPart(queryId, ownerId, false);
+        return openPart(queryId, ownerId, false, 0L);
     }
 
     /**
@@ -153,7 +265,7 @@ public final class QueryScheduler {
      */
     public QueryPart coordinate(TaskId queryId, long ownerId) {
         coordinatingQueries.incrementAndGet();
-        return openPart(queryId, ownerId, true);
+        return openPart(queryId, ownerId, true, 0L);
     }
 
     /**
@@ -161,6 +273,13 @@ public final class QueryScheduler {
      */
     public void setMaxInFlightQueries(int maxInFlightQueries) {
         this.maxInFlightQueries = maxInFlightQueries;
+    }
+
+    /**
+     * Whether {@code search.max_in_flight_query_memory} is currently limiting query memory.
+     */
+    public boolean hasMemoryLimit() {
+        return maxQueryMemory >= 0;
     }
 
     /**
@@ -173,6 +292,9 @@ public final class QueryScheduler {
         } else {
             long available = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
             maxQueryMemory = (long) (available * (maxQueryMemoryPercent / 100.0d));
+        }
+        if (waiterCount > 0) {
+            drainWaiters();
         }
     }
 
@@ -200,7 +322,7 @@ public final class QueryScheduler {
             int current = coordinatingQueries.get();
             while (current < maxQueries) {
                 if (coordinatingQueries.compareAndSet(current, current + 1)) {
-                    return openPart(queryId, ownerId, true);
+                    return openPart(queryId, ownerId, true, 0L);
                 }
                 current = coordinatingQueries.get();
             }
@@ -210,12 +332,484 @@ public final class QueryScheduler {
             );
         }
         coordinatingQueries.incrementAndGet();
-        return openPart(queryId, ownerId, true);
+        return openPart(queryId, ownerId, true, 0L);
     }
 
-    private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode) {
+    /**
+     * Asynchronously admits a query part for {@code estimatedBytes} against the node's soft query memory limit
+     * ({@code search.max_in_flight_query_memory}).
+     * <ul>
+     * <li>If the limit is unset ({@code -1}), grants a part immediately with zero ticket reservation.</li>
+     * <li>If the limit is {@code 0}, rejects immediately with 429 ({@link EsRejectedExecutionException}) without queueing,
+     * mirroring {@link #admit}.</li>
+     * <li>For normal estimates ({@code estimatedBytes < limit}), admits when the FIFO is empty and
+     * {@code effectiveMemory + estimatedBytes <= limit}.</li>
+     * <li>For clamped estimates ({@code estimatedBytes >= limit}), clamps the ticket to the limit and admits when the FIFO
+     * is empty, no other ticket is outstanding, and {@code totalMemory < limit}, so stray unticketed traffic cannot starve
+     * an oversized query at the FIFO head.</li>
+     * </ul>
+     * <p>
+     * Waiters are queued in strict FIFO order and woken when a ticketed part closes, a query's tracked memory drops to
+     * zero, or the memory limit is raised/disabled (not on partial byte releases). The timeout path also re-checks fit at
+     * the deadline before failing.
+     * <p>
+     * Listener thread contract: completions run on whichever thread triggers them — the caller's thread (immediate
+     * grant or rejection), a releasing or closing thread inside {@link QueryPart#close()} or a breaker release (which may
+     * hold caller locks), the timeout scheduler thread ({@code GENERIC}), the cancelling thread, the cluster-settings
+     * applier thread ({@link #setMaxQueryMemoryPercent}, bounded iteratively by queue length), or the node-shutdown thread
+     * ({@link #close()}). Listeners must be cheap and non-blocking (fork heavy work), and callers that rely on
+     * {@code ThreadContext} must wrap {@code listener} before calling this method. Nested completions on the same thread
+     * (including an immediate grant from a nested {@code admitAsync} inside a listener) are deferred by the trampoline
+     * until the outer listener returns, so blocking on a nested call inside a listener would deadlock. If a listener
+     * throws an {@link Exception}, its granted part is closed, the exception is logged at {@code WARN}, and remaining
+     * waiters proceed; {@link Error}s propagate immediately.
+     * <p>
+     * Owner lifetime contract: {@code admitAsync} checks that the owner task is live after publishing to the admission
+     * structures and again before delivering a granted part (when wired with a task-liveness predicate), so success is
+     * delivered only while the owner is live at delivery time. Removing the owner task via {@link #removedTaskListener()}
+     * fails any still-parked waiter for that owner and closes any part already granted, ordered across the waiter-to-part
+     * handoff. Callers can also cancel the returned handle to abort a parked wait without cancelling the owner task;
+     * {@link Scheduler.Cancellable#isCancelled()} on the returned handle reports {@code true} only when the wait was
+     * aborted or the owner task was cancelled (never on normal admission, timeout, or other failures).
+     */
+    public Scheduler.Cancellable admitAsync(
+        TaskId queryId,
+        org.elasticsearch.tasks.Task task,
+        long estimatedBytes,
+        TimeValue timeout,
+        ActionListener<QueryPart> listener
+    ) {
         assert queryId.isSet() : "query id must be set";
-        QueryPart part = new QueryPart(ownerId, coordinatedByThisNode);
+        if (estimatedBytes < 0) {
+            throw new IllegalArgumentException("estimatedBytes must be non-negative: " + estimatedBytes);
+        }
+        if (task instanceof CancellableTask ct && ct.isCancelled()) {
+            deliver(List.of(new Delivery(listener, null, ct.getTaskCancelledException(), null, task)));
+            return CANCELLED_HANDLE;
+        }
+        final MemoryWaiter waiter;
+        final QueryPart immediatePart;
+        final Exception immediateFailure;
+        final boolean immediateCancelled;
+        QueryPart partToClose = null;
+        synchronized (admissionLock) {
+            // Dekker publish-before-check: publish waiter intent before inspecting limit and effective memory.
+            waiterCount = waiterCount + 1;
+            long maxMemory = maxQueryMemory;
+            if (closed) {
+                waiterCount = waiterCount - 1;
+                waiter = null;
+                immediatePart = null;
+                immediateFailure = new EsRejectedExecutionException("query scheduler closed", true);
+                immediateCancelled = false;
+            } else if (maxMemory < 0) {
+                waiterCount = waiterCount - 1;
+                waiter = null;
+                QueryPart part = openPartWithTicketLocked(queryId, task.getId(), 0L);
+                if (isOwnerLive.test(task.getId()) == false) {
+                    partToClose = part;
+                    immediatePart = null;
+                    immediateFailure = ownerRemovedFailure(task);
+                    immediateCancelled = task instanceof CancellableTask ct && ct.isCancelled();
+                } else {
+                    immediatePart = part;
+                    immediateFailure = null;
+                    immediateCancelled = false;
+                }
+            } else if (maxMemory == 0) {
+                waiterCount = waiterCount - 1;
+                waiter = null;
+                immediatePart = null;
+                immediateFailure = zeroLimitRejection(task);
+                immediateCancelled = false;
+            } else if (waiters.isEmpty() && canAdmitLocked(maxMemory, estimatedBytes)) {
+                waiterCount = waiterCount - 1;
+                waiter = null;
+                long ticket = Math.min(estimatedBytes, maxMemory);
+                QueryPart part = openPartWithTicketLocked(queryId, task.getId(), ticket);
+                if (isOwnerLive.test(task.getId()) == false) {
+                    partToClose = part;
+                    immediatePart = null;
+                    immediateFailure = ownerRemovedFailure(task);
+                    immediateCancelled = task instanceof CancellableTask ct && ct.isCancelled();
+                } else {
+                    immediatePart = part;
+                    immediateFailure = null;
+                    immediateCancelled = false;
+                }
+            } else {
+                if (beforeEnqueueCheck != null) {
+                    beforeEnqueueCheck.run();
+                }
+                MemoryWaiter candidate = new MemoryWaiter(queryId, task, estimatedBytes, timeout, listener);
+                waiters.addLast(candidate);
+                addWaiterForOwnerLocked(candidate);
+                // Dekker publish-then-check against TaskManager.unregister -> removedTaskListener:
+                // either admitAsync sees the owner gone here, or removedTaskListener sees candidate in waitersByOwner.
+                if (isOwnerLive.test(task.getId()) == false) {
+                    waiters.removeLast();
+                    removeWaiterForOwnerLocked(candidate);
+                    waiterCount = waiterCount - 1;
+                    waiter = null;
+                    immediatePart = null;
+                    immediateFailure = ownerRemovedFailure(task);
+                    immediateCancelled = task instanceof CancellableTask ct && ct.isCancelled();
+                } else {
+                    waiter = candidate;
+                    immediatePart = null;
+                    immediateFailure = null;
+                    immediateCancelled = false;
+                }
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        if (partToClose != null) {
+            partToClose.close();
+        }
+        if (immediatePart != null || immediateFailure != null) {
+            deliver(List.of(new Delivery(listener, immediatePart, immediateFailure, null, task)));
+            return immediateCancelled ? CANCELLED_HANDLE : COMPLETED_HANDLE;
+        }
+        if (beforeListenerRegistration != null) {
+            beforeListenerRegistration.run();
+        }
+        if (task instanceof CancellableTask ct) {
+            ct.addListener(() -> cancelWaiter(waiter, ct));
+        }
+        if (waiter.isDone() == false) {
+            try {
+                Scheduler.Cancellable handle = timeoutScheduler.schedule(() -> timeoutWaiter(waiter), timeout);
+                waiter.setTimeoutHandle(handle);
+            } catch (Exception e) {
+                failWaiter(waiter, e);
+                return waiter;
+            }
+        }
+        return waiter;
+    }
+
+    /**
+     * Fails all parked waiters and rejects subsequent {@link #admitAsync} calls. Called on node shutdown.
+     */
+    public void close() {
+        final List<Delivery> toFail;
+        synchronized (admissionLock) {
+            closed = true;
+            toFail = new ArrayList<>(waiters.size());
+            for (MemoryWaiter waiter : waiters) {
+                boolean completed = waiter.tryComplete();
+                assert completed : "queued waiter already completed";
+                toFail.add(
+                    new Delivery(
+                        waiter.listener,
+                        null,
+                        new EsRejectedExecutionException("query scheduler closed", true),
+                        waiter,
+                        waiter.task
+                    )
+                );
+            }
+            waiters.clear();
+            waitersByOwner.clear();
+            waiterCount = 0;
+        }
+        deliver(toFail);
+    }
+
+    private QueryPart openPartWithTicketLocked(TaskId queryId, long ownerId, long ticketBytes) {
+        QueryPart part = openPart(queryId, ownerId, false, ticketBytes);
+        if (ticketBytes > 0) {
+            part.query.ticketBytes += ticketBytes;
+            part.breaker.setTicket(part.query.ticketBytes);
+            ticketedQueries.add(part.query);
+        }
+        return part;
+    }
+
+    private void releaseTicket(Query query, long ticketBytes) {
+        List<Delivery> outcomes = List.of();
+        synchronized (admissionLock) {
+            assert query.ticketBytes >= ticketBytes : "query [" + query.id + "] ticket [" + query.ticketBytes + "] < [" + ticketBytes + "]";
+            query.ticketBytes -= ticketBytes;
+            query.breaker.setTicket(query.ticketBytes);
+            if (query.ticketBytes == 0) {
+                ticketedQueries.remove(query);
+            }
+            if (waiters.isEmpty() == false) {
+                outcomes = drainWaitersLocked();
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(outcomes);
+    }
+
+    private void drainWaiters() {
+        List<Delivery> outcomes;
+        synchronized (admissionLock) {
+            if (waiters.isEmpty()) {
+                return;
+            }
+            outcomes = drainWaitersLocked();
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(outcomes);
+    }
+
+    private boolean canAdmitLocked(long maxMemory, long estimatedBytes) {
+        assert maxMemory > 0 : maxMemory;
+        if (estimatedBytes >= maxMemory) {
+            return ticketedQueries.isEmpty() && totalMemory.sum() < maxMemory;
+        }
+        return effectiveMemoryLocked() + estimatedBytes <= maxMemory;
+    }
+
+    private EsRejectedExecutionException zeroLimitRejection(org.elasticsearch.tasks.Task task) {
+        return new EsRejectedExecutionException(
+            "rejected execution of [" + task.getAction() + "]; query memory [" + totalMemory.sum() + "], limit [0]",
+            false
+        );
+    }
+
+    private List<Delivery> drainWaitersLocked() {
+        if (closed) {
+            return List.of();
+        }
+        List<Delivery> outcomes = null;
+        while (waiters.isEmpty() == false) {
+            MemoryWaiter head = waiters.peekFirst();
+            if (head.task instanceof CancellableTask ct && ct.isCancelled()) {
+                boolean completed = head.tryComplete();
+                assert completed : "queued waiter already completed";
+                head.markCancelled();
+                waiters.removeFirst();
+                removeWaiterForOwnerLocked(head);
+                waiterCount = waiterCount - 1;
+                if (outcomes == null) {
+                    outcomes = new ArrayList<>(1);
+                }
+                outcomes.add(new Delivery(head.listener, null, ct.getTaskCancelledException(), head, head.task));
+                continue;
+            }
+            long maxMemory = maxQueryMemory;
+            if (maxMemory == 0) {
+                boolean completed = head.tryComplete();
+                assert completed : "queued waiter already completed";
+                waiters.removeFirst();
+                removeWaiterForOwnerLocked(head);
+                waiterCount = waiterCount - 1;
+                if (outcomes == null) {
+                    outcomes = new ArrayList<>(1);
+                }
+                outcomes.add(new Delivery(head.listener, null, zeroLimitRejection(head.task), head, head.task));
+                continue;
+            }
+            if (maxMemory > 0 && canAdmitLocked(maxMemory, head.estimatedBytes) == false) {
+                break;
+            }
+            long ticket = maxMemory < 0 ? 0L : Math.min(head.estimatedBytes, maxMemory);
+            boolean completed = head.tryComplete();
+            assert completed : "queued waiter already completed";
+            waiters.removeFirst();
+            waiterCount = waiterCount - 1;
+            // Register the part in partsByOwner before removing head from waitersByOwner so lock-free owner removal
+            // never misses the handoff.
+            QueryPart part = openPartWithTicketLocked(head.queryId, head.task.getId(), ticket);
+            removeWaiterForOwnerLocked(head);
+            if (outcomes == null) {
+                outcomes = new ArrayList<>(1);
+            }
+            outcomes.add(new Delivery(head.listener, part, null, head, head.task));
+        }
+        return outcomes == null ? List.of() : outcomes;
+    }
+
+    /**
+     * Non-reentrant trampoline for admission completions: a nested completion (such as closing a granted part inline)
+     * appends to this thread's pending queue and returns so stack depth stays bounded across arbitrarily long queues.
+     * Any {@link Exception} thrown by a listener is caught per item (closing its granted part and logging at
+     * {@code WARN}) so remaining items proceed; {@link Error}s propagate immediately.
+     */
+    private void deliver(List<Delivery> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        ArrayDeque<Delivery> queue = pendingDeliveries.get();
+        if (queue != null) {
+            for (Delivery item : batch) {
+                queue.addLast(item);
+            }
+            return;
+        }
+        queue = new ArrayDeque<>(batch);
+        pendingDeliveries.set(queue);
+        try {
+            while (queue.isEmpty() == false) {
+                deliverOne(queue.removeFirst());
+            }
+        } finally {
+            pendingDeliveries.remove();
+        }
+    }
+
+    private void deliverOne(Delivery item) {
+        try {
+            if (item.waiterToCancelTimeout != null) {
+                item.waiterToCancelTimeout.cancelTimeoutHandle();
+            }
+            if (item.failure != null) {
+                item.listener.onFailure(item.failure);
+            } else if (item.part != null && (item.part.isClosed() || isOwnerLive.test(item.part.owner) == false)) {
+                // Publish-then-check: the part is already in partsByOwner; if removal won or task-map deletion
+                // already occurred before delivery, close the part and fail rather than delivering success.
+                item.part.close();
+                Exception failure = item.ownerTask != null
+                    ? ownerRemovedFailure(item.ownerTask)
+                    : new IllegalStateException("owner task [" + item.part.owner + "] removed");
+                item.listener.onFailure(failure);
+            } else {
+                item.listener.onResponse(item.part);
+            }
+        } catch (Exception e) {
+            if (item.part != null) {
+                try {
+                    item.part.close();
+                } catch (Exception closeException) {
+                    e.addSuppressed(closeException);
+                }
+            }
+            logger.warn("query admission listener threw exception", e);
+        }
+    }
+
+    private void cancelWaiter(MemoryWaiter waiter, CancellableTask ct) {
+        List<Delivery> deliveries;
+        synchronized (admissionLock) {
+            if (waiter.tryComplete() == false) {
+                return;
+            }
+            waiter.markCancelled();
+            boolean removed = waiters.remove(waiter);
+            assert removed : "cancelled waiter missing from queue";
+            removeWaiterForOwnerLocked(waiter);
+            waiterCount = waiterCount - 1;
+            deliveries = new ArrayList<>(1);
+            deliveries.add(new Delivery(waiter.listener, null, ct.getTaskCancelledException(), waiter, waiter.task));
+            if (waiters.isEmpty() == false) {
+                deliveries.addAll(drainWaitersLocked());
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(deliveries);
+    }
+
+    private boolean abortWaiter(MemoryWaiter waiter) {
+        List<Delivery> deliveries;
+        synchronized (admissionLock) {
+            if (waiter.tryComplete() == false) {
+                return false;
+            }
+            waiter.markCancelled();
+            boolean removed = waiters.remove(waiter);
+            assert removed : "aborted waiter missing from queue";
+            removeWaiterForOwnerLocked(waiter);
+            waiterCount = waiterCount - 1;
+            deliveries = new ArrayList<>(1);
+            deliveries.add(new Delivery(waiter.listener, null, new CancellationException("admission wait aborted"), waiter, waiter.task));
+            if (waiters.isEmpty() == false) {
+                deliveries.addAll(drainWaitersLocked());
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(deliveries);
+        return true;
+    }
+
+    private void timeoutWaiter(MemoryWaiter waiter) {
+        List<Delivery> deliveries;
+        synchronized (admissionLock) {
+            if (waiter.isDone()) {
+                return;
+            }
+            // Re-check eligibility at the deadline so a waiter that fits is granted instead of failing with 429.
+            deliveries = drainWaitersLocked();
+            if (waiter.tryComplete()) {
+                boolean removed = waiters.remove(waiter);
+                assert removed : "timed out waiter missing from queue";
+                removeWaiterForOwnerLocked(waiter);
+                waiterCount = waiterCount - 1;
+                long used = effectiveMemoryLocked();
+                long limit = maxQueryMemory;
+                EsRejectedExecutionException timeoutFailure = new EsRejectedExecutionException(
+                    "rejected execution of ["
+                        + waiter.task.getAction()
+                        + "]; timed out after ["
+                        + waiter.timeout
+                        + "] waiting for query memory; effective ["
+                        + used
+                        + "], limit ["
+                        + limit
+                        + "]",
+                    false
+                );
+                List<Delivery> all = new ArrayList<>(deliveries.size() + 1);
+                all.addAll(deliveries);
+                all.add(new Delivery(waiter.listener, null, timeoutFailure, null, waiter.task));
+                if (waiters.isEmpty() == false) {
+                    all.addAll(drainWaitersLocked());
+                }
+                deliveries = all;
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(deliveries);
+    }
+
+    private void failWaiter(MemoryWaiter waiter, Exception failure) {
+        List<Delivery> deliveries;
+        synchronized (admissionLock) {
+            if (waiter.tryComplete() == false) {
+                return;
+            }
+            boolean removed = waiters.remove(waiter);
+            assert removed : "failed waiter missing from queue";
+            removeWaiterForOwnerLocked(waiter);
+            waiterCount = waiterCount - 1;
+            deliveries = new ArrayList<>(1);
+            deliveries.add(new Delivery(waiter.listener, null, failure, null, waiter.task));
+            if (waiters.isEmpty() == false) {
+                deliveries.addAll(drainWaitersLocked());
+            }
+            assert waiterCount == waiters.size() : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+        }
+        deliver(deliveries);
+    }
+
+    private void addWaiterForOwnerLocked(MemoryWaiter waiter) {
+        waitersByOwner.compute(waiter.task.getId(), (id, list) -> {
+            List<MemoryWaiter> ownerWaiters = list == null ? new ArrayList<>(1) : list;
+            ownerWaiters.add(waiter);
+            return ownerWaiters;
+        });
+    }
+
+    private void removeWaiterForOwnerLocked(MemoryWaiter waiter) {
+        waitersByOwner.computeIfPresent(waiter.task.getId(), (id, list) -> {
+            list.remove(waiter);
+            return list.isEmpty() ? null : list;
+        });
+    }
+
+    /**
+     * Sum across all queries of {@code max(ticketBytes, usedBytes)}. Maintained atomically inside
+     * {@link QueryCircuitBreaker} so bytes handed over from a ticket to breaker charges never drop out of the sample.
+     */
+    private long effectiveMemoryLocked() {
+        return effectiveMemory.sum();
+    }
+
+    private QueryPart openPart(TaskId queryId, long ownerId, boolean coordinatedByThisNode, long ticketBytes) {
+        assert queryId.isSet() : "query id must be set";
+        QueryPart part = new QueryPart(ownerId, coordinatedByThisNode, ticketBytes);
         while (true) {
             Query query = query(queryId);
             synchronized (query) {
@@ -230,12 +824,20 @@ public final class QueryScheduler {
                 }
                 query.openParts++;
                 if (query.breaker == null) {
-                    query.breaker = new QueryCircuitBreaker(requestBreaker, totalMemory, () -> forgetIfIdle(query));
+                    query.breaker = new QueryCircuitBreaker(
+                        requestBreaker,
+                        totalMemory,
+                        effectiveMemory,
+                        () -> onQueryMemoryReleased(query)
+                    );
                 }
                 part.query = query;
                 part.breaker = query.breaker;
             }
             break;
+        }
+        if (beforePartRegistration != null && Thread.holdsLock(admissionLock)) {
+            beforePartRegistration.run();
         }
         partsByOwner.compute(ownerId, (id, parts) -> {
             List<QueryPart> owned = parts == null ? new ArrayList<>(2) : parts;
@@ -245,16 +847,56 @@ public final class QueryScheduler {
         return part;
     }
 
+    private static Exception ownerRemovedFailure(org.elasticsearch.tasks.Task task) {
+        return task instanceof CancellableTask ct && ct.isCancelled()
+            ? ct.getTaskCancelledException()
+            : new IllegalStateException("owner task [" + task.getId() + "] removed");
+    }
+
     /**
-     * Closes the parts a task owns when the task is removed.
+     * Fails any still-parked admission waiters and closes the parts a task owns when the task is removed.
      */
     public RemovedTaskListener removedTaskListener() {
         return task -> {
-            if (partsByOwner.isEmpty() == false) {
-                List<QueryPart> owned = partsByOwner.remove(task.getId());
-                if (owned != null) {
-                    for (QueryPart part : owned) {
+            long ownerId = task.getId();
+            // Per-key lookups/removals only: avoid ConcurrentHashMap.isEmpty() because its aggregate count is
+            // incremented in addCount after putVal publishes a node, so a concurrent insert+remove of another key can
+            // transiently drive the count to 0 while ownerId is present.
+            if (waitersByOwner.containsKey(ownerId)) {
+                List<Delivery> deliveries = null;
+                synchronized (admissionLock) {
+                    List<MemoryWaiter> parked = waitersByOwner.remove(ownerId);
+                    if (parked != null) {
+                        deliveries = new ArrayList<>(parked.size());
+                        for (MemoryWaiter waiter : parked) {
+                            if (waiter.tryComplete()) {
+                                if (waiter.task instanceof CancellableTask ct && ct.isCancelled()) {
+                                    waiter.markCancelled();
+                                }
+                                boolean removed = waiters.remove(waiter);
+                                assert removed : "removed owner's waiter missing from queue";
+                                waiterCount = waiterCount - 1;
+                                deliveries.add(new Delivery(waiter.listener, null, ownerRemovedFailure(waiter.task), waiter, waiter.task));
+                            }
+                        }
+                        if (deliveries.isEmpty() == false && waiters.isEmpty() == false) {
+                            deliveries.addAll(drainWaitersLocked());
+                        }
+                        assert waiterCount == waiters.size()
+                            : "waiterCount [" + waiterCount + "] != waiters.size() [" + waiters.size() + "]";
+                    }
+                }
+                if (deliveries != null && deliveries.isEmpty() == false) {
+                    deliver(deliveries);
+                }
+            }
+            List<QueryPart> owned = partsByOwner.remove(ownerId);
+            if (owned != null) {
+                for (QueryPart part : owned) {
+                    try {
                         part.close();
+                    } catch (Exception e) {
+                        logger.warn("closing query part on task removal threw exception", e);
                     }
                 }
             }
@@ -320,10 +962,49 @@ public final class QueryScheduler {
     }
 
     /**
+     * Queries waiting for memory admission on this node, for monitoring and tests.
+     */
+    public int waitingCount() {
+        synchronized (admissionLock) {
+            return waiters.size();
+        }
+    }
+
+    int ticketedQueriesCount() {
+        synchronized (admissionLock) {
+            return ticketedQueries.size();
+        }
+    }
+
+    long maxQueryMemory() {
+        return maxQueryMemory;
+    }
+
+    long effectiveMemory() {
+        synchronized (admissionLock) {
+            return effectiveMemoryLocked();
+        }
+    }
+
+    boolean holdsAdmissionLock() {
+        return Thread.holdsLock(admissionLock);
+    }
+
+    /**
      * The open parts owned by a task, by the id of the task. Only for tests.
      */
     Map<Long, List<QueryPart>> ownedParts() {
         return partsByOwner;
+    }
+
+    /**
+     * Forgets the query if it has no task, no open part and no memory left, then drains memory waiters if any.
+     */
+    private void onQueryMemoryReleased(Query query) {
+        forgetIfIdle(query);
+        if (waiterCount > 0) {
+            drainWaiters();
+        }
     }
 
     /**
@@ -349,15 +1030,18 @@ public final class QueryScheduler {
         private final long owner;
         /** Closing this part releases the admission slot it reserved. */
         private final boolean holdsAdmissionSlot;
+        /** Reserved memory ticket released when this part closes. */
+        private final long ticketBytes;
         /** The query the part keeps tracked while it is open. */
         private Query query;
         private QueryCircuitBreaker breaker;
         /** Guarded by the query. */
         private boolean closed;
 
-        private QueryPart(long owner, boolean holdsAdmissionSlot) {
+        private QueryPart(long owner, boolean holdsAdmissionSlot, long ticketBytes) {
             this.owner = owner;
             this.holdsAdmissionSlot = holdsAdmissionSlot;
+            this.ticketBytes = ticketBytes;
         }
 
         /**
@@ -403,6 +1087,10 @@ public final class QueryScheduler {
             }
         }
 
+        long ticketBytes() {
+            return ticketBytes;
+        }
+
         /**
          * Ends the part. A part that holds the admission slot releases it here, before the query is forgotten. A
          * multi-search starts its next item once this search has answered, while a local shard task may still be
@@ -431,6 +1119,83 @@ public final class QueryScheduler {
                 parts.remove(this);
                 return parts.isEmpty() ? null : parts;
             });
+            if (ticketBytes > 0) {
+                releaseTicket(query, ticketBytes);
+            }
+        }
+    }
+
+    private record Delivery(
+        ActionListener<QueryPart> listener,
+        @Nullable QueryPart part,
+        @Nullable Exception failure,
+        @Nullable MemoryWaiter waiterToCancelTimeout,
+        @Nullable org.elasticsearch.tasks.Task ownerTask
+    ) {}
+
+    private final class MemoryWaiter implements Scheduler.Cancellable {
+        final TaskId queryId;
+        final org.elasticsearch.tasks.Task task;
+        final long estimatedBytes;
+        final TimeValue timeout;
+        final ActionListener<QueryPart> listener;
+        /** Guarded by {@link QueryScheduler#admissionLock} on writes; volatile for lock-free {@link #isDone()}. */
+        private volatile boolean completed;
+        /** Guarded by {@link QueryScheduler#admissionLock} on writes; volatile for lock-free {@link #isCancelled()}. */
+        private volatile boolean cancelled;
+        private final AtomicReference<Scheduler.Cancellable> timeoutHandle = new AtomicReference<>();
+
+        MemoryWaiter(
+            TaskId queryId,
+            org.elasticsearch.tasks.Task task,
+            long estimatedBytes,
+            TimeValue timeout,
+            ActionListener<QueryPart> listener
+        ) {
+            this.queryId = queryId;
+            this.task = task;
+            this.estimatedBytes = estimatedBytes;
+            this.timeout = timeout;
+            this.listener = listener;
+        }
+
+        boolean tryComplete() {
+            if (completed) {
+                return false;
+            }
+            completed = true;
+            return true;
+        }
+
+        void markCancelled() {
+            cancelled = true;
+        }
+
+        boolean isDone() {
+            return completed;
+        }
+
+        @Override
+        public boolean cancel() {
+            return abortWaiter(this);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        void setTimeoutHandle(Scheduler.Cancellable handle) {
+            if (timeoutHandle.compareAndSet(null, handle) == false) {
+                handle.cancel();
+            }
+        }
+
+        void cancelTimeoutHandle() {
+            Scheduler.Cancellable handle = timeoutHandle.getAndSet(CANCELLED_HANDLE);
+            if (handle != null && handle != CANCELLED_HANDLE) {
+                handle.cancel();
+            }
         }
     }
 
@@ -562,6 +1327,8 @@ public final class QueryScheduler {
         boolean forgotten;
         /** Created by its first part. */
         QueryCircuitBreaker breaker;
+        /** Sum of active {@link QueryPart#ticketBytes} for this query; guarded by {@link #admissionLock}. */
+        long ticketBytes;
 
         Query(TaskId id) {
             this.id = id;

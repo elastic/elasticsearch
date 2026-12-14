@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.esql.usage.testfixture;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.ssl.PemKeyConfig;
 import org.elasticsearch.common.ssl.PemTrustConfig;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.usage.HttpUsagePublisherTests;
 import org.elasticsearch.xpack.esql.usage.UsageReportingSettings;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.Behavior;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.ReceivedRequest;
@@ -56,6 +59,7 @@ import static org.hamcrest.Matchers.startsWith;
  * Tests the fixture, so that a failure of a test that uses it points to the code under test and not to the fixture: the handshake
  * rules, what is recorded, and each scripted behavior.
  */
+@ThreadLeakFilters(filters = { HttpUsagePublisherTests.JdkHttpClientThreadFilter.class })
 public class FakeUsageApiTests extends ESTestCase {
 
     private static final String TWO_RECORDS = "[{\"id\":\"r1\",\"usage\":{\"quantity\":5}},{\"id\":\"r2\",\"usage\":{\"quantity\":7}}]";

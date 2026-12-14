@@ -370,7 +370,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * pinned on this reader; {@code schema()} is what settles the schema.
      * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} instead, which
      * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. A read that carries the declared columns binds them
-     * by their {@code column<N>} names without resolving the file's width, so it reads the file at the same cap;
+     * by their {@code col<N>} names without resolving the file's width, so it reads the file at the same cap;
      * raising the cap lets the schema resolve as well. The synthesized columns stay bounded by the breaker
      * ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
      */
@@ -382,8 +382,8 @@ public class CsvFormatReaderTests extends ESTestCase {
             .value();
         expectThrows(ExternalClientException.class, () -> capped.schema(createStorageObject(csv)));
         List<DatasetField> declared = List.of(
-            datasetColumn("column1", DataType.INTEGER, false),
-            datasetColumn("column2", DataType.INTEGER, false)
+            datasetColumn("col1", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.INTEGER, false)
         );
         assertEquals(2, readRowCount(capped, createStorageObject(csv), declared, null));
 

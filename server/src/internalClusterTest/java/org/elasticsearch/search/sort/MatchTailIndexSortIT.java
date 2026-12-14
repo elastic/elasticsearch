@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.sort;
 
+import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
@@ -36,6 +37,8 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailuresAndResponse;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * A match-all query sorted by {@code @timestamp} ascending reads only the end of each segment of an index sorted by descending
@@ -241,6 +244,66 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
             }
         }
         return pages;
+    }
+
+    /**
+     * A range on the timestamp reads the end of the range. The tail needs a skipper, which only a logsdb index has, and a total
+     * hits count that the tail may stop, so each setting of {@code track_total_hits} must give the hits of a normal sort.
+     */
+    public void testRangeWithTotalHits() {
+        createIndex(
+            Settings.builder()
+                .put(descendingTimestampSort())
+                .put("index.mode", "logsdb")
+                .put("index.mapping.use_doc_values_skipper", true)
+                .build()
+        );
+        int numDocs = 12_000;
+        List<Long> timestamps = new ArrayList<>();
+        for (long i = 0; i < numDocs; i++) {
+            timestamps.add(1000 + i);
+        }
+        for (int from = 0; from < numDocs; from += 5000) {
+            List<Map<String, Object>> docs = new ArrayList<>();
+            for (int i = from; i < Math.min(numDocs, from + 5000); i++) {
+                docs.add(Map.of("@timestamp", timestamps.get(i)));
+            }
+            indexBatch(docs);
+        }
+        for (int run = 0; run < 5; run++) {
+            long lower = 1000 + between(0, numDocs - 1);
+            long matching = numDocs - (lower - 1000);
+            List<Long> expected = timestamps.stream().filter(t -> t >= lower).limit(10).toList();
+            QueryBuilder range = rangeQuery("@timestamp").gte(lower);
+            // the default counts up to 10000 hits: the total is exact, or a lower bound that has reached that count
+            assertNoFailuresAndResponse(rangeSearch(range, null), response -> {
+                assertThat(timestampsOf(response), equalTo(expected));
+                long total = response.getHits().getTotalHits().value();
+                if (response.getHits().getTotalHits().relation() == TotalHits.Relation.EQUAL_TO) {
+                    assertThat(total, equalTo(matching));
+                } else {
+                    assertThat(total, greaterThanOrEqualTo(10_000L));
+                    assertThat(total, lessThanOrEqualTo(matching));
+                }
+            });
+            assertNoFailuresAndResponse(rangeSearch(range, true), response -> {
+                assertThat(timestampsOf(response), equalTo(expected));
+                assertThat(response.getHits().getTotalHits().value(), equalTo(matching));
+                assertThat(response.getHits().getTotalHits().relation(), equalTo(TotalHits.Relation.EQUAL_TO));
+            });
+            assertNoFailuresAndResponse(rangeSearch(range, false), response -> assertThat(timestampsOf(response), equalTo(expected)));
+        }
+    }
+
+    private SearchRequestBuilder rangeSearch(QueryBuilder range, Boolean trackTotalHits) {
+        SearchRequestBuilder search = prepareSearch(INDEX).setQuery(range).addSort("@timestamp", SortOrder.ASC).setSize(10);
+        return trackTotalHits == null ? search : search.setTrackTotalHits(trackTotalHits);
+    }
+
+    private static List<Long> timestampsOf(SearchResponse response) {
+        List<Long> timestamps = new ArrayList<>();
+        response.getHits().forEach(hit -> timestamps.add((Long) hit.getSortValues()[0]));
+        return timestamps;
     }
 
     /** One segment with {@code numDocs} documents. From 2048 documents on, a match-all query gets a dense scorer. */

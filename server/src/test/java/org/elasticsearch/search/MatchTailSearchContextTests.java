@@ -13,11 +13,14 @@ import org.apache.lucene.search.SortField;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchShardTask;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
+import org.elasticsearch.index.query.MatchAllQueryBuilder;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
@@ -139,6 +142,46 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source)));
     }
 
+    /**
+     * A range on the timestamp. The collector counts its hits, so it counts the first ones before the tail starts, which the
+     * sort does when it has counted as many as it was told to.
+     */
+    public void testRange() throws IOException {
+        createIndex(true);
+        assertTrue(usesMatchTail(rangeRequest(source())));
+    }
+
+    public void testRangeWithoutTotalHits() throws IOException {
+        createIndex(true);
+        assertTrue(usesMatchTail(rangeRequest(source().trackTotalHits(false))));
+    }
+
+    /** The collector has to count every hit, and the tail would skip the ones before it. */
+    public void testRangeWithAccurateTotalHits() throws IOException {
+        createIndex(true);
+        assertFalse(usesMatchTail(rangeRequest(source().trackTotalHits(true))));
+    }
+
+    /** A filter on another field removes documents of the range, so its end does not hold the top hits. */
+    public void testRangeAndAnotherFilter() throws IOException {
+        createIndex(true);
+        QueryBuilder query = QueryBuilders.boolQuery()
+            .filter(QueryBuilders.rangeQuery("@timestamp").gte(0))
+            .filter(QueryBuilders.termQuery("host.name", "a"));
+        assertFalse(usesMatchTail(rangeRequest(source().query(query))));
+    }
+
+    /** The index needs a document, or the range query is rewritten to one that matches nothing. */
+    private SearchRequest rangeRequest(SearchSourceBuilder source) {
+        prepareIndex(INDEX).setSource("@timestamp", 1_000_000L, "host.name", "a")
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        if (source.query() instanceof MatchAllQueryBuilder) {
+            source.query(QueryBuilders.rangeQuery("@timestamp").gte(0));
+        }
+        return new SearchRequest().allowPartialSearchResults(true).source(source);
+    }
+
     private static SearchSourceBuilder source() {
         return new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).sort("@timestamp", SortOrder.ASC).size(10);
     }
@@ -148,7 +191,15 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         if (dataStreamTimestamp) {
             mapping.startObject("_data_stream_timestamp").field("enabled", true).endObject();
         }
-        mapping.startObject("properties").startObject("@timestamp").field("type", "date").endObject().endObject().endObject();
+        mapping.startObject("properties")
+            .startObject("@timestamp")
+            .field("type", "date")
+            .endObject()
+            .startObject("host.name")
+            .field("type", "keyword")
+            .endObject()
+            .endObject()
+            .endObject();
         assertAcked(
             indicesAdmin().prepareCreate(INDEX)
                 .setSettings(

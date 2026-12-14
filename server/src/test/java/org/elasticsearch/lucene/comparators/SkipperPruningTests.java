@@ -40,6 +40,7 @@ import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.TopFieldCollector;
 import org.apache.lucene.search.TopFieldCollectorManager;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
@@ -60,6 +61,7 @@ import java.util.Collection;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
@@ -301,7 +303,7 @@ public class SkipperPruningTests extends ESTestCase {
     private static final int SKIPPER_BLOCK = 4096;
 
     public void testMatchTailWithRange() throws IOException {
-        assertMatchTailWithRange(true);
+        assertMatchTailWithRange(true, true);
     }
 
     /** No document of the segment is in the range, so the tail is empty. */
@@ -351,7 +353,15 @@ public class SkipperPruningTests extends ESTestCase {
 
     /** Without a skipper the end of the range cannot be found, so the segment uses the normal sort. */
     public void testMatchTailWithRangeWithoutSkipper() throws IOException {
-        assertMatchTailWithRange(false);
+        assertMatchTailWithRange(false, true);
+    }
+
+    /**
+     * The collector counts hits up to a threshold, so that it can say that there are at least that many. The tail starts only after
+     * it has counted them, and the total is still right.
+     */
+    public void testMatchTailWithRangeAfterTheHitsThreshold() throws IOException {
+        assertMatchTailWithRange(true, false);
     }
 
     /**
@@ -359,7 +369,7 @@ public class SkipperPruningTests extends ESTestCase {
      * each segment, and the oldest ones are at the end of that range, not at the end of the segment. Some documents are deleted, and
      * several have the same timestamp, which may be a bound of the range.
      */
-    private void assertMatchTailWithRange(boolean skipper) throws IOException {
+    private void assertMatchTailWithRange(boolean skipper, boolean startBeforeFirstHit) throws IOException {
         int numHits = between(1, 10);
         int numSegments = between(1, 3);
         try (Directory dir = newDirectory()) {
@@ -415,9 +425,10 @@ public class SkipperPruningTests extends ESTestCase {
                     null,
                     IndexNumericFieldData.NumericType.LONG
                 );
-                source.setMatchTailQuery(new SortFieldRange(lower, upper));
+                source.setMatchTailQuery(new SortFieldRange(lower, upper), startBeforeFirstHit);
                 Sort sort = new Sort(new SortField("@timestamp", source, false));
-                TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, between(0, 1)).newCollector();
+                int hitsThreshold = startBeforeFirstHit ? between(0, 1) : between(100, 3000);
+                TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, hitsThreshold).newCollector();
                 int[] collectedPerLeaf = new int[numSegments];
                 // The query of a date field is the range on doc values in a query that uses the index sort, as the sort field is the
                 // primary one. Its scorer is a plain range of documents. Lucene does not skip the documents of a scorer of the other
@@ -436,13 +447,26 @@ public class SkipperPruningTests extends ESTestCase {
                     actual.add((Long) ((FieldDoc) hit).fields[0]);
                 }
                 assertThat("range [" + lower + ", " + upper + "]", actual, equalTo(expected));
+                if (startBeforeFirstHit == false) {
+                    // The total is exact, or it says that there are at least as many hits as the threshold
+                    long matching = liveValues.stream().filter(v -> v >= lower && v <= upper).count();
+                    TotalHits totalHits = collector.topDocs().totalHits;
+                    if (totalHits.relation() == TotalHits.Relation.EQUAL_TO) {
+                        assertThat(totalHits.value(), equalTo(matching));
+                    } else {
+                        assertThat(totalHits.value(), greaterThanOrEqualTo((long) hitsThreshold));
+                        assertThat(totalHits.value(), lessThanOrEqualTo(matching));
+                    }
+                }
                 if (usesIndexSort) {
                     for (int segment = 0; segment < numSegments; segment++) {
-                        // The oldest documents, the slack for the deleted ones, and the block of the bound that only some documents match
+                        // The oldest documents, the slack for the deleted ones, and the block of the bound that only some documents match.
+                        // Before the first hit the collector has counted none, so it may have counted the threshold, in one segment.
+                        int counted = startBeforeFirstHit ? 0 : hitsThreshold;
                         assertThat(
                             "segment " + segment + " of range [" + lower + ", " + upper + "]",
                             collectedPerLeaf[segment],
-                            lessThanOrEqualTo(numHits + 1 + deletedPerSegment[segment] + 3 * SKIPPER_BLOCK)
+                            lessThanOrEqualTo(counted + numHits + 1 + deletedPerSegment[segment] + 3 * SKIPPER_BLOCK)
                         );
                     }
                 }

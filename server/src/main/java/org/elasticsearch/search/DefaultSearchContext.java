@@ -54,6 +54,7 @@ import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.search.NestedHelper;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 import org.elasticsearch.search.aggregations.SearchContextAggregations;
 import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -882,7 +883,7 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     private void maybeMarkAsMatchTail() {
-        if (rewriteQuery instanceof MatchAllDocsQuery == false || this.searchAfter() != null || this.size == 0) {
+        if (this.searchAfter() != null || this.size == 0) {
             return;
         }
         // The tail skips documents before the first hit. That is wrong if the collector filters or counts hits, or if a scroll
@@ -903,10 +904,27 @@ final class DefaultSearchContext extends SearchContext {
         if (sort == null) {
             return;
         }
+        SortFieldRange queryRange;
+        boolean startBeforeFirstHit;
+        if (rewriteQuery instanceof MatchAllDocsQuery) {
+            // The total number of hits does not come from the collector
+            queryRange = SortFieldRange.ALL;
+            startBeforeFirstHit = true;
+        } else {
+            queryRange = SortFieldRange.exact(rewriteQuery, DataStream.TIMESTAMP_FIELD_NAME);
+            // The collector counts the hits of this query. It has to count all of them, or only the first ones, and then it can say
+            // that there are at least that many, so the tail must start after those. Without a count it can start at once.
+            if (queryRange == null || trackTotalHitsUpTo() == TRACK_TOTAL_HITS_ACCURATE) {
+                return;
+            }
+            startBeforeFirstHit = trackTotalHitsUpTo() == TRACK_TOTAL_HITS_DISABLED;
+        }
         LongValuesComparatorSource.maybeMarkAsMatchTail(
             indexService.getIndexSettings().getIndexSortConfig(),
             indexService.mapperService().mappingLookup(),
-            sort.sort
+            sort.sort,
+            queryRange,
+            startBeforeFirstHit
         );
     }
 

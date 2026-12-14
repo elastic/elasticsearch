@@ -69,6 +69,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
 
     private boolean alwaysMatchTailQuery = false;
     private SortFieldRange matchTailRange = SortFieldRange.ALL;
+    private boolean matchTailBeforeFirstHit = true;
 
     public LongValuesComparatorSource(
         IndexNumericFieldData indexFieldData,
@@ -108,8 +109,18 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
      * query must match exactly the documents that have a value in {@code queryRange} on the sort field, see {@link SortFieldRange#exact}.
      */
     public void setMatchTailQuery(SortFieldRange queryRange) {
+        setMatchTailQuery(queryRange, true);
+    }
+
+    /**
+     * Like {@link #setMatchTailQuery(SortFieldRange)}. If {@code startBeforeFirstHit} is false, the tail starts only after the
+     * collector has seen the hits that it needs to count, and has a full queue, as the competitive iterator of a sort does. The
+     * collector counts the hits up to a threshold, so that it can say that there are at least that many.
+     */
+    public void setMatchTailQuery(SortFieldRange queryRange, boolean startBeforeFirstHit) {
         this.alwaysMatchTailQuery = true;
         this.matchTailRange = queryRange;
+        this.matchTailBeforeFirstHit = startBeforeFirstHit;
     }
 
     /**
@@ -132,6 +143,21 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         @Nullable Sort sort,
         SortFieldRange queryRange
     ) {
+        maybeMarkAsMatchTail(indexSortConfig, mappingLookup, sort, queryRange, true);
+    }
+
+    /**
+     * Like {@link #maybeMarkAsMatchTail(IndexSortConfig, MappingLookup, Sort, SortFieldRange)}. If {@code startBeforeFirstHit} is false,
+     * the caller needs the collector to count hits, so the tail starts after it has counted them, see
+     * {@link #setMatchTailQuery(SortFieldRange, boolean)}.
+     */
+    public static void maybeMarkAsMatchTail(
+        IndexSortConfig indexSortConfig,
+        MappingLookup mappingLookup,
+        @Nullable Sort sort,
+        SortFieldRange queryRange,
+        boolean startBeforeFirstHit
+    ) {
         if (sort == null || indexSortConfig.containsDescendingTimestampSort() == false) {
             return;
         }
@@ -149,7 +175,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
             return;
         }
         if (primarySort.getComparatorSource() instanceof LongValuesComparatorSource source) {
-            source.setMatchTailQuery(queryRange);
+            source.setMatchTailQuery(queryRange, startBeforeFirstHit);
         }
     }
 
@@ -219,7 +245,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                                 // Jump to the tail now, not after the queue is full. A dense match-all scorer collects the whole segment in
                                 // one call, so an update made during collection comes too late. The collector must not need to
                                 // see every hit.
-                                doUpdateCompetitiveIterator();
+                                // After the collector has counted its hits and has a full queue, a new segment starts with the tail too, as
+                                // no hit of it may need a new bottom, which is when the sort would update the iterator.
+                                if (matchTailBeforeFirstHit || (hitsThresholdReached && queueFull)) {
+                                    doUpdateCompetitiveIterator();
+                                }
                             }
 
                             @Override

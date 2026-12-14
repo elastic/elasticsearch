@@ -508,8 +508,7 @@ public class EsqlParser {
         // replace entries that start with <comma?><space?>DEV_<space?>
         private final Pattern REPLACE_DEV = Pattern.compile(",*\\s*DEV_\\w+\\s*");
         private static final String NESTED_EXPAND_TOKEN = "DEV_NESTED_EXPAND";
-        private final Pattern NESTED_EXPAND = Pattern.compile("\\b" + NESTED_EXPAND_TOKEN + "\\b");
-        private final Pattern REMOVE_NESTED_EXPAND = Pattern.compile(",*\\s*\\b" + NESTED_EXPAND_TOKEN + "\\b\\s*");
+        private final Pattern REMOVE_NESTED_EXPAND = Pattern.compile(",*\\s*" + NESTED_EXPAND_TOKEN + "\\s*");
 
         @Override
         public void syntaxError(
@@ -524,7 +523,7 @@ public class EsqlParser {
                 Matcher m;
 
                 if (parser.isNestedEnabled()) {
-                    message = NESTED_EXPAND.matcher(message).replaceAll("'nested_expand'");
+                    message = message.replace(NESTED_EXPAND_TOKEN, "'nested_expand'");
                 } else {
                     message = REMOVE_NESTED_EXPAND.matcher(message).replaceAll(StringUtils.EMPTY);
                 }

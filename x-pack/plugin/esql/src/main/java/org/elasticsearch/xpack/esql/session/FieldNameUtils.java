@@ -104,17 +104,8 @@ public class FieldNameUtils {
         return names;
     }
 
-    /**
-     * The fields the query reads. {@code nestedAnyKnown} says whether this node knows the {@code NESTED_ANY} function; when it does
-     * not, a call to it names no nested fields and is left for analysis to reject.
-     */
-    public static PreAnalysisResult resolveFieldNames(
-        LogicalPlan parsed,
-        boolean hasEnriches,
-        boolean includePrefixFields,
-        boolean nestedAnyKnown
-    ) {
-        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields), nestedAnyKnown);
+    public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
+        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields));
     }
 
     /**
@@ -122,7 +113,7 @@ public class FieldNameUtils {
      * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
      */
-    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result, boolean nestedAnyKnown) {
+    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
@@ -133,7 +124,7 @@ public class FieldNameUtils {
         });
         // NESTED_ANY names child fields the same way. The marker keeps them in the private schema instead of dropping them.
         parsed.forEachExpressionDown(UnresolvedFunction.class, function -> {
-            if (nestedAnyKnown == false || function.name().equalsIgnoreCase("nested_any") == false) {
+            if (function.name().equalsIgnoreCase("nested_any") == false) {
                 return;
             }
             function.forEachDown(UnresolvedAttribute.class, attribute -> {

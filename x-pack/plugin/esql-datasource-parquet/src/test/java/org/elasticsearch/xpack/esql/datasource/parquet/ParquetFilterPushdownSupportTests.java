@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -1397,6 +1398,81 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         );
     }
 
+    // --- IP pushdown (late materialization RECHECK; Range / mv_in_range declined) ---
+
+    public void testIpPredicatesPushedAsRecheckAndRangesDeclined() {
+        Attribute ipCol = attr("src_ip", DataType.IP);
+        Attribute kwCol = attr("tag", DataType.KEYWORD);
+        Literal ip1 = ipLit("10.0.0.1");
+        Literal ip2 = ipLit("10.0.0.2");
+
+        List<Expression> recheckExprs = List.of(
+            new Equals(Source.EMPTY, ipCol, ip1, null),
+            new NotEquals(Source.EMPTY, ipCol, ip1, null),
+            new In(Source.EMPTY, ipCol, List.of(ip1, ip2)),
+            new GreaterThan(Source.EMPTY, ipCol, ip1, null),
+            new LessThanOrEqual(Source.EMPTY, ipCol, ip2, null),
+            new IsNull(Source.EMPTY, ipCol),
+            new IsNotNull(Source.EMPTY, ipCol),
+            new Or(Source.EMPTY, new Equals(Source.EMPTY, ipCol, ip1, null), new Equals(Source.EMPTY, kwCol, keywordLit("a"), null)),
+            new Not(Source.EMPTY, new Equals(Source.EMPTY, ipCol, ip1, null)),
+            new Not(Source.EMPTY, new In(Source.EMPTY, ipCol, List.of(ip1, ip2))),
+            new MvContains(Source.EMPTY, ipCol, ip1),
+            new MvIntersects(
+                Source.EMPTY,
+                ipCol,
+                new Literal(Source.EMPTY, List.of(StringUtils.parseIP("10.0.0.1"), StringUtils.parseIP("10.0.0.2")), DataType.IP)
+            ),
+            new MvGreater(Source.EMPTY, ipCol, ip1),
+            new MvLess(Source.EMPTY, ipCol, ip2)
+        );
+        for (Expression expr : recheckExprs) {
+            assertEquals("Expected RECHECK for " + expr, FilterPushdownSupport.Pushability.RECHECK, support.canPush(expr));
+            assertFalse(
+                "IP predicates must not be YES (FilterExec must stay): " + expr,
+                ParquetFilterPushdownSupport.isFullyEvaluable(expr)
+            );
+            FilterPushdownSupport.PushdownResult result = support.pushFilters(List.of(expr));
+            assertTrue("Expected pushed filter for " + expr, result.hasPushedFilter());
+            assertEquals("Expected remainder for RECHECK: " + expr, List.of(expr), result.remainder());
+        }
+
+        // Range / mv_in_range on IP are declined until evaluateRange supports BytesRefBlock.
+        Expression ipRange = new Range(Source.EMPTY, ipCol, ip1, true, ip2, true, ZoneOffset.UTC);
+        Expression ipMvInRange = new MvInRange(Source.EMPTY, ipCol, ip1, ip2);
+        assertEquals(FilterPushdownSupport.Pushability.NO, support.canPush(ipRange));
+        assertEquals(FilterPushdownSupport.Pushability.NO, support.canPush(ipMvInRange));
+        assertFalse(support.pushFilters(List.of(ipRange)).hasPushedFilter());
+        assertFalse(support.pushFilters(List.of(ipMvInRange)).hasPushedFilter());
+    }
+
+    /**
+     * PR3 fail-before baseline (and permanent {@code IS NULL} guard): in PR2, {@code DataType.IP}
+     * predicates only late-materialize and do not translate to Parquet {@code FilterPredicate}s.
+     * PR3 will flip the non-{@code IS NULL} predicates below to dictionary pruning, whereas
+     * {@code ip IS NULL} must permanently remain {@code null} because unparseable strings become
+     * nulls after decoding while physical {@code null_count} is 0.
+     */
+    public void testIpToFilterPredicateIsNullBaseline() {
+        MessageType schema = Types.buildMessage()
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("src_ip")
+            .named("test_schema");
+        Attribute ipCol = attr("src_ip", DataType.IP);
+
+        // Representative non-IS NULL baseline (PR3 flips this to dictionary pruning).
+        assertNull(
+            "PR2 must not build FilterPredicate yet for ip ==",
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(schema)
+        );
+        // Permanent guard: IS NULL must never translate to a Parquet FilterPredicate on string-backed ip.
+        assertNull(
+            "ip IS NULL must never translate to FilterPredicate (coercion failure produces logical nulls)",
+            new ParquetPushedExpressions(List.of(new IsNull(Source.EMPTY, ipCol))).toFilterPredicate(schema)
+        );
+    }
+
     public void testCompoundOrWithNestedAndColumnValuedInTranslatesSafely() {
         MessageType schema = Types.buildMessage()
             .optional(PrimitiveType.PrimitiveTypeName.BINARY)
@@ -1413,6 +1489,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             .named("d")
             .named("compound_in_schema");
 
+        // KEYWORD: IN declines without throwing, nested AND keeps gt(a), OR translates to or(gt(a), lt(d)).
         Attribute kwA = attr("a", DataType.KEYWORD);
         Attribute kwB = attr("b", DataType.KEYWORD);
         Attribute kwC = attr("c", DataType.KEYWORD);
@@ -1433,6 +1510,24 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             FilterApi.lt(FilterApi.binaryColumn("d"), Binary.fromString("10.0.0.3"))
         );
         assertEquals(expected, ((ParquetPushedExpressions) kwResult.pushedFilter()).toFilterPredicate(schema));
+
+        // IP: IN declines without throwing, OR returns null in PR2.
+        Attribute ipA = attr("a", DataType.IP);
+        Attribute ipB = attr("b", DataType.IP);
+        Attribute ipC = attr("c", DataType.IP);
+        Attribute ipD = attr("d", DataType.IP);
+        Expression ipOr = new Or(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                new GreaterThan(Source.EMPTY, ipA, ipLit("10.0.0.1"), null),
+                new In(Source.EMPTY, ipB, List.of(ipLit("10.0.0.2"), ipC))
+            ),
+            new LessThan(Source.EMPTY, ipD, ipLit("10.0.0.3"), null)
+        );
+        FilterPushdownSupport.PushdownResult ipResult = support.pushFilters(List.of(ipOr));
+        assertTrue(ipResult.hasPushedFilter());
+        assertNull(((ParquetPushedExpressions) ipResult.pushedFilter()).toFilterPredicate(schema));
     }
 
     // --- helpers ---
@@ -1471,5 +1566,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
 
     private static Literal dateNanosLit(long nanos) {
         return new Literal(Source.EMPTY, nanos, DataType.DATE_NANOS);
+    }
+
+    private static Literal ipLit(String ip) {
+        return new Literal(Source.EMPTY, StringUtils.parseIP(ip), DataType.IP);
     }
 }

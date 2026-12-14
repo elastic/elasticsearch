@@ -16,6 +16,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -73,6 +74,10 @@ public class FileSplitProviderPruningTests extends ESTestCase {
 
     private static FieldAttribute fieldAttr(String name, DataType type) {
         return new FieldAttribute(SRC, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    private static ReferenceAttribute refAttr(String name, DataType type) {
+        return Analyzer.datasetFieldAsAttribute(SRC, new DatasetField(name, type, true, Map.of()));
     }
 
     private static FieldAttribute fieldAttr(String name, DataType type, NameId id, Nullability nullability) {
@@ -180,8 +185,8 @@ public class FileSplitProviderPruningTests extends ESTestCase {
             Arrays.asList(2024, 2025, null)
         );
 
-        FieldAttribute year = fieldAttr("year", DataType.INTEGER);
-        FieldAttribute v = fieldAttr("v", DataType.INTEGER);
+        ReferenceAttribute year = refAttr("year", DataType.INTEGER);
+        ReferenceAttribute v = refAttr("v", DataType.INTEGER);
         Attribute metaAttr = new ExternalMetadataAttribute(SRC, "_file.name", DataType.KEYWORD);
         Expression eq2024 = new Equals(SRC, year, new Literal(SRC, 2024, DataType.INTEGER));
 
@@ -193,8 +198,8 @@ public class FileSplitProviderPruningTests extends ESTestCase {
         StoragePath m06 = StoragePath.of("s3://bucket/logs/month=06/b.csv");
         StoragePath m7 = StoragePath.of("s3://bucket/logs/month=7/c.csv");
         FileList monthFiles = hiveFileList(CSV_PATTERN, "month", DataType.INTEGER, List.of(m6, m06, m7), List.of(6, 6, 7));
-        FieldAttribute monthInt = fieldAttr("month", DataType.INTEGER);
-        FieldAttribute monthKw = fieldAttr("month", DataType.KEYWORD);
+        ReferenceAttribute monthInt = refAttr("month", DataType.INTEGER);
+        ReferenceAttribute monthKw = refAttr("month", DataType.KEYWORD);
         assertEquals(
             List.of(m6, m06),
             discoverPaths(
@@ -349,6 +354,54 @@ public class FileSplitProviderPruningTests extends ESTestCase {
         )) {
             assertTrue("Must decline " + badOut, SplitDiscoveryPhase.boundPruningConditions(List.of(eq2024), List.of(badOut)).isEmpty());
             assertEquals(List.of(p2024, p2025), discoverPaths(provider, fileList, List.of(badOut), SAFE_SKIP_ROW, List.of(eq2024)));
+        }
+    }
+
+    public void testAnalyzerBuiltReferenceAttributesPruneHiveAndEnforceBindingProvenance() {
+        StoragePath p2024 = StoragePath.of("s3://bucket/logs/year=2024/a.csv");
+        StoragePath p2025 = StoragePath.of("s3://bucket/logs/year=2025/b.csv");
+        StoragePath defaultPath = StoragePath.of("s3://bucket/logs/default.csv");
+        FileList yearFiles = hiveFileList(
+            CSV_PATTERN,
+            "year",
+            DataType.INTEGER,
+            List.of(p2024, p2025, defaultPath),
+            Arrays.asList(2024, 2025, null)
+        );
+        FileSplitProvider provider = new FileSplitProvider();
+        ReferenceAttribute year = refAttr("year", DataType.INTEGER);
+        ReferenceAttribute v = refAttr("v", DataType.INTEGER);
+        Expression eq2024 = new Equals(SRC, year, new Literal(SRC, 2024, DataType.INTEGER));
+
+        // Real analyzed external sources emit ReferenceAttribute via Analyzer.datasetFieldAsAttribute.
+        assertEquals(List.of(p2024, defaultPath), discoverPaths(provider, yearFiles, List.of(year, v), SAFE_SKIP_ROW, List.of(eq2024)));
+
+        // Rebound ReferenceAttribute (same NameId/type/name, different nullability) -> rebound and pruned.
+        ReferenceAttribute currentYear = new ReferenceAttribute(SRC, null, "year", DataType.INTEGER, Nullability.FALSE, year.id(), false);
+        List<Expression> rebound = SplitDiscoveryPhase.boundPruningConditions(List.of(eq2024), List.of(currentYear));
+        assertEquals(1, rebound.size());
+        assertEquals(currentYear, rebound.getFirst().references().iterator().next());
+        assertEquals(
+            List.of(p2024, defaultPath),
+            discoverPaths(provider, yearFiles, List.of(currentYear, v), SAFE_SKIP_ROW, List.of(eq2024))
+        );
+
+        // Refusal matrix for ReferenceAttribute provenance mismatches.
+        for (Attribute badOut : List.<Attribute>of(
+            refAttr("year", DataType.INTEGER),
+            fieldAttr("year", DataType.INTEGER, year.id(), Nullability.TRUE),
+            new ExternalMetadataAttribute(SRC, "year", DataType.INTEGER, Nullability.TRUE, year.id(), false),
+            new ReferenceAttribute(SRC, null, "other_year", DataType.INTEGER, Nullability.TRUE, year.id(), false),
+            new ReferenceAttribute(SRC, null, "year", DataType.LONG, Nullability.TRUE, year.id(), false),
+            new ReferenceAttribute(SRC, null, "year", DataType.INTEGER, Nullability.TRUE, year.id(), true),
+            new ReferenceAttribute(SRC, "t", "year", DataType.INTEGER, Nullability.TRUE, year.id(), false),
+            new ReferenceAttribute(SRC, null, "year", DataType.INTEGER, Nullability.TRUE, year.id(), false, "standard")
+        )) {
+            assertTrue("Must decline " + badOut, SplitDiscoveryPhase.boundPruningConditions(List.of(eq2024), List.of(badOut)).isEmpty());
+            assertEquals(
+                List.of(p2024, p2025, defaultPath),
+                discoverPaths(provider, yearFiles, List.of(badOut), SAFE_SKIP_ROW, List.of(eq2024))
+            );
         }
     }
 

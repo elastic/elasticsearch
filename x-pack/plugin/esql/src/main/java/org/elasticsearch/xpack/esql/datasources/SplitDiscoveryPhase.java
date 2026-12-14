@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -1190,37 +1191,45 @@ public final class SplitDiscoveryPhase {
         if (conditions.isEmpty() || output.isEmpty()) {
             return List.of();
         }
-        Map<NameId, FieldAttribute> fieldsById = HashMap.newHashMap(output.size());
+        Map<NameId, Attribute> attrsById = HashMap.newHashMap(output.size());
         for (Attribute attr : output) {
-            if (attr.getClass() == FieldAttribute.class) {
-                FieldAttribute fa = (FieldAttribute) attr;
-                fieldsById.put(fa.id(), fa);
+            if (attr.getClass() == ReferenceAttribute.class || attr.getClass() == FieldAttribute.class) {
+                attrsById.put(attr.id(), attr);
             }
         }
-        if (fieldsById.isEmpty()) {
+        if (attrsById.isEmpty()) {
             return List.of();
         }
         List<Expression> bound = new ArrayList<>(conditions.size());
         for (Expression cond : conditions) {
             var refs = cond.references();
-            if (refs.isEmpty() == false && refs.stream().allMatch(ref -> matchesBoundField(ref, fieldsById))) {
-                bound.add(cond.transformDown(FieldAttribute.class, fa -> fieldsById.getOrDefault(fa.id(), fa)));
+            if (refs.isEmpty() == false && refs.stream().allMatch(ref -> matchesBoundAttribute(ref, attrsById))) {
+                bound.add(cond.transformDown(Attribute.class, a -> attrsById.getOrDefault(a.id(), a)));
             }
         }
         return bound;
     }
 
-    private static boolean matchesBoundField(Attribute ref, Map<NameId, FieldAttribute> fieldsById) {
-        if (ref.getClass() != FieldAttribute.class) {
+    private static boolean matchesBoundAttribute(Attribute ref, Map<NameId, Attribute> attrsById) {
+        Attribute current = attrsById.get(ref.id());
+        if (current == null
+            || current.getClass() != ref.getClass()
+            || current.dataType() != ref.dataType()
+            || current.synthetic() != ref.synthetic()) {
             return false;
         }
-        FieldAttribute refFa = (FieldAttribute) ref;
-        FieldAttribute current = fieldsById.get(refFa.id());
-        return current != null
-            && current.dataType() == refFa.dataType()
-            && Objects.equals(current.fieldName(), refFa.fieldName())
-            && Objects.equals(current.parentName(), refFa.parentName())
-            && Objects.equals(current.field().getName(), refFa.field().getName())
-            && current.synthetic() == refFa.synthetic();
+        if (ref instanceof ReferenceAttribute refRa) {
+            ReferenceAttribute currentRa = (ReferenceAttribute) current;
+            return Objects.equals(currentRa.name(), refRa.name())
+                && Objects.equals(currentRa.qualifier(), refRa.qualifier())
+                && Objects.equals(currentRa.valuesAnalyzer(), refRa.valuesAnalyzer());
+        }
+        if (ref instanceof FieldAttribute refFa) {
+            FieldAttribute currentFa = (FieldAttribute) current;
+            return Objects.equals(currentFa.fieldName(), refFa.fieldName())
+                && Objects.equals(currentFa.parentName(), refFa.parentName())
+                && Objects.equals(currentFa.field().getName(), refFa.field().getName());
+        }
+        return false;
     }
 }

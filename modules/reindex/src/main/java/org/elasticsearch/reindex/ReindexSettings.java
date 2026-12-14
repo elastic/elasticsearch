@@ -135,8 +135,8 @@ public final class ReindexSettings {
 
     /**
      * Also watches the cluster-wide {@link #REINDEX_BULK_MAX_SIZE_SETTING}. {@link #bulkMaxSizeForCurrentProject()} reads a project
-     * value from the cluster state of {@code clusterService} when {@code projectResolver} supports multiple projects, and caps
-     * whichever value applies at half of the coordinating limit of {@code indexingPressure}.
+     * value from the cluster state of {@code clusterService}, and caps whichever value applies at half of the coordinating limit of
+     * {@code indexingPressure}.
      */
     public ReindexSettings(ClusterService clusterService, IndexingPressure indexingPressure, ProjectResolver projectResolver) {
         this.clusterService = Objects.requireNonNull(clusterService, "clusterService");
@@ -182,7 +182,7 @@ public final class ReindexSettings {
 
     @Nullable
     private ProjectId currentProjectId() {
-        if (projectResolver == null || projectResolver.supportsMultipleProjects() == false) {
+        if (projectResolver == null) {
             return null;
         }
         try {

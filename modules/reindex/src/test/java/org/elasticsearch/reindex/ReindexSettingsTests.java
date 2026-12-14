@@ -10,7 +10,6 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.ProjectStateRegistry;
@@ -280,7 +279,6 @@ public class ReindexSettingsTests extends ESTestCase {
         ProjectId projectId = randomUniqueProjectId();
         long clusterValue = between(1, (int) (limit.getBytes() / 4));
         Settings cluster = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue));
-        Settings someoneElsesValue = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue + between(1, 1000)));
         ReindexSettings reindexSettings;
         switch (between(0, 3)) {
             case 0 -> {
@@ -292,9 +290,8 @@ public class ReindexSettingsTests extends ESTestCase {
                 );
             }
             case 1 -> {
-                // A resolver that doesn't support multiple projects never reads the registry
+                // A single-project cluster resolves to the default project, which has no value of its own
                 reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-                setProjectSettings(Metadata.DEFAULT_PROJECT_ID, someoneElsesValue);
             }
             case 2 -> {
                 // The calling thread's project can't be resolved

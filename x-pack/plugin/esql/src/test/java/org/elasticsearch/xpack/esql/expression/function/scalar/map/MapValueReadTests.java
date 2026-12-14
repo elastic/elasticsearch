@@ -110,7 +110,8 @@ public class MapValueReadTests extends ESTestCase {
     }
 
     /**
-     * Runs the evaluator on a page, where rows with the child, without the child, without a map and with several maps are next to each other.
+     * Runs the evaluator on a page, where rows with the child, without the child, without a map and with several maps are next
+     * to each other.
      */
     public void testRowsWithAndWithoutAMap() {
         List<CircuitBreaker> breakers = new ArrayList<>();

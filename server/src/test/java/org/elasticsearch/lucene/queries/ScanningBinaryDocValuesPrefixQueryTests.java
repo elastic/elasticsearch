@@ -36,9 +36,26 @@ import java.util.Map;
 import static org.elasticsearch.index.mapper.BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL;
 import static org.elasticsearch.index.mapper.BinaryDocValuesFormat.SEPARATE_COUNT;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class ScanningBinaryDocValuesPrefixQueryTests extends ESTestCase {
+
+    public void testCaseInsensitiveMemoryGrowsWithThePrefix() {
+        long shortPrefix = ramBytesUsed(randomAlphaOfLength(4), true);
+        long longPrefix = ramBytesUsed(randomAlphaOfLength(1_000), true);
+        assertThat(longPrefix, greaterThan(shortPrefix + 10_000L));
+    }
+
+    public void testCaseSensitiveMemoryIsFarSmallerThanCaseInsensitive() {
+        String prefix = randomAlphaOfLength(1_000);
+        assertThat(ramBytesUsed(prefix, false) * 10, lessThan(ramBytesUsed(prefix, true)));
+    }
+
+    private static long ramBytesUsed(String prefix, boolean caseInsensitive) {
+        return new ScanningBinaryDocValuesPrefixQuery("field", prefix, caseInsensitive, SEPARATE_COUNT).ramBytesUsed();
+    }
 
     public void testArrayOrderInlineNull() throws Exception {
         String fieldName = "field";

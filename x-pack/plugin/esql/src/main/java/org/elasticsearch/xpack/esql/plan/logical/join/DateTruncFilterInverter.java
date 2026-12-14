@@ -170,16 +170,17 @@ final class DateTruncFilterInverter implements Rule {
                 return StepResult.UNSUPPORTED;
             }
             long startMs = rounding.round(ms);
-            if (type == DATE_NANOS && startMs < 0L) {
-                return StepResult.EMPTY;
-            }
             if (rb.upper().inclusive() == false && isAligned(epoch, ms, startMs, type)) {
-                if (type == DATE_NANOS && startMs == 0L) {
+                if (type == DATE_NANOS && startMs <= 0L) {
                     return StepResult.EMPTY;
                 }
                 newUpper = bound(src, type, startMs, false);
             } else {
-                newUpper = upperNextBound(src, type, rounding.nextRoundingValue(startMs));
+                long nextMs = rounding.nextRoundingValue(startMs);
+                if (type == DATE_NANOS && nextMs <= 0L) {
+                    return StepResult.EMPTY;
+                }
+                newUpper = upperNextBound(src, type, nextMs);
             }
         }
         if (newLower != null && newUpper != null) {

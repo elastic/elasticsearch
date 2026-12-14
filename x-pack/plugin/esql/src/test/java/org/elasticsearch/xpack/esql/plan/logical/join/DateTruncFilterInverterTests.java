@@ -240,6 +240,18 @@ public class DateTruncFilterInverterTests extends ESTestCase {
             new Case("first valid nanos day", nsDay, vs(DATE_NANOS, 0L), halfOpen(nsCol, 0L, ns("1970-01-02T00:00:00Z"))),
             new Case("nanos pre-epoch week empty", nsWeek, vs(DATE_NANOS, ns("1970-01-02T00:00:00Z")), EMPTY),
             new Case(
+                "nanos pre-epoch week upper bound",
+                nsWeek,
+                rb(DATE_NANOS, null, b(ns("1970-01-02T00:00:00Z"), DATE_NANOS, true)),
+                new InversionOutcome.Sound(nsCol, rb(DATE_NANOS, null, b(ns("1970-01-05T00:00:00Z"), DATE_NANOS, false)))
+            ),
+            new Case(
+                "nanos pre-epoch week exclusive upper bound",
+                nsWeek,
+                rb(DATE_NANOS, null, b(0L, DATE_NANOS, false)),
+                new InversionOutcome.Sound(nsCol, rb(DATE_NANOS, null, b(ns("1970-01-05T00:00:00Z"), DATE_NANOS, false)))
+            ),
+            new Case(
                 "nanos first post-epoch week",
                 nsWeek,
                 vs(DATE_NANOS, ns("1970-01-05T00:00:00Z")),

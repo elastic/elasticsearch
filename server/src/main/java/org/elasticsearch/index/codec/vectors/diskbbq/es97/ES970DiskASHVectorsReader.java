@@ -66,6 +66,7 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
      */
     private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
 
+    private final AshQueryProjection.Tracker projectionTracker;
     private final int queryBitsPerDim;
 
     public ES970DiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
@@ -92,12 +93,14 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
             ES970DiskASHVectorsFormat.DYNAMIC_VISIT_RATIO
         );
         this.queryProjections = new ConcurrentHashMap<>();
+        this.projectionTracker = new AshQueryProjection.Tracker(state.segmentInfo.dir);
         this.queryBitsPerDim = queryBitsPerDim;
     }
 
     private ES970DiskASHVectorsReader(ES970DiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
         super(other, genericReaders);
         this.queryProjections = other.queryProjections;
+        this.projectionTracker = other.projectionTracker;
         this.queryBitsPerDim = other.queryBitsPerDim;
     }
 
@@ -223,11 +226,20 @@ public class ES970DiskASHVectorsReader extends IVFVectorsReader<ES970DiskASHVect
         );
     }
 
+    @Override
+    public void close() throws IOException {
+        try {
+            super.close();
+        } finally {
+            projectionTracker.close();
+        }
+    }
+
     private AshQueryProjection getQueryProjection(FieldInfo fieldInfo) throws IOException {
         try {
             return queryProjections.computeIfAbsent(fieldInfo.name, name -> CachedSupplier.wrap(() -> {
                 try {
-                    return AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo));
+                    return projectionTracker.track(AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo)));
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }

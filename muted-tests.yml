@@ -461,11 +461,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
   issue: https://github.com/elastic/elasticsearch/issues/169986
-- class: org.elasticsearch.compute.operator.DriverTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testCpuNanosWhenSourceBlocks
-  issue: https://github.com/elastic/elasticsearch/issues/169995
 - class: org.elasticsearch.xpack.esql.expression.function.aggregate.HistogramMergeOverTimeTests
   tasks:
   - :x-pack:plugin:esql:test

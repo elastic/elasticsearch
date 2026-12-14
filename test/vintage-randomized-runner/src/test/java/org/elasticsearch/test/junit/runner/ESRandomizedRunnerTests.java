@@ -405,7 +405,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         ExcludeDescriptionFilter again = new ExcludeDescriptionFilter(
             Description.createTestDescription(ParameterizedFixture.class, "testOne {p=b}")
         );
-        runner.filter(again);
+        filterWithoutIterations(runner, again);
 
         assertFalse(again.successful);
         assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=a}", "testTwo {p=b}");
@@ -447,7 +447,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         for (int i = 0; i < tests.size(); i++) {
             ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(tests.get(i));
             try {
-                runner.filter(filter);
+                filterWithoutIterations(runner, filter);
             } catch (NoTestsRemainException e) {
                 assertThat(i, equalTo(tests.size() - 1));
             }
@@ -484,14 +484,14 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertTrue(filter.shouldRun(runner.getDescription()));
         assertTrue(filter.shouldRun(Description.createTestDescription(ParameterizedFixture.class, excluded.getMethodName() + "x")));
 
-        runner.filter(filter);
+        filterWithoutIterations(runner, filter);
         List<Description> remaining = new ArrayList<>(tests);
         remaining.remove(excluded);
         assertThat(runner.getDescription().getChildren(), equalTo(remaining));
     }
 
     /** Excludes a test the way Vintage does, by its description in the tree the runner exposes, and says if the filter was used. */
-    private static boolean exclude(ESRandomizedRunner runner, String methodName) throws NoTestsRemainException {
+    private static boolean exclude(ESRandomizedRunner runner, String methodName) throws Exception {
         Description test = runner.getDescription()
             .getChildren()
             .stream()
@@ -499,8 +499,20 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
             .findFirst()
             .orElseThrow();
         ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(test);
-        runner.filter(filter);
+        filterWithoutIterations(runner, filter);
         return filter.successful;
+    }
+
+    /**
+     * The first filter creates the {@link RandomizedRunner} that is filtered, which reads {@code tests.iters}. The tests that exclude
+     * the descriptions they read from the runner need it to have the iterations of the runner they were read from, also when the
+     * build runs this class with {@code tests.iters}.
+     */
+    private static void filterWithoutIterations(ESRandomizedRunner runner, Filter filter) throws Exception {
+        withIterations(1, () -> {
+            runner.filter(filter);
+            return null;
+        });
     }
 
     public void testDescriptionOfTestsWithoutParametersIsFlat() throws Exception {

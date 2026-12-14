@@ -31,6 +31,7 @@ import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -2193,21 +2194,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * the column index, mirroring parquet-mr's {@code useColumnIndexFilter=true} behavior that
      * we lose by not calling {@code readNextFilteredRowGroup()}.
      */
-    private FilterPredicate resolveFilterPredicate(StorageObject object, MessageType schema) {
+    private ParquetPushedExpressions.TranslatedFilter resolveFilterPredicate(StorageObject object, MessageType schema) {
         if (pushedExpressions != null) {
             try {
-                // Pass the declared formats: without them the temporal arms cannot tell that the scan rescales a
-                // column relative to the statistics these predicates are compared against, and prune matching rows.
-                return pushedExpressions.toFilterPredicate(schema, declaredDateFormats);
+                // Pass the declared formats and declared-type columns: without them the temporal and
+                // unsigned-long arms cannot tell whether the scan rescales vs null-fills a column.
+                return pushedExpressions.toTranslatedFilter(schema, declaredDateFormats, declaredTypeColumns);
             } catch (Exception e) {
                 logger.warn("Failed to resolve Parquet filter predicate for [{}], proceeding without pushdown: {}", object.path(), e);
-                return null;
+                return new ParquetPushedExpressions.TranslatedFilter(null, false, Set.of(), Set.of());
             }
         }
         if (pushedFilter instanceof FilterCompat.FilterPredicateCompat compat) {
-            return compat.getFilterPredicate();
+            return new ParquetPushedExpressions.TranslatedFilter(compat.getFilterPredicate(), false, Set.of(), Set.of());
         }
-        return null;
+        return new ParquetPushedExpressions.TranslatedFilter(null, false, Set.of(), Set.of());
     }
 
     /**
@@ -2843,7 +2844,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
-            FilterPredicate filterPredicate = resolveFilterPredicate(object, parquetSchema);
+            ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
+            FilterPredicate filterPredicate = translatedFilter.predicate();
             if (filterPredicate != null) {
                 if (counters != null) {
                     counters.markPredicatePushdownUsed();
@@ -2902,6 +2904,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     object,
                     parquetInputFile,
                     filterPredicate,
+                    translatedFilter.allConjunctsExact(),
+                    translatedFilter.temporalBoundsColumns(),
+                    translatedFilter.nonNegativeLongColumns(),
                     recordFilter,
                     rangeBlockGlobalOffsets,
                     fullFooter,
@@ -2946,6 +2951,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         StorageObject storageObject,
         InputFile inputFile,
         FilterPredicate filterPredicate,
+        boolean allConjunctsExact,
+        Set<ColumnPath> temporalBoundsColumns,
+        Set<ColumnPath> nonNegativeLongColumns,
         FilterCompat.Filter recordFilter,
         long[] rowGroupFirstRowGlobalOverride,
         ParquetMetadata fullFooter,
@@ -3118,25 +3126,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Only pass it through when late materialization is actually active; otherwise the
             // iterator has no use for it.
             //
-            // Additionally suppress the predicate when any YES conjunct in pushedExpressions did not
-            // translate to a FilterPredicate (today: WildcardLike/Not(WildcardLike) AND'd with a
-            // translatable conjunct). The trivially-passes shortcut would bypass the late-mat
-            // evaluator on the strength of the FilterPredicate alone, but the missing YES conjunct
-            // is no longer in FilterExec to catch the over-inclusion — so dropping the guard here
-            // would silently leak rows that don't match the YES conjunct (e.g. URL LIKE "x*" rows
-            // outside the prefix when AND'd with a stats-trivial status = 200).
+            // Additionally require allConjunctsExact so any untranslatable YES conjunct, any residual
+            // RECHECK or pruning-bound conjunct, or any unmodeled decode coercion disables the
+            // shortcut: bypassing late materialization would otherwise leak rows or coerce projected
+            // columns before residual filtering can reject them.
             //
-            // DO NOT REMOVE the hasYesConjunctOutsideFilterPredicate check — it is load-bearing for
-            // correctness of YES-pushed predicates that have no parquet-FilterPredicate translation.
-            // The integration regression test
-            // OptimizedFilteredReaderTests.testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak
-            // and the unit tests in ParquetPushedExpressionsTests cover this contract.
+            // DO NOT REMOVE the allConjunctsExact check — it is load-bearing both for
+            // YES-pushed predicates without a FilterPredicate translation and for RECHECK or
+            // pruning-bound conjuncts whose residual evaluation would reject rows before projected
+            // columns are coerced.
             MessageType fileSchema = reader.getFileMetaData().getSchema();
-            FilterPredicate triviallyPassesPredicate = pushedExpressions != null
-                && filterPredicate != null
-                && (pushedExpressions == null || pushedExpressions.hasYesConjunctOutsideFilterPredicate(fileSchema) == false)
-                    ? filterPredicate
-                    : null;
+            FilterPredicate triviallyPassesPredicate = filterPredicate != null && allConjunctsExact ? filterPredicate : null;
+            Set<ColumnPath> triviallyPassesTemporalBounds = triviallyPassesPredicate != null ? temporalBoundsColumns : Set.of();
+            Set<ColumnPath> triviallyPassesNonNegativeLongs = triviallyPassesPredicate != null ? nonNegativeLongColumns : Set.of();
 
             OptimizedParquetColumnIterator iterator = new OptimizedParquetColumnIterator(
                 reader,
@@ -3158,6 +3160,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 codecFactory,
                 pushedExpressions,
                 triviallyPassesPredicate,
+                triviallyPassesTemporalBounds,
+                triviallyPassesNonNegativeLongs,
                 this,
                 fullFooter,
                 dynamicThreshold,
@@ -4061,7 +4065,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    private static DataType convertParquetTypeToEsql(Type parquetType) {
+    static DataType convertParquetTypeToEsql(Type parquetType) {
         if (parquetType.isPrimitive() == false) {
             return convertGroupTypeToEsql(parquetType.asGroupType());
         }

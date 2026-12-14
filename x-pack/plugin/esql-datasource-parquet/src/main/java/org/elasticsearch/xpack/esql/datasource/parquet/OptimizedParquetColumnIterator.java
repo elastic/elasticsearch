@@ -19,6 +19,7 @@ import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
@@ -394,6 +395,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * (in which case the reader logged a warning and passed {@code null} through).
      */
     private final FilterPredicate triviallyPassesPredicate;
+    private final Set<ColumnPath> triviallyPassesTemporalBoundsColumns;
+    private final Set<ColumnPath> triviallyPassesNonNegativeLongColumns;
     private final WordMask survivorMask;
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
@@ -521,6 +524,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         CompressionCodecFactory codecFactory,
         ParquetPushedExpressions pushedExpressions,
         FilterPredicate triviallyPassesPredicate,
+        Set<ColumnPath> triviallyPassesTemporalBoundsColumns,
+        Set<ColumnPath> triviallyPassesNonNegativeLongColumns,
         ParquetFormatReader formatReader,
         ParquetMetadata fullFooter,
         DynamicThreshold dynamicThreshold,
@@ -598,6 +603,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // Caller supplies null when late materialization is off; defensively also drop it here so
         // the trivially-passes check is gated by a single condition below.
         this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
+        this.triviallyPassesTemporalBoundsColumns = this.triviallyPassesPredicate != null && triviallyPassesTemporalBoundsColumns != null
+            ? triviallyPassesTemporalBoundsColumns
+            : Set.of();
+        this.triviallyPassesNonNegativeLongColumns = this.triviallyPassesPredicate != null && triviallyPassesNonNegativeLongColumns != null
+            ? triviallyPassesNonNegativeLongColumns
+            : Set.of();
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
@@ -690,7 +701,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             // Trivially-passes groups fetch every projected column on one ticket so peak is
             // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
-            boolean trivialFull = triviallyPassesPredicate != null && TriviallyPassesChecker.check(triviallyPassesPredicate, nextBlock);
+            boolean trivialFull = triviallyPassesPredicate != null
+                && TriviallyPassesChecker.check(
+                    triviallyPassesPredicate,
+                    nextBlock,
+                    triviallyPassesTemporalBoundsColumns,
+                    triviallyPassesNonNegativeLongColumns
+                );
             Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
             boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
@@ -2068,7 +2085,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // also force the single-phase code path even if useTwoPhase is enabled, since
             // there are no survivors-only pages to skip in Phase 2.
             currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(triviallyPassesPredicate, block);
+                && TriviallyPassesChecker.check(
+                    triviallyPassesPredicate,
+                    block,
+                    triviallyPassesTemporalBoundsColumns,
+                    triviallyPassesNonNegativeLongColumns
+                );
             if (currentRowGroupTriviallyPasses) {
                 rowGroupsWithTrivialFilter++;
             }
@@ -2266,6 +2288,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 throw e;
             }
         }
+    }
+
+    /** Row groups for which row-group statistics proved every row satisfies the pushed filter. */
+    long rowGroupsWithTrivialFilter() {
+        return rowGroupsWithTrivialFilter;
     }
 
     private void logIteratorDiagnostics() {

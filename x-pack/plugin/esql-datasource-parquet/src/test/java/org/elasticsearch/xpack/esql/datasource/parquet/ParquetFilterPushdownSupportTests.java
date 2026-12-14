@@ -799,8 +799,8 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
      *
      * <p>DO NOT change this assertion without auditing every path that consumes
      * {@code ParquetPushedExpressions} — the trivially-passes shortcut in
-     * {@code OptimizedParquetColumnIterator} relies on {@code hasYesConjunctOutsideFilterPredicate}
-     * being able to detect this exact split.
+     * {@code OptimizedParquetColumnIterator} relies on {@code TranslatedFilter#allConjunctsExact()}
+     * detecting that a YES conjunct is outside the translated {@code FilterPredicate}.
      */
     public void testWildcardLikeAsSeparateConjunctWithEqualsRecheckedOnly() {
         Attribute url = attr("url", DataType.KEYWORD);

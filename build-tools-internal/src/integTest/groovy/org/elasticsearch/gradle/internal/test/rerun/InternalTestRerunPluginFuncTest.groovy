@@ -242,7 +242,7 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         result.output.contains("Failed to parse .failed-test-history.json")
     }
 
-    def "rejects oversized failed-test-history file"() {
+    def "runs all tests when the failed-test-history file is oversized"() {
         given:
         simpleTestSetup()
         // The size check runs before JSON parsing, so content validity is irrelevant here. Write a file
@@ -255,10 +255,16 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
         }
 
         when:
-        def result = gradleRunner("test", "--warning-mode", "all").buildAndFail()
+        def result = gradleRunner("test", "--warning-mode", "all").build()
 
         then:
+        // A retry must test at least as much as the first attempt, so an unusable history runs everything
         result.output.contains("Failed test history file too large")
+        result.output.contains("running all tests")
+        result.task(":subproject1:test").outcome == TaskOutcome.SUCCESS
+        result.task(":subproject2:test").outcome == TaskOutcome.SUCCESS
+        testExecuted(result.output, "SubProject1TestClazz1 > someTest1")
+        testExecuted(result.output, "SubProject2TestClazz2 > someTest2")
     }
 
     def "ignores unknown fields in history file"() {

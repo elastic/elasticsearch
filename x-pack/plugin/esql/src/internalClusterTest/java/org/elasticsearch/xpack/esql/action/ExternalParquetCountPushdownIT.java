@@ -201,9 +201,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
     public void testUnknownConfigKeyIsRejectedAtPlanningTime() throws Exception {
         Path parquetFile = writeParquetFile(10, 100);
         try {
-            // The typo'd key lives in the dataset's settings (the FROM-path equivalent of the EXTERNAL
-            // WITH-clause); DatasetRewriter forwards it into the source config, where validateConfig
-            // rejects it at planning time — before any read — exactly as the WITH-clause did.
+            // The typo'd key is set in the dataset's settings; DatasetRewriter forwards it into the source
+            // config, where validateConfig rejects it at planning time, before any read.
             String dataset = registerDataset("count_pushdown", StoragePath.fileUri(parquetFile), Map.of("obviously_not_a_real_key", "x"));
             String query = "FROM " + dataset + " | STATS c = COUNT(*)";
             var request = syncEsqlQueryRequest(query);

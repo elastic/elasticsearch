@@ -65,9 +65,9 @@ import static org.hamcrest.Matchers.startsWith;
  * a plan that carries no scope and serializes. Every {@code FROM ds} reads a dataset with {@code id}, {@code price}, a list
  * {@code items} whose elements hold {@code sku}, {@code qty}, a struct {@code dims} with {@code w} and a list {@code parts}, and a
  * list {@code blob} whose elements are not described. {@code FROM ds_renamed} reads the same columns with {@code items} declared
- * under another name in the files, {@code FROM ds_clash} adds a column named like the nested scope, and {@code FROM ds_ms}, {@code FROM ds_ns} and
- * {@code FROM ds_kw} hold only a list {@code items} whose elements have one field, typed so that a union with another of them
- * or with {@code ds} needs a cast or has no common type. The indices are those of
+ * under another name in the files, {@code FROM ds_clash} adds a column named like the nested scope, and {@code FROM ds_ms},
+ * {@code FROM ds_ns} and {@code FROM ds_kw} hold only a list {@code items} whose elements have one field, typed so that a union
+ * with another of them or with {@code ds} needs a cast or has no common type. The indices are those of
  * {@link AnalyzerNestedExpandTests}.
  */
 public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {

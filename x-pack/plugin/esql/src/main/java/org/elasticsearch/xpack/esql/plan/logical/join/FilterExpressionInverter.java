@@ -47,7 +47,7 @@ public final class FilterExpressionInverter {
         DataType.IP
     );
 
-    private static final FilterExpressionInverter EMPTY = new FilterExpressionInverter(List.of());
+    private static final FilterExpressionInverter PRODUCTION = new FilterExpressionInverter(List.of(DateTruncFilterInverter.INSTANCE));
 
     private final List<Rule> rules;
 
@@ -55,9 +55,9 @@ public final class FilterExpressionInverter {
         this.rules = List.copyOf(rules);
     }
 
-    /** Returns the empty PR2b production inverter registry. */
+    /** Returns the production inverter registry. */
     public static FilterExpressionInverter production() {
-        return EMPTY;
+        return PRODUCTION;
     }
 
     /** Creates an inverter backed by the given ordered rules. */

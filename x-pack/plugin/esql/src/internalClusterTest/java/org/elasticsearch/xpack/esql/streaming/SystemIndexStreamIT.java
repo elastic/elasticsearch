@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -262,6 +263,48 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
         assertThat(safeGet(failure), instanceOf(RuntimeException.class));
         awaitCapacity(writer);
+        // a failed writer writes nothing more, which is what a delete of the stream waits for
+        assertThat(safeAwaitFailure(Void.class, writer::onFinished), instanceOf(RuntimeException.class));
+    }
+
+    public void testOnFinishedIsCalledWhenTheFinalStatusIsStored() throws Exception {
+        var writer = newWriter(TransportVersion.current());
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        ZoneId zoneId = randomZone();
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
+        awaitCapacity(writer);
+
+        var finished = new SubscribableListener<Void>();
+        writer.onFinished(finished);
+        assertFalse("the stream has no final status yet", finished.isDone());
+
+        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of());
+        StreamMetadata expected;
+        switch (randomFrom(StreamMetadata.Status.COMPLETE, StreamMetadata.Status.FAILED, StreamMetadata.Status.CANCELED)) {
+            case COMPLETE -> {
+                writer.markComplete(false, 10);
+                expected = started.complete(false, 10, 0, 0);
+            }
+            case FAILED -> {
+                RuntimeException failure = new RuntimeException("test");
+                writer.markFailed(10, failure);
+                expected = started.failed(10, 0, 0, failure);
+            }
+            case CANCELED -> {
+                writer.markCanceled(10);
+                expected = started.canceled(10, 0, 0);
+            }
+            default -> throw new AssertionError();
+        }
+        safeAwait(finished);
+        // Called after the bulk was acknowledged, so the final status is on every copy.
+        assertMetadata(streamId, expected);
+
+        // A late listener is called at once.
+        var late = new SubscribableListener<Void>();
+        writer.onFinished(late);
+        assertTrue(late.isDone());
     }
 
     private void assertMetadata(String streamId, StreamMetadata expected) throws Exception {

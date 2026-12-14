@@ -147,7 +147,9 @@ public class StoredStreamPageProducer {
                     request.offset(),
                     () -> readComplete,
                     // the last line when the listener ends the response at max_bytes: the same as when max_rows ends the reads
-                    () -> footer(latest, false)
+                    () -> footer(latest, false),
+                    // the read of a stored stream has no writer
+                    writerCompletion -> {}
                 )
             );
         // The listener of the result stream may have failed the stream without subscribing, and then nothing will ever close the

@@ -17,6 +17,7 @@ import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.EscfBulkWriter;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -87,6 +88,7 @@ public class SystemIndexStreamWriter {
     private final Consumer<Exception> onFailure;
     private final AtomicBoolean failureReported = new AtomicBoolean();
     private final List<Runnable> waiting = new ArrayList<>();
+    private final SubscribableListener<Void> finished = new SubscribableListener<>();
 
     private volatile StreamMetadata started;
     private boolean terminated;
@@ -192,6 +194,15 @@ public class SystemIndexStreamWriter {
         terminate(() -> started.canceled(tookMillis, storedPages, finishedRows));
     }
 
+    /**
+     * Calls the listener when nothing more will be written: the bulk with the final status was acknowledged, so every copy of the shard,
+     * primary or replica, has it. It fails when the writer failed, which may have dropped the final status. A writer that is never
+     * terminated and does not fail never calls it.
+     */
+    public void onFinished(ActionListener<Void> listener) {
+        finished.addListener(listener);
+    }
+
     public void onCapacity(Runnable runnable) {
         synchronized (this) {
             if (producer.hasCapacity() == false) {
@@ -210,6 +221,8 @@ public class SystemIndexStreamWriter {
     private void reportFailure() {
         Exception failure = writer.failure();
         if (failure != null && failureReported.compareAndSet(false, true)) {
+            // A failed writer stores no final status, whether or not the stream was terminated.
+            finished.onFailure(failure);
             onFailure.accept(failure);
         }
     }
@@ -237,7 +250,10 @@ public class SystemIndexStreamWriter {
             producer.add(new MetadataRow(finalStatus.get()), true);
             producer.close();
         }
-        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> {}, e -> reportFailure()), () -> runWaiting(true)));
+        writer.finish(ActionListener.runAfter(ActionListener.wrap(ignored -> finished.onResponse(null), e -> {
+            reportFailure();
+            finished.onFailure(e);
+        }), () -> runWaiting(true)));
     }
 
     private Exception failure(BulkResponse response) {

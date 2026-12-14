@@ -915,7 +915,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
         assertThat("no response before the first page", channel.okResponses, equalTo(0));
@@ -948,7 +949,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
         assertThat("no 200 OK before the first page", channel.okAttempts, equalTo(0));
@@ -993,7 +995,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
 
@@ -1037,7 +1040,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
 
@@ -1077,7 +1081,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
 
@@ -1104,7 +1109,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
 
@@ -1343,7 +1349,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     null,
                     isPartial,
                     completedWarnings,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
         return new Subscribed(publisher, producer, channel, listener);
@@ -2103,7 +2110,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     storedStreamId,
                     () -> false,
                     Set::of,
-                    Map.of()
+                    Map.of(),
+                    writerCompletion -> {}
                 )
             );
         Subscribed s = new Subscribed(publisher, producer, channel, listener);
@@ -2155,7 +2163,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             storedStreamId,
             () -> false,
             Set::of,
-            Map.of()
+            Map.of(),
+            writerCompletion -> {}
         );
         AssertionError e = expectThrows(AssertionError.class, () -> listener.resultStreamListener().onResponse(startsAtZero));
         assertThat(e.getMessage(), equalTo("the stream starts at row [0] but the listener was created for row [500]"));
@@ -2199,7 +2208,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                 Map.of(),
                 0L,
                 null,
-                null
+                null,
+                writerCompletion -> {}
             )
         );
     }
@@ -2269,7 +2279,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     Map.of(),
                     firstRow,
                     complete,
-                    limitFooter
+                    limitFooter,
+                    writerCompletion -> {}
                 )
             );
         return new Subscribed(publisher, producer, channel, listener);

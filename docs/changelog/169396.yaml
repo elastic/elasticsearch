@@ -2,5 +2,6 @@ area: Columnar
 issues:
  - 168799
 pr: 169396
-summary: Logs a deprecation warning if an index or index-template creation request contains a mapping subobject with enabled set to false.
-type: feature
+summary: Logs a deprecation warning if an index or index-template creation request
+  contains a mapping subobject with enabled set to false.
+type: bug

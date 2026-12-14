@@ -12,12 +12,17 @@ package org.elasticsearch.xcontent.provider.cbor;
 import com.fasterxml.jackson.core.io.IOContext;
 import com.fasterxml.jackson.core.sym.ByteQuadsCanonicalizer;
 import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
+import com.fasterxml.jackson.dataformat.cbor.CBORFactoryBuilder;
 import com.fasterxml.jackson.dataformat.cbor.CBORParser;
 
 public class ESCborFactory extends CBORFactory {
 
     public static ESCborFactoryBuilder builder() {
         return new ESCborFactoryBuilder();
+    }
+
+    ESCborFactory(CBORFactoryBuilder builder) {
+        super(builder);
     }
 
     @Override

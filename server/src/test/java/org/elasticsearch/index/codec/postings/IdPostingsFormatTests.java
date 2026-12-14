@@ -31,6 +31,7 @@ import java.io.IOException;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.hasItemInArray;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class IdPostingsFormatTests extends ESTestCase {
 
@@ -83,5 +84,12 @@ public class IdPostingsFormatTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /// both id postings formats should load by name and although other tests already check this indirectly,
+    /// this one shows explicitly that the SPI plumbing works
+    public void testIdPostingsFormatsSpiPlumbing() {
+        assertThat(PostingsFormat.forName(IdLucene104PostingsFormat.NAME), instanceOf(IdLucene104PostingsFormat.class));
+        assertThat(PostingsFormat.forName(IdES812PostingsFormat.NAME), instanceOf(IdES812PostingsFormat.class));
     }
 }

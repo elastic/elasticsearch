@@ -1607,7 +1607,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // would trip SchemaAdaptingIterator's size-vs-width guard. Treat it like identity and pass the
         // pages through (deferred extraction is handled in wrapWithEncoderIfNeeded).
         if (mapping == null || queryDataSchema.isEmpty()) {
-            return pages;
+            // A file that already has the query's shape (an identity mapping is not carried on the split) is not adapted, so
+            // its element blocks are checked here. Its pinned schema, when there is one, says which columns it has.
+            return SchemaAdaptingIterator.checkingElementBlocks(pages, perFileCols, elementColumns, perFileReadSchema);
         }
         // Name-driven realign: the mapping that arrived may still be unified-width, file-natural,
         // or ordered by unified schema, while the iterator emits queryDataSchema. Width equality
@@ -3649,6 +3651,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             CloseableIterator<Page> wrapped;
             try {
                 wrapped = applyRowPositionStrategy(reader, iterator, projectedColumns);
+                // A whole-file read is not adapted. The reader infers the file's schema, so the file may lack an element column.
+                wrapped = SchemaAdaptingIterator.checkingElementBlocks(wrapped, projectedColumns, elementColumns, null);
                 wrapped = releasingReader(wrapped, reader);
             } catch (Exception ex) {
                 closeQuietly(iterator);
@@ -3737,6 +3741,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 final CloseableIterator<Page> finalPages;
                 try {
                     pages = applyRowPositionStrategy(reader, pages, projectedColumns);
+                    // Not adapted either; as in the native-async branch, the file may lack an element column.
+                    pages = SchemaAdaptingIterator.checkingElementBlocks(pages, projectedColumns, elementColumns, null);
                     pages = StatsCapturingIterator.wrap(pages, statisticsCaptureSink(buffer));
                     CloseableIterator<Page> withEncoder = wrapWithEncoderIfNeeded(pages, projectedColumns, driverContext);
                     finalPages = releasingReader(

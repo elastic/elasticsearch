@@ -33,7 +33,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -1116,9 +1118,12 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         }
     }
 
-    /** A file without the element column gets a null block, which reads as no elements, and no absent-column warning. */
+    /**
+     * A file without the element column gets a null block, which reads as no elements, and no absent-column warning. The
+     * column is typed: an untyped column draws no warning whether or not it is an element column.
+     */
     public void testElementColumnAbsentFromTheFileIsNullWithoutAWarning() {
-        List<DatasetField> schema = List.of(attr("id", DataType.LONG), attr("items", DataType.UNSUPPORTED), attr("gone", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("id", DataType.LONG), attr("items", DataType.KEYWORD), attr("gone", DataType.LONG));
         List<String> warnings = new ArrayList<>();
         Page inputPage = new Page(2, new Block[] { blockFactory.newConstantLongBlockWith(1, 2) });
         try (
@@ -1169,6 +1174,53 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
             () -> elementIterator(new Page(0, new Block[] { blockFactory.newConstantNullBlock(0) }), schema, mapping, null)
         );
         assertThat(e.getMessage(), equalTo("cannot read the elements of [items]: a file holds it as [KEYWORD] values"));
+    }
+
+    /** A read without an element request, or whose page has no element column, is not wrapped. */
+    public void testCheckingElementBlocksWrapsOnlyAReadOfAnElementColumn() {
+        CloseableIterator<Page> pages = singlePageIterator(new Page(0, new Block[] { blockFactory.newConstantNullBlock(0) }));
+        try {
+            assertSame(pages, SchemaAdaptingIterator.checkingElementBlocks(pages, List.of("items"), Set.of(), null));
+            assertSame(pages, SchemaAdaptingIterator.checkingElementBlocks(pages, List.of("id"), Set.of("items"), null));
+            assertNotSame(pages, SchemaAdaptingIterator.checkingElementBlocks(pages, List.of("items"), Set.of("items"), null));
+        } finally {
+            pages.next().releaseBlocks();
+        }
+    }
+
+    /** Without a pinned schema the file may lack the column, so a null block passes; a block of values never does. */
+    public void testCheckingElementBlocksAcceptsANullFillOnlyWhereTheFileMayLackTheColumn() throws IOException {
+        List<DatasetField> pinned = List.of(attr("id", DataType.LONG), attr("items", DataType.UNSUPPORTED));
+        for (List<DatasetField> fileSchema : Arrays.asList(null, List.of(attr("id", DataType.LONG)), pinned)) {
+            Page page = new Page(2, blockFactory.newConstantLongBlockWith(1, 2), blockFactory.newConstantNullBlock(2));
+            try (
+                CloseableIterator<Page> checked = SchemaAdaptingIterator.checkingElementBlocks(
+                    singlePageIterator(page),
+                    List.of("id", "items"),
+                    Set.of("items"),
+                    fileSchema
+                )
+            ) {
+                if (fileSchema == pinned) {
+                    IllegalStateException e = expectThrows(IllegalStateException.class, checked::next);
+                    assertThat(e.getMessage(), containsString("column [items]: reader emitted block of element type [NULL]"));
+                } else {
+                    checked.next().releaseBlocks();
+                }
+            }
+        }
+        Page values = new Page(2, blockFactory.newConstantLongBlockWith(1, 2), blockFactory.newConstantIntBlockWith(1, 2));
+        try (
+            CloseableIterator<Page> checked = SchemaAdaptingIterator.checkingElementBlocks(
+                singlePageIterator(values),
+                List.of("id", "items"),
+                Set.of("items"),
+                null
+            )
+        ) {
+            IllegalStateException e = expectThrows(IllegalStateException.class, checked::next);
+            assertThat(e.getMessage(), containsString("column [items]: reader emitted block of element type [INT]"));
+        }
     }
 
     private SchemaAdaptingIterator elementIterator(

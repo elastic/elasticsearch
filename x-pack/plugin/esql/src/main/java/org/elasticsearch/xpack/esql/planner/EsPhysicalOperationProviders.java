@@ -44,7 +44,6 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
-import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DynamicFieldType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -74,7 +73,6 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
-import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
@@ -231,7 +229,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
 
         public boolean isExtractableMappedField(String name) {
-            return isMappedField(name) && mappingLookup().nestedLookup().hasNestedParent(name) == false;
+            // A runtime field is defined at the root of the mapping, so one named under a nested object is a column of the parent documents
+            return isMappedField(name)
+                && (mappingLookup().nestedLookup().hasNestedParent(name) == false || mappingLookup().isRuntimeField(name));
         }
     }
 
@@ -1006,11 +1006,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 : ValuesSourceReaderOperator.loadAndConvert(keys, new TypeConverter((EsqlScalarFunction) cast));
         }
 
-        /**
-         * Loads a field under a nested object from the hidden child documents. A runtime field runs on the parent document and
-         * reads the parent's {@code _source} through its mapper, as it does for a top-level field, rather than the
-         * {@code _ignored_source} that synthetic source keeps.
-         */
+        /** Loads a field under a nested object from the hidden child documents, or gives nulls where this shard has no such field. */
         public BlockLoader nestedChildBlockLoader(
             String name,
             Warnings warnings,
@@ -1021,7 +1017,6 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             if (fieldType == null) {
                 return ConstantNull.INSTANCE;
             }
-            boolean runtimeField = fieldType instanceof AbstractScriptFieldType;
             BlockLoader loader = fieldType.blockLoader(
                 new EsqlBlockLoaderContext(
                     ctx,
@@ -1030,12 +1025,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     warnings,
                     blockLoaderSizeOrdinals,
                     blockLoaderSizeScript
-                ) {
-                    @Override
-                    public SearchLookup lookup() {
-                        return runtimeField ? super.lookup().withoutOnlyMappedAsRuntimeField() : super.lookup();
-                    }
-                }
+                )
             );
             return loader == null ? ConstantNull.INSTANCE : loader;
         }

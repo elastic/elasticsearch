@@ -146,8 +146,8 @@ public class VectorScorerInt8BulkOperationBenchmark {
         ordinals = vectorData.ordinals;
 
         // Native scratch buffers for bulk calls
-        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES);
-        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES);
+        addressesSeg = arena.allocate((long) bulkSize * Long.BYTES, Long.BYTES);
+        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES, Float.BYTES);
         scores = new float[bulkSize];
 
         heapDataset = new byte[numVectors * dims];

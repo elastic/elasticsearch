@@ -78,9 +78,9 @@ public class SystemIndexStreamDeleter {
      * expired, in which case nothing is deleted. It fails if the stream could not be read or tombstoned, in which case nothing was deleted,
      * or if a page or the metadata could not be deleted, in which case the stream stays tombstoned.
      * <p>
-     * A {@link StreamMetadata.Status#RUNNING} stream is rejected with {@link RestStatus#CONFLICT} unless {@code force} is set. Its writer
-     * may still add pages, and its final status would bring the metadata back, so {@code force} is for a stream stuck in {@code RUNNING}
-     * whose writer is gone: the caller makes sure of that.
+     * A {@link StreamMetadata.Status#RUNNING} stream that has not expired is rejected with {@link RestStatus#CONFLICT} unless
+     * {@code force} is set. Its writer may still add pages, and its final status would bring the metadata back, so {@code force} is for a
+     * stream stuck in {@code RUNNING} whose writer is gone: the caller makes sure of that.
      * <p>
      * Such a stream has no number of pages, and its pages are not refreshed, so they cannot be found. It is only tombstoned, and its pages
      * and metadata stay for a reaper of expired streams.
@@ -89,12 +89,8 @@ public class SystemIndexStreamDeleter {
      * @param forceDelete whether to delete the stream even if it is {@link StreamMetadata.Status#RUNNING}.
      */
     public void delete(StreamMetadata metadata, boolean forceDelete, ActionListener<Boolean> listener) {
-        String streamId = metadata.streamId();
-        if (forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING) {
-            listener.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
-            return;
-        }
-        deleteStream(streamId, MAX_DELETE_ATTEMPTS, listener);
+        boolean rejectedAsRunning = forceDelete == false && metadata.status() == StreamMetadata.Status.RUNNING;
+        deleteStream(metadata.streamId(), rejectedAsRunning, MAX_DELETE_ATTEMPTS, listener);
     }
 
     /**
@@ -102,7 +98,7 @@ public class SystemIndexStreamDeleter {
      * reads again and finds the stream expired or gone. After {@code attemptsLeft} reads the conflict is passed on, so that the delete
      * always ends.
      */
-    private void deleteStream(String streamId, int attemptsLeft, ActionListener<Boolean> listener) {
+    private void deleteStream(String streamId, boolean rejectedAsRunning, int attemptsLeft, ActionListener<Boolean> listener) {
         SubscribableListener.<SystemIndexStreamReader.StoredStream>newForked(stored -> readStored(streamId, stored))
             .<Boolean>andThen((deleted, stored) -> {
                 // a reader treats a stream as expired when its expiration is before the time of the read, so the tombstone is one
@@ -110,13 +106,15 @@ public class SystemIndexStreamDeleter {
                 long tombstone = currentTimeMillis.getAsLong() - 1;
                 if (stored == null || stored.metadata().expiration().toEpochMilli() <= tombstone) {
                     deleted.onResponse(false);
+                } else if (rejectedAsRunning) {
+                    deleted.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
                 } else {
                     deleteStored(stored, tombstone, deleted);
                 }
             })
             .addListener(listener.delegateResponse((l, e) -> {
                 if (attemptsLeft > 1 && ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException) {
-                    deleteStream(streamId, attemptsLeft - 1, l);
+                    deleteStream(streamId, rejectedAsRunning, attemptsLeft - 1, l);
                 } else {
                     l.onFailure(e);
                 }

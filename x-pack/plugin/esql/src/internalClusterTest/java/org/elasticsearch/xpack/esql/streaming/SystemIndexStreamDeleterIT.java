@@ -291,6 +291,19 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         assertThat(pageExists(id, 0), is(true));
     }
 
+    public void testDeleteOfTombstonedRunningStreamWithoutForceIsFalse() {
+        String id = createStream(streamId(randomNonNegativeLong())).append(2).id;
+        StreamMetadata running = metadata(id);
+        assertThat(safeAwait(l -> streamDeleter(new StreamIndexClient()).delete(running, true, l)), is(true));
+        StreamMetadata tombstoned = metadata(id);
+        StreamIndexClient client = new StreamIndexClient();
+
+        assertThat(safeAwait(l -> streamDeleter(client).delete(running, false, l)), is(false));
+
+        assertThat(client.requests(), hasSize(0));
+        assertThat(metadata(id), equalTo(tombstoned));
+    }
+
     /**
      * The stored status does not tell whether a stream is still written: a stream whose writer failed, or whose node is gone, may stay
      * running forever. With {@code force} it is only tombstoned, because a running stream has no number of pages and its pages are not

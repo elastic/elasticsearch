@@ -101,7 +101,7 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues
 
     /**
      * The memory cost of reading the column's blocks. Does not include the buffers used by
-     * {@link #binaryValue}: they are only allocated by a caller that asks for the payload, 
+     * {@link #binaryValue}: they are only allocated by a caller that asks for the payload,
      * and grow with the number of values in the largest document asked for.
      */
     @Override

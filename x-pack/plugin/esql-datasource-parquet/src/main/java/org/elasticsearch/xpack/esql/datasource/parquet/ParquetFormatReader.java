@@ -4827,7 +4827,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Applies Parquet's backward-compatibility rules for deciding whether the repeated type in a LIST
      * is itself the element or is the standard three-level wrapper around the element.
      */
-    static boolean isListElementType(Type repeatedType, String parentName) {
+    private static boolean isListElementType(Type repeatedType, String parentName) {
         if (repeatedType.isPrimitive()) {
             return true;
         }

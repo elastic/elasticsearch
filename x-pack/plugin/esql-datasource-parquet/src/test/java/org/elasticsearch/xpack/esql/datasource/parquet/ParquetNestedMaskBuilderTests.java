@@ -8,27 +8,16 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
-import org.apache.parquet.ParquetReadOptions;
-import org.apache.parquet.column.page.PageReadStore;
-import org.apache.parquet.conf.PlainParquetConfiguration;
-import org.apache.parquet.example.data.Group;
-import org.apache.parquet.example.data.simple.SimpleGroupFactory;
-import org.apache.parquet.hadoop.ParquetFileReader;
-import org.apache.parquet.hadoop.ParquetWriter;
-import org.apache.parquet.hadoop.example.ExampleParquetWriter;
-import org.apache.parquet.hadoop.metadata.CompressionCodecName;
-import org.apache.parquet.io.LocalInputFile;
-import org.apache.parquet.io.LocalOutputFile;
-import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.MessageType;
-import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -45,8 +34,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.junit.After;
 
-import java.io.IOException;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -57,25 +44,11 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 /**
- * Checks, on Parquet files written by the test, which rows {@link ParquetNestedMaskBuilder#mask} keeps for a pushed {@code NESTED_ANY}
- * and which boolean columns it answers, row group by row group. The rows cover every state a list of structs can be in: absent list,
- * empty list, null element, null field and several elements.
+ * Checks which rows {@link ParquetNestedMaskBuilder} keeps for a translated {@code NESTED_ANY} and what the elements of each row say,
+ * from the elements of a list of structs that the test lays out as a reader would. The rows cover every state a list can be in: absent
+ * list, empty list, null element, null field and several elements.
  */
 public class ParquetNestedMaskBuilderTests extends ESTestCase {
-    private static final String SCHEMA = """
-        message dns {
-          required binary question (STRING);
-          optional group answers (LIST) {
-            repeated group list {
-              optional group element {
-                optional binary type (STRING);
-                optional int64 ttl;
-              }
-            }
-          }
-        }
-        """;
-
     record Answer(String type, Long ttl) {}
 
     private static List<List<Answer>> rows() {
@@ -94,295 +67,223 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     private final LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
     private final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
     private final DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+    private final Attribute type = new ReferenceAttribute(Source.EMPTY, "answers.type", DataType.KEYWORD);
+    private final Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
 
     @After
     public void assertBreakerIsReleased() {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testSeveralElementsKeepTheRowWhenOneElementSatisfiesTheBody() throws IOException {
-        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), 1024, List.of(anyOf(cnameShort())));
-        assertThat(masks.size(), equalTo(1));
-        assertThat(survivors(masks), equalTo(rows("TFFFFFFT")));
+    public void testSeveralElementsKeepTheRowWhenOneElementSatisfiesTheBody() {
+        assertThat(survivors(rows(), anyOf(cnameShort()), false), equalTo(rows("TFFFFFFT")));
     }
 
-    public void testTheBodyIsEvaluatedPerElementNotAcrossElements() throws IOException {
+    public void testTheBodyIsEvaluatedPerElementNotAcrossElements() {
         Expression longA = new And(
             Source.EMPTY,
-            new Equals(Source.EMPTY, type(), keyword("A"), null),
-            new GreaterThan(Source.EMPTY, ttl(), longLiteral(100), null)
+            new Equals(Source.EMPTY, type, keyword("A"), null),
+            new GreaterThan(Source.EMPTY, ttl, longLiteral(100), null)
         );
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(longA)))), equalTo(rows("TFFFFFFF")));
+        assertThat(survivors(rows(), anyOf(longA), false), equalTo(rows("TFFFFFFF")));
     }
 
-    public void testNegatedPredicateKeepsRowsWithoutAMatchIncludingAbsentAndEmptyLists() throws IOException {
-        List<Expression> filters = List.of(new Not(Source.EMPTY, anyOf(cnameShort())));
-        assertThat(survivors(masks(rows(), 1024, filters)), equalTo(rows("FTTTTTFF")));
+    public void testNegatedPredicateKeepsRowsWithoutAMatchIncludingAbsentAndEmptyLists() {
+        assertThat(survivors(rows(), anyOf(cnameShort()), true), equalTo(rows("FTTTTTFF")));
     }
 
-    public void testAbsentAndEmptyListsMatchNothing() throws IOException {
-        Expression anyType = new Equals(Source.EMPTY, type(), keyword("A"), null);
-        List<Boolean> kept = survivors(masks(rows(), 1024, List.of(anyOf(anyType))));
+    public void testAbsentAndEmptyListsMatchNothing() {
+        Expression anyType = new Equals(Source.EMPTY, type, keyword("A"), null);
+        List<Boolean> kept = survivors(rows(), anyOf(anyType), false);
         assertThat(kept.get(2), equalTo(false));
         assertThat(kept.get(4), equalTo(false));
         assertThat(kept, equalTo(rows("TTFTFTFT")));
     }
 
-    public void testNullElementIsNotAChildAndDoesNotHideItsSiblings() throws IOException {
-        Expression longTtl = new GreaterThan(Source.EMPTY, ttl(), longLiteral(50), null);
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(longTtl)))), equalTo(rows("TTFTFTFT")));
-        assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, anyOf(longTtl))))), equalTo(rows("FFTFTFFF")));
-        Expression noTtl = new IsNull(Source.EMPTY, ttl());
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(noTtl)))), equalTo(rows("FFFFFFTF")));
+    public void testNullElementIsNotAChildAndDoesNotHideItsSiblings() {
+        Expression longTtl = new GreaterThan(Source.EMPTY, ttl, longLiteral(50), null);
+        assertThat(survivors(rows(), anyOf(longTtl), false), equalTo(rows("TTFTFTFT")));
+        assertThat(survivors(rows(), anyOf(longTtl), true), equalTo(rows("FFTFTFFF")));
+        Expression noTtl = new IsNull(Source.EMPTY, ttl);
+        assertThat(survivors(rows(), anyOf(noTtl), false), equalTo(rows("FFFFFFTF")));
     }
 
-    public void testListHoldingOnlyANullElementHasNoChildren() throws IOException {
+    public void testListHoldingOnlyANullElementHasNoChildren() {
         List<List<Answer>> rows = List.of(Arrays.asList((Answer) null));
-        Expression noTtl = new IsNull(Source.EMPTY, ttl());
-        assertThat(survivors(masks(rows, 1024, List.of(anyOf(noTtl)))), equalTo(rows("F")));
-        assertThat(survivors(masks(rows, 1024, List.of(new Not(Source.EMPTY, anyOf(noTtl))))), equalTo(rows("T")));
+        Expression noTtl = new IsNull(Source.EMPTY, ttl);
+        assertThat(survivors(rows, anyOf(noTtl), false), equalTo(rows("F")));
+        assertThat(survivors(rows, anyOf(noTtl), true), equalTo(rows("T")));
     }
 
-    public void testNegationOfAnUnknownAnswerDropsTheRow() throws IOException {
-        Expression shortTtl = new LessThan(Source.EMPTY, ttl(), longLiteral(60), null);
-        assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, anyOf(shortTtl))))), equalTo(rows("FTTFTTFF")));
+    public void testNegationOfAnUnknownAnswerDropsTheRow() {
+        Expression shortTtl = new LessThan(Source.EMPTY, ttl, longLiteral(60), null);
+        assertThat(survivors(rows(), anyOf(shortTtl), true), equalTo(rows("FTTFTTFF")));
     }
 
-    public void testEvaluatorWarningsReachTheCallersDriverContext() throws IOException {
-        Expression body = new GreaterThan(Source.EMPTY, new ToLong(Source.EMPTY, type()), longLiteral(0), null);
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(body)))), equalTo(rows("FFFFFFFF")));
+    public void testAnswersTellAnUnknownRowFromAFalseOne() {
+        assertThat(answers(rows(), anyOf(cnameShort())), equalTo(rows("TFFFFFNT")));
+    }
+
+    public void testEvaluatorWarningsReachTheCallersDriverContext() {
+        Expression body = new GreaterThan(Source.EMPTY, new ToLong(Source.EMPTY, type), longLiteral(0), null);
+        assertThat(survivors(rows(), anyOf(body), false), equalTo(rows("FFFFFFFF")));
         driverContext.finish();
         assertThat(driverContext.warnings(), not(empty()));
     }
 
-    public void testKeywordLeafWithInvalidUtf8IsSanitized() throws IOException {
-        MessageType schema = MessageTypeParser.parseMessageType("""
-            message raw {
-              optional group items (LIST) {
-                repeated group list {
-                  optional group element {
-                    optional binary tag;
-                  }
+    public void testNullFieldDoesNotSatisfyAComparison() {
+        Expression anyCname = new Equals(Source.EMPTY, type, keyword("CNAME"), null);
+        Expression shortTtl = new LessThan(Source.EMPTY, ttl, longLiteral(60), null);
+        assertThat(survivors(rows(), anyOf(anyCname), false), equalTo(rows("TFFTFFTT")));
+        assertThat(survivors(rows(), anyOf(shortTtl), false), equalTo(rows("TFFTFFFT")));
+    }
+
+    public void testNotInsideTheBodyIsThreeValued() {
+        Expression body = new Not(Source.EMPTY, new Equals(Source.EMPTY, type, keyword("A"), null));
+        assertThat(survivors(rows(), anyOf(body), false), equalTo(rows("TFFTFFTT")));
+    }
+
+    public void testConstantBodyKeepsRowsWithAtLeastOneElement() {
+        NestedPredicate anyElement = predicate(new Literal(Source.EMPTY, true, DataType.BOOLEAN));
+        assertThat(survivors(rows(), anyElement, false), equalTo(rows("TTFTFTTT")));
+        assertThat(survivors(rows(), anyElement, true), equalTo(rows("FFTFTFFF")));
+    }
+
+    public void testConstantNullBodyIsUnknownForEveryRowWithAnElement() {
+        NestedPredicate nullBody = predicate(new Literal(Source.EMPTY, null, DataType.BOOLEAN));
+        assertThat(answers(rows(), nullBody), equalTo(rows("NNFNFNNN")));
+        assertThat(survivors(rows(), nullBody, false), equalTo(rows("FFFFFFFF")));
+        assertThat(survivors(rows(), nullBody, true), equalTo(rows("FFTFTFFF")));
+    }
+
+    public void testOneBuilderServesSeveralBatches() {
+        NestedPredicate predicate = anyOf(cnameShort());
+        ParquetNestedFilter filter = translated(predicate, false);
+        List<Boolean> kept = new ArrayList<>();
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
+            for (List<List<Answer>> batch : List.of(rows().subList(0, 3), rows().subList(3, 4), rows().subList(4, 8))) {
+                for (boolean survivor : mask(builder, filter, batch)) {
+                    kept.add(survivor);
                 }
-              }
             }
-            """);
-        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-        Group invalid = factory.newGroup();
-        invalid.addGroup("items")
-            .addGroup("list")
-            .addGroup("element")
-            .append("tag", Binary.fromConstantByteArray(new byte[] { 'a', (byte) 0xFF }));
-        Group valid = factory.newGroup();
-        valid.addGroup("items").addGroup("list").addGroup("element").append("tag", "a");
-        Path file = writeGroups(schema, List.of(invalid, valid));
-        Attribute tag = new ReferenceAttribute(Source.EMPTY, "items.tag", DataType.KEYWORD);
-        NestedPredicate predicate = new NestedPredicate(
-            Source.EMPTY,
-            "items",
-            new Equals(Source.EMPTY, tag, keyword("a\uFFFD"), null),
-            List.of(tag),
-            List.of("tag"),
-            null,
-            TEST_CFG
-        );
-        assertThat(survivors(masks(file, List.of(predicate))), equalTo(rows("TF")));
+        }
+        assertThat(kept, equalTo(rows("TFFFFFFT")));
     }
 
-    public void testNullFieldDoesNotSatisfyAComparison() throws IOException {
-        Expression anyCname = new Equals(Source.EMPTY, type(), keyword("CNAME"), null);
-        Expression shortTtl = new LessThan(Source.EMPTY, ttl(), longLiteral(60), null);
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(anyCname)))), equalTo(rows("TFFTFFTT")));
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(shortTtl)))), equalTo(rows("TFFTFFFT")));
-    }
-
-    public void testNotInsideTheBodyIsThreeValued() throws IOException {
-        Expression body = new Not(Source.EMPTY, new Equals(Source.EMPTY, type(), keyword("A"), null));
-        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(body)))), equalTo(rows("TFFTFFTT")));
-    }
-
-    public void testConstantBodyKeepsRowsWithAtLeastOneElement() throws IOException {
-        NestedPredicate anyElement = new NestedPredicate(
-            Source.EMPTY,
-            "answers",
-            new Literal(Source.EMPTY, true, DataType.BOOLEAN),
-            List.of(),
-            List.of(),
-            null,
-            TEST_CFG
-        );
-        assertThat(survivors(masks(rows(), 1024, List.of(anyElement))), equalTo(rows("TTFTFTTT")));
-    }
-
-    public void testConjunctsAreAnded() throws IOException {
-        Expression longTtl = new GreaterThan(Source.EMPTY, ttl(), longLiteral(100), null);
-        List<Expression> filters = List.of(anyOf(longTtl), new Not(Source.EMPTY, anyOf(cnameShort())));
-        assertThat(survivors(masks(rows(), 1024, filters)), equalTo(rows("FFFTFFFF")));
-    }
-
-    public void testEvalAnswerColumnsFilterNothingAndCarryTheAnswer() throws IOException {
-        List<Expression> filters = List.of(new Alias(Source.EMPTY, "short_cname", anyOf(cnameShort())));
-        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), 1024, filters);
-        assertThat(survivors(masks), equalTo(rows("TTTTTTTT")));
-        assertThat(column(masks, 0), equalTo(rows("TFFFFFNT")));
-    }
-
-    public void testEvalAnswerColumnOverNegatedPredicateAnswersTheNegation() throws IOException {
-        List<Expression> filters = List.of(new Alias(Source.EMPTY, "no_short_cname", new Not(Source.EMPTY, anyOf(cnameShort()))));
-        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), 1024, filters);
-        assertThat(survivors(masks), equalTo(rows("TTTTTTTT")));
-        assertThat(column(masks, 0), equalTo(rows("FTTTTTNF")));
-    }
-
-    public void testAnswerColumnsAreIndependentOfTheFilterThatDropsTheRow() throws IOException {
-        Expression anyA = new Equals(Source.EMPTY, type(), keyword("A"), null);
-        List<Expression> filters = List.of(
-            anyOf(anyA),
-            new Alias(Source.EMPTY, "short_cname", anyOf(cnameShort())),
-            new Alias(Source.EMPTY, "no_a", new Not(Source.EMPTY, anyOf(anyA)))
-        );
-        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), 1024, filters);
-        assertThat(survivors(masks), equalTo(rows("TTFTFTFT")));
-        assertThat(column(masks, 0), equalTo(rows("TFFFFFNT")));
-        assertThat(column(masks, 1), equalTo(rows("FFTFTFTF")));
-    }
-
-    public void testMasksFollowRowGroupBoundaries() throws IOException {
-        List<Expression> filters = List.of(anyOf(cnameShort()), new Alias(Source.EMPTY, "no_cname", new Not(Source.EMPTY, cname())));
-        for (int rowGroupRows : new int[] { 1, 2, 3, 5, 1024 }) {
-            List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), rowGroupRows, filters);
-            assertThat(masks.size(), equalTo((rows().size() + rowGroupRows - 1) / rowGroupRows));
-            for (int g = 0; g < masks.size(); g++) {
-                int expected = Math.min(rowGroupRows, rows().size() - g * rowGroupRows);
-                assertThat(masks.get(g).survivors().length, equalTo(expected));
-                assertThat(masks.get(g).columns().get(0).values().length, equalTo(expected));
+    public void testElementsThatDoNotMatchTheFilterAreRefused() {
+        NestedPredicate predicate = anyOf(cnameShort());
+        ParquetNestedFilter filter = translated(predicate, false);
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
+            Block[] none = new Block[0];
+            IllegalArgumentException tooFew = expectThrows(IllegalArgumentException.class, () -> builder.mask(new int[] { 0, 0 }, none));
+            assertThat(tooFew.getMessage(), equalTo("expected [2] fields of elements, got [0]"));
+            try (Block types = blockFactory.newConstantNullBlock(2); Block ttls = blockFactory.newConstantNullBlock(1)) {
+                Block[] fields = { types, ttls };
+                IllegalArgumentException mismatch = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> builder.mask(new int[] { 0, 2 }, fields)
+                );
+                assertThat(mismatch.getMessage(), equalTo("field [ttl] has [1] values for [2] elements"));
             }
-            assertThat(survivors(masks), equalTo(rows("TFFFFFFT")));
-            assertThat(column(masks, 0), equalTo(rows("FTTFTTFF")));
         }
     }
 
-    public void testRowGroupHoldingOnlyAbsentAndEmptyListsMatchesNothingAndSatisfiesTheNegation() throws IOException {
-        List<List<Answer>> rows = new ArrayList<>();
-        rows.add(null);
-        rows.add(List.of());
-        rows.add(null);
-        rows.add(List.of(new Answer("CNAME", 30L)));
-        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows, 3, List.of(anyOf(cnameShort())));
-        assertThat(masks.size(), equalTo(2));
-        assertThat(survivors(masks), equalTo(rows("FFFT")));
-        assertThat(survivors(masks(rows, 3, List.of(new Not(Source.EMPTY, anyOf(cnameShort()))))), equalTo(rows("TTTF")));
-    }
-
-    private List<ParquetNestedMaskBuilder.Masks> masks(List<List<Answer>> rows, int rowGroupRows, List<Expression> filters)
-        throws IOException {
-        return masks(write(rows, rowGroupRows), filters);
-    }
-
-    private List<ParquetNestedMaskBuilder.Masks> masks(Path file, List<Expression> filters) throws IOException {
-        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
-        try (
-            ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(new ParquetNestedFilter(filters), driverContext);
-            ParquetFileReader reader = ParquetFileReader.open(new LocalInputFile(file), options)
-        ) {
-            builder.bind(reader.getFooter().getFileMetaData().getSchema());
-            reader.setRequestedSchema(builder.requestedSchema());
-            String createdBy = reader.getFooter().getFileMetaData().getCreatedBy();
-            List<ParquetNestedMaskBuilder.Masks> masks = new ArrayList<>();
-            PageReadStore rowGroup;
-            while ((rowGroup = reader.readNextRowGroup()) != null) {
-                masks.add(builder.mask(rowGroup, createdBy));
-            }
-            return masks;
-        }
-    }
-
-    private Path writeGroups(MessageType schema, List<Group> groups) throws IOException {
-        Path file = createTempDir().resolve("data.parquet");
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
-                .withConf(new PlainParquetConfiguration())
-                .withCodecFactory(new PlainCompressionCodecFactory())
-                .withType(schema)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .build()
-        ) {
-            for (Group group : groups) {
-                writer.write(group);
-            }
-        }
-        return file;
-    }
-
-    private Path write(List<List<Answer>> rows, int rowGroupRows) throws IOException {
-        MessageType schema = MessageTypeParser.parseMessageType(SCHEMA);
-        Path file = createTempDir().resolve("dns.parquet");
-        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-        try (
-            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
-                .withConf(new PlainParquetConfiguration())
-                .withCodecFactory(new PlainCompressionCodecFactory())
-                .withType(schema)
-                .withRowGroupRowCountLimit(rowGroupRows)
-                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
-                .build()
-        ) {
-            for (int r = 0; r < rows.size(); r++) {
-                Group group = factory.newGroup();
-                group.add("question", "r" + r);
-                List<Answer> row = rows.get(r);
-                if (row != null) {
-                    Group list = group.addGroup("answers");
-                    for (Answer answer : row) {
-                        Group slot = list.addGroup("list");
-                        if (answer != null) {
-                            Group element = slot.addGroup("element");
-                            if (answer.type() != null) {
-                                element.append("type", answer.type());
-                            }
-                            if (answer.ttl() != null) {
-                                element.append("ttl", answer.ttl());
-                            }
-                        }
-                    }
-                }
-                writer.write(group);
-            }
-        }
-        return file;
-    }
-
-    private static List<Boolean> survivors(List<ParquetNestedMaskBuilder.Masks> masks) {
-        List<Boolean> survivors = new ArrayList<>();
-        for (ParquetNestedMaskBuilder.Masks mask : masks) {
-            for (boolean survivor : mask.survivors()) {
+    private List<Boolean> survivors(List<List<Answer>> rows, NestedPredicate predicate, boolean negated) {
+        ParquetNestedFilter filter = translated(predicate, negated);
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
+            List<Boolean> survivors = new ArrayList<>();
+            for (boolean survivor : mask(builder, filter, rows)) {
                 survivors.add(survivor);
             }
+            return survivors;
         }
-        return survivors;
     }
 
-    private static List<Boolean> column(List<ParquetNestedMaskBuilder.Masks> masks, int index) {
-        List<Boolean> values = new ArrayList<>();
-        for (ParquetNestedMaskBuilder.Masks mask : masks) {
-            ParquetNestedMaskBuilder.Column column = mask.columns().get(index);
-            for (int r = 0; r < column.values().length; r++) {
-                values.add(column.nulls()[r] ? null : column.values()[r]);
+    private List<Boolean> answers(List<List<Answer>> rows, NestedPredicate predicate) {
+        ParquetNestedFilter filter = translated(predicate, false);
+        try (ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(filter, driverContext)) {
+            return withElements(filter, rows, (first, fields) -> {
+                ParquetNestedMaskBuilder.Answers answers = builder.answers(first, fields);
+                List<Boolean> values = new ArrayList<>();
+                for (int row = 0; row < rows.size(); row++) {
+                    values.add(answers.isNull(row) ? null : answers.isTrue(row));
+                }
+                return values;
+            });
+        }
+    }
+
+    private boolean[] mask(ParquetNestedMaskBuilder builder, ParquetNestedFilter filter, List<List<Answer>> rows) {
+        return withElements(filter, rows, builder::mask);
+    }
+
+    private static ParquetNestedFilter translated(NestedPredicate predicate, boolean negated) {
+        ParquetNestedFilter.Translation translation = ParquetNestedFilter.translate(predicate, negated);
+        assertThat(translation.pushability(), equalTo(ParquetNestedFilter.Pushability.YES));
+        return translation.filter();
+    }
+
+    private interface WithElements<T> {
+        T apply(int[] first, Block[] fields);
+    }
+
+    /**
+     * Lays the elements out as a reader hands them over: the position of the first element of each row, and one block per field of
+     * the filter. A null element of a list is not a child, so it gets no position.
+     */
+    private <T> T withElements(ParquetNestedFilter filter, List<List<Answer>> rows, WithElements<T> action) {
+        int[] first = new int[rows.size() + 1];
+        List<Answer> elements = new ArrayList<>();
+        for (int row = 0; row < rows.size(); row++) {
+            first[row] = elements.size();
+            if (rows.get(row) != null) {
+                rows.get(row).stream().filter(answer -> answer != null).forEach(elements::add);
             }
         }
-        return values;
+        first[rows.size()] = elements.size();
+        Block[] fields = new Block[filter.fields().size()];
+        try {
+            for (int i = 0; i < fields.length; i++) {
+                fields[i] = switch (filter.fields().get(i).path()) {
+                    case "type" -> types(elements);
+                    case "ttl" -> ttls(elements);
+                    default -> throw new AssertionError("unexpected field [" + filter.fields().get(i).path() + "]");
+                };
+            }
+            return action.apply(first, fields);
+        } finally {
+            Releasables.close(fields);
+        }
+    }
+
+    private Block types(List<Answer> elements) {
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(elements.size())) {
+            for (Answer element : elements) {
+                if (element.type() == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendBytesRef(new BytesRef(element.type()));
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private Block ttls(List<Answer> elements) {
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(elements.size())) {
+            for (Answer element : elements) {
+                if (element.ttl() == null) {
+                    builder.appendNull();
+                } else {
+                    builder.appendLong(element.ttl());
+                }
+            }
+            return builder.build();
+        }
     }
 
     private static List<Boolean> rows(String pattern) {
         return pattern.chars().mapToObj(c -> c == 'N' ? null : Boolean.valueOf(c == 'T')).toList();
-    }
-
-    private static Attribute type() {
-        return new ReferenceAttribute(Source.EMPTY, "answers.type", DataType.KEYWORD);
-    }
-
-    private static Attribute ttl() {
-        return new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
     }
 
     private static Literal keyword(String value) {
@@ -393,27 +294,27 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         return new Literal(Source.EMPTY, value, DataType.LONG);
     }
 
-    private static NestedPredicate cname() {
-        return anyOf(new Equals(Source.EMPTY, type(), keyword("CNAME"), null));
-    }
-
-    private static Expression cnameShort() {
+    private Expression cnameShort() {
         return new And(
             Source.EMPTY,
-            new Equals(Source.EMPTY, type(), keyword("CNAME"), null),
-            new LessThan(Source.EMPTY, ttl(), longLiteral(60), null)
+            new Equals(Source.EMPTY, type, keyword("CNAME"), null),
+            new LessThan(Source.EMPTY, ttl, longLiteral(60), null)
         );
     }
 
-    private static NestedPredicate anyOf(Expression body) {
+    private NestedPredicate anyOf(Expression body) {
         List<Attribute> inputs = new ArrayList<>();
         List<String> relative = new ArrayList<>();
         body.forEachDown(Attribute.class, attribute -> {
-            if (inputs.stream().noneMatch(i -> i.id().equals(attribute.id())) && attribute.name().startsWith("answers.")) {
+            if (inputs.stream().noneMatch(i -> i.id().equals(attribute.id()))) {
                 inputs.add(attribute);
                 relative.add(attribute.name().substring("answers.".length()));
             }
         });
         return new NestedPredicate(Source.EMPTY, "answers", body, inputs, relative, null, TEST_CFG);
+    }
+
+    private static NestedPredicate predicate(Expression body) {
+        return new NestedPredicate(Source.EMPTY, "answers", body, List.of(), List.of(), null, TEST_CFG);
     }
 }

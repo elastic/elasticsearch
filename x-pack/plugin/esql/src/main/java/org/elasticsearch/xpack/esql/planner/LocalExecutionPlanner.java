@@ -169,8 +169,6 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
-import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -3739,24 +3737,20 @@ public class LocalExecutionPlanner {
 
     /**
      * Expands the elements the scan below packed into the collection column. The children's channels follow the input's, as
-     * on an index; field {@code i} is read from the position of its path in the field list stamped on the scan.
+     * on an index; child {@code i} is read from the position of its path in the fields the scan was asked for.
      */
     private PhysicalOperation planDatasetNestedExpand(
         NestedExpandExec expand,
         PhysicalOperation source,
         LocalExecutionPlannerContext context
     ) {
-        ElementRead read = LoadNestedFromDataset.stampedRead(expand);
-        List<String> requested = read.fields().stream().map(DatasetField::name).toList();
+        // Throws unless the scan below was asked for exactly these fields, in this order.
+        LoadNestedFromDataset.stampedRead(expand);
+        List<String> requested = LoadNestedFromDataset.requestedFields(expand);
         int[] fieldSlots = new int[expand.paths().size()];
         ElementType[] types = new ElementType[fieldSlots.length];
         for (int i = 0; i < fieldSlots.length; i++) {
             fieldSlots[i] = requested.indexOf(expand.paths().get(i));
-            if (fieldSlots[i] < 0) {
-                throw new IllegalStateException(
-                    "NESTED_EXPAND of [" + read.column() + "] did not request field [" + expand.paths().get(i) + "] from the scan"
-                );
-            }
             types[i] = PlannerUtils.toElementType(expand.expanded().get(i).dataType());
         }
         int collectionChannel = source.layout.get(expand.collection().id()).channel();

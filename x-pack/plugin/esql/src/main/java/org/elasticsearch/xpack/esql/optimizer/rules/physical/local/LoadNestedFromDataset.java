@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -14,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -30,7 +32,6 @@ import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -40,8 +41,9 @@ import java.util.List;
  * <p>
  * Between the scan and the expand the column holds the packed elements, not values, and after the expand it is all null,
  * which reads as "no elements". So any node in between that uses the column other than to pass it on or rename it, a sort
- * in between, which cannot carry the packed block, and a second expand of the same column are refused, as are a format that
- * cannot pack elements and a declared rename of the column, which the element read cannot follow yet.
+ * in between, which cannot carry the packed block, a node in between that defines the column, whose value no scan reads, and
+ * a second expand of the same column are refused, as are a format that cannot pack elements and a declared rename of the
+ * column, which the element read cannot follow yet.
  */
 public final class LoadNestedFromDataset extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     NestedExpandExec,
@@ -53,22 +55,43 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
             return expand;
         }
         String column = expand.collection().name();
-        List<DatasetField> fields = new ArrayList<>(expand.paths().size());
+        List<String> requested = requestedFields(expand);
+        List<DatasetField> fields = new ArrayList<>(requested.size());
         for (int i = 0; i < expand.paths().size(); i++) {
+            String path = expand.paths().get(i);
             Attribute child = expand.expanded().get(i);
             if (readable(child) == false) {
                 throw new VerificationException(
                     "NESTED_EXPAND cannot read field [{}] of [{}] as [{}]",
-                    expand.paths().get(i),
+                    path,
                     column,
                     child.dataType().typeName()
                 );
             }
-            fields.add(DatasetField.value(expand.paths().get(i), child.dataType(), true));
+            int slot = requested.indexOf(path);
+            if (slot == fields.size()) {
+                fields.add(DatasetField.value(path, child.dataType(), true));
+            } else if (fields.get(slot).dataType() != child.dataType()) {
+                throw new VerificationException(
+                    "NESTED_EXPAND cannot read field [{}] of [{}] as both [{}] and [{}]",
+                    path,
+                    column,
+                    fields.get(slot).dataType().typeName(),
+                    child.dataType().typeName()
+                );
+            }
         }
-        // One order whatever the order of the children, so equal requests are equal; the planner finds each child's slot by name.
-        fields.sort(Comparator.comparing(DatasetField::name));
-        return expand.replaceChild(stamp(expand.child(), expand.collection(), column, fields, ctx));
+        return expand.replaceChild(
+            walk(expand.child(), expand.collection(), column, (scan, tracked) -> stampScan(scan, tracked, column, fields, ctx))
+        );
+    }
+
+    /**
+     * The fields the scan is asked for: the expand's paths, each once, in the order they first appear. A child's channel in
+     * the element block is the position of its path here, so two children of one path read the same field.
+     */
+    public static List<String> requestedFields(NestedExpandExec expand) {
+        return expand.paths().stream().distinct().toList();
     }
 
     /** Whether the element block can carry a field of this type: one value per position of a type unpacking copies. */
@@ -81,34 +104,44 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
         }
     }
 
-    private static PhysicalPlan stamp(
-        PhysicalPlan node,
-        Attribute tracked,
-        String column,
-        List<DatasetField> fields,
-        LocalPhysicalOptimizerContext ctx
-    ) {
+    /** What the walk does with the scan it reaches, given the scan's attribute for the expanded column. */
+    @FunctionalInterface
+    private interface AtScan {
+        ExternalSourceExec apply(ExternalSourceExec scan, Attribute tracked);
+    }
+
+    /**
+     * Follows {@code tracked} from {@code node} down to the dataset scan that reads it and rebuilds the plan with the scan
+     * {@code atScan} returns. Refuses any node on the way that uses the column, defines it, or cannot carry the packed block.
+     */
+    private static PhysicalPlan walk(PhysicalPlan node, Attribute tracked, String column, AtScan atScan) {
         if (node instanceof ExternalSourceExec scan) {
-            return stampScan(scan, tracked, column, fields, ctx);
+            if (scan.outputSet().contains(tracked) == false) {
+                throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no column for it in [" + scan.nodeName() + "]");
+            }
+            return atScan.apply(scan, tracked);
         }
         if (node instanceof ProjectExec project) {
             Attribute below = renamed(project, tracked, column);
-            return project.replaceChild(stamp(project.child(), below, column, fields, ctx));
+            return project.replaceChild(walk(project.child(), below, column, atScan));
         }
         if (node instanceof NestedExpandExec other && other.collection() != null && other.collection().id().equals(tracked.id())) {
             throw new VerificationException("NESTED_EXPAND cannot expand [{}] twice", column);
         }
-        if (node instanceof TopNExec) {
-            throw refusal(node, column);
-        }
-        if (node.references().contains(tracked)) {
+        if (node instanceof TopNExec || node.references().contains(tracked)) {
             throw refusal(node, column);
         }
         if (node instanceof UnaryExec unary) {
-            return unary.replaceChild(stamp(unary.child(), tracked, column, fields, ctx));
+            if (unary.child().outputSet().contains(tracked) == false) {
+                throw definedBy(node, column);
+            }
+            return unary.replaceChild(walk(unary.child(), tracked, column, atScan));
         }
-        if (node instanceof BinaryExec binary && binary.left().outputSet().contains(tracked)) {
-            return binary.replaceChildren(List.of(stamp(binary.left(), tracked, column, fields, ctx), binary.right()));
+        if (node instanceof BinaryExec binary) {
+            if (binary.left().outputSet().contains(tracked) == false) {
+                throw definedBy(node, column);
+            }
+            return binary.replaceChildren(List.of(walk(binary.left(), tracked, column, atScan), binary.right()));
         }
         throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no dataset scan for it below [" + node.nodeName() + "]");
     }
@@ -149,16 +182,9 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
         List<DatasetField> fields,
         LocalPhysicalOptimizerContext ctx
     ) {
-        if (scan.outputSet().contains(tracked) == false) {
-            throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no column for it in [" + scan.nodeName() + "]");
-        }
         for (Expression pushed : scan.pushedExpressions()) {
             if (pushed.references().contains(tracked)) {
-                throw new VerificationException(
-                    "a filter pushed to [{}] cannot use [{}], which NESTED_EXPAND reads",
-                    scan.nodeName(),
-                    column
-                );
+                throw refusal(pushed, column);
             }
         }
         String scanColumn = tracked.name();
@@ -203,38 +229,47 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
         }
     }
 
-    private static VerificationException refusal(PhysicalPlan node, String column) {
-        return new VerificationException("[{}] cannot use [{}], which NESTED_EXPAND reads", node.nodeName(), column);
+    /** Refuses a node that uses the column, named by its query text: a command, or a filter pushed into the scan. */
+    private static VerificationException refusal(Node<?> node, String column) {
+        if (Strings.isEmpty(node.sourceText())) {
+            return new VerificationException("a command before NESTED_EXPAND cannot use [{}], which NESTED_EXPAND reads", column);
+        }
+        return new VerificationException("[{}] cannot use [{}], which NESTED_EXPAND reads", node.sourceText(), column);
+    }
+
+    /** Refuses a node that produces the column, whose elements then come from no dataset scan. */
+    private static VerificationException definedBy(Node<?> node, String column) {
+        if (Strings.isEmpty(node.sourceText())) {
+            return new VerificationException(
+                "a command before NESTED_EXPAND defines [{}], so NESTED_EXPAND cannot read its elements",
+                column
+            );
+        }
+        return new VerificationException("[{}] defines [{}], so NESTED_EXPAND cannot read its elements", node.sourceText(), column);
     }
 
     /**
-     * The element read stamped on the scan below {@code expand}. Throws when there is none: the scan would put nulls in the
-     * column, which read as rows without elements.
+     * The element read stamped on the scan below {@code expand}, found by the walk that stamped it. Throws when there is none,
+     * or when its fields are not this expand's {@link #requestedFields}: the scan would put nulls in the column, which read
+     * as rows without elements, or the children would read the wrong fields.
      */
     public static ElementRead stampedRead(NestedExpandExec expand) {
         String column = expand.collection().name();
-        Attribute tracked = expand.collection();
-        PhysicalPlan node = expand.child();
-        while (true) {
-            if (node instanceof ExternalSourceExec scan) {
-                ElementRead read = readOf(scan, tracked.name());
-                if (read != null) {
-                    return read;
-                }
-                break;
-            }
-            if (node instanceof ProjectExec project) {
-                tracked = renamed(project, tracked, column);
-                node = project.child();
-            } else if (node instanceof UnaryExec unary) {
-                node = unary.child();
-            } else if (node instanceof BinaryExec binary) {
-                node = binary.left();
-            } else {
-                break;
-            }
+        ElementRead[] found = new ElementRead[1];
+        walk(expand.child(), expand.collection(), column, (scan, tracked) -> {
+            found[0] = readOf(scan, tracked.name());
+            return scan;
+        });
+        if (found[0] == null) {
+            throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no element read on the scan below it");
         }
-        throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no element read on the scan below it");
+        List<String> fields = found[0].fields().stream().map(DatasetField::name).toList();
+        if (fields.equals(requestedFields(expand)) == false) {
+            throw new IllegalStateException(
+                "NESTED_EXPAND of [" + column + "] reads " + requestedFields(expand) + " but the scan below it reads " + fields
+            );
+        }
+        return found[0];
     }
 
     @Nullable

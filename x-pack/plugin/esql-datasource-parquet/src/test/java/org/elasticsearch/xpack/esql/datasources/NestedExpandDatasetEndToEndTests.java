@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.TestBlockFactory;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -48,14 +50,25 @@ import org.elasticsearch.xpack.esql.datasource.parquet.PlainCompressionCodecFact
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromDataset;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -63,8 +76,10 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -105,6 +120,13 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
     private static final String REORDERED = "message m { " + ITEMS_LIST + " optional binary name (STRING); optional int64 id; }";
     private static final String DIR = "s3://bucket/data/";
     private static final String WITHOUT_ITEMS = "message m { optional int64 id; optional binary name (STRING); }";
+    /**
+     * {@link #WITH_ITEMS} and a second list of objects, {@code tags}: parent {@code i} has the tag {@code t<i>}, and for an odd
+     * {@code i} also {@code u<i>}.
+     */
+    private static final String WITH_ITEMS_AND_TAGS = "message m { optional int64 id; optional binary name (STRING); "
+        + ITEMS_LIST
+        + " optional group tags (LIST) { repeated group list { optional group element { optional binary label (STRING); } } } }";
 
     /** One parent per case: no list, an empty list, an element with a null field, several elements. */
     private static final List<List<Object[]>> WORKED_EXAMPLE = Arrays.asList(
@@ -134,9 +156,108 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
         ExternalSourceExec scan = run.plan.collect(ExternalSourceExec.class).getFirst();
         ElementRead read = new ElementRead(
             "items",
-            List.of(DatasetField.value("qty", DataType.LONG, true), DatasetField.value("sku", DataType.KEYWORD, true))
+            List.of(DatasetField.value("sku", DataType.KEYWORD, true), DatasetField.value("qty", DataType.LONG, true))
         );
         assertThat(scan.elementReads(), equalTo(List.of(read)));
+    }
+
+    /**
+     * A data node's read: the file arrives as a split from the production split discovery, and a file whose columns are the
+     * query's carries no mapping, so its pages skip schema adaptation and reach the expand as the reader packed them.
+     */
+    public void testSplitOfAFileWithTheQuerysColumns() throws IOException {
+        Map<String, byte[]> dir = new LinkedHashMap<>();
+        write(dir, "a.parquet", WITH_ITEMS, 0, WORKED_EXAMPLE, 100);
+        Run run = run(dir, Query.EXPAND, 1000, Options.SPLITS);
+        ExternalSourceExec scan = run.plan.collect(ExternalSourceExec.class).getFirst();
+        assertThat(scan.splits().size(), equalTo(1));
+        FileSplit split = (FileSplit) scan.splits().getFirst();
+        assertNull("a file with the query's columns is not mapped", split.columnMapping());
+        assertThat(split.readSchema(), notNullValue());
+        assertThat(
+            run.rows,
+            equalTo(
+                List.of(
+                    List.of("0", "null", "null", "null"),
+                    List.of("1", "null", "null", "null"),
+                    List.of("2", "a", "null", "null"),
+                    List.of("3", "b", "1", "null"),
+                    List.of("3", "c", "2", "null"),
+                    List.of("3", "null", "3", "null")
+                )
+            )
+        );
+    }
+
+    /** Two expands of two collections: each parent gives the product of its two element lists. */
+    public void testTwoExpandsOfTwoCollections() throws IOException {
+        Map<String, byte[]> dir = new LinkedHashMap<>();
+        write(dir, "a.parquet", WITH_ITEMS_AND_TAGS, 0, WORKED_EXAMPLE.subList(2, 4), 100);
+        Run run = run(dir, Query.TWO_EXPANDS, 1000);
+        assertThat(
+            run.rows,
+            equalTo(
+                List.of(
+                    List.of("0", "a", "null", "t0"),
+                    List.of("1", "b", "1", "t1"),
+                    List.of("1", "b", "1", "u1"),
+                    List.of("1", "c", "2", "t1"),
+                    List.of("1", "c", "2", "u1"),
+                    List.of("1", "null", "3", "t1"),
+                    List.of("1", "null", "3", "u1")
+                )
+            )
+        );
+        ExternalSourceExec scan = run.plan.collect(ExternalSourceExec.class).getFirst();
+        assertThat(scan.elementReads().stream().map(ElementRead::column).sorted().toList(), equalTo(List.of("items", "tags")));
+    }
+
+    /** An expand none of whose children is read still gives one row per element, and asks the scan for no field. */
+    public void testExpandWithoutChildrenCountsElements() throws IOException {
+        Map<String, byte[]> dir = new LinkedHashMap<>();
+        write(dir, "a.parquet", WITH_ITEMS, 0, WORKED_EXAMPLE, 100);
+        Run run = run(dir, Query.EXPAND_WITHOUT_CHILDREN, 1000);
+        assertThat(run.rows, equalTo(List.of(List.of("0"), List.of("1"), List.of("2"), List.of("3"), List.of("3"), List.of("3"))));
+        ExternalSourceExec scan = run.plan.collect(ExternalSourceExec.class).getFirst();
+        assertThat(scan.elementReads(), equalTo(List.of(new ElementRead("items", List.of()))));
+    }
+
+    /**
+     * Two children of one path: the scan reads the field once, and both columns carry it. The local logical optimizer does
+     * not keep two children of one path, so the second child is added to the physical plan, which is then stamped again.
+     */
+    public void testDuplicatePath() throws IOException {
+        Map<String, byte[]> dir = new LinkedHashMap<>();
+        write(dir, "a.parquet", WITH_ITEMS, 0, WORKED_EXAMPLE.subList(3, 4), 100);
+        Run run = run(dir, Query.EXPAND, 1000, Options.DUPLICATE_SKU);
+        assertThat(run.rows, equalTo(List.of(List.of("0", "b", "b"), List.of("0", "c", "c"), List.of("0", "null", "null"))));
+        ExternalSourceExec scan = run.plan.collect(ExternalSourceExec.class).getFirst();
+        assertThat(
+            scan.elementReads(),
+            equalTo(
+                List.of(
+                    new ElementRead(
+                        "items",
+                        List.of(DatasetField.value("sku", DataType.KEYWORD, true), DatasetField.value("qty", DataType.LONG, true))
+                    )
+                )
+            )
+        );
+    }
+
+    /**
+     * A reader that cannot pack elements refuses the request when the operator is built. The plan-time check refuses the
+     * same format earlier; this is what still refuses if that check is bypassed, as it is here by planning with a registry
+     * that holds the Parquet reader and executing with one that does not.
+     */
+    public void testReaderThatCannotPackElementsRefusesAtRuntime() throws IOException {
+        Map<String, byte[]> dir = new LinkedHashMap<>();
+        write(dir, "a.parquet", WITH_ITEMS, 0, WORKED_EXAMPLE, 100);
+        UnsupportedOperationException e = expectThrows(
+            UnsupportedOperationException.class,
+            () -> run(dir, Query.EXPAND, 1000, Options.READER_WITHOUT_ELEMENTS)
+        );
+        assertThat(e.getMessage(), equalTo("format [parquet] cannot read the elements of [items]"));
     }
 
     public void testParentFilterIsPushedToTheScan() throws IOException {
@@ -230,13 +351,30 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
     private enum Query {
         EXPAND,
         FILTERED_EXPAND,
-        NO_EXPAND
+        NO_EXPAND,
+        TWO_EXPANDS,
+        EXPAND_WITHOUT_CHILDREN
+    }
+
+    private enum Options {
+        /** The fragment's file list, read file by file through the schema adaptation. */
+        FILE_LIST,
+        /** Splits from the production split discovery, as a data node is handed them. */
+        SPLITS,
+        /** Executed with a reader under the Parquet format name that cannot pack elements. */
+        READER_WITHOUT_ELEMENTS,
+        /** {@link Query#EXPAND} with a second child of path {@code sku}, output as {@code id, items.sku, items.sku}. */
+        DUPLICATE_SKU
     }
 
     private record Run(PhysicalPlan plan, List<List<String>> rows, List<Integer> pageSizes) {}
 
     /** Plans {@code query} over the Parquet files in {@code dir} as the data node does, and runs it with real drivers. */
     private Run run(Map<String, byte[]> dir, Query query, int pageSize) throws IOException {
+        return run(dir, query, pageSize, Options.FILE_LIST);
+    }
+
+    private Run run(Map<String, byte[]> dir, Query query, int pageSize, Options options) throws IOException {
         StorageProviderRegistry storage = new StorageProviderRegistry(Settings.EMPTY);
         storage.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> new InMemoryStorage(dir)));
         FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
@@ -260,14 +398,29 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
         String glob = DIR + "*.parquet";
         List<DatasetField> schema = reconciled.unifiedSchema().attributes();
         List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema);
+        FileList fileList = GlobExpander.fileListOf(entries, glob);
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             glob,
             new SimpleSourceMetadata(schema, "parquet", glob),
             output,
-            GlobExpander.fileListOf(entries, glob),
+            fileList,
             reconciled.perFileInfo()
         );
+        List<ExternalSplit> splits = List.of();
+        if (options == Options.SPLITS) {
+            splits = new FileSplitProvider().discoverSplits(
+                new SplitDiscoveryContext(
+                    null,
+                    fileList,
+                    reconciled.perFileInfo(),
+                    Map.of(),
+                    PartitionMetadata.EMPTY,
+                    List.of(),
+                    ExternalSchema.dataAttributesOf(output)
+                )
+            ).splits();
+        }
 
         Attribute id = column(output, "id");
         Attribute items = column(output, "items");
@@ -275,6 +428,28 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
             case EXPAND -> expand(relation, id, items);
             case FILTERED_EXPAND -> expand(new Filter(Source.EMPTY, relation, new GreaterThan(Source.EMPTY, id, literal(1L))), id, items);
             case NO_EXPAND -> new Project(Source.EMPTY, relation, List.of(id, column(output, "name")));
+            case TWO_EXPANDS -> {
+                Attribute sku = new ReferenceAttribute(Source.EMPTY, "items.sku", DataType.KEYWORD);
+                Attribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
+                Attribute label = new ReferenceAttribute(Source.EMPTY, "tags.label", DataType.KEYWORD);
+                NestedExpand inner = new NestedExpand(
+                    Source.EMPTY,
+                    relation,
+                    null,
+                    "items",
+                    List.of(sku, qty),
+                    List.of("sku", "qty"),
+                    items
+                );
+                Attribute tags = column(output, "tags");
+                NestedExpand outer = new NestedExpand(Source.EMPTY, inner, null, "tags", List.of(label), List.of("label"), tags);
+                yield new Project(Source.EMPTY, outer, List.of(id, sku, qty, label));
+            }
+            case EXPAND_WITHOUT_CHILDREN -> new Project(
+                Source.EMPTY,
+                new NestedExpand(Source.EMPTY, relation, null, "items", List.of(), List.of(), items),
+                List.of(id)
+            );
         };
 
         Configuration configuration = EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put("page_size", pageSize).build()));
@@ -286,8 +461,12 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
             new FragmentExec(plan),
             SearchStats.EMPTY,
             formats,
+            splits,
             null
         );
+        if (options == Options.DUPLICATE_SKU) {
+            local = duplicateSku(local, formats);
+        }
         ConcurrentLinkedQueue<List<String>> rows = new ConcurrentLinkedQueue<>();
         ConcurrentLinkedQueue<Integer> pageSizes = new ConcurrentLinkedQueue<>();
         OutputExec root = new OutputExec(local, page -> {
@@ -298,6 +477,12 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
                 page.releaseBlocks();
             }
         });
+        if (options == Options.READER_WITHOUT_ELEMENTS) {
+            FormatReaderRegistry plain = new FormatReaderRegistry(new DecompressionCodecRegistry());
+            plain.registerLazy("parquet", (settings, blockFactory) -> new ReaderWithoutElements(), Settings.EMPTY, null);
+            plain.registerExtension(".parquet", "parquet");
+            files = new FileSourceFactory(storage, plain, new DecompressionCodecRegistry(), Settings.EMPTY);
+        }
         OperatorFactoryRegistry operators = new OperatorFactoryRegistry(Map.of("parquet", files), Map.of(), Runnable::run);
         LocalExecutionPlanner.LocalExecutionPlan executable = planner(configuration, operators).plan(
             "test",
@@ -310,6 +495,52 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
         List<Driver> drivers = executable.createDrivers("test");
         new TestDriverRunner().run(drivers);
         return new Run(local, new ArrayList<>(rows), new ArrayList<>(pageSizes));
+    }
+
+    /**
+     * Rewrites the planned {@link Query#EXPAND} to output {@code id, items.sku, items.sku}, the second from its own child of
+     * path {@code sku}, and stamps the scan again from scratch.
+     */
+    private static PhysicalPlan duplicateSku(PhysicalPlan local, FormatReaderRegistry formats) {
+        Attribute again = new ReferenceAttribute(Source.EMPTY, "items.sku", DataType.KEYWORD);
+        PhysicalPlan rewritten = local.transformUp(ExternalSourceExec.class, scan -> scan.withElementReads(List.of()))
+            .transformUp(NestedExpandExec.class, expand -> {
+                List<Attribute> expanded = new ArrayList<>(expand.expanded());
+                expanded.add(again);
+                List<String> paths = new ArrayList<>(expand.paths());
+                paths.add("sku");
+                return new NestedExpandExec(
+                    expand.source(),
+                    expand.child(),
+                    expand.path(),
+                    expanded,
+                    paths,
+                    expand.collection(),
+                    expand.estimatedRowSize()
+                );
+            })
+            .transformUp(ProjectExec.class, project -> {
+                if (project.child() instanceof NestedExpandExec == false) {
+                    return project;
+                }
+                List<NamedExpression> kept = new ArrayList<>();
+                for (NamedExpression projection : project.projections()) {
+                    if (projection.name().equals("id") || projection.name().equals("items.sku")) {
+                        kept.add(projection);
+                    }
+                }
+                kept.add(again);
+                return new ProjectExec(project.source(), project.child(), kept);
+            });
+        LocalPhysicalOptimizerContext context = new LocalPhysicalOptimizerContext(
+            null,
+            null,
+            null,
+            FoldContext.small(),
+            null,
+            new ExternalOptimizerContext(formats)
+        );
+        return new LoadNestedFromDataset().apply(rewritten, context);
     }
 
     /** {@code id, items.sku, items.qty, items}: the expanded rows, with the collection column carried to the output. */
@@ -447,6 +678,14 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
                         }
                     }
                 }
+                if (schema.containsField("tags")) {
+                    int id = firstId + i;
+                    Group tags = row.addGroup("tags");
+                    tags.addGroup("list").addGroup("element").add("label", "t" + id);
+                    if (id % 2 == 1) {
+                        tags.addGroup("list").addGroup("element").add("label", "u" + id);
+                    }
+                }
                 writer.write(row);
             }
         }
@@ -490,6 +729,37 @@ public class NestedExpandDatasetEndToEndTests extends ESTestCase {
                 return 0;
             }
         };
+    }
+
+    /** A reader that keeps the default {@link FormatReader#withElementReads}, which refuses a request. It reads nothing. */
+    private static final class ReaderWithoutElements implements NoConfigFormatReader {
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String formatName() {
+            return "parquet";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public void close() {}
     }
 
     /** The test's files, in memory, under {@link #DIR}. Listing is not needed: the plan carries the file list. */

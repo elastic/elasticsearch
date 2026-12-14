@@ -47,6 +47,8 @@ import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
@@ -58,6 +60,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Plan-rewrite tests for {@link LoadNestedFromDataset}: what it stamps on the scan, which plans it refuses, and that the
@@ -70,10 +73,10 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
     private static final Attribute TAGS = attribute("tags", DataType.UNSUPPORTED);
     private static final Attribute SKU = attribute("items.sku", DataType.KEYWORD);
     private static final Attribute QTY = attribute("items.qty", DataType.INTEGER);
-    /** The request {@link #expandItems} stamps: its children in name order. */
+    /** The request {@link #expandItems} stamps: its children in the order of its paths. */
     private static final ElementRead ITEMS_READ = new ElementRead(
         "items",
-        List.of(DatasetField.value("qty", DataType.INTEGER, true), DatasetField.value("sku", DataType.KEYWORD, true))
+        List.of(DatasetField.value("sku", DataType.KEYWORD, true), DatasetField.value("qty", DataType.INTEGER, true))
     );
 
     public void testStampsTheScanWithTheRequestedFields() {
@@ -103,14 +106,18 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
         assertEquals(List.of(ITEMS_READ), scan.elementReads());
     }
 
+    /** A refusal names the command by its query text; a node the planner made has none, and is described. */
     public void testFilterOnTheCollectionIsRefused() {
-        PhysicalPlan filter = new FilterExec(Source.EMPTY, scan(), new IsNotNull(Source.EMPTY, ITEMS));
-        assertRefused(expandItems(filter, ITEMS), "[FilterExec] cannot use [items], which NESTED_EXPAND reads");
+        PhysicalPlan filter = new FilterExec(source("WHERE items IS NOT NULL"), scan(), new IsNotNull(Source.EMPTY, ITEMS));
+        assertRefused(expandItems(filter, ITEMS), "[WHERE items IS NOT NULL] cannot use [items], which NESTED_EXPAND reads");
+        PhysicalPlan synthesized = new FilterExec(Source.EMPTY, scan(), new IsNotNull(Source.EMPTY, ITEMS));
+        assertRefused(expandItems(synthesized, ITEMS), "a command before NESTED_EXPAND cannot use [items], which NESTED_EXPAND reads");
     }
 
     public void testPushedFilterOnTheCollectionIsRefused() {
-        ExternalSourceExec scan = scan().withPushedFilterAndExpressions("pushed", List.of(new IsNotNull(Source.EMPTY, ITEMS)));
-        assertRefused(expandItems(scan, ITEMS), "a filter pushed to [ExternalSourceExec] cannot use [items], which NESTED_EXPAND reads");
+        IsNotNull pushed = new IsNotNull(source("items IS NOT NULL"), ITEMS);
+        ExternalSourceExec scan = scan().withPushedFilterAndExpressions("pushed", List.of(pushed));
+        assertRefused(expandItems(scan, ITEMS), "[items IS NOT NULL] cannot use [items], which NESTED_EXPAND reads");
     }
 
     public void testPushedFilterOnAnotherColumnIsAllowed() {
@@ -121,12 +128,116 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
 
     public void testSecondProjectionOfTheCollectionIsRefused() {
         Alias copy = new Alias(Source.EMPTY, "copy", ITEMS);
-        PhysicalPlan project = new ProjectExec(Source.EMPTY, scan(), List.of(ID, ITEMS, copy));
-        assertRefused(expandItems(project, ITEMS), "[ProjectExec] cannot use [items], which NESTED_EXPAND reads");
+        PhysicalPlan project = new ProjectExec(source("KEEP id, items, copy"), scan(), List.of(ID, ITEMS, copy));
+        assertRefused(expandItems(project, ITEMS), "[KEEP id, items, copy] cannot use [items], which NESTED_EXPAND reads");
     }
 
     public void testTopNBetweenIsRefused() {
-        assertRefused(expandItems(topN(scan()), ITEMS), "[TopNExec] cannot use [items], which NESTED_EXPAND reads");
+        Order order = new Order(Source.EMPTY, ID, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        TopNExec topN = new TopNExec(source("SORT id"), scan(), List.of(order), literal(100), null);
+        assertRefused(expandItems(topN, ITEMS), "[SORT id] cannot use [items], which NESTED_EXPAND reads");
+    }
+
+    /** A node between that defines the expanded column holds no elements the scan could read: refused, not a failed plan. */
+    public void testCollectionDefinedBetweenIsRefused() {
+        Alias defined = new Alias(Source.EMPTY, "items", NAME);
+        EvalExec eval = new EvalExec(source("EVAL items = name"), scan(), List.of(defined));
+        assertRefused(
+            expandItems(eval, defined.toAttribute()),
+            "[EVAL items = name] defines [items], so NESTED_EXPAND cannot read its elements"
+        );
+        expectRefusedReadingTheStamp(expandItems(eval, defined.toAttribute()), "[EVAL items = name] defines [items]");
+
+        Attribute expandedItems = attribute("items", DataType.UNSUPPORTED);
+        MvExpandExec mvExpand = new MvExpandExec(source("MV_EXPAND items"), scan(), ITEMS, expandedItems);
+        assertRefused(expandItems(mvExpand, expandedItems), "[MV_EXPAND items] defines [items], so NESTED_EXPAND cannot read its elements");
+        expectRefusedReadingTheStamp(expandItems(mvExpand, expandedItems), "[MV_EXPAND items] defines [items]");
+    }
+
+    /** Two children of one path read one field: the scan is asked for it once, and both read its slot. */
+    public void testDuplicatePathIsRequestedOnce() {
+        Attribute again = attribute("items.sku", DataType.KEYWORD);
+        NestedExpandExec expand = new NestedExpandExec(
+            Source.EMPTY,
+            scan(),
+            "items",
+            List.of(SKU, QTY, again),
+            List.of("sku", "qty", "sku"),
+            ITEMS,
+            null
+        );
+        NestedExpandExec expanded = (NestedExpandExec) apply(expand);
+        assertEquals(List.of(ITEMS_READ), ((ExternalSourceExec) expanded.child()).elementReads());
+        assertEquals(List.of("sku", "qty"), LoadNestedFromDataset.requestedFields(expanded));
+        assertEquals(ITEMS_READ, LoadNestedFromDataset.stampedRead(expanded));
+    }
+
+    /** One path asked for as two types cannot be one field of the request. */
+    public void testDuplicatePathOfTwoTypesIsRefused() {
+        Attribute asNumber = attribute("items.sku", DataType.INTEGER);
+        NestedExpandExec expand = new NestedExpandExec(
+            Source.EMPTY,
+            scan(),
+            "items",
+            List.of(SKU, asNumber),
+            List.of("sku", "sku"),
+            ITEMS,
+            null
+        );
+        assertRefused(expand, "NESTED_EXPAND cannot read field [sku] of [items] as both [keyword] and [integer]");
+    }
+
+    /** Through a join the column comes from its left side; a column the join adds was read by no dataset scan. */
+    public void testJoinBetween() {
+        ExternalSourceExec lookup = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://b/l.parquet",
+            "parquet",
+            List.of(NAME),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        Attribute joined = attribute("label", DataType.KEYWORD);
+        LookupJoinExec join = new LookupJoinExec(
+            source("LOOKUP JOIN l ON name"),
+            scan(),
+            lookup,
+            List.of(NAME),
+            List.of(NAME),
+            List.of(joined),
+            null
+        );
+        NestedExpandExec expanded = (NestedExpandExec) apply(expandItems(join, ITEMS));
+        LookupJoinExec stampedJoin = (LookupJoinExec) expanded.child();
+        assertEquals(List.of(ITEMS_READ), ((ExternalSourceExec) stampedJoin.left()).elementReads());
+        assertEquals(List.of(), ((ExternalSourceExec) stampedJoin.right()).elementReads());
+        assertEquals(ITEMS_READ, LoadNestedFromDataset.stampedRead(expanded));
+
+        Attribute addedItems = attribute("items", DataType.UNSUPPORTED);
+        LookupJoinExec adds = new LookupJoinExec(
+            source("LOOKUP JOIN l ON name"),
+            scan(),
+            lookup,
+            List.of(NAME),
+            List.of(NAME),
+            List.of(addedItems),
+            null
+        );
+        assertRefused(expandItems(adds, addedItems), "[LOOKUP JOIN l ON name] defines [items], so NESTED_EXPAND cannot read its elements");
+    }
+
+    /** The planner's check: a scan that was never stamped, or stamped for other fields, fails the plan. */
+    public void testStampedReadRefusesAMissingOrDifferentRequest() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> LoadNestedFromDataset.stampedRead(expandItems(scan(), ITEMS))
+        );
+        assertThat(e.getMessage(), equalTo("NESTED_EXPAND of [items] found no element read on the scan below it"));
+        ElementRead other = new ElementRead("items", List.of(DatasetField.value("qty", DataType.INTEGER, true)));
+        NestedExpandExec stampedForOther = expandItems(scan().withElementReads(List.of(other)), ITEMS);
+        e = expectThrows(IllegalStateException.class, () -> LoadNestedFromDataset.stampedRead(stampedForOther));
+        assertThat(e.getMessage(), equalTo("NESTED_EXPAND of [items] reads [sku, qty] but the scan below it reads [qty]"));
     }
 
     /** After the first expand the column is all null, which a second would read as rows without elements. */
@@ -231,6 +342,15 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
 
         AggregateExec overExpand = count(apply(expandItems(withStats, ITEMS)));
         assertSame(overExpand, new PushStatsToExternalSource().apply(overExpand, context()));
+    }
+
+    private static void expectRefusedReadingTheStamp(NestedExpandExec expand, String messagePrefix) {
+        VerificationException e = expectThrows(VerificationException.class, () -> LoadNestedFromDataset.stampedRead(expand));
+        assertThat(e.getMessage(), startsWith(messagePrefix));
+    }
+
+    private static Source source(String text) {
+        return new Source(1, 1, text);
     }
 
     private static void assertRefused(PhysicalPlan plan, String message) {

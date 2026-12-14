@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggre
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -43,6 +44,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.soleHighlight;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.mergedResolution;
 import static org.hamcrest.Matchers.contains;
@@ -385,6 +389,36 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
         assertThat(legacy, instanceOf(ReferenceAttribute.class));
         assertThat(AnalyzedTextExpression.valuesAnalyzerOf(legacy), nullValue());
+    }
+
+    public void testHighlightOnTextExpandedChildUsesTheAnalyzerTheColumnCarries() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        Highlight highlight = soleHighlight(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.note"));
+        assertThat(highlight.fieldMappings(), equalTo(Map.of()));
+        Attribute on = as(highlight.fields().getFirst(), ReferenceAttribute.class);
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(on), equalTo("standard"));
+    }
+
+    public void testHighlightOnCopyOfTextExpandedChildUsesTheAnalyzerTheColumnCarries() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        for (String copy : List.of("RENAME items.note AS s", "EVAL s = items.note")) {
+            Highlight highlight = soleHighlight(
+                nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | " + copy + " | HIGHLIGHT \"a\" ON s")
+            );
+            assertThat(copy, highlight.fieldMappings(), equalTo(Map.of()));
+            assertThat(
+                copy,
+                AnalyzedTextExpression.valuesAnalyzerOf(as(highlight.fields().getFirst(), Attribute.class)),
+                equalTo("standard")
+            );
+        }
+    }
+
+    public void testHighlightOnTextExpandedChildWithUnreportedAnalyzerHasNoAnalyzerToUse() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        Highlight highlight = soleHighlight(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.legacy"));
+        assertThat(highlight.fieldMappings(), equalTo(Map.of()));
+        assertThat(AnalyzedTextExpression.valuesAnalyzerOf(as(highlight.fields().getFirst(), Attribute.class)), nullValue());
     }
 
     public void testNonNativeAggregationOnAnAggregateMetricDoubleChildReadsItsDefaultMetric() {

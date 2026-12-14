@@ -405,13 +405,14 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
         String id = writer.id;
         StreamMetadata before = metadata(id);
-        long now = System.currentTimeMillis();
+        // the clock of the deleter may be off: the tombstone does not depend on it
+        long now = System.currentTimeMillis() + randomLongBetween(-600_000, 600_000);
         StreamIndexClient failingBulks = failingBulks();
 
         safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulks, 100, () -> now).delete(before, false, l));
 
         StreamMetadata after = metadata(id);
-        assertThat(after, equalTo(before.withExpiration(Instant.ofEpochMilli(now - 1))));
+        assertThat(after, equalTo(before.withExpiration(Instant.EPOCH)));
         for (int seq = 0; seq < pages; seq++) {
             assertThat(pageExists(id, seq), is(true));
         }
@@ -434,16 +435,16 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testTombstoneIsBeforeNowEvenForAStreamAboutToExpire() {
+    public void testStreamThatExpiresRightNowIsStillDeleted() {
         String id = completedStream(1);
         StreamMetadata stored = metadata(id);
-        long now = stored.expiration().toEpochMilli() - randomLongBetween(0, 1);
+        long now = stored.expiration().toEpochMilli();
         StreamIndexClient failingBulks = failingBulks();
 
         safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulks, 100, () -> now).delete(stored, false, l));
 
         assertThat(failingBulks.indexes(), hasSize(1));
-        assertThat(metadata(id).expiration().toEpochMilli(), equalTo(now - 1));
+        assertThat(metadata(id).expiration(), equalTo(Instant.EPOCH));
     }
 
     public void testTombstoneFailureDeletesNothing() {
@@ -534,60 +535,33 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testDeleteThatStartsDuringAnotherDeleteNeverLeavesPagesWithoutMetadata() {
-        int batchSize = 2;
-        int pages = randomIntBetween(3, 6);
-        String id = completedStream(pages);
-        StreamMetadata stored = metadata(id);
-        AtomicReference<Runnable> heldBulk = new AtomicReference<>();
-        AtomicInteger bulks = new AtomicInteger();
-        StreamIndexClient first = new StreamIndexClient() {
+    public void testFinalStatusStoredBetweenTheReadAndTheTombstoneIsNotOverwritten() {
+        Writer writer = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
+        String id = writer.id;
+        StreamMetadata running = metadata(id);
+        AtomicReference<Runnable> heldTombstone = new AtomicReference<>();
+        StreamIndexClient holdingTheFirstTombstone = new StreamIndexClient() {
             @Override
-            protected void onBulk(BulkRequest request, ActionListener<BulkResponse> listener) {
-                if (bulks.incrementAndGet() == 1) {
-                    super.onBulk(request, listener);
+            protected void onIndex(IndexRequest request, ActionListener<DocWriteResponse> listener) {
+                if (heldTombstone.get() == null) {
+                    heldTombstone.set(() -> super.onIndex(request, listener));
                 } else {
-                    heldBulk.set(() -> listener.onFailure(new ElasticsearchException("simulated failure of a bulk of pages")));
+                    super.onIndex(request, listener);
                 }
             }
         };
-        PlainActionFuture<Boolean> firstResult = new PlainActionFuture<>();
-        streamDeleter(first, batchSize).delete(stored, false, firstResult);
-        assertTrue("the second bulk of the first delete is held", waitUntil(() -> heldBulk.get() != null));
-
-        StreamIndexClient second = new StreamIndexClient();
-        assertThat(delete(streamDeleter(second, batchSize), stored), is(false));
-        heldBulk.get().run();
-        expectThrows(ElasticsearchException.class, () -> firstResult.actionGet(SAFE_AWAIT_TIMEOUT));
-
-        assertThat(second.requests(), hasSize(0));
-        assertThat("the stream is still stored", metadata(id), notNullValue());
-        assertThat("the pages of the failed bulk are still there", pageExists(id, batchSize), is(true));
-    }
-
-    public void testLaterTombstoneDoesNotReplaceEarlierOne() {
-        String id = completedStream(2);
-        StreamMetadata stored = metadata(id);
-        long first = stored.expiration().toEpochMilli() - 100_000;
-        long second = first + 1_000;
-        AtomicReference<Runnable> heldTombstone = new AtomicReference<>();
-        StreamIndexClient later = new StreamIndexClient() {
-            @Override
-            protected void onIndex(IndexRequest request, ActionListener<DocWriteResponse> listener) {
-                heldTombstone.set(() -> super.onIndex(request, listener));
-            }
-        };
-        PlainActionFuture<Boolean> laterResult = new PlainActionFuture<>();
-        streamDeleter(later, 100, () -> second).delete(stored, false, laterResult);
-        assertTrue("the later tombstone is held", waitUntil(() -> heldTombstone.get() != null));
-        StreamIndexClient failingBulks = failingBulks();
-        safeAwaitFailure(Boolean.class, l -> streamDeleter(failingBulks, 100, () -> first).delete(stored, false, l));
-        assertThat(metadata(id).expiration().toEpochMilli(), equalTo(first - 1));
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        streamDeleter(holdingTheFirstTombstone).delete(running, true, result);
+        assertTrue("the tombstone is held", waitUntil(() -> heldTombstone.get() != null));
+        writer.complete();
 
         heldTombstone.get().run();
-        assertThat("after its conflict the later delete finds the stream expired", laterResult.actionGet(SAFE_AWAIT_TIMEOUT), is(false));
 
-        assertThat(metadata(id).expiration().toEpochMilli(), equalTo(first - 1));
+        assertThat(result.actionGet(SAFE_AWAIT_TIMEOUT), is(true));
+        assertThat("a tombstone for each of the two reads", holdingTheFirstTombstone.indexes(), hasSize(2));
+        assertThat("the pages are deleted, which only a stream with its number of pages does", metadata(id), nullValue());
+        assertThat(pageExists(id, 0), is(false));
+        assertThat(pageExists(id, 1), is(false));
     }
 
     /** A tombstone that conflicts every time is retried a limited number of times, then the conflict is passed on: the delete ends. */

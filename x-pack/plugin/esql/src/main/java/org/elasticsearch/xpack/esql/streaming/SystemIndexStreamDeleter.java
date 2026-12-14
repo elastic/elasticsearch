@@ -35,7 +35,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * <p>
  * Only the metadata knows the expiration and the number of pages of a stream, so it is deleted last:
  * <ol>
- *     <li>Tombstone: the expiration is set to the past, so that readers no longer find the stream while its pages go.</li>
+ *     <li>Tombstone: the expiration is set to the epoch, so that readers no longer find the stream while its pages go.</li>
  *     <li>Pages, in bulks. The delete stops at the first bulk that fails: the pages are on one shard, so the next bulk would most likely
  *     fail too.</li>
  *     <li>Metadata, once every page is gone.</li>
@@ -101,15 +101,13 @@ public class SystemIndexStreamDeleter {
     private void deleteStream(String streamId, boolean rejectedAsRunning, int attemptsLeft, ActionListener<Boolean> listener) {
         SubscribableListener.<SystemIndexStreamReader.StoredStream>newForked(stored -> readStored(streamId, stored))
             .<Boolean>andThen((deleted, stored) -> {
-                // a reader treats a stream as expired when its expiration is before the time of the read, so the tombstone is one
-                // millisecond before now. The same time tells whether the stream has expired, so the tombstone is never later
-                long tombstone = currentTimeMillis.getAsLong() - 1;
-                if (stored == null || stored.metadata().expiration().toEpochMilli() <= tombstone) {
+                // a reader treats a stream as expired when its expiration is before the time of the read
+                if (stored == null || stored.metadata().expiration().toEpochMilli() < currentTimeMillis.getAsLong()) {
                     deleted.onResponse(false);
                 } else if (rejectedAsRunning) {
                     deleted.onFailure(new ElasticsearchStatusException("stream [{}] is still running", RestStatus.CONFLICT, streamId));
                 } else {
-                    deleteStored(stored, tombstone, deleted);
+                    deleteStored(stored, deleted);
                 }
             })
             .addListener(listener.delegateResponse((l, e) -> {
@@ -132,9 +130,9 @@ public class SystemIndexStreamDeleter {
         }));
     }
 
-    private void deleteStored(SystemIndexStreamReader.StoredStream stored, long tombstone, ActionListener<Boolean> listener) {
+    private void deleteStored(SystemIndexStreamReader.StoredStream stored, ActionListener<Boolean> listener) {
         StreamMetadata metadata = stored.metadata();
-        SubscribableListener<Void> tombstoned = SubscribableListener.newForked(l -> tombstone(stored, tombstone, l));
+        SubscribableListener<Void> tombstoned = SubscribableListener.newForked(l -> tombstone(stored, l));
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         if (completion == null) {
             tombstoned.<Boolean>andThen(l -> l.onResponse(true)).addListener(listener);
@@ -146,11 +144,12 @@ public class SystemIndexStreamDeleter {
     }
 
     /**
-     * Sets the expiration of the stream to {@code tombstone}. The write is conditional on the version that was read, so that a concurrent
-     * delete cannot replace an earlier tombstone with a later expiration.
+     * Sets the expiration of the stream to the epoch, which is before the time of any read: a reader finds the stream expired whatever its
+     * clock says, also one that took the time of its read before the tombstone. The write is conditional on the version that was read, so
+     * that it cannot overwrite what another write stored in between, such as the final status of the stream.
      */
-    private void tombstone(SystemIndexStreamReader.StoredStream stored, long tombstone, ActionListener<Void> listener) throws IOException {
-        IndexRequest request = StreamMetadataDocument.indexRequest(stored.metadata().withExpiration(Instant.ofEpochMilli(tombstone)))
+    private void tombstone(SystemIndexStreamReader.StoredStream stored, ActionListener<Void> listener) throws IOException {
+        IndexRequest request = StreamMetadataDocument.indexRequest(stored.metadata().withExpiration(Instant.EPOCH))
             .setIfSeqNo(stored.seqNo())
             .setIfPrimaryTerm(stored.primaryTerm());
         storeClient.index(request, listener.delegateFailureAndWrap((l, response) -> l.onResponse(null)));

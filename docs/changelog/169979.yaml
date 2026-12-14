@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169979
+summary: Read CSV records from bytes when a query keeps few columns
+type: enhancement

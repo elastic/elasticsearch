@@ -497,7 +497,7 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
         assertEquals(3L, reader.bytesRead());
     }
 
-    private static CsvLogicalRecordReader newReader(
+    static CsvLogicalRecordReader newReader(
         String input,
         char quote,
         Charset charset,

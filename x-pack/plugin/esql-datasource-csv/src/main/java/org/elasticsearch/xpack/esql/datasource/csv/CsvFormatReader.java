@@ -92,6 +92,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WithinFileWideningWarnings;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.BufferedReader;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -623,6 +624,14 @@ public class CsvFormatReader implements SegmentableFormatReader {
      */
     private final boolean directBlockEnabled;
 
+    /**
+     * When {@code true} (default), a direct-to-block read that starts on a record finds its records and fields on the
+     * raw bytes with {@link CsvByteRecordScanner} and decodes only the fields it keeps. Controlled by the node setting
+     * {@code esql.external.csv.byte_scan.enabled} via {@link #withByteScanEnabled(boolean)}; turning it off keeps
+     * every direct-to-block read on the decoding {@link CsvLogicalRecordReader}.
+     */
+    private final boolean byteScanEnabled;
+
     public CsvFormatReader(BlockFactory blockFactory) {
         this(
             blockFactory,
@@ -636,6 +645,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             ErrorPolicy.STRICT,
             "",
             "",
+            true,
             true,
             Map.of(),
             false,
@@ -659,6 +669,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             "",
             "",
             true,
+            true,
             Map.of(),
             false,
             false,
@@ -681,6 +692,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             "",
             "",
             true,
+            true,
             Map.of(),
             false,
             false,
@@ -702,6 +714,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         String canonicalConfig,
         String readConfig,
         boolean directBlockEnabled,
+        boolean byteScanEnabled,
         Map<String, String> declaredDateFormats,
         boolean declaredProvenanceBinding,
         boolean headerBindingByProvenance,
@@ -721,6 +734,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -749,6 +763,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         String canonicalConfig,
         String readConfig,
         boolean directBlockEnabled,
+        boolean byteScanEnabled,
         Map<String, String> declaredDateFormats,
         boolean declaredProvenanceBinding,
         boolean headerBindingByProvenance,
@@ -769,6 +784,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         this.canonicalConfig = canonicalConfig;
         this.readConfig = readConfig == null ? "" : readConfig;
         this.directBlockEnabled = directBlockEnabled;
+        this.byteScanEnabled = byteScanEnabled;
         this.declaredDateFormats = declaredDateFormats != null ? Map.copyOf(declaredDateFormats) : Map.of();
         this.declaredProvenanceBinding = declaredProvenanceBinding;
         this.headerBindingByProvenance = headerBindingByProvenance;
@@ -801,6 +817,37 @@ public class CsvFormatReader implements SegmentableFormatReader {
             effectivePolicy,
             canonicalConfig,
             readConfig,
+            enabled,
+            byteScanEnabled,
+            declaredDateFormats,
+            declaredProvenanceBinding,
+            headerBindingByProvenance,
+            configWarnings,
+            multilineFields
+        );
+    }
+
+    /**
+     * Returns a copy of this reader with the byte scan of the direct-to-block path toggled. Threaded from the
+     * {@code esql.external.csv.byte_scan.enabled} node setting at reader-construction time.
+     */
+    public CsvFormatReader withByteScanEnabled(boolean enabled) {
+        if (enabled == byteScanEnabled) {
+            return this;
+        }
+        return new CsvFormatReader(
+            blockFactory,
+            options,
+            format,
+            extensions,
+            resolvedSchema,
+            schemaSampleSize,
+            schemaSampleBytes,
+            schemaMaxFields,
+            effectivePolicy,
+            canonicalConfig,
+            readConfig,
+            directBlockEnabled,
             enabled,
             declaredDateFormats,
             declaredProvenanceBinding,
@@ -1215,6 +1262,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1237,6 +1285,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1260,6 +1309,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1286,6 +1336,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             binding,
             headerBindingByProvenance,
@@ -1312,6 +1363,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             byProvenance,
@@ -1533,6 +1585,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             physicalNameToPattern,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1559,6 +1612,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             newReadConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1586,6 +1640,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1620,6 +1675,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1650,6 +1706,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canonicalConfig,
             readConfig,
             directBlockEnabled,
+            byteScanEnabled,
             declaredDateFormats,
             declaredProvenanceBinding,
             headerBindingByProvenance,
@@ -1731,6 +1788,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             canon,
             result.readConfig,
             result.directBlockEnabled,
+            result.byteScanEnabled,
             result.declaredDateFormats,
             result.declaredProvenanceBinding,
             result.headerBindingByProvenance,
@@ -2683,8 +2741,22 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // Under headerBindingByProvenance the first split reads its header through the escape-aware data reader, as main does
         // (see the header step in the schema block below), so the leading pass is only for the default gate.
         boolean leadingPass = readsLeadingRecordsHere && headerBindingByProvenance == false;
+        // Byte scan: the direct path may read records straight off the bytes instead of through the
+        // decoding reader, provided nothing has read through that reader first (a header, skipped rows, a partial
+        // record); TouchedInputStream records whether anything has.
+        TouchedInputStream byteSource = useDirectBlock
+            && byteScanEnabled
+            && StandardCharsets.UTF_8.equals(options.encoding())
+            && newlineSplitting() == false
+            && CsvByteRecordScanner.supports(
+                options.quoteChar(),
+                options.delimiter(),
+                options.escapeChar(),
+                options.quoting(),
+                recordEscapeAware
+            ) ? new TouchedInputStream(streamAfterBom) : null;
         InputStream capped = (useRecordReaderPath || useDirectBlock)
-            ? streamAfterBom
+            ? (byteSource != null ? byteSource : streamAfterBom)
             : new CsvRecordCappingInputStream(streamAfterBom, context.maxRecordBytes());
         BufferedReader reader = new BufferedReader(new InputStreamReader(capped, options.encoding()), READER_BUFFER_SIZE);
         CsvLogicalRecordReader recordReader = recordEscapeAware
@@ -2908,7 +2980,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
         // Fingerprint is computed lazily in CsvBatchIterator.close() once the schema is resolved
         // (effectiveSchema is often null here for the firstSplit cold-resolve path).
-        return new CsvBatchIterator(
+        CsvBatchIterator batchIterator = new CsvBatchIterator(
             reader,
             recordReader,
             stream,
@@ -2935,6 +3007,39 @@ public class CsvFormatReader implements SegmentableFormatReader {
             context.statsStripeSink(),
             context.informationalWarningSink()
         );
+        if (byteSource != null) {
+            batchIterator.byteSource = byteSource;
+            batchIterator.byteScanMaxRecordBytes = context.maxRecordBytes();
+            batchIterator.byteScanEscapeAware = recordEscapeAware;
+        }
+        return batchIterator;
+    }
+
+    /** Remembers whether anything has read from the stream, so a later reader knows it still starts at the beginning. */
+    static final class TouchedInputStream extends FilterInputStream {
+        boolean touched;
+
+        TouchedInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            touched = true;
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            touched = true;
+            return in.read(b, off, len);
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            touched = true;
+            return super.skip(n);
+        }
     }
 
     /** Discards the leading partial record of a byte-range split; an oversized one fails only a strict read. */
@@ -4680,6 +4785,17 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // the cold error/warning paths can lazily materialize the raw row String without allocating one
         // on the accepted hot path. Set at the top of splitAndConvertDirect for each row.
         private char[] directRecBuf;
+        /** Set by read() when the byte scan may take over the direct path; see {@link #maybeStartByteScan}. */
+        TouchedInputStream byteSource;
+        int byteScanMaxRecordBytes;
+        boolean byteScanEscapeAware;
+        /** Non-null once the direct path reads records off the bytes. */
+        private CsvByteRecordScanner byteScanner;
+        /** The record the walkers see on the byte path: kept fields decoded, skipped fields empty. */
+        private char[] synth = new char[1024];
+        /** {@link #projectedFieldSet} as an array, for the per-field test on the byte path. */
+        private boolean[] projectedMask;
+        private int synthLen;
         private int directRecFrom;
         private int directRecTo;
 
@@ -5003,16 +5119,15 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // inferred end must equal the actual bytes consumed; a mismatch means the offsets are not
             // byte-exact -- safe-miss the whole chunk rather than commit mis-attributed stripes. Data
             // condition, not a bug: no assert.
-            // Both offset sources INFER byte widths from decoded chars: the bulk Jackson path via
+            // Two of the offset sources INFER byte widths from decoded chars: the bulk Jackson path via
             // bulkByteTracker, the record-reader path (bracket / _rowPosition projected) via
-            // CsvLogicalRecordReader's own per-char accounting (recordReader.bytesRead()). On the bulk path
+            // CsvLogicalRecordReader's own per-char accounting (recordReader.bytesRead()). The byte scan
+            // counts the bytes themselves, so its end always matches and malformed UTF-8 does not stop the emit. On the bulk path
             // the tracker read the body (recordReader only consumed the header); on the record-reader path the
             // recordReader read everything, so its bytesRead() is the whole chunk's inferred end. Either way,
             // after this clean full drain the inferred end must equal the actual bytes the CountingInputStream
             // saw; a mismatch means malformed UTF-8 skewed the offsets -- safe-miss.
-            long inferredEndOffset = bulkByteTracker != null
-                ? bulkByteTracker.inferredEndOffset()
-                : splitStartByte + recordReader.bytesRead();
+            long inferredEndOffset = bulkByteTracker != null ? bulkByteTracker.inferredEndOffset() : splitStartByte + directBytesRead();
             if (chunkBytes >= 0 && inferredEndOffset != splitStartByte + chunkBytes) {
                 stripeCaptureDisabled = true;
                 return;
@@ -5296,6 +5411,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 // No accepted rows in the sample under a lenient policy: fall through to the direct loop.
             }
             if (useDirectBlock) {
+                maybeStartByteScan();
                 while (true) {
                     Page page = convertDirectBatchToPage(batchSize);
                     if (directBatchRecordsRead == 0) {
@@ -6207,11 +6323,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@link #DIRECT_SKIP}ped (Jackson-compatible, first-cell-bounded comment detection on the raw
          * {@code char[]}, no row String); a per-record size-cap violation is routed through the error
          * policy and also skipped, mirroring the recovery contract of the String path. The record, when
-         * {@link #DIRECT_DATA}, is exposed via {@code recordReader.recordBuffer()/recordLength()}.
+         * {@link #DIRECT_DATA}, is exposed via {@link #directBuffer()} and {@link #directLength()}.
          */
         private int advanceDirectRecord() throws IOException {
             try {
-                if (recordReader.nextRecord() == false) {
+                if (byteScanner != null) {
+                    if (byteScanner.nextRecord() == false) {
+                        return DIRECT_EOF;
+                    }
+                    buildSyntheticRecord();
+                } else if (recordReader.nextRecord() == false) {
                     return DIRECT_EOF;
                 }
             } catch (CsvRecordTooLargeException e) {
@@ -6223,8 +6344,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 recordCapDropped = true;
                 return DIRECT_SKIP;
             }
-            char[] recBuf = recordReader.recordBuffer();
-            int recLen = recordReader.recordLength();
+            char[] recBuf = directBuffer();
+            int recLen = directLength();
             if (isBlankOrCommentFirstCell(recBuf, 0, recLen, options.commentPrefix(), options.delimiter())) {
                 return DIRECT_SKIP;
             }
@@ -6398,9 +6519,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     directBatchRecordsRead++;
                     totalRowCount++;
                     if (captureStripeOffsets) {
-                        directOffsets[dataIdx] = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
+                        directOffsets[dataIdx] = splitStartByte + directRecordStartByte();
                     }
-                    if (splitAndConvertDirect(recordReader.recordBuffer(), 0, recordReader.recordLength())) {
+                    if (splitAndConvertDirect(directBuffer(), 0, directLength())) {
                         if (captureStripeOffsets) {
                             directSurvived[dataIdx] = true;
                         }
@@ -6443,9 +6564,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     directBatchRecordsRead++;
                     totalRowCount++;
                     if (captureStripeOffsets) {
-                        directOffsets[dataIdx] = splitStartByte + recordReader.bytesRead() - recordReader.lastRecordBytes();
+                        directOffsets[dataIdx] = splitStartByte + directRecordStartByte();
                     }
-                    if (splitAndConvertDirect(recordReader.recordBuffer(), 0, recordReader.recordLength())) {
+                    if (splitAndConvertDirect(directBuffer(), 0, directLength())) {
                         if (useByteHint) {
                             appendStagedRowDeferringByteHint(builders);
                         } else {
@@ -6907,7 +7028,144 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
         /** Lazily materializes the current direct-path record as a String, for cold error/warning paths only. */
         private String directRawLine() {
+            if (byteScanner != null) {
+                return byteScanner.recordText();
+            }
             return new String(directRecBuf, directRecFrom, directRecTo - directRecFrom);
+        }
+
+        private char[] directBuffer() {
+            return byteScanner != null ? synth : recordReader.recordBuffer();
+        }
+
+        private int directLength() {
+            return byteScanner != null ? synthLen : recordReader.recordLength();
+        }
+
+        /** The current record's start, relative to the split, on whichever reader is supplying records. */
+        private long directRecordStartByte() {
+            return byteScanner != null
+                ? byteScanner.bytesRead() - byteScanner.lastRecordBytes()
+                : recordReader.bytesRead() - recordReader.lastRecordBytes();
+        }
+
+        /** The bytes consumed so far, relative to the split, by whichever reader is supplying records. */
+        private long directBytesRead() {
+            return byteScanner != null ? byteScanner.bytesRead() : recordReader.bytesRead();
+        }
+
+        /**
+         * Moves the direct path onto {@link CsvByteRecordScanner} when the stream is still untouched: no header, skipped
+         * rows, partial record or schema sample has been read through the decoding reader, so the bytes start exactly
+         * where the next record does.
+         */
+        private void maybeStartByteScan() {
+            if (byteSource == null || byteScanner != null) {
+                return;
+            }
+            if (byteSource.touched == false) {
+                byteScanner = new CsvByteRecordScanner(
+                    byteSource,
+                    options.quoteChar(),
+                    options.delimiter(),
+                    options.escapeChar(),
+                    options.quoting(),
+                    byteScanEscapeAware,
+                    byteScanMaxRecordBytes,
+                    recordReader.bytesRead(),
+                    CsvByteRecordScanner.DEFAULT_BUFFER_SIZE
+                );
+            }
+            byteSource = null;
+        }
+
+        /**
+         * Builds {@link #synth} from the scanned record: every field the walkers must see is decoded verbatim and every
+         * other field is left empty, so the field count, and so the row width checks, are unchanged. A field is kept
+         * when it is projected, when its bytes could exceed the field cap, and up to the first field with a byte above
+         * space, which is as far as the blank-and-comment check reads. A record with any field that is not
+         * {@link CsvByteRecordScanner#SIMPLE} is copied whole, so its errors and decoding stay the walker's.
+         */
+        private void buildSyntheticRecord() {
+            final CsvByteRecordScanner sc = byteScanner;
+            final byte[] b = sc.buffer();
+            final int fc = sc.fieldCount();
+            final char delimChar = options.delimiter();
+            // Decoded chars never outnumber bytes, and the delimiters are record bytes too: one capacity check per record.
+            int need = sc.recordEnd() - sc.recordStart() + 1;
+            if (synth.length < need) {
+                synth = new char[Math.max(synth.length * 2, need)];
+            }
+            boolean[] projected = projectedMask;
+            if (projected == null) {
+                projected = new boolean[sourceIndexBound];
+                for (int k = 0; k < sourceIndexBound; k++) {
+                    projected[k] = projectedFieldSet.get(k);
+                }
+                projectedMask = projected;
+            }
+            if (sc.hasComplexField()) {
+                // The tokenizer may divide such a record differently from the scanner, so it gets every byte of it.
+                synthLen = decodeField(b, sc.recordStart(), sc.recordEnd(), 0);
+                return;
+            }
+            final char[] out = synth;
+            int len = 0;
+            int k = 0;
+            // Leading fields, kept up to and including the first with a byte above space: the blank/comment check reads that far.
+            for (; k < fc; k++) {
+                int s = sc.fieldStart(k);
+                int e = sc.fieldEnd(k);
+                if (k > 0) {
+                    out[len++] = delimChar;
+                }
+                len = decodeField(b, s, e, len);
+                boolean blank = true;
+                for (int p = s; p < e; p++) {
+                    int x = b[p];
+                    if (x < 0 || x > ' ') {
+                        blank = false;
+                        break;
+                    }
+                }
+                if (blank == false) {
+                    k++;
+                    break;
+                }
+            }
+            final int bound = projected.length;
+            final int cap = maxFieldChars;
+            for (; k < fc; k++) {
+                out[len++] = delimChar;
+                if (k < bound && projected[k]) {
+                    len = decodeField(b, sc.fieldStart(k), sc.fieldEnd(k), len);
+                } else {
+                    int s = sc.fieldStart(k);
+                    int e = sc.fieldEnd(k);
+                    if (e - s > cap) {
+                        len = decodeField(b, s, e, len);
+                    }
+                }
+            }
+            synthLen = len;
+        }
+
+        /** Decodes {@code b[s, e)} as UTF-8 onto {@link #synth} at {@code at}; the caller sized it for the whole record. */
+        private int decodeField(byte[] b, int s, int e, int at) {
+            char[] out = synth;
+            int o = at;
+            for (int p = s; p < e; p++) {
+                byte x = b[p];
+                if (x < 0) {
+                    String text = new String(b, s, e - s, StandardCharsets.UTF_8);
+                    int n = text.length();
+                    assert at + n <= out.length : "synthetic record capacity is sized from the record's bytes";
+                    text.getChars(0, n, out, at);
+                    return at + n;
+                }
+                out[o++] = (char) x;
+            }
+            return o;
         }
 
         /**

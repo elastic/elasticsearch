@@ -93,6 +93,18 @@ public class CsvDataSourcePlugin extends Plugin implements DataSourcePlugin {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Node-level toggle for finding CSV/TSV records on the raw bytes. When enabled (default), a direct-to-block read
+     * that starts on a record decodes only the fields the query keeps. Disabling it puts every such read back on the
+     * decoding record reader, which returns the same rows: a safety valve if the byte scan is ever suspected of a
+     * parity regression, short of giving up the direct-to-block path with {@link #CSV_DIRECT_BLOCK_ENABLED}.
+     */
+    public static final Setting<Boolean> CSV_BYTE_SCAN_ENABLED = Setting.boolSetting(
+        "esql.external.csv.byte_scan.enabled",
+        true,
+        Setting.Property.NodeScope
+    );
+
     @Override
     public Set<FormatSpec> formatSpecs() {
         return Set.of(
@@ -118,7 +130,7 @@ public class CsvDataSourcePlugin extends Plugin implements DataSourcePlugin {
      */
     @Override
     public List<Setting<?>> getSettings() {
-        return Federation.isRegistered() ? List.of(CSV_DIRECT_BLOCK_ENABLED) : List.of();
+        return Federation.isRegistered() ? List.of(CSV_DIRECT_BLOCK_ENABLED, CSV_BYTE_SCAN_ENABLED) : List.of();
     }
 
     @Override
@@ -127,11 +139,11 @@ public class CsvDataSourcePlugin extends Plugin implements DataSourcePlugin {
             "csv",
             (s, blockFactory) -> new CsvFormatReader(blockFactory, "csv", List.of(".csv")).withDirectBlockEnabled(
                 CSV_DIRECT_BLOCK_ENABLED.get(s)
-            ).withSchemaMaxFields(ExternalSourceSettings.SCHEMA_MAX_FIELDS.get(s)),
+            ).withByteScanEnabled(CSV_BYTE_SCAN_ENABLED.get(s)).withSchemaMaxFields(ExternalSourceSettings.SCHEMA_MAX_FIELDS.get(s)),
             "tsv",
             (s, blockFactory) -> new CsvFormatReader(blockFactory, CsvFormatOptions.TSV, "tsv", List.of(".tsv")).withDirectBlockEnabled(
                 CSV_DIRECT_BLOCK_ENABLED.get(s)
-            ).withSchemaMaxFields(ExternalSourceSettings.SCHEMA_MAX_FIELDS.get(s))
+            ).withByteScanEnabled(CSV_BYTE_SCAN_ENABLED.get(s)).withSchemaMaxFields(ExternalSourceSettings.SCHEMA_MAX_FIELDS.get(s))
         );
     }
 

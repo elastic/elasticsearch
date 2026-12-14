@@ -8338,6 +8338,165 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals("one flat LIST", 1, provider.listedPrefixes.size());
     }
 
+    public void testFanOutPushesLiteralNamePrefixAndExcludesDecoyKeys() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/2023/010.csv", 10),
+            entry("s3://bucket/data/2023/019.csv", 10), // decoy: matches namePrefix "01", rejected by 01[0-1]*
+            entry("s3://bucket/data/2023/020.csv", 10), // outside namePrefix "01"
+            entry("s3://bucket/data/2024/011.csv", 10),
+            entry("s3://bucket/data/2024/019.csv", 10), // decoy
+            entry("s3://bucket/data/2024/999.csv", 10)  // outside namePrefix "01"
+        );
+        NamePrefixRecordingProvider serial = new NamePrefixRecordingProvider(entries);
+        serial.childrenUnsupported = true;
+        NamePrefixRecordingProvider fanOut = new NamePrefixRecordingProvider(entries);
+
+        String pattern = "s3://bucket/data/*/01[0-1]*.csv";
+        FileList serialResult = expandSync(pattern, serial, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList fanOutResult = expandSync(pattern, fanOut, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+
+        assertEquals(List.of("s3://bucket/data/2023/010.csv", "s3://bucket/data/2024/011.csv"), paths(serialResult));
+        assertEquals(paths(serialResult), paths(fanOutResult));
+        assertEquals(2, fanOut.recordedListCalls.size());
+        for (ListCall call : fanOut.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+            assertTrue(call.recursive());
+        }
+        assertFalse("non-01 key must be excluded by provider namePrefix", fanOut.enumeratedFiles.contains("s3://bucket/data/2023/020.csv"));
+        assertFalse("non-01 key must be excluded by provider namePrefix", fanOut.enumeratedFiles.contains("s3://bucket/data/2024/999.csv"));
+        assertTrue(
+            "decoy 019.csv passes namePrefix and is filtered by matcher",
+            fanOut.enumeratedFiles.contains("s3://bucket/data/2023/019.csv")
+        );
+    }
+
+    public void testFanOutTunnelThroughDepthAndNonPrefixedDirGuard() throws Exception {
+        // 1. Single-child root tunnels through only_region/ -> dirDepth=2 -> literalPrefixAtDepth(2) == "01".
+        List<StorageEntry> tunneledEntries = List.of(
+            entry("s3://bucket/data/only_region/sub_a/01a.csv", 10),
+            entry("s3://bucket/data/only_region/sub_a/99a.csv", 10),
+            entry("s3://bucket/data/only_region/sub_b/01b.csv", 10),
+            entry("s3://bucket/data/only_region/sub_b/99b.csv", 10)
+        );
+        NamePrefixRecordingProvider tunneledProvider = new NamePrefixRecordingProvider(tunneledEntries);
+        FileList tunneled = expandSync(
+            "s3://bucket/data/*/sub_*/01*.csv",
+            tunneledProvider,
+            null,
+            HIVE_ON,
+            MAX,
+            MAX,
+            MAX,
+            MAX,
+            4,
+            () -> false
+        );
+        assertEquals(List.of("s3://bucket/data/only_region/sub_a/01a.csv", "s3://bucket/data/only_region/sub_b/01b.csv"), paths(tunneled));
+        assertEquals(2, tunneledProvider.recordedListCalls.size());
+        for (ListCall call : tunneledProvider.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+        }
+        assertFalse(tunneledProvider.enumeratedFiles.contains("s3://bucket/data/only_region/sub_a/99a.csv"));
+
+        // 2. Non-prefixed child directories (shorter and longer than rootPrefixStr) fall back safely to namePrefix="".
+        StorageProvider nonPrefixedDirsProvider = new TreeStubProvider(List.of()) {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return new StorageChildren(
+                    List.of(),
+                    List.of(StoragePath.of("s3://b/x"), StoragePath.of("s3://other-bucket/very/long/root/sub"))
+                );
+            }
+        };
+        List<GlobExpander.Slot> nonPrefixedSlots = GlobExpander.buildFanOutSlots(
+            nonPrefixedDirsProvider,
+            StoragePath.of("s3://bucket/very/long/root/"),
+            "*/01*.csv",
+            MAX,
+            new AtomicInteger()
+        );
+        assertNotNull(nonPrefixedSlots);
+        assertEquals(2, nonPrefixedSlots.size());
+        for (GlobExpander.Slot slot : nonPrefixedSlots) {
+            GlobExpander.Slot.Folder folder = (GlobExpander.Slot.Folder) slot;
+            assertEquals("", folder.namePrefix());
+        }
+
+        List<StorageEntry> nonPrefixedEntries = List.of(entry("s3://b/x/01a.csv", 10), entry("s3://b/y/01b.csv", 10));
+        NamePrefixRecordingProvider nonPrefixedExpand = new NamePrefixRecordingProvider(nonPrefixedEntries) {
+            @Override
+            public StorageChildren listChildren(StoragePath prefix, int limit) {
+                return new StorageChildren(List.of(), List.of(StoragePath.of("s3://b/x"), StoragePath.of("s3://b/y")));
+            }
+        };
+        String nonPrefixedPattern = "s3://bucket/very/long/root/**" + "/01*.csv";
+        FileList nonPrefixedResult = expandSync(nonPrefixedPattern, nonPrefixedExpand, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(List.of("s3://b/x/01a.csv", "s3://b/y/01b.csv"), paths(nonPrefixedResult));
+        assertEquals(2, nonPrefixedExpand.recordedListCalls.size());
+        for (ListCall call : nonPrefixedExpand.recordedListCalls) {
+            assertEquals("", call.namePrefix());
+        }
+    }
+
+    public void testFanOutGlobstarFallbackAndPreGlobstarPrefixPushdown() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/2023/sub_a/nested/x.csv", 10),
+            entry("s3://bucket/data/2023/other/nested/x.csv", 10),
+            entry("s3://bucket/data/2024/sub_b/x.csv", 10),
+            entry("s3://bucket/data/2024/other/x.csv", 10),
+            entry("s3://bucket/data/2023/01a.csv", 10),
+            entry("s3://bucket/data/2024/nested/01b.csv", 10)
+        );
+
+        // 1. Globstar at or before dirDepth -> namePrefix == ""
+        for (String pattern : List.of("s3://bucket/data/**" + "/01*.csv", "s3://bucket/data/*/**" + "/01*.csv")) {
+            NamePrefixRecordingProvider provider = new NamePrefixRecordingProvider(entries);
+            FileList result = expandSync(pattern, provider, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+            assertEquals(List.of("s3://bucket/data/2023/01a.csv", "s3://bucket/data/2024/nested/01b.csv"), paths(result));
+            assertEquals(2, provider.recordedListCalls.size());
+            for (ListCall call : provider.recordedListCalls) {
+                assertEquals("", call.namePrefix());
+            }
+        }
+
+        // 2. Globstar AFTER dirDepth -> depth 1 still pushes namePrefix == "sub_"
+        NamePrefixRecordingProvider preGlobstar = new NamePrefixRecordingProvider(entries);
+        String preGlobstarPattern = "s3://bucket/data/*/sub_*/**" + "/x.csv";
+        FileList preGlobstarResult = expandSync(preGlobstarPattern, preGlobstar, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(List.of("s3://bucket/data/2023/sub_a/nested/x.csv", "s3://bucket/data/2024/sub_b/x.csv"), paths(preGlobstarResult));
+        assertEquals(2, preGlobstar.recordedListCalls.size());
+        for (ListCall call : preGlobstar.recordedListCalls) {
+            assertEquals("sub_", call.namePrefix());
+            assertTrue(call.recursive());
+        }
+        assertFalse(preGlobstar.enumeratedFiles.contains("s3://bucket/data/2023/other/nested/x.csv"));
+        assertFalse(preGlobstar.enumeratedFiles.contains("s3://bucket/data/2024/other/x.csv"));
+    }
+
+    public void testFanOutTrailingSlashEmptySegmentDepth() throws Exception {
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/region//zone_a/01a.csv", 10),
+            entry("s3://bucket/data/region//zone_a/99a.csv", 10),
+            entry("s3://bucket/data/region//zone_b/01b.csv", 10),
+            entry("s3://bucket/data/region//zone_b/99b.csv", 10)
+        );
+        NamePrefixRecordingProvider serial = new NamePrefixRecordingProvider(entries);
+        serial.childrenUnsupported = true;
+        NamePrefixRecordingProvider fanOut = new NamePrefixRecordingProvider(entries);
+        fanOut.trailingSlashDirectories = true;
+
+        String pattern = "s3://bucket/data/*/*/zone_*/01*.csv";
+        FileList serialResult = expandSync(pattern, serial, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList fanOutResult = expandSync(pattern, fanOut, null, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+
+        assertEquals(List.of("s3://bucket/data/region//zone_a/01a.csv", "s3://bucket/data/region//zone_b/01b.csv"), paths(serialResult));
+        assertEquals(paths(serialResult), paths(fanOutResult));
+        assertEquals(2, fanOut.recordedListCalls.size());
+        for (ListCall call : fanOut.recordedListCalls) {
+            assertEquals("01", call.namePrefix());
+        }
+    }
+
     /**
      * Calls {@link GlobExpander#expandAsync} synchronously by providing a {@link PlainActionFuture} and a direct
      * executor. Exceptions from the expansion are re-thrown with their original type (RuntimeException direct,
@@ -9241,8 +9400,59 @@ public class GlobExpanderTests extends ESTestCase {
      * walk's whole point is what is NOT in {@code enumeratedFiles}. {@code listObjects} behaves like S3's:
      * prefix-based and effectively recursive.
      */
+    private record ListCall(String prefix, String namePrefix, boolean recursive) {}
+
+    private static class NamePrefixRecordingProvider extends TreeStubProvider {
+        final List<ListCall> recordedListCalls = Collections.synchronizedList(new ArrayList<>());
+
+        NamePrefixRecordingProvider(List<StorageEntry> allEntries) {
+            super(allEntries);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
+            return listObjects(prefix, "", recursive);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath directory, String namePrefix, boolean recursive) throws IOException {
+            String p = withTrailingSlash(directory.toString());
+            String lead = namePrefix == null ? "" : namePrefix;
+            listedPrefixes.add(p);
+            recordedListCalls.add(new ListCall(p, lead, recursive));
+            List<StorageEntry> under = new ArrayList<>();
+            for (StorageEntry e : allEntries) {
+                String path = e.path().toString();
+                if (path.startsWith(p) == false) {
+                    continue;
+                }
+                if (lead.isEmpty() || path.substring(p.length()).startsWith(lead)) {
+                    under.add(e);
+                }
+            }
+            Iterator<StorageEntry> it = under.iterator();
+            return new StorageIterator() {
+                @Override
+                public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override
+                public StorageEntry next() {
+                    StorageEntry e = it.next();
+                    enumeratedFiles.add(e.path().toString());
+                    keysPulled.merge(p, 1, Integer::sum);
+                    return e;
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+    }
+
     private static class TreeStubProvider implements StorageProvider {
-        private final List<StorageEntry> allEntries;
+        protected final List<StorageEntry> allEntries;
         final List<String> listedPrefixes = Collections.synchronizedList(new ArrayList<>());
         final List<String> childListedPrefixes = Collections.synchronizedList(new ArrayList<>());
         final List<String> enumeratedFiles = Collections.synchronizedList(new ArrayList<>());
@@ -9282,7 +9492,7 @@ public class GlobExpanderTests extends ESTestCase {
             return listsInKeyOrder;
         }
 
-        private static String withTrailingSlash(String prefix) {
+        protected static String withTrailingSlash(String prefix) {
             return prefix.endsWith("/") ? prefix : prefix + "/";
         }
 

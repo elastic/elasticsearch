@@ -204,7 +204,7 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
         };
         final List<Integer> expected = new ArrayList<>();
         for (int doc = 0; doc < MAX_DOC; doc++) {
-            final List<String> slots = stringSlots(field, doc);
+            final List<String> slots = stringSlots(version, field, doc);
             if (slots != null && slots.stream().anyMatch(s -> s != null && inRange.test(s))) {
                 expected.add(doc);
             }
@@ -269,7 +269,7 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
         );
         try (DocValuesConsumer consumer = format.fieldsConsumer(state)) {
             for (String field : STRING_FIELDS) {
-                consumer.addBinaryField(fieldInfos().fieldInfo(field), payloads(doc -> stringPayload(stringSlots(field, doc))));
+                consumer.addBinaryField(fieldInfos().fieldInfo(field), payloads(doc -> stringPayload(stringSlots(version, field, doc))));
             }
             consumer.addBinaryField(fieldInfos().fieldInfo(LONG), payloads(ColumnarFormatVersionRoundTripTests::longPayload));
         }
@@ -290,8 +290,12 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
         );
     }
 
-    /** The slots of string document {@code doc}, or null for no value. */
-    private static List<String> stringSlots(String field, int doc) {
+    /**
+     * The slots of string document {@code doc} in {@code version}, or null for no value. Without null slots, the nulls are
+     * dropped, and a document of only nulls or an empty array has no value.
+     */
+    private static List<String> stringSlots(FormatVersion version, String field, int doc) {
+        final boolean nullSlots = ColumnarTestUtils.LAST_VERSION_WITH_NULL_SLOTS.onOrAfter(version);
         return switch (field) {
             // One value a document in ascending order, so the column is read on its sorted path.
             case PLAIN_SKIP -> doc % 4 == 0 ? null : List.of(sortedValue(doc).utf8ToString());
@@ -300,20 +304,20 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
                 case 0 -> null;
                 case 1 -> List.of("value-" + doc % 5);
                 case 2 -> List.of("");
-                case 3 -> List.of();
+                case 3 -> nullSlots ? List.of() : null;
                 case 4 -> List.of("b", "a", "b");
-                case 5 -> Arrays.asList((String) null);
-                case 6 -> Arrays.asList("x", null, "", "y");
+                case 5 -> nullSlots ? Arrays.asList((String) null) : null;
+                case 6 -> nullSlots ? Arrays.asList("x", null, "", "y") : List.of("x", "", "y");
                 default -> List.of("value-" + (doc + 1) % 5);
             };
             case PLAIN -> switch (doc % 8) {
                 case 0 -> null;
                 case 1 -> List.of("value-" + doc % 5);
                 case 2 -> List.of("");
-                case 3 -> List.of();
+                case 3 -> nullSlots ? List.of() : null;
                 case 4 -> List.of("b", "a", "b");
-                case 5 -> Arrays.asList((String) null);
-                case 6 -> Arrays.asList("x", null, "", "y");
+                case 5 -> nullSlots ? Arrays.asList((String) null) : null;
+                case 6 -> nullSlots ? Arrays.asList("x", null, "", "y") : List.of("x", "", "y");
                 default -> List.of("a-longer-value-" + doc);
             };
             default -> throw new IllegalArgumentException("not a string field [" + field + "]");
@@ -358,7 +362,7 @@ public class ColumnarFormatVersionRoundTripTests extends ESTestCase {
         }
         final Map<Integer, List<String>> expected = new HashMap<>();
         for (int doc = 0; doc < MAX_DOC; doc++) {
-            final List<String> slots = stringSlots(field, doc);
+            final List<String> slots = stringSlots(version, field, doc);
             if (slots != null) {
                 expected.put(doc, slots);
             }

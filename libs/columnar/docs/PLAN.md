@@ -93,6 +93,10 @@ The direction, the decisions that constrain it, and the build order. Update as d
   with); DICTIONARY reserves ordinal zero for null, shifting all terms to ordinal one and above, so nothing null reaches the dictionary
   or the escape store and a null lies in no term's ordinal range. The null-slot count is shared in the
   column metadata — a merge reads it off each input and the layout is not chosen until after the count.
+- From `FormatVersion.VERSION_NO_NULL_SLOTS` a string column holds no null slot: the integration drops
+  nulls before they reach the codec, the metadata records no null count, and the null length code and
+  null ordinal stay reserved but are never written. An index writes every segment in one version, so a
+  merge never meets an older input's null slots; writing one throws. Older versions are still read.
 
 ## Next
 

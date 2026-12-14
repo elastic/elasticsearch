@@ -229,14 +229,14 @@ public class AttachmentProcessorBreakerTests extends ESTestCase {
     }
 
     /**
-     * The breaker counts trips by the category of the charge that tripped it, so attachment rejections show up under their own
-     * category. Also checks that every release was labeled like its charge, so the held memory of the category is back to zero.
+     * Only the attachment processor charges the request breaker in these tests, so its trips are the attachment rejections. Also
+     * checks that every release was labeled like its charge, so the held memory of the attachment category is back to zero.
      */
     private void assertRejections(long expected) {
         long rejections = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.LONG_COUNTER, CircuitBreakerMetrics.ES_BREAKER_TRIP_COUNT_TOTAL)
             .stream()
-            .filter(m -> isIngestAttachment(m) && CircuitBreaker.REQUEST.equals(m.attributes().get(CIRCUIT_BREAKER_TYPE_ATTRIBUTE)))
+            .filter(m -> CircuitBreaker.REQUEST.equals(m.attributes().get(CIRCUIT_BREAKER_TYPE_ATTRIBUTE)))
             .mapToLong(Measurement::getLong)
             .sum();
         assertThat(rejections, equalTo(expected));
@@ -273,9 +273,12 @@ public class AttachmentProcessorBreakerTests extends ESTestCase {
         return Base64.getEncoder().encodeToString(bytes);
     }
 
-    /** Space-separated ASCII words, exactly {@code chars} long and without whitespace at either end. */
+    /**
+     * Space-separated ASCII words, exactly {@code chars} long and without whitespace at either end. Starts with a fixed word, because
+     * Tika detects the type from the first bytes and random letters can match a file signature, such as {@code MZ} for executables.
+     */
     private static String text(int chars) {
-        StringBuilder sb = new StringBuilder(chars);
+        StringBuilder sb = new StringBuilder(chars).append("Text ");
         while (sb.length() < chars) {
             sb.append(randomAlphaOfLengthBetween(1, 10)).append(' ');
         }

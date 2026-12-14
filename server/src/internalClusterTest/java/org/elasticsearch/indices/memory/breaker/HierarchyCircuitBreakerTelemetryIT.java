@@ -34,8 +34,6 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.BREAKER_METRIC_TYPE_ATTRIBUTE;
-import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CATEGORY_UNCATEGORIZED;
-import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE;
 import static org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE;
 import static org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_LIMIT_SETTING;
 import static org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_OVERHEAD_SETTING;
@@ -109,12 +107,7 @@ public class HierarchyCircuitBreakerTelemetryIT extends ESIntegTestCase {
             // and we only assert the breaker tripped at least once.
             assertThat(measurement.getLong(), Matchers.greaterThanOrEqualTo(1L));
             assertThat(measurement.value().longValue(), Matchers.greaterThanOrEqualTo(1L));
-            assertThat(
-                measurement.attributes(),
-                Matchers.equalTo(
-                    Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, "inflight_requests", CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE, CATEGORY_UNCATEGORIZED)
-                )
-            );
+            assertThat(measurement.attributes(), Matchers.equalTo(Map.of(CIRCUIT_BREAKER_TYPE_ATTRIBUTE, "inflight_requests")));
             assertThat(measurement.isLong(), Matchers.equalTo(true));
             return;
         }

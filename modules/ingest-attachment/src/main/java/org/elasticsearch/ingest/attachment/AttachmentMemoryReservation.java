@@ -17,7 +17,7 @@ import org.elasticsearch.core.Releasable;
 /**
  * Charges the memory one attachment needs while it is processed to the request circuit breaker,
  * so that an attachment too large for the node gets rejected. Charges are labeled with the
- * {@link ChildMemoryCircuitBreaker#CATEGORY_INGEST_ATTACHMENT} category, so the breaker's metrics attribute held memory and trips to
+ * {@link ChildMemoryCircuitBreaker#CATEGORY_INGEST_ATTACHMENT} category, so the breaker's metrics attribute held memory to
  * attachments.
  * <p>
  * Not thread safe: a reservation belongs to a single execution of the processor.

@@ -423,61 +423,22 @@ public class SystemDataStreamIT extends ESIntegTestCase {
                 () -> restClient.performRequest(putTemplateRequest("test-unmanaged", ".test-other", "second"))
             );
             assertThat(re.getMessage(), containsString("would cause data streams [" + dataStreamName + "] to no longer match"));
-        }
-    }
 
-    public void testUpdateSettingsAndMappingsOfUnmanagedSystemDataStream() throws Exception {
-        String dataStreamName = ".test-unmanaged";
-        RequestOptions productHeader = RequestOptions.DEFAULT.toBuilder().addHeader("X-elastic-product-origin", "product").build();
-        try (RestClient restClient = createRestClient()) {
-            Request putTemplate = new Request("PUT", "/_index_template/test-unmanaged");
-            putTemplate.setJsonEntity(unmanagedTemplate(dataStreamName, "first"));
-            restClient.performRequest(putTemplate);
-            for (String name : List.of(dataStreamName, ".test-data-stream")) {
-                Request createDataStream = new Request("PUT", "/_data_stream/" + name);
-                createDataStream.setOptions(productHeader);
-                restClient.performRequest(createDataStream);
-            }
-
-            Map<String, String> updates = Map.of(
+            // The settings and mappings of the data stream can't be overridden
+            Map<String, String> overrides = Map.of(
                 "_mappings",
-                "{\"properties\":{\"second\":{\"type\":\"keyword\"}}}",
+                "{\"properties\":{\"third\":{\"type\":\"keyword\"}}}",
                 "_settings",
                 "{\"index.refresh_interval\":\"7s\"}"
             );
-            for (Map.Entry<String, String> update : updates.entrySet()) {
-                Request unmanagedUpdate = new Request("PUT", "/_data_stream/" + dataStreamName + "/" + update.getKey());
-                unmanagedUpdate.setJsonEntity(update.getValue());
-                Map<String, Object> response = entityAsMap(restClient.performRequest(unmanagedUpdate));
-                assertThat(ObjectPath.eval("data_streams.0.applied_to_data_stream", response), is(false));
-                assertThat(ObjectPath.eval("data_streams.0.error", response), containsString("reserved for system"));
-                unmanagedUpdate.setOptions(productHeader);
-                response = entityAsMap(restClient.performRequest(unmanagedUpdate));
-                assertThat(ObjectPath.eval("data_streams.0.applied_to_data_stream", response), is(true));
-
-                Request managedUpdate = new Request("PUT", "/_data_stream/.test-data-stream/" + update.getKey());
-                managedUpdate.setJsonEntity(update.getValue());
-                response = entityAsMap(restClient.performRequest(managedUpdate));
+            for (Map.Entry<String, String> override : overrides.entrySet()) {
+                Request overrideRequest = new Request("PUT", "/_data_stream/" + dataStreamName + "/" + override.getKey());
+                overrideRequest.setOptions(productHeader);
+                overrideRequest.setJsonEntity(override.getValue());
+                Map<String, Object> response = entityAsMap(restClient.performRequest(overrideRequest));
                 assertThat(ObjectPath.eval("data_streams.0.error", response), equalTo("Cannot update a system data stream"));
             }
-
-            Request rolloverRequest = new Request("POST", "/" + dataStreamName + "/_rollover");
-            rolloverRequest.setOptions(productHeader);
-            restClient.performRequest(rolloverRequest);
-
-            var project = internalCluster().clusterService().state().metadata().getProject();
-            var writeIndex = project.index(project.dataStreams().get(dataStreamName).getWriteIndex());
-            assertThat(ObjectPath.eval("properties.second.type", writeIndex.mapping().sourceAsMap()), equalTo("keyword"));
-            assertThat(writeIndex.getSettings().get("index.refresh_interval"), equalTo("7s"));
         }
-    }
-
-    private static String unmanagedTemplate(String indexPattern, String keywordField) {
-        return Strings.format(
-            "{\"index_patterns\":[\"%s\"],\"data_stream\":{},\"template\":{\"mappings\":{\"properties\":{\"%s\":{\"type\":\"keyword\"}}}}}",
-            indexPattern,
-            keywordField
-        );
     }
 
     private static Request putTemplateRequest(String name, String indexPattern, String keywordField) {

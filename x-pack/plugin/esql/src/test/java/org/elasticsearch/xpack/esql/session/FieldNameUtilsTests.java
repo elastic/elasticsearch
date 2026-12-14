@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
+import org.elasticsearch.xpack.esql.session.EsqlSession.PreAnalysisResult;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -107,6 +108,13 @@ public class FieldNameUtilsTests extends ESTestCase {
         String query = "from test | where nested_any(items, true) | keep id";
         assertFieldNames(query, Set.of("id", "id.*", "items", "items.*", "_index"));
         assertThat(nestedScope(query), is(true));
+    }
+
+    public void testNestedPredicateIsNotNestedScopedWhenNestedAnyIsUnknown() {
+        PreAnalysisResult result = resolveFieldNames("from test | where nested_any(items.price > 1) | keep id", false);
+        PreAnalysisResult otherFunction = resolveFieldNames("from test | where other(items.price > 1) | keep id", false);
+        assertThat(result.nestedScope(), is(false));
+        assertThat(result.fieldNames(), equalTo(otherFunction.fieldNames()));
     }
 
     public void testAQueryWithoutNestedPredicatesIsNotNestedScoped() {
@@ -4903,7 +4911,7 @@ public class FieldNameUtilsTests extends ESTestCase {
         List<Expression> groupings = List.of(gender);
         List<NamedExpression> aggregates = List.of(new Alias(Source.EMPTY, "m", max), gender);
         Aggregate agg = new Aggregate(Source.EMPTY, eval, groupings, aggregates);
-        return FieldNameUtils.resolveFieldNames(agg, false, includePrefixFields).fieldNames();
+        return FieldNameUtils.resolveFieldNames(agg, false, includePrefixFields, true).fieldNames();
     }
 
     /**
@@ -4922,7 +4930,7 @@ public class FieldNameUtilsTests extends ESTestCase {
         branches.put("v", new ViewSubquery(Source.EMPTY, viewBody, "v"));
         branches.put("v#shadow", new ViewShadowRelation(Source.EMPTY, "v", LinkedIndexPattern.Kind.OPTIONAL, "v"));
         BranchPlan plan = new BranchPlan(Source.EMPTY, branches, Map.of("v", BranchIdentity.view("v")), List.of());
-        assertThat(FieldNameUtils.resolveFieldNames(plan, false, includePrefixFields).fieldNames(), equalTo(ALL_FIELDS));
+        assertThat(FieldNameUtils.resolveFieldNames(plan, false, includePrefixFields, true).fieldNames(), equalTo(ALL_FIELDS));
     }
 
     public void testDenseVectorFieldNames() {
@@ -4967,14 +4975,18 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     private void assertParentPaths(String query, Set<String> expected) {
         var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
-        var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields);
+        var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields, true);
         assertThat("Parent paths", preAnalysisResult.parentPaths(), equalTo(expected));
         assertThat("Parent paths are requested", preAnalysisResult.fieldNames().containsAll(expected), equalTo(true));
     }
 
     private boolean nestedScope(String query) {
+        return resolveFieldNames(query, true).nestedScope();
+    }
+
+    private PreAnalysisResult resolveFieldNames(String query, boolean nestedAnyKnown) {
         var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
-        return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields).nestedScope();
+        return FieldNameUtils.resolveFieldNames(parsed, false, includePrefixFields, nestedAnyKnown);
     }
 
     private void assertFieldNames(String query, Set<String> expected) {
@@ -4987,7 +4999,7 @@ public class FieldNameUtilsTests extends ESTestCase {
 
     private void assertFieldNames(String query, boolean hasEnriches, Set<String> expected, Set<String> wildCardIndices) {
         var parsed = InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query, false));
-        var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, hasEnriches, includePrefixFields);
+        var preAnalysisResult = FieldNameUtils.resolveFieldNames(parsed, hasEnriches, includePrefixFields, true);
         assertThat("Query-wide field names", preAnalysisResult.fieldNames(), equalTo(expected));
         assertThat("Lookup Indices that expect wildcard lookups", preAnalysisResult.wildcardJoinIndices(), equalTo(wildCardIndices));
     }

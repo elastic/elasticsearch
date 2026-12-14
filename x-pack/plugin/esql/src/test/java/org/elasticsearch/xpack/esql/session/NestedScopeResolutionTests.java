@@ -178,7 +178,7 @@ public class NestedScopeResolutionTests extends ESTestCase {
     }
 
     private static PreAnalysisResult resolveFieldNames(String query) {
-        return FieldNameUtils.resolveFieldNames(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)), false, false);
+        return FieldNameUtils.resolveFieldNames(InSubqueryResolver.resolve(TEST_PARSER.parseQuery(query)), false, false, true);
     }
 
     private void resolveMain(Set<String> fieldNames, boolean includeAllDimensions, boolean nestedScope) {

@@ -16,6 +16,7 @@ import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.FeatureFlag;
@@ -47,6 +48,13 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
     private static final String INDEX = "ne_flag_mismatch";
     private static final int FLAG_ON = 0;
     private static final int FLAG_OFF = 1;
+    private static final List<String> NESTED_CAPABILITIES = List.of(
+        "nested_expand",
+        "nested_runtime_fields",
+        "fn_nested_any",
+        "fn_nested_any_partial_pushdown",
+        "fn_nested_any_three_valued"
+    );
 
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -73,8 +81,7 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
 
     @After
     public void closeNodeClients() throws IOException {
-        flagOn.close();
-        flagOff.close();
+        IOUtils.close(flagOn, flagOff);
     }
 
     public void testNestedRunsOnTheNodeWithTheFlagOnAndIsRejectedOnTheNodeWithTheFlagOff() throws IOException {
@@ -96,16 +103,26 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
 
         assertRejected(flagOff, "FROM " + INDEX + " | NESTED_EXPAND items", "mismatched input 'NESTED_EXPAND'");
         assertRejected(flagOff, "FROM " + INDEX + " | WHERE NESTED_ANY(true)", "Unknown function [NESTED_ANY]");
+        assertRejected(flagOff, "FROM " + INDEX + " | WHERE NESTED_ANY(items.qty > 1)", "Unknown column [items.qty]");
     }
 
     public void testCapabilitiesNeedEveryNodeToHaveTheFlagOn() throws IOException {
-        for (String capability : List.of("nested_expand", "fn_nested_any")) {
-            Request request = new Request("GET", "/_capabilities");
-            request.addParameter("method", "POST");
-            request.addParameter("path", "/_query");
-            request.addParameter("capabilities", capability);
-            assertThat(capability, entityAsMap(client().performRequest(request)).get("supported"), equalTo(false));
+        for (String capability : NESTED_CAPABILITIES) {
+            assertThat(capability, capabilitySupported(flagOn, capability, true), equalTo(true));
+            assertThat(capability, capabilitySupported(flagOff, capability, true), equalTo(false));
+            assertThat(capability, capabilitySupported(flagOn, capability, false), equalTo(false));
         }
+    }
+
+    private static Object capabilitySupported(RestClient node, String capability, boolean localOnly) throws IOException {
+        Request request = new Request("GET", "/_capabilities");
+        request.addParameter("method", "POST");
+        request.addParameter("path", "/_query");
+        request.addParameter("capabilities", capability);
+        if (localOnly) {
+            request.addParameter("local_only", "true");
+        }
+        return entityAsMap(node.performRequest(request)).get("supported");
     }
 
     private RestClient nodeClient(int node) throws IOException {
@@ -117,7 +134,7 @@ public class NestedFeatureFlagMismatchIT extends ESRestTestCase {
         Request create = new Request("PUT", "/" + INDEX);
         create.setJsonEntity("""
             {
-              "settings": {"number_of_shards": 2, "number_of_replicas": 0},
+              "settings": {"number_of_shards": 2, "number_of_replicas": 0, "index.routing.allocation.total_shards_per_node": 1},
               "mappings": {"properties": {
                 "id": {"type": "keyword"},
                 "items": {"type": "nested", "properties": {"sku": {"type": "keyword"}, "qty": {"type": "long"}}}

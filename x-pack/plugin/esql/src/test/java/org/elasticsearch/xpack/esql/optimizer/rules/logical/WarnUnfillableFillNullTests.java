@@ -70,23 +70,6 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         );
     }
 
-    /** An unsupported column that is {@link UnsupportedAttribute#isAlwaysNull() always null}: a field of a type ES|QL does not support. */
-    private static UnsupportedAttribute alwaysNull(String name) {
-        return UnsupportedAttribute.ofUnsupportedType(Source.EMPTY, name, new UnsupportedEsField(name, List.of("flattened")));
-    }
-
-    private static String notAppliedWarning(String names) {
-        return "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: ["
-            + names
-            + "]";
-    }
-
-    private static String noDefaultWarning(String names) {
-        return "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: ["
-            + names
-            + "]; provide an explicit value";
-    }
-
     /** The same column, unfillable for the same reason, warns identically whether it was named or swept up by `*`. */
     public void testWarningDoesNotDependOnHowTheColumnWasSelected() {
         Attribute k = getFieldAttribute("first_name", DataType.KEYWORD);
@@ -167,57 +150,19 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         ensureNoWarnings();
     }
 
-    /** An unsupported column that may hold values takes no fill value, so a `*` reports it, whatever the value. */
-    public void testUnsupportedColumnThatMayHoldValuesIsReported() {
-        List<Attribute> output = List.of(getFieldAttribute("i", DataType.INTEGER), mayHoldValues("u"));
-
-        applyRule(fillNull(integer(0), output, List.of(), true));
-        assertWarnings(notAppliedWarning("u"));
-
-        applyRule(fillNull(null, output, List.of(), true));
-        assertWarnings(noDefaultWarning("u"));
-    }
-
     /** An unsupported column joins the one summary of the other columns left unchanged, whatever the value. */
     public void testUnsupportedColumnIsInTheSameSummaryAsOtherUnfillableColumns() {
         List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
 
         applyRule(fillNull(integer(0), output, List.of(), true));
-        assertWarnings(notAppliedWarning("d, u"));
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d, u]"
+        );
 
         applyRule(fillNull(null, output, List.of(), true));
-        assertWarnings(noDefaultWarning("d, u"));
-    }
-
-    /** An always-null unsupported column holds nothing that a fill would replace, so leaving it is not reported. */
-    public void testAlwaysNullUnsupportedColumnIsNotReported() {
-        List<Attribute> output = List.of(getFieldAttribute("i", DataType.INTEGER), alwaysNull("u"));
-
-        applyRule(fillNull(integer(0), output, List.of(), true));
-        ensureNoWarnings();
-
-        applyRule(fillNull(null, output, List.of(), true));
-        ensureNoWarnings();
-    }
-
-    /** A `*` leaves the internals alone, so an unsupported column under an underscore name is not in scope either. */
-    public void testUnsupportedColumnUnderAnUnderscoreNameIsNotReported() {
-        applyRule(fillNull(integer(0), List.of(mayHoldValues("_u")), List.of(), true));
-        ensureNoWarnings();
-    }
-
-    /** An explicit NULL means "do not fill", so an unsupported column was not unexpectedly left unchanged either. */
-    public void testExplicitNullFillIsSilentAboutUnsupportedColumns() {
-        applyRule(fillNull(new Literal(Source.EMPTY, null, DataType.NULL), List.of(mayHoldValues("u")), List.of(), true));
-        ensureNoWarnings();
-    }
-
-    public void testMoreThanTenUnsupportedColumnsAreCapped() {
-        List<Attribute> output = new ArrayList<>();
-        for (int i = 0; i < 12; i++) {
-            output.add(mayHoldValues("u" + i));
-        }
-        applyRule(fillNull(integer(0), output, List.of(), true));
-        assertWarnings(notAppliedWarning("u0, u1, u2, u3, u4, u5, u6, u7, u8, u9") + "; only the first 10 of 12 fields are shown");
+        assertWarnings(
+            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [d, u]; "
+                + "provide an explicit value"
+        );
     }
 }

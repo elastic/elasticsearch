@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167165
+pr: 168703
+summary: Apply the default limit when the main query does not have a LIMIT, even if an IN or JOIN subquery has one
+type: bug

@@ -108,6 +108,10 @@ public class PrometheusLabelsRestAction extends BaseRestHandler {
             matchSelectors
         );
 
-        return channel -> client.execute(EsqlQueryAction.INSTANCE, esqlRequest, PrometheusLabelsResponseListener.create(channel, limit));
+        return channel -> client.execute(
+            EsqlQueryAction.INSTANCE,
+            esqlRequest,
+            PrometheusLabelsResponseListener.create(channel, limit, client.threadPool().getThreadContext())
+        );
     }
 }

@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -207,9 +208,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      */
     protected List<Attribute> refreshedOutput() {
         List<Attribute> merged = mergeColumns(children(), output());
-        List<Attribute> converted = mergesScoreAsMetadata()
-            ? toReferenceAttributesPreservingIds(children(), merged, output())
-            : Expressions.toReferenceAttributesPreservingIds(merged, output());
+        List<Attribute> converted = toReferenceAttributesPreservingIds(children(), merged, output());
         // LOAD_ALL stamps _unmapped_fields; preserve type-conflict UnsupportedAttributes that union-type resolution Eval-null'd in
         // children.
         if (unmappedFieldsAttributeFromChildren() != null) {
@@ -219,11 +218,9 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * Converts the merged columns {@code mergedColumns} into output attributes, preserving the ids of the columns of {@code existingOutput}
-     * ({@link Expressions#toReferenceAttributesPreservingIds}), then re-classes {@code _score} according to {@code branches}, see
-     * {@link #withScoreAttributeFromChildren}. A merge for which {@link #mergesScoreAsMetadata()} is {@code false} must use
-     * {@link Expressions#toReferenceAttributesPreservingIds} directly instead.
-     *
+     * Similar to {@link Expressions#toReferenceAttributesPreservingIds}, except {@code _score} column is converted to
+     * a {@code MetadataAttribute} based on the {@code branches} that produced it.
+
      * @param branches the branches as they will be after this output is installed, which may differ from {@link #children()}
      *                 while the analyzer is still aligning them
      * @param mergedColumns the merged columns to convert into output attributes
@@ -235,13 +232,6 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         List<Attribute> existingOutput
     ) {
         return withScoreAttributeFromChildren(branches, Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput));
-    }
-
-    /**
-     * Whether the merged {@code _score} column should be converted to {@link MetadataAttribute}.
-     */
-    public boolean mergesScoreAsMetadata() {
-        return true;
     }
 
     /**
@@ -462,6 +452,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         Set<String> names = new HashSet<>();
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
+        Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
@@ -478,11 +469,31 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     && attr != NO_FIELDS.getFirst()
                     && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
                     names.add(attr.name());
+                    // The first branch's column stands for all of them, so it is always null only if every branch's column is.
+                    if (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() && notAlwaysNullNames.contains(ua.name())) {
+                        attr = ua.withAlwaysNull(false);
+                    }
                     output.add(attr);
                 }
             }
         }
         return output;
+    }
+
+    /**
+     * The names of the columns that some branch outputs as anything but an {@link UnsupportedAttribute#isAlwaysNull() always null}
+     * unsupported column. A branch without the column supplies {@code null}, so it does not add the name.
+     */
+    private static Set<String> namesNotAlwaysNullInSomeBranch(List<LogicalPlan> subplans) {
+        Set<String> names = new HashSet<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if ((attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    names.add(attr.name());
+                }
+            }
+        }
+        return names;
     }
 
     /**

@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.eql.EqlRequests;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -70,6 +71,7 @@ import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
@@ -225,7 +227,11 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     public EsqlStatement visitStatements(EsqlBaseParser.StatementsContext ctx) {
         List<QuerySetting> settings = new ArrayList<>();
         for (EsqlBaseParser.SetCommandContext setCommandContext : ctx.setCommand()) {
-            settings.add(visitSetCommand(setCommandContext));
+            QuerySetting setting = visitSetCommand(setCommandContext);
+            settings.add(setting);
+            if (anyParamValue() != null && setting.name().equals(QuerySettings.PARAM_ANY_VALUE.name())) {
+                applyAnyParamValueSetting(setting);
+            }
         }
 
         List<LetBinding> letBindings = new ArrayList<>(ctx.letCommand().size());
@@ -240,6 +246,25 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         LogicalPlan query = visitSingleStatement(ctx.singleStatement());
         return new EsqlStatement(query, settings, letBindings);
+    }
+
+    /**
+     * Makes a {@code SET param_any_value} the value of the statement's reserved parameter value, so the last one wins, as it does
+     * when {@link QuerySettings#resolve} folds the settings. The value can come from a parameter: parameters in {@code SET} values are
+     * never taken for the reserved value, so there is no dependency between the two.
+     * A value of another type or an empty one is left as it is: the settings validation rejects it right after the parsing.
+     */
+    private void applyAnyParamValueSetting(QuerySetting setting) {
+        // a list of strings is a keyword literal too
+        if (setting.value() instanceof Literal literal
+            && literal.dataType() == DataType.KEYWORD
+            && literal.value() != null
+            && literal.value() instanceof List<?> == false) {
+            String value = BytesRefs.toString(literal.value());
+            if (value.isEmpty() == false) {
+                anyParamValue(value);
+            }
+        }
     }
 
     @Override
@@ -1027,7 +1052,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         EsqlBaseParser.FieldsContext groupingsCtx,
         EsqlBaseParser.AggFieldsContext aggregatesCtx
     ) {
-        List<NamedExpression> groupings = visitGrouping(groupingsCtx);
+        List<NamedExpression> groupings = visitGrouping(groupingsCtx, aggregatesCtx == null ? 0 : aggregatesCtx.aggField().size());
         List<NamedExpression> aggregates = new ArrayList<>(visitAggFields(aggregatesCtx));
         return ParserUtils.buildStats(source, new ArrayList<>(groupings), aggregates);
     }
@@ -1048,7 +1073,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         List<Alias> aggFields = visitAggFields(ctx.stats);
         List<NamedExpression> aggregates = new ArrayList<>(aggFields);
-        List<NamedExpression> groupings = visitGrouping(ctx.grouping);
+        List<NamedExpression> groupings = visitGrouping(ctx.grouping, aggFields.size());
         aggregates.addAll(groupings);
         return input -> new InlineStats(source, new Aggregate(source, input, new ArrayList<>(groupings), aggregates));
     }
@@ -1291,7 +1316,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         // clause, so to preserve its historical behaviour (_file.* resolvable in WHERE / STATS BY
         // / KEEP) we inject the _file.* names as if the user had written
         // `METADATA _file.path, _file.name, ...`.
-        // ResolveExternalRelations.bindMetadataFields binds them to ExternalMetadataAttributes; the
+        // Analyzer.ResolveExternalRelations binds them to ExternalMetadataAttributes; the
         // EXTERNAL surfacing rule still hides them from default output unless a Keep lists them.
         // There is no schema auto-attach of _file.* on every external source: that leaked
         // columns through DROP / wildcard.
@@ -1457,7 +1482,12 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (ctx.subqueryJoinTarget() != null) {
             return switch (ctx.type.getType()) {
                 case EsqlBaseParser.DEV_JOIN_LEFT -> subqueryJoin(source, JoinTypes.LEFT, ctx.subqueryJoinTarget(), ctx.joinCondition());
-                case EsqlBaseParser.DEV_JOIN_INNER -> subqueryJoin(source, JoinTypes.INNER, ctx.subqueryJoinTarget(), ctx.joinCondition());
+                case EsqlBaseParser.DEV_JOIN_INNER, EsqlBaseParser.DEV_JOIN_BARE -> subqueryJoin(
+                    source,
+                    JoinTypes.INNER,
+                    ctx.subqueryJoinTarget(),
+                    ctx.joinCondition()
+                );
                 default -> throw new AssertionError("the grammar has no [" + ctx.type.getText() + " JOIN] on a subquery");
             };
         }
@@ -1511,8 +1541,9 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2} or {@code INNER JOIN (subquery) ON field1, field2}. Each field
-     * names a column on both sides.
+     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2} or {@code INNER JOIN (subquery) ON field1, field2}, also written
+     * {@code LEFT JOIN} and {@code JOIN}. Each field names a column on both sides. A bare {@code x} in place of the subquery is
+     * short for {@code (FROM x)}, see {@link #fromRelation}.
      */
     private PlanFactory subqueryJoin(
         Source source,
@@ -1520,16 +1551,8 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         EsqlBaseParser.SubqueryJoinTargetContext target,
         EsqlBaseParser.JoinConditionContext condition
     ) {
-        if (target.subquery() == null) {
-            throw new ParsingException(
-                source(target),
-                "{} JOIN requires a subquery, found [{}]; use [(FROM {})] instead",
-                type.joinName(),
-                target.getText(),
-                target.getText()
-            );
-        }
         var expressions = visitList(this, condition.booleanExpression(), Expression.class);
+        rejectAnyParams(expressions, "in a subquery JOIN condition");
         for (Expression expression : expressions) {
             if (expression instanceof UnresolvedAttribute == false) {
                 throw new ParsingException(
@@ -1540,11 +1563,48 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             }
         }
         List<Attribute> joinFields = processFieldBasedJoin(expressions).joinFields();
-        LogicalPlan subquery = visitSubquery(target.subquery());
+        LogicalPlan subquery = target.subquery() != null ? visitSubquery(target.subquery()) : fromRelation(target.indexPattern());
         return p -> new SubqueryJoin(source, p, subquery, new JoinConfig(type, joinFields, joinFields, null));
     }
 
+    /**
+     * The plan of {@code FROM x} for the bare {@code x} of {@code JOIN x}: the relation that {@code FROM x} parses to, except that its
+     * source is just {@code x}. So x resolves as it would there: views, datasets and named subquery names are all substituted for
+     * {@code FROM} relations, wherever they are in the plan.
+     * <p>
+     * Unlike {@code FROM}, x names a single index pattern, view, dataset or named subquery: a quoted list such as {@code "a,b"} is
+     * rejected, and joining more than one takes a subquery, {@code JOIN (FROM a, b)}.
+     */
+    private LogicalPlan fromRelation(EsqlBaseParser.IndexPatternContext ctx) {
+        Source source = source(ctx);
+        String pattern = visitIndexPattern(List.of(ctx));
+        if (pattern.contains(",")) {
+            throw new ParsingException(
+                source,
+                "JOIN target must be one index pattern, view, dataset or named subquery, found [{}]; use [(FROM {})] for a list",
+                source.text(),
+                source.text()
+            );
+        }
+        IndexPattern table = new IndexPattern(source, pattern);
+        return new UnresolvedRelation(source, table, false, emptyList(), null, SourceCommand.FROM);
+    }
+
     private record JoinInfo(List<Attribute> joinFields, List<Expression> joinExpressions) {}
+
+    /**
+     * A join condition is not a filter that can drop a part, as the join keys are what the join is about: a parameter that stands
+     * for "Any" in it is reported with that reason, and not with the error of the condition not being what a join supports.
+     */
+    private void rejectAnyParams(List<Expression> conditions, String where) {
+        for (Expression condition : conditions) {
+            List<Expression> anyParams = condition.collect(AnyParam.class::isInstance);
+            if (anyParams.isEmpty() == false) {
+                AnyParam any = (AnyParam) anyParams.getFirst();
+                throw anyParamError(anyParamValue(), any.source(), any.parameterText(), where);
+            }
+        }
+    }
 
     @Override
     public JoinInfo visitJoinCondition(EsqlBaseParser.JoinConditionContext ctx) {
@@ -1552,6 +1612,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (expressions.isEmpty()) {
             throw new ParsingException(source(ctx), "JOIN ON clause cannot be empty");
         }
+        rejectAnyParams(expressions, "in a LOOKUP JOIN condition");
 
         // Inspect the first expression to determine the type of join (field-based or expression-based)
         // We treat literals as field-based as it is more likely the user was trying to write a field name
@@ -2262,6 +2323,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source, "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source, ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 promqlQuery = s;
             } else {
@@ -2304,6 +2366,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             promqlStartLine,
             promqlStartColumn,
             context.params(),
+            anyParamValue(),
             context.viewName()
         );
 
@@ -2502,6 +2565,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             return param.value().toString();
         } else if (ctx.QUOTED_IDENTIFIER() != null) {
             throw new ParsingException(source(ctx), "Parameter value [{}] must not be a quoted identifier", ctx.getText());
@@ -2526,6 +2590,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 return new IndexPattern(source(ctx), s);
             }

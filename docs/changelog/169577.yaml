@@ -1,0 +1,6 @@
+area: PromQL
+issues:
+ - 167706
+pr: 169577
+summary: Fix PromQL binary operators between aggregations over downsampled indices
+type: bug

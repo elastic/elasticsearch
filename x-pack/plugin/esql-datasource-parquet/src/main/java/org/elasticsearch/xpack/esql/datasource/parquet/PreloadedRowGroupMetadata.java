@@ -411,6 +411,50 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable boolean[] bloomUseful,
         @Nullable List<Set<String>> dictionaryColumns
     ) {
+        return preload(
+            reader,
+            storageObject,
+            predicateColumnPaths,
+            columnIndexPaths,
+            offsetIndexPaths,
+            offsetIndexRowGroupLimit,
+            breaker,
+            ioWatermark,
+            footerBytes,
+            coalescedJoinTimeoutMs,
+            externalIoThreads,
+            dictUseful,
+            bloomUseful,
+            dictionaryColumns,
+            null
+        );
+    }
+
+    /**
+     * Same as the no-mask preload, with an optional row-group admission mask (e.g. footer
+     * pruning) and per-row-group flags for dictionary and bloom pre-warm. When {@code rowGroupMask}
+     * is non-null, any row group with {@code rowGroupMask[i] == false} is excluded from all
+     * group-specific preloads (column/offset indexes, dictionary pages, and bloom filters).
+     *
+     * @param rowGroupMask per-row-group admission mask, or {@code null} for every group
+     */
+    static PreloadedRowGroupMetadata preload(
+        ParquetFileReader reader,
+        StorageObject storageObject,
+        Set<String> predicateColumnPaths,
+        Set<String> columnIndexPaths,
+        Set<String> offsetIndexPaths,
+        int offsetIndexRowGroupLimit,
+        CircuitBreaker breaker,
+        @Nullable ParquetIoWatermark ioWatermark,
+        @Nullable FooterByteCache footerBytes,
+        long coalescedJoinTimeoutMs,
+        int externalIoThreads,
+        @Nullable boolean[] dictUseful,
+        @Nullable boolean[] bloomUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask
+    ) {
         List<BlockMetaData> rowGroups = reader.getRowGroups();
         if (rowGroups.isEmpty()) {
             return empty();
@@ -433,7 +477,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     externalIoThreads,
                     dictUseful,
                     bloomUseful,
-                    dictionaryColumns
+                    dictionaryColumns,
+                    rowGroupMask
                 );
             } catch (ElasticsearchTimeoutException e) {
                 throw e;
@@ -441,7 +486,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 logger.debug("Coalesced metadata preload failed, falling back to sequential: {}", e.getMessage());
             }
         }
-        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit);
+        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit, rowGroupMask);
     }
 
     /**
@@ -488,13 +533,17 @@ final class PreloadedRowGroupMetadata implements Releasable {
         int externalIoThreads,
         @Nullable boolean[] dictUseful,
         @Nullable boolean[] bloomUseful,
-        @Nullable List<Set<String>> dictionaryColumns
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask
     ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         List<RangeMeta> rangeMetas = new ArrayList<>();
 
         boolean fetchPreWarm = predicateColumnPaths != null && predicateColumnPaths.isEmpty() == false;
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupMask, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
             boolean dictForRg = maskAllows(dictUseful, rgIdx);
             boolean bloomForRg = maskAllows(bloomUseful, rgIdx);
@@ -705,6 +754,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     predicateColumnPaths,
                     dictUseful,
                     dictionaryColumns,
+                    rowGroupMask,
                     offsetIndexes,
                     preWarmedChunks,
                     storageObject,
@@ -822,9 +872,29 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Map<String, OffsetIndex> offsetIndexes,
         Set<Long> alreadyCoveredOffsets
     ) {
+        return omittedDictionaryRanges(
+            rowGroups,
+            predicateColumnPaths,
+            dictUseful,
+            dictionaryColumns,
+            null,
+            offsetIndexes,
+            alreadyCoveredOffsets
+        );
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
-            if (maskAllows(dictUseful, rgIdx) == false) {
+            if (maskAllows(rowGroupMask, rgIdx) == false || maskAllows(dictUseful, rgIdx) == false) {
                 continue;
             }
             for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
@@ -859,6 +929,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Set<String> predicateColumnPaths,
         @Nullable boolean[] dictUseful,
         @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
         Map<String, OffsetIndex> offsetIndexes,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         StorageObject storageObject,
@@ -872,6 +943,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             predicateColumnPaths,
             dictUseful,
             dictionaryColumns,
+            rowGroupMask,
             offsetIndexes,
             preWarmedChunks.keySet()
         );
@@ -952,12 +1024,16 @@ final class PreloadedRowGroupMetadata implements Releasable {
         List<BlockMetaData> rowGroups,
         Set<String> columnIndexPaths,
         Set<String> offsetIndexPaths,
-        int offsetIndexRowGroupLimit
+        int offsetIndexRowGroupLimit,
+        @Nullable boolean[] rowGroupMask
     ) {
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
 
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
+            if (maskAllows(rowGroupMask, rgIdx) == false) {
+                continue;
+            }
             BlockMetaData block = rowGroups.get(rgIdx);
             for (ColumnChunkMetaData col : block.getColumns()) {
                 String path = col.getPath().toDotString();

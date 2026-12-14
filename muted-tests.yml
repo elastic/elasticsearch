@@ -676,3 +676,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
+- class: org.elasticsearch.xpack.esql.parser.GrammarInDevelopmentParsingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testNestedExpandParsesOnAReleaseParserWhenNestedIsEnabled
+  issue: https://github.com/elastic/elasticsearch/issues/170220

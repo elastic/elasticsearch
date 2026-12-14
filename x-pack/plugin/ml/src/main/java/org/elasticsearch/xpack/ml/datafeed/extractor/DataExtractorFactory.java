@@ -78,7 +78,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, listener);
             return;
         }
 

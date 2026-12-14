@@ -67,6 +67,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -443,7 +444,8 @@ public class LuceneTopNSourceOperatorCollectorTests extends ComputeTestCase {
             case 6 -> new BoostQuery(a, randomFloat() * 10 + 0.1f);
             default -> throw new AssertionError("unreachable");
         };
-        return randomBoolean() ? new AssertingQuery(random(), query) : query;
+        // Its own random: the weight is built by the driver that takes the first slice, not by this thread
+        return randomBoolean() ? new AssertingQuery(new Random(randomLong()), query) : query;
     }
 
     /**

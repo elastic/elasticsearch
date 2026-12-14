@@ -79,10 +79,6 @@ public final class PlanTimeProfile implements Writeable, ToXContentObject {
         return PROFILE_SCHEMA.write(builder, this, params);
     }
 
-    public long logicalOptimizationNanos() {
-        return logicalOptimizationNanos;
-    }
-
     public long physicalOptimizationNanos() {
         return physicalOptimizationNanos;
     }
@@ -93,6 +89,15 @@ public final class PlanTimeProfile implements Writeable, ToXContentObject {
 
     public void addLogicalOptimizationPlanTime(long logicalOptimizationPlanTime) {
         this.logicalOptimizationNanos = this.logicalOptimizationNanos + logicalOptimizationPlanTime;
+    }
+
+    public long logicalOptimizationNanos() {
+        return logicalOptimizationNanos;
+    }
+
+    /** Returns an immutable point-in-time copy so later updates to a shared profile cannot mutate a captured phase. */
+    public PlanTimeProfile snapshot() {
+        return new PlanTimeProfile(logicalOptimizationNanos, physicalOptimizationNanos, reductionPlanNanos);
     }
 
     public void addPhysicalOptimizationPlanTime(long physicalOptimizationPlanTime) {

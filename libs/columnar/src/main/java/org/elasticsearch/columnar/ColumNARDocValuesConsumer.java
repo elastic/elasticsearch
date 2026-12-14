@@ -280,7 +280,11 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
 
     /** Where a merged column's terms came from, and what they were. */
     record MergedVocabulary(Source source, Vocabulary.Terms terms) {
-        /** The ways of knowing a merged column's terms, in the order they are tried. */
+        /**
+         * The ways of knowing a merged column's terms. A deletion that may have removed one of the terms is asked first, and
+         * settles the merge as {@link #SURVEY}, because the segments' records still name a deleted value. Otherwise they are
+         * tried in the order listed.
+         */
         enum Source {
             /** Taken from the segments' own dictionaries, which name every value between them. */
             DICTIONARY_UNION,
@@ -289,8 +293,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             /** No dictionary kept, either because the segments' records rule one out or because they cannot
              * show one, which at equal caps is as much as the values would show. */
             SUMMARY_REFUSAL,
-            /** The records cannot speak: a deletion, a segment without one, or a cap tighter than the
-             * dictionary's. The merged values are surveyed as a flush surveys them. */
+            /** The records cannot speak: a deletion that may have removed a term, a segment without one, or a cap tighter
+             * than the dictionary's. The merged values are surveyed as a flush surveys them. */
             SURVEY
         }
     }
@@ -441,8 +445,9 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             return null;
         }
         // How often each term is used is not recorded in a dictionary column, so the union carries no
-        // counts. It does not need them: it names every value, and a merge of these segments always
-        // prefers it to a survey.
+        // counts. It does not need them: it names every value, so a merge of these segments prefers it to a survey.
+        // That holds only where no deletion may have removed a term, because a dictionary still names a deleted value.
+        // That is settled before the union is asked for, in vocabularyFrom, and must stay ahead of it.
         return Vocabulary.known(
             new ArrayList<>(union),
             columnBytes,

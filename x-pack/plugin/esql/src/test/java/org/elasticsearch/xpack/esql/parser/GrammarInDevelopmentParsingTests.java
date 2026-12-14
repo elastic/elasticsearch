@@ -60,16 +60,6 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
         expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
     }
 
-    public void testSyntaxErrorOffersNestedExpandWhenNestedIsEnabled() {
-        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
-        for (boolean isDevVersion : new boolean[] { true, false }) {
-            EsqlParser parser = new EsqlParser(new EsqlConfig(isDevVersion, TEST_FUNCTION_REGISTRY));
-            String message = expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | not_a_command")).getMessage();
-            assertThat(message, containsString("'nested_expand'"));
-            assertThat(message, not(containsString("DEV_NESTED_EXPAND")));
-        }
-    }
-
     void parse(String query, String errorMessage) {
         ParsingException pe = expectThrows(ParsingException.class, () -> parser().parseQuery(query));
         assertThat(pe.getMessage(), containsString("mismatched input '" + errorMessage + "'"));

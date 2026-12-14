@@ -14,6 +14,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -87,8 +88,11 @@ import java.util.function.BiFunction;
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -765,6 +769,43 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             IllegalArgumentException.class,
             () -> EsPhysicalOperationProviders.DefaultShardContext.buildSourceFilter(complexPaths, mappingLookup, idxSettings)
         );
+    }
+
+    /** Every driver reading a shard gets the same source loader for the same paths. */
+    public void testSourceLoadersAreSharedByPaths() throws IOException {
+        var mapperService = createSytheticSourceMapperService(mapping(b -> {
+            b.startObject("a").field("type", "keyword").endObject();
+            b.startObject("b").field("type", "long").endObject();
+        }));
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            createSearchExecutionContext(mapperService, null),
+            AliasFilter.EMPTY
+        );
+        Set<String> paths = new HashSet<>(Set.of("a"));
+        SourceLoader a = shardContext.newSourceLoader(paths);
+        // the loader keeps the paths it was asked for, not the set the caller goes on changing
+        paths.add("b");
+        assertThat(shardContext.newSourceLoader(Set.of("a")), sameInstance(a));
+        assertThat(shardContext.newSourceLoader(Set.of("a", "b")), not(sameInstance(a)));
+        assertThat(shardContext.newSourceLoader(Set.of()), sameInstance(shardContext.newSourceLoader(Set.of())));
+        // the whole document isn't shared
+        assertThat(shardContext.newSourceLoader(null), not(sameInstance(shardContext.newSourceLoader(null))));
+    }
+
+    /** Drivers that ask for the same paths at the same time share one source loader. */
+    public void testSourceLoadersAreSharedByConcurrentDrivers() throws Exception {
+        var mapperService = createSytheticSourceMapperService(mapping(b -> b.startObject("a").field("type", "keyword").endObject()));
+        var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
+            0,
+            new NoOpReleasable(),
+            createSearchExecutionContext(mapperService, null),
+            AliasFilter.EMPTY
+        );
+        Set<SourceLoader> loaders = ConcurrentCollections.newConcurrentSet();
+        startInParallel(between(2, 8), driver -> loaders.add(shardContext.newSourceLoader(Set.of("a"))));
+        assertThat(loaders, hasSize(1));
     }
 
     private static BlockLoader blockLoader(SearchExecutionContext searchExecutionContext, String fieldName) {

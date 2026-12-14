@@ -220,9 +220,11 @@ class ValuesFromSingleReader extends ValuesReader {
             storedFieldsSpec = storedFieldsSpec.merge(new StoredFieldsSpec(true, false, sourceLoader.requiredStoredFields()));
         }
         StoredFieldLoader storedFieldLoader = storedFieldLoader(storedFieldsSpec, shardContext, docs);
+        // The documents are in non-decreasing order, so the page loads forwards from its first one
+        SourceLoader.Leaf sourceLeaf = sourceLoader != null ? operator.takeSourceLeaf(sourceLoader, ctx, docs.get(offset)) : null;
         BlockLoaderStoredFieldsFromLeafLoader storedFields = new BlockLoaderStoredFieldsFromLeafLoader(
             storedFieldLoader.getLoader(ctx, null),
-            sourceLoader != null ? sourceLoader.leaf(ctx, null) : null,
+            sourceLeaf,
             sourcePaths
         );
         int sourceBackedFieldCount = 0;
@@ -243,6 +245,9 @@ class ValuesFromSingleReader extends ValuesReader {
             operator.trackSourceBytesAndRelease(storedFields);
             estimated = estimatedRamBytesUsed(rowStrideReaders);
             log.trace("{}: bytes loaded {}/{}", p, estimated, jumboBytes);
+        }
+        if (sourceLeaf != null && p > offset) {
+            operator.keepSourceLeaf(sourceLoader, ctx, sourceLeaf, docs.get(p - 1));
         }
         for (RowStrideReaderWork work : rowStrideReaders) {
             target[work.idx] = work.build();

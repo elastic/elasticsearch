@@ -470,11 +470,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
   issue: https://github.com/elastic/elasticsearch/issues/168351
-- class: org.elasticsearch.index.store.BytesReadHeaderIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch
-  issue: https://github.com/elastic/elasticsearch/issues/168361
 - class: org.elasticsearch.xpack.stateless.recovery.StatelessDirectRecoveryCancellationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

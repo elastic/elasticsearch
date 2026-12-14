@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.eql.execution.sample;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.search.HitReference;
 import org.elasticsearch.xpack.eql.execution.sequence.SequenceKey;
 
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Objects;
 
 import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
+import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 /**
  * Holder class representing the instance of a sample. Used at runtime by the engine to track samples.
@@ -32,11 +34,18 @@ class Sample implements Accountable {
     private final HitReference[] matches;
 
     Sample(SequenceKey key, List<SearchHit> searchHits) {
+        this(key, searchHits, false);
+    }
+
+    Sample(SequenceKey key, List<SearchHit> searchHits, boolean withDocReferences) {
         this.key = key;
         this.matches = new HitReference[searchHits.size()];
 
         for (int i = 0; i < searchHits.size(); i++) {
-            this.matches[i] = new HitReference(searchHits.get(i));
+            SearchHit hit = searchHits.get(i);
+            this.matches[i] = withDocReferences
+                ? new HitReference(qualifiedIndex(hit), hit.getId(), EventDocReference.of(hit))
+                : new HitReference(hit);
         }
     }
 

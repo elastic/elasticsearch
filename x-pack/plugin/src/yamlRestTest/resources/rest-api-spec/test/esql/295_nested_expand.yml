@@ -338,6 +338,14 @@ setup:
 
 ---
 "A runtime field under a nested name stays on the parent document":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       esql.query:
         body:
@@ -352,6 +360,18 @@ setup:
   - length: { values: 2 }
   - match: { values.0: [1, 5] }
   - match: { values.1: [2, 5] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_runtime | WHERE items.calculated > 1 | NESTED_EXPAND items | KEEP items.qty, items.calculated | SORT items.qty | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: [1, 5] }
+  - match: { values.1: [2, 5] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_runtime | WHERE items.calculated > 5 | NESTED_EXPAND items | KEEP items.qty | LIMIT 10'
+  - length: { values: 0 }
 
 ---
 "A nested collection with no mapped leaf fields is unknown":
@@ -408,6 +428,14 @@ setup:
 
 ---
 "A source-only runtime field under a nested name reads the parent's synthetic source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_synthetic
@@ -1160,7 +1188,15 @@ setup:
   - match: { values.1: ["a", "other"] }
 
 ---
-"A runtime child converts like an indexed one when another index maps the field with a different type":
+"A name that is a runtime field in one index and a nested child in another cannot be read after the expansion":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_mix_runtime_long
@@ -1247,26 +1283,46 @@ setup:
           - { "id": "rk", "parent_text": "5", "items": [ { "qty": 1 }, { "qty": 2 } ] }
           - { "index": { "_index": "ne_mix_long", "_id": "1" } }
           - { "id": "l", "items": [ { "v": 9 } ] }
+  # A name of two types does not stop an expansion that does not use it
   - do:
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s | SORT id, s | LIMIT 10'
-  - length: { values: 4 }
-  - match: { values.0: ["k", "x"] }
-  - match: { values.1: ["k", "y"] }
-  - match: { values.2: ["rl", "7"] }
-  - match: { values.3: ["rl", "7"] }
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["k"], ["k"], ["rl"], ["rl"]] }
   - do:
       esql.query:
         body:
-          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | EVAL n = TO_LONG(items.v) | KEEP id, n | SORT id, n | LIMIT 10'
-  - length: { values: 3 }
-  - match: { values.0: ["l", 9] }
-  - match: { values.1: ["rk", 5] }
-  - match: { values.2: ["rk", 5] }
-
+          query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["l"], ["rk"], ["rk"]] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.name: items.v }
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["k", null], ["k", null], ["rl", null], ["rl", null]] }
+  - do:
+      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field in some indices and a field of nested \[items\] in others/'
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'
+  # The name is unsupported even where both indices give it the same type
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_long | NESTED_EXPAND items | KEEP id, items.v | SORT id | LIMIT 10'
+  - match: { columns.1.type: unsupported }
+  - match: { values: [["l", null], ["rl", null], ["rl", null]] }
 ---
 "A source-only runtime keyword under a nested name reads the parent's synthetic source like stored source":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_runtime_fields]
+      reason: "a runtime field under a nested name is a column of the parent"
   - do:
       indices.create:
         index: ne_runtime_keyword_synthetic

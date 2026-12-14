@@ -230,6 +230,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
      * a document is let through, after the sink is reset. The encoder then holds nothing of the row of that document; the
      * columns that the document added stay, as they do when the bytes of a document fail to parse.
      *
+     * <p>The SIMD path is not applicable to the walk, which has no bytes to parse and does not depend on that path being
+     * enabled. Only a map that is serialized instead may take it, as any other bytes may.
+     *
      * <p>In raw-text mode, the text of a number or a boolean is how Java renders the value, there being no source bytes.
      *
      * <p>A map that contains itself is not checked for, and fails as serializing it does, for being nested too deep.

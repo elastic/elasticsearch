@@ -523,7 +523,7 @@ final class CountDistinctStates {
             final BlockFactory blockFactory = driverContext.blockFactory();
             final int positions = selected.getPositionCount();
             try (
-                IntBlock.Builder values = blockFactory.newIntBlockBuilder(positions);
+                IntBlock.Builder values = blockFactory.newIntBlockBuilder(intermediateValueCount(selected));
                 BytesRefVector.Builder registersBuilder = blockFactory.newBytesRefVectorBuilder(positions)
             ) {
                 final BytesRef empty = new BytesRef();
@@ -572,6 +572,27 @@ final class CountDistinctStates {
                 blocks[offset] = values.build();
                 blocks[offset + 1] = registersBuilder.build().asBlock();
             }
+        }
+
+        /** The number of values that {@link #toIntermediate} appends: the hashes of each group, or one for a group without hashes. */
+        private int intermediateValueCount(IntVector selected) {
+            long count = 0;
+            for (int i = 0; i < selected.getPositionCount(); i++) {
+                final int groupId = selected.getInt(i);
+                final int[] inlinePage = inlinePage(groupId);
+                int hashes = 0;
+                if (inlinePage != null) {
+                    final int slot = slot(groupId);
+                    final int reference = referenceSlot(inlinePage, slot);
+                    if (reference < 0) {
+                        hashes = inlineCount(inlinePage, slot);
+                    } else if (registers[reference] == null) {
+                        hashes = tableSizes[reference];
+                    }
+                }
+                count += Math.max(hashes, 1);
+            }
+            return Math.toIntExact(count);
         }
 
         private void reserve(long bytes) {

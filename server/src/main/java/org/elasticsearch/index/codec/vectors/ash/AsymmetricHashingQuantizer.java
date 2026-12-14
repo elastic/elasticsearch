@@ -382,8 +382,16 @@ public final class AsymmetricHashingQuantizer {
      * their samples, {@link IvfSegmentConfig.AshConfig#sumsFlushSamples}.
      */
     private boolean learns(int count, int originalDim) {
-        int nDims = nDims(originalDim);
-        return method == Method.LEARNED && count >= nDims * 2 && (nDims != originalDim || nTrainingIterations != 0);
+        return method == Method.LEARNED && learns(count, originalDim, nDims(originalDim), nTrainingIterations);
+    }
+
+    /** Whether a flush or merge configured by {@code ashConfig} learns W from {@code count} vectors, see {@link #train}. */
+    public static boolean learns(IvfSegmentConfig.AshConfig ashConfig, int count, int originalDim) {
+        return learns(count, originalDim, ashConfig.projectedDims(originalDim), ashConfig.trainingIterations());
+    }
+
+    private static boolean learns(int count, int originalDim, int nDims, int trainingIterations) {
+        return count >= nDims * 2 && (nDims != originalDim || trainingIterations != 0);
     }
 
     /** W learned from a segment's training sample, or the seeded projection if it has no variance to learn from. */

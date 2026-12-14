@@ -95,11 +95,11 @@ final class AshProjectionRegistry implements Accountable {
     }
 
     /**
-     * Returns the field's {@link SecondMomentAccumulator} while it has neither a shared W that projects {@code originalDim}
-     * to {@code nDims} nor a pending sum; or empty. Its completed sum becomes the field's pending sum, see
-     * {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that discards its
-     * sum, which has no variance, stays registered, so the field's flushes train as before, until a W is shared by a merge
-     * or a large flush, which removes it, or the shard restarts.
+     * Returns the field's {@link SecondMomentAccumulator}, started if it has none, while it has neither a shared W that
+     * projects {@code originalDim} to {@code nDims} nor a pending sum; or empty. Its completed sum becomes the field's
+     * pending sum, see {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that
+     * discards its sum, which has no variance, stays registered, so the field's flushes train as before, until a W is
+     * shared by a merge or a large flush, which removes it, or the shard restarts.
      */
     Optional<SecondMomentAccumulator> accumulator(String field, int originalDim, int nDims, int requiredSampleSize) {
         // a W is shared, or a sum pending, before its field's accumulator is removed, so none is created after that
@@ -115,6 +115,11 @@ final class AshProjectionRegistry implements Accountable {
                     )
             )
         );
+    }
+
+    /** Returns the field's {@link SecondMomentAccumulator} if one was started ({@link #accumulator}) and is still registered. */
+    Optional<SecondMomentAccumulator> startedAccumulator(String field) {
+        return Optional.ofNullable(accumulators.get(field));
     }
 
     /** Makes a completed sum the field's pending sum, and removes its accumulator, unless a W was shared meanwhile. */

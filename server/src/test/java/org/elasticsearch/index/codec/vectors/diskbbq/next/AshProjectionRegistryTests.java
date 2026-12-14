@@ -124,15 +124,17 @@ public class AshProjectionRegistryTests extends ESTestCase {
     }
 
     /**
-     * A field has one accumulator, counted in the registry's memory, until a W learned from a full sample is shared, offered
-     * or as a replacement, which discards it.
+     * A field has one accumulator, once started, counted in the registry's memory, until a W learned from a full sample is
+     * shared, offered or as a replacement, which discards it.
      */
     public void testAccumulatorUntilProjectionIsShared() {
         for (boolean replace : new boolean[] { false, true }) {
             AshProjectionRegistry registry = registry();
             long empty = registry.ramBytesUsed();
+            assertThat(registry.startedAccumulator("f"), isEmpty());
             SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
             assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresentWith(sameInstance(accumulator)));
+            assertThat(registry.startedAccumulator("f"), isPresentWith(sameInstance(accumulator)));
             assertThat(registry.ramBytesUsed() - empty, greaterThanOrEqualTo(accumulator.ramBytesUsed()));
 
             registry.offer("f", learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
@@ -145,6 +147,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
                 registry.offer("f", full, FULL_SAMPLE);
             }
             assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.startedAccumulator("f"), isEmpty());
             assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
         }
     }
@@ -220,6 +223,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
             registry.offer("f", full, FULL_SAMPLE);
             assertThat(shared(registry), isPresentWith(sameInstance(full)));
             assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.startedAccumulator("f"), isEmpty());
             assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
         } else {
             registry.abandonPendingSum("f");

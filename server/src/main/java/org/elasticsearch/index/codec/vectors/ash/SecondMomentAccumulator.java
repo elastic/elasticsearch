@@ -48,8 +48,9 @@ import java.util.function.Consumer;
  * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
  * the first batch summed; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
  * floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their transpose and their {@code dims x dims}
- * matrix. A field whose flushes never complete the sample, as in a small shard, holds its sum and buffer until the shard
- * closes. A matrix a flush adds is the flush's own, as in training.
+ * matrix. The accumulator starts with a flush that learns its own W, see {@link AshProjectionMatrix}, so a field none of
+ * whose flushes learns W never holds them; one whose flushes never complete the sample, as in a small shard, holds its sum
+ * and buffer until the shard closes. A matrix a flush adds is the flush's own, as in training.
  */
 public final class SecondMomentAccumulator implements Accountable {
 

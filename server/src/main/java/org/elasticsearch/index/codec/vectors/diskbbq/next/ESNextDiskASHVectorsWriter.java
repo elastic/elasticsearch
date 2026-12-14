@@ -204,7 +204,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        AshPostingsListWriter.ProjectionSource projectionSource = flushProjectionSource(fieldInfo);
+        AshPostingsListWriter.ProjectionSource projectionSource = flushProjectionSource(fieldInfo, vectorValues.size());
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -221,26 +221,23 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns where a flushed segment's W comes from, see {@link AshProjectionMatrix}: the shard's shared W; without one,
-     * with dimensionality reduction and without Procrustes iterations, the shard's {@link SecondMomentAccumulator}; or
-     * training.
+     * Returns where the W of a flushed segment of {@code count} vectors comes from, see {@link AshProjectionMatrix}: the
+     * shard's shared W; without one, with dimensionality reduction and without Procrustes iterations, the shard's
+     * {@link SecondMomentAccumulator}, which only a flush that learns W starts; or training.
      */
-    private AshPostingsListWriter.ProjectionSource flushProjectionSource(FieldInfo fieldInfo) {
+    private AshPostingsListWriter.ProjectionSource flushProjectionSource(FieldInfo fieldInfo, int count) {
         int originalDim = fieldInfo.getVectorDimension();
         IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
         int nDims = config.projectedDims(originalDim);
         Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
         if (shared.isEmpty() && config.sumsFlushSamples(originalDim)) {
-            Optional<SecondMomentAccumulator> accumulator = projectionRegistry.accumulator(
-                fieldInfo.name,
-                originalDim,
-                nDims,
-                sharedSampleSize(config, originalDim)
-            );
+            Optional<SecondMomentAccumulator> accumulator = AsymmetricHashingQuantizer.learns(config, count, originalDim)
+                ? projectionRegistry.accumulator(fieldInfo.name, originalDim, nDims, sharedSampleSize(config, originalDim))
+                : projectionRegistry.startedAccumulator(fieldInfo.name);
             if (accumulator.isPresent()) {
                 return new AshPostingsListWriter.ProjectionSource.Accumulate(accumulator.get());
             }
-            // a W was shared since
+            // none started, or a W was shared since
             shared = sharedProjection(fieldInfo);
         }
         return shared.<AshPostingsListWriter.ProjectionSource>map(AshPostingsListWriter.ProjectionSource.Shared::new)

@@ -127,6 +127,11 @@ tests:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   method: testTransformMigrationFromRcs1ToRcs2AndBack
   issue: https://github.com/elastic/elasticsearch/issues/169988
+- class: org.elasticsearch.xpack.sql.qa.mixed_node.SqlCompatIT
+  tasks:
+  - :x-pack:plugin:sql:qa:mixed-node:v8.14.3#javaRestTest
+  method: testNullsOrderWithMissingOrderSupportQueryingNewNode
+  issue: https://github.com/elastic/elasticsearch/issues/170038
 
 # Examples:
 #

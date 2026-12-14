@@ -105,9 +105,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -819,19 +821,26 @@ public class PlannerUtils {
     }
 
     /**
-     * The index expressions of {@code relation}, qualified by their cluster. Exclusions are left out: one would also apply to the
-     * expressions of the other relations.
+     * The index expressions of {@code relations}, qualified by their cluster. An exclusion also applies to the expressions before
+     * it, so the exclusions of a cluster are kept only when all the relations read it with the same expressions.
      */
-    public static Set<String> qualifiedExpressions(EsRelation relation) {
-        Set<String> expressions = new TreeSet<>();
-        relation.originalIndices().forEach((cluster, names) -> {
-            for (String name : names) {
-                if (name.startsWith("-") == false) {
-                    expressions.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+    public static List<String> snapshotExpressions(List<EsRelation> relations) {
+        Map<String, Set<List<String>>> byCluster = new TreeMap<>();
+        for (EsRelation relation : relations) {
+            relation.originalIndices().forEach((cluster, names) -> byCluster.computeIfAbsent(cluster, c -> new HashSet<>()).add(names));
+        }
+        Set<String> expressions = new LinkedHashSet<>();
+        byCluster.forEach((cluster, lists) -> {
+            boolean keepExclusions = lists.size() == 1;
+            for (List<String> names : lists) {
+                for (String name : names) {
+                    if (keepExclusions || name.startsWith("-") == false) {
+                        expressions.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+                    }
                 }
             }
         });
-        return expressions;
+        return new ArrayList<>(expressions);
     }
 
     /**

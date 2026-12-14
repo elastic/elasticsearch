@@ -34,7 +34,6 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -44,8 +43,6 @@ import org.elasticsearch.xpack.esql.session.IndexResolver;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.function.Supplier;
 
 /**
@@ -83,10 +80,7 @@ public final class QuerySnapshots {
         TransportVersion minimumVersion,
         @Nullable QueryBuilder requestFilter
     ) {
-        Set<String> indices = new TreeSet<>();
-        for (EsRelation relation : PlannerUtils.snapshotRelations(plan)) {
-            indices.addAll(PlannerUtils.qualifiedExpressions(relation));
-        }
+        List<String> indices = PlannerUtils.snapshotExpressions(PlannerUtils.snapshotRelations(plan));
         QueryBuilder filter = PlannerUtils.snapshotFilter(flags, configuration, minimumVersion, plan, requestFilter);
         return openRequest(indices.toArray(String[]::new), filter, configuration.allowPartialResults(), KEEP_ALIVE);
     }

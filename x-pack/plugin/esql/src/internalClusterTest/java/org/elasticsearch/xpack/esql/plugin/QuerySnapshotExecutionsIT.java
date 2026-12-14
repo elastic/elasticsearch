@@ -13,6 +13,7 @@ import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -238,6 +239,37 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
         } finally {
             clearRules();
         }
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * An index the query excludes isn't resolved, so a read block on it doesn't fail the query.
+     */
+    public void testExcludedIndexWithAReadBlock() {
+        assertAcked(prepareCreate("test-blocked").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("test-blocked").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_BLOCKS_READ, true), "test-blocked");
+        try {
+            assertThat(
+                values("FROM test*,-test-blocked | INLINE STATS c = COUNT(*) | STATS rows = COUNT(*), c = MAX(c)"),
+                equalTo(List.of((long) DOCS, (long) DOCS))
+            );
+        } finally {
+            updateIndexSettings(Settings.builder().putNull(IndexMetadata.SETTING_BLOCKS_READ), "test-blocked");
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * An index one relation excludes is still held for another relation that reads it.
+     */
+    public void testIndexExcludedByOneRelationOnly() {
+        assertAcked(prepareCreate("test-excluded").setSettings(indexSettings(1, 0)).setMapping("v", "type=long"));
+        prepareIndex("test-excluded").setSource("v", 0).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        assertThat(
+            values("FROM test*,-test-excluded | WHERE v NOT IN (FROM test-excluded | KEEP v) | STATS c = COUNT(*)"),
+            equalTo(List.of((long) DOCS - 1))
+        );
         assertNoSnapshotLeft();
     }
 

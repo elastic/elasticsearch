@@ -674,19 +674,21 @@ public class SearchEngine extends Engine {
             listener.onResponse(null);
             return;
         }
-        long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
-        commitPrefetcher.maybePrefetchLatestCommit(
-            newCommitNotification,
-            timeSinceLastSearcherWasAcquiredInMillis,
-            listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
-                // We don't want to prevent the new commit notification to make progress
-                logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
-                l.onResponse(null);
-            })
-        );
-
-        // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
-        store.decRef();
+        try {
+            long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
+            commitPrefetcher.maybePrefetchLatestCommit(
+                newCommitNotification,
+                timeSinceLastSearcherWasAcquiredInMillis,
+                listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
+                    // We don't want to prevent the new commit notification to make progress
+                    logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
+                    l.onResponse(null);
+                })
+            );
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
     }
 
     private void processCommitNotifications() {

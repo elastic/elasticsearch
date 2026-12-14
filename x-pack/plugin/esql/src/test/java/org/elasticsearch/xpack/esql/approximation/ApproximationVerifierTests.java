@@ -216,6 +216,37 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
         );
     }
 
+    public void testVerify_validForkQuery_withTimeSeries_queryProperties() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
+        assertThat(
+            verifyTimeSeries(
+                "TS k8s | FORK (STATS SUM(RATE(network.total_bytes_in)) BY cluster) "
+                    + "(WHERE cluster == \"prod\" | STATS AVG(network.cost))"
+            ),
+            equalTo(
+                new ApproximationVerifier.QueryProperties(
+                    null,
+                    null,
+                    List.of(
+                        new ApproximationVerifier.QueryProperties(true, false, null),
+                        new ApproximationVerifier.QueryProperties(false, false, null)
+                    )
+                )
+            )
+        );
+        assertThat(
+            verifyTimeSeries("TS k8s | FORK (STATS SUM(RATE(network.total_bytes_in))) (STATS MAX(RATE(network.total_bytes_in)))"),
+            equalTo(
+                new ApproximationVerifier.QueryProperties(
+                    null,
+                    null,
+                    Arrays.asList(new ApproximationVerifier.QueryProperties(false, false, null), null)
+                )
+            )
+        );
+    }
+
     public void testVerify_exactlyOneStats() {
         assertError(
             "FROM test | EVAL x = 1 | SORT emp_no | LIMIT 100 | MV_EXPAND x",
@@ -296,14 +327,65 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
         );
     }
 
+    public void testVerify_noChainedStats_timeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        assertError(
+            "TS k8s | STATS s = SUM(RATE(network.total_bytes_in)) BY cluster | STATS SUM(s)",
+            timeSeriesVersion(),
+            equalTo("line 1:67: approximation not supported: query with chained [STATS] cannot be approximated")
+        );
+    }
+
     public void testVerify_incompatibleSourceCommand() {
         assertError(
             "SHOW INFO | STATS COUNT()",
             equalTo("line 1:1: approximation not supported: query with [SHOW INFO] cannot be approximated")
         );
+        // Time-series queries are supported in snapshot builds only. There, a time-series function without
+        // an outer aggregate function gets an outer VALUES, which can't be approximated.
         assertError(
             "TS k8s | STATS RATE(network.total_bytes_in)",
-            equalTo("line 1:1: approximation not supported: query with [TS k8s] cannot be approximated")
+            timeSeriesVersion(),
+            equalTo(
+                EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled()
+                    ? "line 1:16: approximation not supported: aggregation function [RATE(network.total_bytes_in)] cannot be approximated; "
+                        + "in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG"
+                    : "line 1:1: approximation not supported: query with [TS k8s] cannot be approximated"
+            )
+        );
+    }
+
+    public void testVerify_timeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        // The rows are counted up to the time-series aggregate, so only the commands before it determine
+        // whether the rows are preserved. The rows without any value of the aggregated metrics are filtered
+        // out before the time-series aggregate (see IgnoreNullMetrics), so aggregating the counter metric
+        // network.total_bytes_in doesn't preserve rows. The field network.cost isn't a metric, so its rows
+        // aren't filtered out.
+        assertThat(
+            verifyTimeSeries("TS k8s | STATS SUM(RATE(network.total_bytes_in)) BY cluster, TBUCKET(1h)"),
+            equalTo(new ApproximationVerifier.QueryProperties(true, false, null))
+        );
+        assertThat(
+            verifyTimeSeries("TS k8s | STATS AVG(network.cost)"),
+            equalTo(new ApproximationVerifier.QueryProperties(false, true, null))
+        );
+        assertThat(
+            verifyTimeSeries("TS k8s | WHERE cluster == \"prod\" | STATS COUNT(network.cost) BY pod"),
+            equalTo(new ApproximationVerifier.QueryProperties(true, false, null))
+        );
+        assertThat(
+            verifyTimeSeries("TS k8s | STATS SUM(MAX_OVER_TIME(network.cost)) BY cluster"),
+            equalTo(new ApproximationVerifier.QueryProperties(true, true, null))
+        );
+    }
+
+    public void testVerify_timeSeries_oldDataNodes() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        assertError(
+            "TS k8s | STATS SUM(RATE(network.total_bytes_in))",
+            TransportVersionUtils.randomVersionNotSupporting(TransportVersion.fromName("esql_approximation_time_series")),
+            equalTo("line 1:1: approximation not supported: query with [TS k8s] cannot be approximated on all nodes")
         );
     }
 
@@ -346,6 +428,25 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
         );
     }
 
+    public void testVerify_incompatibleAggregation_timeSeries() {
+        assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
+        assertError(
+            "TS k8s | STATS MAX(RATE(network.total_bytes_in))",
+            timeSeriesVersion(),
+            equalTo(
+                "line 1:16: approximation not supported: aggregation function [MAX(RATE(network.total_bytes_in))] cannot be approximated"
+            )
+        );
+        assertError(
+            "TS k8s | STATS VALUES(RATE(network.total_bytes_in))",
+            timeSeriesVersion(),
+            equalTo(
+                "line 1:16: approximation not supported: aggregation function [VALUES(RATE(network.total_bytes_in))] cannot be "
+                    + "approximated; in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG"
+            )
+        );
+    }
+
     public void testVerify_forkInvalidBranches() {
         assumeTrue("needs approximation fork", EsqlCapabilities.Cap.APPROXIMATION_FORK.isEnabled());
         // One branch is approximable, so the query is fine.
@@ -355,5 +456,13 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
             "FROM test | FORK (STATS MAX(emp_no)) (WHERE true) (STATS COUNT_DISTINCT(emp_no))",
             equalTo("line 1:25: approximation not supported: aggregation function [MAX(emp_no)] cannot be approximated")
         );
+    }
+
+    private static TransportVersion timeSeriesVersion() {
+        return TransportVersionUtils.randomVersionSupporting(TransportVersion.fromName("esql_approximation_time_series"));
+    }
+
+    private static ApproximationVerifier.QueryProperties verifyTimeSeries(String query) {
+        return verify(query, timeSeriesVersion());
     }
 }

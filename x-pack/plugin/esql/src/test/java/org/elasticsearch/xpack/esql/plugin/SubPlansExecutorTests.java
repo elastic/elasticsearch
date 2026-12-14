@@ -18,6 +18,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSink;
 import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -41,6 +42,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -142,6 +144,52 @@ public class SubPlansExecutorTests extends ESTestCase {
         future.get();
         assertFalse("cancelQueryOnFailure must not fire on success", cancelled.get());
         assertTrue("root exchange must be deregistered after success", exchangeFullyEmpty());
+    }
+
+    /**
+     * A merge that finishes adds the CPU its drivers used to the CPU of the query that the cap on the CPU time reads, so that the
+     * computes that run after it see it.
+     */
+    public void testAFinishedMergeAddsItsCpuToTheBaseline() throws Exception {
+        stubRunComputeAnswering(completionInfoWithCpu(100, 7));
+        stubExecutePlanSuccess();
+
+        StartedQuery started = startQuery(oneMergeNLeaves(2), new QueryPragmas(Settings.EMPTY));
+        started.future().get();
+
+        assertThat(started.execInfo().cpuBaselineNanos(), equalTo(107L));
+    }
+
+    public void testEveryFinishedMergeAddsItsCpuToTheBaseline() throws Exception {
+        stubRunComputeAnswering(completionInfoWithCpu(100, 7));
+        stubExecutePlanSuccess();
+
+        StartedQuery started = startQuery(threeMergesSixLeaves(), new QueryPragmas(Settings.EMPTY));
+        started.future().get();
+
+        assertThat(started.execInfo().cpuBaselineNanos(), equalTo(3 * 107L));
+    }
+
+    /** The wrapper that adds the CPU of a merge is still told what the drivers of a merge that failed did. */
+    public void testAFailedMergeStillReportsItsUsage() throws Exception {
+        var injected = new RuntimeException("injected failure");
+        DriverCompletionInfo usage = completionInfoWithCpu(100, 7);
+        stubExecutePlanSuccess();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            if (context.exchangeSinkSupplier() != null) {
+                context.exchangeSinkSupplier().get().finish();
+            }
+            ((ComputeCompletionListener) inv.getArgument(6)).onFailure(injected, usage);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        StartedQuery started = startQuery(oneMergeNLeaves(2), new QueryPragmas(Settings.EMPTY));
+        expectThrows(ExecutionException.class, started.future()::get);
+
+        assertThat(started.execInfo().failedWork().cpuNanos(), equalTo(100L));
+        assertThat(started.execInfo().failedWork().readCpuNanos(), equalTo(7L));
+        assertThat("a merge that failed adds nothing to the baseline", started.execInfo().cpuBaselineNanos(), equalTo(0L));
     }
 
     // merge failure
@@ -821,6 +869,40 @@ public class SubPlansExecutorTests extends ESTestCase {
      * Stubs {@code runCompute} to succeed synchronously. For non-root merges (which have a parent sink supplier), the sink is obtained
      * and finished so the parent exchange sees all producers done.
      */
+    private static DriverCompletionInfo completionInfoWithCpu(long cpuNanos, long readCpuNanos) {
+        return new DriverCompletionInfo(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            readCpuNanos,
+            cpuNanos,
+            0,
+            SearchLoadMetrics.EMPTY,
+            0L,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            new LinkedHashSet<>()
+        );
+    }
+
+    private void stubRunComputeAnswering(DriverCompletionInfo info) {
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            if (context.exchangeSinkSupplier() != null) {
+                context.exchangeSinkSupplier().get().finish();
+            }
+            listener.onResponse(info);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+    }
+
     private void stubRunComputeSuccess() {
         doAnswer(inv -> {
             ComputeContext context = inv.getArgument(1);

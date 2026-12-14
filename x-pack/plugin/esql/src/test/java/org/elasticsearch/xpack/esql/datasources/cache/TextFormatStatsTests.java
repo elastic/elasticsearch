@@ -11,12 +11,9 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.util.List;
@@ -25,6 +22,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -35,7 +33,7 @@ public class TextFormatStatsTests extends ESTestCase {
 
     private static final String PATH = "memory://extrema.ndjson";
 
-    private static final List<Attribute> SCHEMA = List.of(
+    private static final List<DatasetField> SCHEMA = List.of(
         attribute("n", DataType.LONG),
         attribute("k", DataType.KEYWORD),
         attribute("t", DataType.TEXT),
@@ -266,7 +264,7 @@ public class TextFormatStatsTests extends ESTestCase {
     public void testAJoinedStripeDoesNotAnswerAWithheldExtremumFromAnotherChunk() {
         ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
         StripeStatsStaging staging = new StripeStatsStaging(sink);
-        List<Attribute> schema = List.of(attribute("n", DataType.LONG), attribute("k", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attribute("n", DataType.LONG), attribute("k", DataType.KEYWORD));
 
         harvest(staging, schema, 0, 512, false, 1L, new BytesRef("a"));
         harvest(staging, schema, 512, 1024, true, 2L, keyword(FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES + 1));
@@ -282,7 +280,7 @@ public class TextFormatStatsTests extends ESTestCase {
     /** Harvests one row into stripe 0 through the production harvester and emits the chunk {@code [start, end)}. */
     private static void harvest(
         StripeStatsStaging staging,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         long start,
         long end,
         boolean fileFinal,
@@ -292,7 +290,7 @@ public class TextFormatStatsTests extends ESTestCase {
         StripeStatsHarvester harvester = new StripeStatsHarvester(1024, fileFinal, staging, FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES);
         StripeStatsHarvester.StripeAccum accum = harvester.getOrCreate(0);
         accum.rows++;
-        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(schema.toArray(new Attribute[0]));
+        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(schema.toArray(new DatasetField[0]));
         accum.cols.acceptLongAt(0, number);
         accum.cols.acceptBytesRefAt(1, keyword);
         harvester.emit(PATH, start, end - start, 1_700_000_000_000L, "cfg", "read", true, schema);
@@ -315,7 +313,7 @@ public class TextFormatStatsTests extends ESTestCase {
         return new BytesRef("z".repeat(bytes));
     }
 
-    private static Attribute attribute(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
+    private static DatasetField attribute(String name, DataType type) {
+        return datasetColumn(name, type, true);
     }
 }

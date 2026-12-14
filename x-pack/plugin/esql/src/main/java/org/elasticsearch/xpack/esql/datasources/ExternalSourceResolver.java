@@ -25,10 +25,6 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetAggregateKey;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
@@ -50,6 +46,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
@@ -1490,7 +1487,7 @@ public class ExternalSourceResolver {
                 });
                 pendingMetadataWarnings.addAll(schemaEntry.warnings());
                 harvestedStatistics = computedStatistics[0];
-                List<Attribute> schema = schemaEntry.toAttributes();
+                List<DatasetField> schema = schemaEntry.toAttributes();
                 // The measurements are their own store, so a warm hit here has to ask for them: this is the
                 // path a single-file dataset takes, and the schema record carries no harvest. On a cold resolve
                 // the loader above ran and harvestedStatistics holds what it measured, so the lookup misses and
@@ -1526,16 +1523,16 @@ public class ExternalSourceResolver {
             // sees, not the user-facing projection. Partition columns are path-derived (injected by
             // VirtualColumnIterator at read time), so they are never part of the physical read schema.
             // _file.* columns are request-driven. See ResolveExternalRelations.
-            List<Attribute> physicalSchema = extMetadata.schema();
+            List<DatasetField> physicalSchema = extMetadata.schema();
             SourceStatistics fileStats = SourceStatisticsSerializer.fromSource(extMetadata);
-            List<Attribute> dataOnlySchema = physicalSchema;
+            List<DatasetField> dataOnlySchema = physicalSchema;
             PartitionMetadata partitionMetadata = singletonList.partitionMetadata();
             if (physicalSchema != null && partitionMetadata != null && partitionMetadata.isEmpty() == false) {
                 // Shadow same-named physical columns: when a physical column collides with a partition key,
                 // the partition (path-derived) value wins (Spark/DuckDB semantics). Mapping width must agree
                 // with the data-only coordinator schema; enriching and keeping an identity map would disagree
                 // on a shadowed key. FileSchemaInfo still holds the physical ExternalSchema.
-                dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
                     .attributes();
                 extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
             }
@@ -1554,7 +1551,7 @@ public class ExternalSourceResolver {
 
     private static Map<StoragePath, SchemaReconciliation.FileSchemaInfo> singleEntrySchemaMap(
         StoragePath path,
-        @Nullable List<Attribute> schema,
+        @Nullable List<DatasetField> schema,
         @Nullable SourceStatistics statistics
     ) {
         return singleEntrySchemaMap(path, schema, schema, statistics);
@@ -1567,8 +1564,8 @@ public class ExternalSourceResolver {
      */
     private static Map<StoragePath, SchemaReconciliation.FileSchemaInfo> singleEntrySchemaMap(
         StoragePath path,
-        @Nullable List<Attribute> physicalSchema,
-        @Nullable List<Attribute> dataOnlySchema,
+        @Nullable List<DatasetField> physicalSchema,
+        @Nullable List<DatasetField> dataOnlySchema,
         @Nullable SourceStatistics statistics
     ) {
         if (physicalSchema == null || physicalSchema.isEmpty()) {
@@ -1957,7 +1954,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return base.schema();
             }
 
@@ -2001,8 +1998,8 @@ public class ExternalSourceResolver {
         // The anchor's pre-enrichment schema is the physical read schema every file's reader parses. Partition
         // columns are path-derived (injected by VirtualColumnIterator at read time), so they are never part of the
         // physical read schema; the data-only view below drives the mapping output width.
-        List<Attribute> physicalSchema = extMetadata.schema();
-        List<Attribute> dataOnlySchema = physicalSchema;
+        List<DatasetField> physicalSchema = extMetadata.schema();
+        List<DatasetField> dataOnlySchema = physicalSchema;
 
         PartitionMetadata partitionMetadata = listing.partitionMetadata();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
@@ -2011,7 +2008,8 @@ public class ExternalSourceResolver {
             // positional), but the per-file mapping drops it from the output so the mapping width agrees with the
             // data-only unified schema at ColumnMapping#pruneToPerFileQuery and with queryDataSchema at the
             // SchemaAdaptingIterator guard. enrichSchemaWithPartitionColumns appends the partition column and warns.
-            dataOnlySchema = ExternalSchema.dataAttributesOf(physicalSchema, partitionMetadata.partitionColumns().keySet()).attributes();
+            dataOnlySchema = ExternalSchema.withoutPartitionColumns(physicalSchema, partitionMetadata.partitionColumns().keySet())
+                .attributes();
             extMetadata = enrichSchemaWithPartitionColumns(extMetadata, partitionMetadata, pendingSchemaWarnings::add);
         }
 
@@ -2354,12 +2352,12 @@ public class ExternalSourceResolver {
         if (mapping == null) {
             return null;
         }
-        List<Attribute> attrs = DeclaredSchemaResolver.declaredAttributes(mapping);
+        List<DatasetField> attrs = DeclaredSchemaResolver.declaredAttributes(mapping);
         if (attrs.isEmpty()) {
             return null;
         }
         Map<String, DataType> types = new LinkedHashMap<>(attrs.size());
-        for (Attribute attr : attrs) {
+        for (DatasetField attr : attrs) {
             types.put(attr.name(), attr.dataType());
         }
         return types;
@@ -2597,7 +2595,7 @@ public class ExternalSourceResolver {
 
     private static ExternalSourceMetadata buildMetadataFromCache(
         SchemaCacheEntry entry,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         Map<String, Object> queryConfig
     ) {
         return buildMetadataFromCache(entry, schema, queryConfig, null);
@@ -2605,7 +2603,7 @@ public class ExternalSourceResolver {
 
     private static ExternalSourceMetadata buildMetadataFromCache(
         SchemaCacheEntry entry,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         Map<String, Object> queryConfig,
         @Nullable SourceStatistics harvestedStatistics
     ) {
@@ -2623,7 +2621,7 @@ public class ExternalSourceResolver {
      */
     static ExternalSourceMetadata buildMetadataFromCache(
         SchemaCacheEntry entry,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         Map<String, Object> queryConfig,
         @Nullable Map<String, Object> readStatistics,
         @Nullable SourceStatistics harvestedStatistics
@@ -2679,7 +2677,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -2989,7 +2987,7 @@ public class ExternalSourceResolver {
                     Set<String> partitionNames = partitionMetadata != null ? partitionMetadata.partitionColumns().keySet() : Set.of();
                     result = shadowPartitionCollisions(result, partitionNames, pendingSchemaWarnings::add, schemaInterner);
 
-                    List<Attribute> unifiedSchema = result.unifiedSchema().attributes();
+                    List<DatasetField> unifiedSchema = result.unifiedSchema().attributes();
                     SourceMetadata firstMeta = allMetadata.get(firstFile);
                     // Pins are known only once every schema is in. The running fold already dropped each file's
                     // column map. Poison is sticky, and a SKIP_ROW pin drops the file's row count.
@@ -3170,10 +3168,10 @@ public class ExternalSourceResolver {
         if (partitionColumnNames.isEmpty()) {
             return result;
         }
-        List<Attribute> unified = result.unifiedSchema().attributes();
-        List<Attribute> dataOnlyUnified = new ArrayList<>(unified.size());
+        List<DatasetField> unified = result.unifiedSchema().attributes();
+        List<DatasetField> dataOnlyUnified = new ArrayList<>(unified.size());
         List<String> shadowedColumns = new ArrayList<>();
-        for (Attribute attr : unified) {
+        for (DatasetField attr : unified) {
             if (partitionColumnNames.contains(attr.name())) {
                 shadowedColumns.add(attr.name());
             } else {
@@ -3399,7 +3397,7 @@ public class ExternalSourceResolver {
                 // list; the wrapper still references the original metadata until the gather completion drops the
                 // file list.
                 if (privateLists != null) {
-                    List<Attribute> rawSchema = meta.schema();
+                    List<DatasetField> rawSchema = meta.schema();
                     privateLists.charge(SchemaInterner.privateListBytes(rawSchema));
                     if (schemaGatherRunProbe != null) {
                         schemaGatherRunProbe.accept(privateLists);
@@ -3518,7 +3516,7 @@ public class ExternalSourceResolver {
      * Replaces {@code metadata.schema()} with the canonical list and forwards the rest. The wrapper still
      * references {@code metadata}, so that file's private attribute list stays reachable until the wrapper is dropped.
      */
-    private static ExternalSourceMetadata withCanonicalSchema(SourceMetadata metadata, List<Attribute> schema) {
+    private static ExternalSourceMetadata withCanonicalSchema(SourceMetadata metadata, List<DatasetField> schema) {
         return new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -3526,7 +3524,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -4172,9 +4170,9 @@ public class ExternalSourceResolver {
         return null;
     }
 
-    static Map<String, DataType> attributesToTypeMap(List<Attribute> attributes) {
+    static Map<String, DataType> attributesToTypeMap(List<DatasetField> attributes) {
         Map<String, DataType> types = new HashMap<>(attributes.size());
-        for (Attribute a : attributes) {
+        for (DatasetField a : attributes) {
             types.put(a.name(), a.dataType());
         }
         return types;
@@ -4230,13 +4228,13 @@ public class ExternalSourceResolver {
      * cache publication and footer-stat maps, which are physical-keyed, address the same columns
      * as the logical read schema.
      */
-    static Set<String> fileBackedPhysicalColumns(@Nullable List<Attribute> readSchema, @Nullable DeclaredReadSpec declaredReadSpec) {
+    static Set<String> fileBackedPhysicalColumns(@Nullable List<DatasetField> readSchema, @Nullable DeclaredReadSpec declaredReadSpec) {
         if (readSchema == null || readSchema.isEmpty()) {
             return Set.of();
         }
         Map<String, String> renames = declaredReadSpec == null ? Map.of() : declaredReadSpec.renames();
         Set<String> physical = new HashSet<>(readSchema.size());
-        for (Attribute a : readSchema) {
+        for (DatasetField a : readSchema) {
             physical.add(PhysicalNames.translate(a.name(), renames));
         }
         return physical;
@@ -4467,12 +4465,12 @@ public class ExternalSourceResolver {
 
     private ExternalSourceMetadata buildUnifiedMetadata(
         SourceMetadata referenceMeta,
-        List<Attribute> unifiedSchema,
+        List<DatasetField> unifiedSchema,
         Map<String, Object> queryConfig,
         @Nullable Map<String, Object> aggregatedStats
     ) {
         Map<String, Object> mergedConfig = mergeConfigs(referenceMeta.config(), queryConfig);
-        List<Attribute> schema = List.copyOf(unifiedSchema);
+        List<DatasetField> schema = List.copyOf(unifiedSchema);
         Map<String, Object> enrichedSourceMetadata;
         if (aggregatedStats != null) {
             // Aggregated stats already contain all the _stats.* keys merged across all files and are
@@ -4503,7 +4501,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -4808,7 +4806,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return metadata.schema();
             }
 
@@ -4844,7 +4842,7 @@ public class ExternalSourceResolver {
      * which is replaced by the provided schema. Used by the schema-enrichment helpers so each
      * caller doesn't have to spell out a fresh anonymous {@link ExternalSourceMetadata}.
      */
-    private static ExternalSourceMetadata withSchema(ExternalSourceMetadata metadata, List<Attribute> newSchema) {
+    private static ExternalSourceMetadata withSchema(ExternalSourceMetadata metadata, List<DatasetField> newSchema) {
         return new ExternalSourceMetadata() {
             @Override
             public String location() {
@@ -4852,7 +4850,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return newSchema;
             }
 
@@ -4889,7 +4887,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return metadata.schema();
             }
 
@@ -4932,16 +4930,16 @@ public class ExternalSourceResolver {
         PartitionMetadata partitionMetadata,
         @Nullable Consumer<String> warningSink
     ) {
-        List<Attribute> originalSchema = metadata.schema();
+        List<DatasetField> originalSchema = metadata.schema();
         Map<String, DataType> partitionColumns = partitionMetadata.partitionColumns();
 
         Set<String> partitionNames = new LinkedHashSet<>(partitionColumns.keySet());
-        List<Attribute> enrichedSchema = new ArrayList<>();
+        List<DatasetField> enrichedSchema = new ArrayList<>();
         // Physical columns dropped because a same-named partition key shadows them. Collected in
         // schema order (deduped) so we can emit one client-facing warning per shadowed column.
         List<String> shadowedColumns = new ArrayList<>();
 
-        for (Attribute attr : originalSchema) {
+        for (DatasetField attr : originalSchema) {
             if (partitionNames.contains(attr.name()) == false) {
                 enrichedSchema.add(attr);
             } else if (shadowedColumns.contains(attr.name()) == false) {
@@ -4963,11 +4961,7 @@ public class ExternalSourceResolver {
         for (Map.Entry<String, DataType> entry : partitionColumns.entrySet()) {
             String name = entry.getKey();
             DataType type = entry.getValue();
-            Nullability nullability = nullableColumns.contains(name) ? Nullability.TRUE : Nullability.FALSE;
-            // synthetic=false: partition columns are user-addressable (referenceable in WHERE, STATS BY, EVAL, ...).
-            // Marking them synthetic causes AnalyzerRules.maybeResolveAgainstList to skip them during name resolution
-            // and produces "Unknown column [X], did you mean [X]?" errors.
-            enrichedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, type, nullability, null, false));
+            enrichedSchema.add(DatasetField.value(name, type, nullableColumns.contains(name)));
         }
 
         ExternalSourceMetadata schemaEnriched = withSchema(metadata, List.copyOf(enrichedSchema));
@@ -5063,24 +5057,6 @@ public class ExternalSourceResolver {
         );
         for (String name : shadowedColumns) {
             warnings.add("column [" + name + "]: also a partition key");
-        }
-    }
-
-    /**
-     * Validates that data source plugins export ReferenceAttribute only.
-     * Called when receiving schema from any plugin (FormatReader, TableCatalog, Connector).
-     */
-    private static void validateSchemaUsesOnlyReferenceAttributes(List<Attribute> schema) {
-        for (Attribute attr : schema) {
-            if (attr instanceof ReferenceAttribute == false) {
-                throw new IllegalArgumentException(
-                    "Data source schema must contain only ReferenceAttribute, but found "
-                        + attr.getClass().getSimpleName()
-                        + " for column ["
-                        + attr.name()
-                        + "]"
-                );
-            }
         }
     }
 
@@ -5181,7 +5157,7 @@ public class ExternalSourceResolver {
         // Declared mapping is the whole schema, in LOGICAL names; a `path` rename is applied at the reader, so the
         // operator (and file schema) work purely in logical names.
         DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(config));
-        List<Attribute> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
+        List<DatasetField> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
         FormatNameResolver.rejectConflictingObjectFormat(storagePath, sourceType, dataSourceModule.formatReaderRegistry());
         // Cheap no-I/O guard first (partition collision), then the columnar coercibility check which reads
         // this file's footer (cached when the provider is).
@@ -5290,7 +5266,7 @@ public class ExternalSourceResolver {
         String secretIdentity,
         Map<String, Object> config,
         DatasetMapping declaredMapping,
-        List<Attribute> logicalSchema,
+        List<DatasetField> logicalSchema,
         String sourceType,
         long mtimeMillis,
         @Nullable String version
@@ -5332,9 +5308,6 @@ public class ExternalSourceResolver {
                 )
             );
             // Schema stays the declaration; serve ONLY the (declaration-independent) row-count, never per-column stats.
-            // Mirror the cold branch's wrapAsExternalSourceMetadata schema guard here — buildMetadataFromCache does not
-            // validate — so warm and cold enforce the same invariant.
-            validateSchemaUsesOnlyReferenceAttributes(logicalSchema);
             // Same as the inferred rail: the measurements live at their own address. rowCountOnlyStats below
             // then keeps this rail serving only the declaration-independent row count, never per-column stats.
             ExternalSourceMetadata full = buildMetadataFromCache(
@@ -5511,7 +5484,7 @@ public class ExternalSourceResolver {
             // Declared mapping is the whole schema, in LOGICAL names; a `path` rename is applied at the reader, so the
             // operator (and file schema) work purely in logical names.
             DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(config));
-            List<Attribute> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
+            List<DatasetField> logicalSchema = DeclaredSchemaResolver.declaredAttributes(declaredMapping);
             FormatNameResolver.rejectConflictingListedFormats(listing, sourceType, dataSourceModule.formatReaderRegistry());
 
             // Partition columns are path-derived (no file I/O), so strict mode surfaces them exactly like the inferred
@@ -5571,7 +5544,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         DatasetMapping declaredMapping,
         String sourceType,
-        List<Attribute> logicalSchema,
+        List<DatasetField> logicalSchema,
         @Nullable PartitionMetadata partitionMetadata,
         ActionListener<ExternalSourceResolution.ResolvedSource> listener
     ) {
@@ -5776,7 +5749,7 @@ public class ExternalSourceResolver {
             return;
         }
         Map<String, Object> probeConfig = declaredProbeConfig(sourceType, config);
-        List<Attribute> physicalSchema = (isCacheable(provider)
+        List<DatasetField> physicalSchema = (isCacheable(provider)
             ? cachedResolveSingleSource(anchor, anchorMtime, anchorVersion, storageIdentity, secretIdentity, probeConfig)
             : resolveSingleSource(anchor.toString(), probeConfig)).schema();
         rejectUncoercibleFileTypedRetypes(physicalSchema, sourceType, declaredMapping);
@@ -5816,7 +5789,7 @@ public class ExternalSourceResolver {
      * so text never reaches this check.)
      */
     private static void rejectUncoercibleFileTypedRetypes(
-        List<Attribute> inferredSchema,
+        List<DatasetField> inferredSchema,
         String sourceType,
         DatasetMapping declaredMapping
     ) {
@@ -6003,7 +5976,7 @@ public class ExternalSourceResolver {
             // that never reads it (COUNT(*)) still says so. Same text, physical name, as the readers, so the two
             // deduplicate. A sample-derived schema (NDJSON, headerless CSV/TSV) cannot tell absent from not sampled,
             // so only the readers decide there.
-            for (Attribute a : unified.absent()) {
+            for (DatasetField a : unified.absent()) {
                 DatasetFieldMapping field = declaredMapping.mappings().properties().get(a.name());
                 String physical = field != null && field.path() != null ? field.path() : a.name();
                 pendingSchemaWarnings.add(SkipWarnings.absentColumnMessage(physical));
@@ -6059,9 +6032,9 @@ public class ExternalSourceResolver {
         // The mapping width is the data-only unified schema (partition columns are path-derived, never read), matching
         // the width every inherited mapping already has.
         boolean hasDeclaredColumns = declaredMapping.mappings() != null && declaredMapping.mappings().properties().isEmpty() == false;
-        List<Attribute> dataOnlyUnifiedOverlaid = unified.output();
+        List<DatasetField> dataOnlyUnifiedOverlaid = unified.output();
         if (partitionMetadata != null && partitionMetadata.isEmpty() == false) {
-            dataOnlyUnifiedOverlaid = ExternalSchema.dataAttributesOf(
+            dataOnlyUnifiedOverlaid = ExternalSchema.withoutPartitionColumns(
                 dataOnlyUnifiedOverlaid,
                 partitionMetadata.partitionColumns().keySet()
             ).attributes();
@@ -6111,11 +6084,11 @@ public class ExternalSourceResolver {
             // Under union-by-name, absent() is empty whenever the column appeared in at least one file's
             // inferred schema — the lenient per-file overlay correctly skips truly absent columns in the other
             // files, leaving their column-mapping slots as null-fill, which is the intended behavior.
-            List<Attribute> perFileSchema;
+            List<DatasetField> perFileSchema;
             if (unified.absent().isEmpty()) {
                 perFileSchema = perFile.fileSchema();
             } else {
-                ArrayList<Attribute> extended = new ArrayList<>(perFile.fileSchema());
+                ArrayList<DatasetField> extended = new ArrayList<>(perFile.fileSchema());
                 extended.addAll(unified.absent());
                 perFileSchema = List.copyOf(extended);
             }
@@ -6128,7 +6101,7 @@ public class ExternalSourceResolver {
             // Rebuild would mint a fresh ExternalSchema and ColumnMapping per file and drop the sharing reconcile
             // just established. Fold the overlaid shape, including any appended absent columns, and the
             // mapping back into the path interner.
-            List<Attribute> canonical = schemaInterner.canonicalize(perFileSchema);
+            List<DatasetField> canonical = schemaInterner.canonicalize(perFileSchema);
             ColumnMapping mapping;
             if (hasDeclaredColumns) {
                 mapping = schemaInterner.intern(SchemaReconciliation.computeMapping(dataOnlyUnifiedOverlaid, canonical));
@@ -6216,7 +6189,7 @@ public class ExternalSourceResolver {
         );
         ExternalSourceMetadata overlaidMetadata = new ExternalSourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return unified.output();
             }
 
@@ -6299,8 +6272,6 @@ public class ExternalSourceResolver {
         Map<String, Object> queryConfig,
         DeclaredReadSpec declaredReadSpec
     ) {
-        validateSchemaUsesOnlyReferenceAttributes(metadata.schema());
-
         if (metadata instanceof ExternalSourceMetadata extMetadata) {
             if (extMetadata.config() != null && extMetadata.config().isEmpty() == false) {
                 // Stats are embedded into sourceMetadata() below for the general path; for
@@ -6347,7 +6318,7 @@ public class ExternalSourceResolver {
             }
 
             @Override
-            public java.util.List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return metadata.schema();
             }
 

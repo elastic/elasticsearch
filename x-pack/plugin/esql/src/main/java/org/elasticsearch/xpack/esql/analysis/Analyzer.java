@@ -273,6 +273,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -394,6 +395,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new InferKnnSimilarity(),
                 new AddImplicitLimit(),
                 new AddImplicitTimestampSort(),
+                new VerifyTsidOnlyReturned(),
                 new VerifyTimeSeries(),
                 // Replace TimeSeriesWithout grouping nodes with TimeSeriesMetadataAttribute carrying the excluded dimensions.
                 // Must run before TranslateTimeSeriesAggregate which expects the lowered attribute form.
@@ -798,11 +800,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
         List<Attribute> attributes = new ArrayList<>(fields.size());
         for (DatasetField field : fields) {
-            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-            // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-            attributes.add(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, null, false));
+            attributes.add(datasetFieldAsAttribute(source, field));
         }
         return attributes;
+    }
+
+    /**
+     * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
+     */
+    public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
+        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
+        return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
+    }
+
+    /**
+     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
+     */
+    public static Nullability datasetFieldNullability(DatasetField field) {
+        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
     }
 
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
@@ -1056,6 +1071,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     /**
      * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
      * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * Every node that lists them above the relation loses them too, or it would reference attributes its child no longer
+     * outputs: a {@code Project} that a {@code RENAME} or {@code DROP} placed there, and the output of a {@code FORK} or other
+     * merge, which holds them as synthetic reference attributes of the same name.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
@@ -1063,14 +1081,28 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
                 return plan;
             }
-            return plan.transformUp(EsRelation.class, relation -> {
-                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
-                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            Set<String> hidden = new HashSet<>();
+            plan.forEachUp(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {
+                        hidden.add(attribute.name());
+                    }
+                }
             });
-        }
-
-        private static boolean isNestedScope(Attribute attribute) {
-            return attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField;
+            if (hidden.isEmpty()) {
+                return plan;
+            }
+            Predicate<NamedExpression> visible = e -> (e instanceof Attribute a && a.synthetic() && hidden.contains(a.name())) == false;
+            return plan.transformUp(EsRelation.class, relation -> {
+                List<Attribute> output = relation.output().stream().filter(visible).toList();
+                return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
+            }).transformUp(Project.class, project -> {
+                List<? extends NamedExpression> projections = project.projections().stream().filter(visible).toList();
+                return projections.size() == project.projections().size() ? project : project.withProjections(projections);
+            }).transformUp(MergePlan.class, merge -> {
+                List<Attribute> output = merge.output().stream().filter(visible).toList();
+                return output.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), output);
+            });
         }
     }
 
@@ -1141,7 +1173,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, resolvedSource.attributes(), context);
+            MetadataBindResult bindResult = bindMetadataFields(plan, datasetFieldsAsAttributes(plan.source(), metadata.schema()), context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,
@@ -2126,14 +2158,58 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             children.sort(Comparator.comparing(FieldAttribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
+            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
+                FieldAttribute expandedChild = fieldAttribute(
+                    expand.source(),
+                    parentName,
+                    childName,
+                    ((NestedScopeField) child.field()).leaf(),
+                    false
+                );
                 paths.add(relative);
+                FieldAttribute parentField = runtimeParents.get(childName);
+                if (parentField == null) {
+                    expanded.add(expandedChild);
+                    continue;
+                }
+                // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
+                // does not stop, and using the name is an error
+                String message = "NESTED_EXPAND cannot read ["
+                    + childName
+                    + "]: it is a runtime field in some indices and a field of nested ["
+                    + path
+                    + "] in others";
+                List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
+                    .toList();
+                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * The columns of the runtime fields that some index defines under {@code collection}, by name. A column of a LOOKUP JOIN
+         * index is not one, as its documents are not the rows being read.
+         */
+        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
+            List<Attribute> output,
+            NestedScopeField collection,
+            LogicalPlan input
+        ) {
+            Map<String, FieldAttribute> parents = new HashMap<>();
+            for (Attribute attribute : output) {
+                if (attribute instanceof FieldAttribute field
+                    && field.synthetic() == false
+                    && field.field() instanceof NestedScopeField == false
+                    && collection.parentRuntimeFields().contains(field.name())
+                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
+                    parents.putIfAbsent(field.name(), field);
+                }
+            }
+            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {

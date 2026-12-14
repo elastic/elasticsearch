@@ -5433,7 +5433,7 @@ public class EsqlCapabilities {
         DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         /**
-         * The usage information for ESQL has a {@code direct_clients} section.
+         * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
          */
         USAGE_DIRECT_CLIENTS,
 

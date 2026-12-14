@@ -73,10 +73,10 @@ public class DirectClientTests extends ESTestCase {
         names.forEach((name, expected) -> assertThat(name, DirectClient.fromHeader(name), is(expected)));
     }
 
-    public void testMissingOrBlankHeaderIsOther() {
-        assertThat(DirectClient.fromHeader(null), is(DirectClient.OTHER));
-        assertThat(DirectClient.fromHeader(""), is(DirectClient.OTHER));
-        assertThat(DirectClient.fromHeader("  "), is(DirectClient.OTHER));
+    public void testMissingOrBlankHeaderIsNone() {
+        assertThat(DirectClient.fromHeader(null), is(DirectClient.NONE));
+        assertThat(DirectClient.fromHeader(""), is(DirectClient.NONE));
+        assertThat(DirectClient.fromHeader("  "), is(DirectClient.NONE));
     }
 
     public void testCaseAndLeadingWhitespaceAreIgnored() {
@@ -106,14 +106,14 @@ public class DirectClientTests extends ESTestCase {
         assertThat(DirectClient.of(requestFrom("curl/8.7.1")), is(DirectClient.CURL));
     }
 
-    public void testRequestWithoutUserAgentIsOther() {
-        assertThat(DirectClient.of(new FakeRestRequest()), is(DirectClient.OTHER));
+    public void testRequestWithoutUserAgentIsNone() {
+        assertThat(DirectClient.of(new FakeRestRequest()), is(DirectClient.NONE));
     }
 
     public void testLabels() {
         assertThat(
             Arrays.stream(DirectClient.values()).map(DirectClient::toString).toList(),
-            equalTo(List.of("python", "javascript", "java", "go", "dotnet", "ruby", "php", "rust", "grafana", "curl", "other"))
+            equalTo(List.of("python", "javascript", "java", "go", "dotnet", "ruby", "php", "rust", "grafana", "curl", "other", "none"))
         );
     }
 

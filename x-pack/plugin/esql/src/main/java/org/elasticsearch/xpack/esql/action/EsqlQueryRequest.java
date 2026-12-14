@@ -54,7 +54,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     public static TimeValue DEFAULT_WAIT_FOR_COMPLETION = TimeValue.timeValueSeconds(1);
 
     private boolean async;
-    private DirectClient directClient = DirectClient.OTHER;
+    private DirectClient directClient = DirectClient.NONE;
 
     private String query;
     private boolean columnar;
@@ -240,6 +240,10 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         return directClient;
     }
 
+    /**
+     * Sets the client that sent this query. It is not serialized, so only the REST handlers set it; any other request keeps
+     * {@link DirectClient#NONE}.
+     */
     public EsqlQueryRequest setDirectClient(DirectClient directClient) {
         this.directClient = Objects.requireNonNull(directClient);
         return this;

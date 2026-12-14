@@ -1171,6 +1171,8 @@ took:
   - set: { esql.direct_clients.curl.failed: curl_failed }
   - set: { esql.direct_clients.other.total: other_total }
   - set: { esql.direct_clients.other.failed: other_failed }
+  - set: { esql.direct_clients.none.total: none_total }
+  - set: { esql.direct_clients.none.failed: none_failed }
 
   - do:
       headers:
@@ -1235,3 +1237,5 @@ took:
   - match: { esql.direct_clients.curl.failed: $curl_failed }
   - gt: { esql.direct_clients.other.total: $other_total }
   - match: { esql.direct_clients.other.failed: $other_failed }
+  - match: { esql.direct_clients.none.total: $none_total }
+  - match: { esql.direct_clients.none.failed: $none_failed }

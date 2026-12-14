@@ -82,10 +82,10 @@ import static org.hamcrest.Matchers.nullValue;
 public class EsqlQueryRequestTests extends ESTestCase {
     private final NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(List.of(EsqlQueryStatus.ENTRY));
 
-    public void testDirectClientDefaultsToOther() {
-        assertThat(EsqlQueryRequest.syncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.OTHER));
-        assertThat(EsqlQueryRequest.asyncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.OTHER));
-        assertThat(new EsqlQueryRequest().directClient(), is(DirectClient.OTHER));
+    public void testDirectClientDefaultsToNone() {
+        assertThat(EsqlQueryRequest.syncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.NONE));
+        assertThat(EsqlQueryRequest.asyncEsqlQueryRequest("FROM idx").directClient(), is(DirectClient.NONE));
+        assertThat(new EsqlQueryRequest().directClient(), is(DirectClient.NONE));
     }
 
     public void testPreparedRequestKeepsTheDirectClientOfItsSource() {

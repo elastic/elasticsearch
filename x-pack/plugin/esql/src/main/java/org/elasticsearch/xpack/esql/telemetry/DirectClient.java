@@ -27,7 +27,8 @@ public enum DirectClient {
     RUST("elasticsearch-rs"),
     GRAFANA("grafana"),
     CURL("curl"),
-    OTHER;
+    OTHER,
+    NONE;
 
     private static final String USER_AGENT_HEADER = "User-Agent";
 
@@ -37,6 +38,10 @@ public enum DirectClient {
         this.userAgentNames = List.of(userAgentNames);
     }
 
+    /**
+     * The client that sent {@code request}, inferred from its {@code User-Agent} header. A request without the header gives
+     * {@link #NONE}.
+     */
     public static DirectClient of(RestRequest request) {
         return fromHeader(request.header(USER_AGENT_HEADER));
     }
@@ -46,7 +51,7 @@ public enum DirectClient {
      */
     public static DirectClient fromHeader(@Nullable String header) {
         if (header == null || header.isBlank()) {
-            return OTHER;
+            return NONE;
         }
         String userAgentName = userAgentNameOf(header);
         for (DirectClient client : values()) {

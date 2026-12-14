@@ -34,7 +34,6 @@ import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -71,7 +70,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -1240,9 +1238,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> rawValues = new ArrayList<>();
         for (Expression item : items) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                rawValues.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    rawValues.add(val);
+                }
+            } else {
+                // canConvert(And) is disjunctive, so a non-literal IN item (e.g. a column reference
+                // under a nested AND inside OR) can reach here. Decline the whole IN rather than
+                // skipping only that item, which would make the predicate stricter.
+                return null;
             }
         }
         if (rawValues.isEmpty()) {
@@ -1579,38 +1584,6 @@ final class ParquetPushedExpressions {
     }
 
     /**
-     * Evaluates a single expression against blocks decoded from specific columns. Used by
-     * multi-stage Phase 1 where each stage evaluates one expression at a time. Dictionary
-     * memoization is intentionally not threaded here: this path does not own a row-group
-     * lifecycle compatible with the cache's invalidation contract, so the underlying
-     * {@code evaluateExpression} call receives a {@code null} cache and dictionary bitmaps
-     * are recomputed per batch. The full-filter path through {@link #evaluateFilter} is
-     * what carries the memoization map across batches.
-     *
-     * @param expr             the expression to evaluate
-     * @param blocks           decoded blocks indexed by column position (may have nulls for non-stage columns)
-     * @param attributes       the projected attribute list for column name resolution
-     * @param rowCount         the number of rows in the batch
-     * @param intermediateMask optional cumulative mask from prior stages (for mask short-circuit)
-     * @return survivor mask, or null if all rows survive
-     */
-    WordMask evaluateSingleExpression(
-        Expression expr,
-        Block[] blocks,
-        List<Attribute> attributes,
-        int rowCount,
-        @Nullable WordMask intermediateMask
-    ) {
-        Map<String, Block> blockMap = new HashMap<>();
-        for (int i = 0; i < blocks.length; i++) {
-            if (blocks[i] != null && i < attributes.size()) {
-                blockMap.put(attributes.get(i).name(), blocks[i]);
-            }
-        }
-        return evaluateExpression(expr, blockMap, rowCount, intermediateMask, null);
-    }
-
-    /**
      * Evaluates the held filter expressions against {@code predicateBlocks} and returns a
      * survivor mask. Returns {@code null} when every row survives (the caller can then skip
      * compaction entirely); otherwise returns {@code reusable} populated with the surviving
@@ -1632,10 +1605,25 @@ final class ParquetPushedExpressions {
      * the dictionary content is fixed so memoized results remain valid for every batch.
      *
      * <p>A {@code null} cache is permitted and preserves the original per-batch behavior;
-     * this matters for callers that do not know the row-group lifecycle (e.g. unit tests
-     * and the multi-stage single-expression path).
+     * this matters for callers that do not know the row-group lifecycle (e.g. unit tests).
      */
     WordMask evaluateFilter(
+        Map<String, Block> predicateBlocks,
+        int rowCount,
+        WordMask reusable,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
+        return evaluateExpressions(expressions, predicateBlocks, rowCount, reusable, dictCache);
+    }
+
+    /**
+     * Evaluates a conjunctively AND-ed {@code subset} of pushed expressions against
+     * {@code predicateBlocks} and returns a survivor mask, or {@code null} when every row
+     * survives. Used both by {@link #evaluateFilter} for the full expression list and by
+     * staged predicate evaluation in {@link OptimizedParquetColumnIterator}.
+     */
+    WordMask evaluateExpressions(
+        List<Expression> subset,
         Map<String, Block> predicateBlocks,
         int rowCount,
         WordMask reusable,
@@ -1644,7 +1632,7 @@ final class ParquetPushedExpressions {
         reusable.setAll(rowCount);
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
-        for (Expression expr : expressions) {
+        for (Expression expr : subset) {
             WordMask exprResult = evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
             evaluated++;
             if (exprResult != null) {
@@ -2357,9 +2345,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> values = new ArrayList<>();
         for (Expression item : inExpr.list()) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                values.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    values.add(val);
+                }
+            } else {
+                // Decline non-literal IN items (e.g. a column reference carried through partial AND):
+                // skipping only that item would drop matching rows, whereas null keeps all rows
+                // for the retained FilterExec under RECHECK.
+                return null;
             }
         }
         if (values.isEmpty()) {

@@ -60,8 +60,6 @@ public final class NodeSearchLoadCalculator {
      */
     static final class IncrementalRoutingNodeSearchLoadCalculation {
 
-        private static final SearchCopyDemand NO_DEMAND = new SearchCopyDemand(0d, 0d);
-
         private final RoutingAllocation allocation;
         private final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands;
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
@@ -156,8 +154,7 @@ public final class NodeSearchLoadCalculator {
             }
 
             // The copy has no measurement, so charge the per-replica share
-            final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
-            return share == null ? NO_DEMAND : share;
+            return allocation.perReplicaDemand(shardId);
         }
 
         /** A node with the search role. A routing node whose discovery node is missing is not one. */

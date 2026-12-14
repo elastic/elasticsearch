@@ -236,7 +236,7 @@ public final class QueryPragmas implements Writeable {
     /**
      * Number of parallel parser threads for intra-file text format parsing (CSV, NDJSON).
      * The Setting default is baked from {@link Settings#EMPTY} at class-load (host JVM). Production
-     * must call {@link #parsingParallelism(Settings)}, which uses this node's allocated processors.
+     * must call {@link #parsingParallelism(Settings, int)}, which uses this node's allocated processors.
      * Set to 1 to disable parallel parsing. An explicit pragma still wins.
      */
     public static final Setting<Integer> PARSING_PARALLELISM = Setting.intSetting(
@@ -529,20 +529,22 @@ public final class QueryPragmas implements Writeable {
 
     /**
      * Parser threads for this query against {@link Settings#EMPTY} (host JVM). Tests only.
-     * Production must use {@link #parsingParallelism(Settings)}.
+     * Production must use {@link #parsingParallelism(Settings, int)}.
      */
     public int parsingParallelism() {
         return PARSING_PARALLELISM.get(settings);
     }
 
     /**
-     * Parser threads for this query. An explicit {@link #PARSING_PARALLELISM} pragma wins; otherwise
-     * this node's allocated processors.
+     * Parser threads for one split of this query. An explicit {@link #PARSING_PARALLELISM} pragma wins; otherwise this
+     * node's allocated processors shared between the {@code concurrentSplits} splits being read at the same time, rounded
+     * up, so one split read alone gets every processor and splits that already cover the processors get one thread each.
      */
-    public int parsingParallelism(Settings nodeSettings) {
-        return settings.hasValue(PARSING_PARALLELISM.getKey())
-            ? PARSING_PARALLELISM.get(settings)
-            : Math.max(1, EsExecutors.allocatedProcessors(nodeSettings));
+    public int parsingParallelism(Settings nodeSettings, int concurrentSplits) {
+        if (settings.hasValue(PARSING_PARALLELISM.getKey())) {
+            return PARSING_PARALLELISM.get(settings);
+        }
+        return Math.ceilDiv(Math.max(1, EsExecutors.allocatedProcessors(nodeSettings)), Math.max(1, concurrentSplits));
     }
 
     public int maxConcurrentOpenSegments() {

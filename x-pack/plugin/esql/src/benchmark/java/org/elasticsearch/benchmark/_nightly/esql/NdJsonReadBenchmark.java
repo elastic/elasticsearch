@@ -14,8 +14,11 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -30,7 +33,10 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -61,6 +67,9 @@ public class NdJsonReadBenchmark {
     @Param({ "all", "projectedSubset" })
     public String projection;
 
+    @Param({ "byteArray", "streaming" })
+    public String readPath;
+
     private BlockFactory blockFactory;
     private StorageObject storageObject;
     private long fixtureBytes;
@@ -72,7 +81,12 @@ public class NdJsonReadBenchmark {
         blockFactory = DatasourceBenchmarks.newBlockFactory();
         byte[] ndjsonBytes = generateNdJsonFixture(rowCount);
         fixtureBytes = ndjsonBytes.length;
-        storageObject = DatasourceBenchmarks.inMemoryStorageObject(ndjsonBytes, "memory://bench.ndjson");
+        StorageObject inMemory = DatasourceBenchmarks.inMemoryStorageObject(ndjsonBytes, "memory://bench.ndjson");
+        storageObject = switch (readPath) {
+            case "byteArray" -> inMemory;
+            case "streaming" -> new UnknownLengthStorageObject(inMemory);
+            default -> throw new IllegalArgumentException("unknown readPath: " + readPath);
+        };
         projectedColumns = switch (projection) {
             case "all" -> List.of("id", "value", "name", "score");
             case "projectedSubset" -> List.of("id", "name");
@@ -98,19 +112,22 @@ public class NdJsonReadBenchmark {
 
     static void selfTest() {
         for (String projection : Utils.possibleValues(NdJsonReadBenchmark.class, "projection")) {
-            NdJsonReadBenchmark bench = new NdJsonReadBenchmark();
-            bench.rowCount = DatasourceBenchmarks.SELF_TEST_ROW_COUNT;
-            bench.projection = projection;
-            try {
-                bench.setup();
-                int actual = bench.readAll(new ReadMetrics());
-                if (actual != bench.rowCount) {
-                    throw new AssertionError(
-                        "NdJsonReadBenchmark[" + projection + "] read " + actual + " rows, expected " + bench.rowCount
-                    );
+            for (String readPath : Utils.possibleValues(NdJsonReadBenchmark.class, "readPath")) {
+                NdJsonReadBenchmark bench = new NdJsonReadBenchmark();
+                bench.rowCount = DatasourceBenchmarks.SELF_TEST_ROW_COUNT;
+                bench.projection = projection;
+                bench.readPath = readPath;
+                try {
+                    bench.setup();
+                    int actual = bench.readAll(new ReadMetrics());
+                    if (actual != bench.rowCount) {
+                        throw new AssertionError(
+                            "NdJsonReadBenchmark[" + projection + "," + readPath + "] read " + actual + " rows, expected " + bench.rowCount
+                        );
+                    }
+                } catch (IOException e) {
+                    throw new AssertionError("NdJsonReadBenchmark[" + projection + "," + readPath + "] failed", e);
                 }
-            } catch (IOException e) {
-                throw new AssertionError("NdJsonReadBenchmark[" + projection + "] failed", e);
             }
         }
     }
@@ -129,5 +146,62 @@ public class NdJsonReadBenchmark {
                 .append("}\n");
         }
         return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Hides the object length, as a decompressing wrapper does, so the reader takes the streaming path
+     * instead of the byte-array fast path.
+     */
+    private static final class UnknownLengthStorageObject implements StorageObject {
+        private final StorageObject delegate;
+
+        UnknownLengthStorageObject(StorageObject delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public InputStream newStream() throws IOException {
+            return delegate.newStream();
+        }
+
+        @Override
+        public InputStream newStream(long position, long length) throws IOException {
+            return delegate.newStream(position, length);
+        }
+
+        @Override
+        public int readBytes(long position, ByteBuffer target) throws IOException {
+            return delegate.readBytes(position, target);
+        }
+
+        @Override
+        public long length() {
+            throw new UnsupportedOperationException("length unknown");
+        }
+
+        @Override
+        public Instant lastModified() throws IOException {
+            return delegate.lastModified();
+        }
+
+        @Override
+        public boolean exists() throws IOException {
+            return delegate.exists();
+        }
+
+        @Override
+        public StoragePath path() {
+            return delegate.path();
+        }
+
+        @Override
+        public StorageIdentity storageIdentity() {
+            return delegate.storageIdentity();
+        }
+
+        @Override
+        public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+            delegate.attachMetrics(metrics, scheme);
+        }
     }
 }

@@ -42,6 +42,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -100,7 +101,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.
  *
  * <p>
  *     This class facilitates the appending of multiple compound commits via
- *     {@link #appendCommit(StatelessCommitRef, boolean, TimestampFieldValueRange)}.
+ *     {@link #appendCommit(StatelessCommitRef, boolean, LuceneSegmentsMetadata)}.
  *     When the caller intends to write these commits to the blob store it should use {@link #getFrozenInputStreamForUpload()}.
  * </p>
  *
@@ -281,11 +282,11 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     public boolean appendCommit(
         StatelessCommitRef reference,
         boolean useInternalFilesReplicatedContent,
-        @Nullable TimestampFieldValueRange timestampFieldValueRange
+        LuceneSegmentsMetadata segmentsMetadata
     ) {
         assert assertCompareAndSetFreezeOrAppendingCommitThread(null, Thread.currentThread());
         try {
-            return doAppendCommit(reference, useInternalFilesReplicatedContent, timestampFieldValueRange);
+            return doAppendCommit(reference, useInternalFilesReplicatedContent, segmentsMetadata);
         } catch (IOException e) {
             throw new UncheckedIOException(
                 "Unable to append commit [" + reference.getPrimaryTerm() + ", " + reference.getGeneration() + "]",
@@ -307,7 +308,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private boolean doAppendCommit(
         StatelessCommitRef reference,
         boolean useInternalFilesReplicatedContent,
-        @Nullable TimestampFieldValueRange timestampFieldValueRange
+        LuceneSegmentsMetadata segmentsMetadata
     ) throws IOException {
         assert primaryTermAndGeneration.primaryTerm() == reference.getPrimaryTerm();
         assert (pendingCompoundCommits.isEmpty() && primaryTermAndGeneration.generation() == reference.getGeneration())
@@ -389,6 +390,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 }
             }
         }
+
+        final var timestampFieldValueRange = segmentsMetadata.timestampFieldValueRange();
 
         var headerReader = new InternalHeaderReader(
             reference,

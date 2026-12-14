@@ -15,6 +15,7 @@ import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.ConstantScoreScorerSupplier;
 import org.apache.lucene.search.ConstantScoreWeight;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -222,10 +223,12 @@ public final class ColumnarStringTermQuery extends Query {
 
     @Override
     public String toString(String defaultField) {
+        // A term need not be UTF-8, as for an ip field; Term.toString falls back to hex for those.
+        final String text = Term.toString(term);
         return switch (where) {
-            case WHOLE -> field + ":" + term.utf8ToString();
-            case START -> field + ":" + term.utf8ToString() + "*";
-            case ANYWHERE -> field + ":*" + term.utf8ToString() + "*";
+            case WHOLE -> field + ":" + text;
+            case START -> field + ":" + text + "*";
+            case ANYWHERE -> field + ":*" + text + "*";
         };
     }
 

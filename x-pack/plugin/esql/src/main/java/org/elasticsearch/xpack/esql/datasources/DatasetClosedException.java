@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 
 /**
@@ -29,14 +30,35 @@ public final class DatasetClosedException extends VerificationException {
     public static final String DATA_NODE_REFUSAL_METADATA_KEY = "es.dataset_closed";
 
     private final String dataset;
+    private final String dataSource;
 
     public DatasetClosedException(String dataset) {
         super("dataset [{}] is closed", dataset);
         this.dataset = dataset;
+        this.dataSource = null;
     }
 
+    private DatasetClosedException(String dataSource, boolean unused) {
+        super("data source [{}] is closed", dataSource);
+        this.dataset = null;
+        this.dataSource = dataSource;
+    }
+
+    /** The refusal for a dataset written in the query, which has no name of its own: the data source it reads through is closed. */
+    public static DatasetClosedException ofDataSource(String dataSource) {
+        return new DatasetClosedException(dataSource, true);
+    }
+
+    /** The registered dataset refused, or {@code null} when the read was written in the query. */
+    @Nullable
     public String dataset() {
         return dataset;
+    }
+
+    /** The closed data source a dataset written in the query reads through, or {@code null} for a registered dataset. */
+    @Nullable
+    public String dataSource() {
+        return dataSource;
     }
 
     /** Whether {@code t} is a closed-dataset refusal, from the coordinator or, after crossing a node boundary, from a data node. */

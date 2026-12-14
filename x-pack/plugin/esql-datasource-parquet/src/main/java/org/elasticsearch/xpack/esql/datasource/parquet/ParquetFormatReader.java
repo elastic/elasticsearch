@@ -4626,9 +4626,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * drop legitimate null rows for {@code OPTIONAL} columns.
      */
     private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
-        // The attributes are charged as they are built and released on return. collectAttributes refuses the
-        // schema, throwing schemaTooWide, once the count reaches schemaMaxFields - at most 100,000 - so a footer
-        // with millions of leaves can still trip the breaker before the count reaches that cap.
+        // The attributes are charged to the breaker in batches as they are built, and released on return, so a footer
+        // too wide for the breaker trips it part-way through. Separately, collectAttributes refuses the schema with
+        // schemaTooWide once the count of attributes reaches schemaMaxFields.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
             List<DatasetField> attributes = new ArrayList<>();
             for (Type field : schema.getFields()) {

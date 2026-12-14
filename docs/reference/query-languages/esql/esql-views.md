@@ -305,9 +305,9 @@ When multiple views are referenced within the same index pattern, each view exec
 ::::{applies-switch}
 
 :::{applies-item} { "stack": "ga 9.6+", "serverless": "ga" }
-[Query compaction](#query-compaction) flattens nested view branches into one merge only when the result has at most [`esql.query.max_branch_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count) branches. If flattening would exceed that cap, {{esql}} keeps the nested plan instead of failing the query. The same setting also caps the total number of leaf branches in the query.
+[Query compaction](#query-compaction) flattens nested view branches into one merge only when the result is within the maximum branch count. For the default limit, refer to the [`esql.query.max_branch_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count) setting. If flattening would exceed that cap, {{esql}} keeps the nested plan instead of failing the query. The same setting also caps the total number of leaf branches in the query.
 
-A query and the views and subqueries it references are limited to [`esql.query.max_command_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-command-count) commands in total. The limit applies both to the query as written and to the expanded plan after every view and subquery body is inlined, so deeply nested or heavily repeated view references fail instead of consuming unbounded memory.
+A query and the views and subqueries it references have a maximum number of commands in total. For the default limit, refer to the [`esql.query.max_command_count`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-command-count) setting. The limit applies both to the query as written and to the expanded plan after every view and subquery body is inlined, so deeply nested or heavily repeated view references fail instead of consuming unbounded memory.
 :::
 
 :::{applies-item} stack: preview 9.4-9.5

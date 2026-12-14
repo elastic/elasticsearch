@@ -98,7 +98,10 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PushbackInputStream;
 import java.io.Reader;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.Instant;
@@ -625,7 +628,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private final boolean directBlockEnabled;
 
     /**
-     * When {@code true} (default), a direct-to-block read that starts on a record finds its records and fields on the
+     * When {@code true} (default), a direct-to-block read finds its records and fields on the
      * raw bytes with {@link CsvByteRecordScanner} and decodes only the fields it keeps. Controlled by the node setting
      * {@code esql.external.csv.byte_scan.enabled} via {@link #withByteScanEnabled(boolean)}; turning it off keeps
      * every direct-to-block read on the decoding {@link CsvLogicalRecordReader}.
@@ -2741,20 +2744,19 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // Under headerBindingByProvenance the first split reads its header through the escape-aware data reader, as main does
         // (see the header step in the schema block below), so the leading pass is only for the default gate.
         boolean leadingPass = readsLeadingRecordsHere && headerBindingByProvenance == false;
-        // Byte scan: the direct path may read records straight off the bytes instead of through the
-        // decoding reader, provided nothing has read through that reader first (a header, skipped rows, a partial
-        // record); TouchedInputStream records whether anything has.
-        TouchedInputStream byteSource = useDirectBlock
+        // Byte scan: the direct path may read records straight off the bytes instead of through the decoding reader.
+        // Whatever comes before the data (a header, skipped rows, a leading partial record) is still read through that
+        // reader, which takes more bytes off the stream than it consumes, so ByteScanSource keeps them for the scanner.
+        ByteScanSource byteSource = useDirectBlock
             && byteScanEnabled
             && StandardCharsets.UTF_8.equals(options.encoding())
-            && newlineSplitting() == false
             && CsvByteRecordScanner.supports(
                 options.quoteChar(),
                 options.delimiter(),
                 options.escapeChar(),
                 options.quoting(),
                 recordEscapeAware
-            ) ? new TouchedInputStream(streamAfterBom) : null;
+            ) ? new ByteScanSource(streamAfterBom, bomBytesConsumed) : null;
         InputStream capped = (useRecordReaderPath || useDirectBlock)
             ? (byteSource != null ? byteSource : streamAfterBom)
             : new CsvRecordCappingInputStream(streamAfterBom, context.maxRecordBytes());
@@ -3008,37 +3010,106 @@ public class CsvFormatReader implements SegmentableFormatReader {
             context.informationalWarningSink()
         );
         if (byteSource != null) {
-            batchIterator.byteSource = byteSource;
-            batchIterator.byteScanMaxRecordBytes = context.maxRecordBytes();
-            batchIterator.byteScanEscapeAware = recordEscapeAware;
+            if (effectiveSchema != null) {
+                batchIterator.byteSource = byteSource;
+                batchIterator.byteScanMaxRecordBytes = context.maxRecordBytes();
+                batchIterator.byteScanEscapeAware = recordEscapeAware;
+            } else {
+                // The schema is still to be found from a sample of the rows, which stays the decoding reader's job.
+                byteSource.release();
+            }
         }
         return batchIterator;
     }
 
-    /** Remembers whether anything has read from the stream, so a later reader knows it still starts at the beginning. */
-    static final class TouchedInputStream extends FilterInputStream {
-        boolean touched;
+    /**
+     * The byte stream under the decoding reader, keeping every byte that reader takes while it reads what precedes the
+     * data, so that {@link CsvByteRecordScanner} can start at the first data record: the reader takes bytes off the stream
+     * a buffer at a time and consumes only some of them. Keeping stops at {@link #KEEP_LIMIT}, past which the read stays on
+     * the decoding reader.
+     */
+    static final class ByteScanSource extends FilterInputStream {
+        static final int KEEP_LIMIT = CsvByteRecordScanner.DEFAULT_BUFFER_SIZE;
 
-        TouchedInputStream(InputStream in) {
+        /** Bytes of the split that precede this stream: a byte order mark. */
+        private final int bytesBefore;
+        private byte[] kept = new byte[0];
+        private int keptLength;
+        /** False once the kept bytes no longer hold everything read: over the limit, skipped, or released. */
+        private boolean keeping = true;
+
+        ByteScanSource(InputStream in, int bytesBefore) {
             super(in);
+            this.bytesBefore = bytesBefore;
         }
 
         @Override
         public int read() throws IOException {
-            touched = true;
-            return super.read();
+            int b = in.read();
+            if (b >= 0 && keeping) {
+                keep(new byte[] { (byte) b }, 0, 1);
+            }
+            return b;
         }
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            touched = true;
-            return in.read(b, off, len);
+            int n = in.read(b, off, len);
+            if (n > 0 && keeping) {
+                keep(b, off, n);
+            }
+            return n;
         }
 
         @Override
         public long skip(long n) throws IOException {
-            touched = true;
-            return super.skip(n);
+            release();
+            return in.skip(n);
+        }
+
+        private void keep(byte[] b, int off, int n) {
+            if (keptLength + n > KEEP_LIMIT) {
+                release();
+                return;
+            }
+            if (keptLength + n > kept.length) {
+                kept = Arrays.copyOf(kept, Math.max(kept.length * 2, keptLength + n));
+            }
+            System.arraycopy(b, off, kept, keptLength, n);
+            keptLength += n;
+        }
+
+        void release() {
+            keeping = false;
+            kept = null;
+        }
+
+        /**
+         * The bytes taken off the stream and not consumed, given that the decoding reader counts {@code bytesRead} bytes
+         * of the split consumed, or {@code null} when that count cannot be trusted as a position in the bytes. The
+         * reader counts from the characters it decoded, which is exact for well-formed UTF-8 and never short otherwise
+         * (a malformed sequence of at most three bytes decodes to U+FFFD, counted as three), so the count is exact
+         * whenever the bytes up to it are well-formed.
+         */
+        byte[] unconsumed(long bytesRead) {
+            long consumed = bytesRead - bytesBefore;
+            if (keeping == false || consumed < 0 || consumed > keptLength) {
+                return null;
+            }
+            try {
+                StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(kept, 0, (int) consumed));
+            } catch (CharacterCodingException e) {
+                return null;
+            }
+            return Arrays.copyOfRange(kept, (int) consumed, keptLength);
+        }
+
+        /** The stream itself, for a reader that takes over from here. */
+        InputStream stream() {
+            return in;
         }
     }
 
@@ -4786,7 +4857,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // on the accepted hot path. Set at the top of splitAndConvertDirect for each row.
         private char[] directRecBuf;
         /** Set by read() when the byte scan may take over the direct path; see {@link #maybeStartByteScan}. */
-        TouchedInputStream byteSource;
+        ByteScanSource byteSource;
         int byteScanMaxRecordBytes;
         boolean byteScanEscapeAware;
         /** Non-null once the direct path reads records off the bytes. */
@@ -7055,27 +7126,30 @@ public class CsvFormatReader implements SegmentableFormatReader {
         }
 
         /**
-         * Moves the direct path onto {@link CsvByteRecordScanner} when the stream is still untouched: no header, skipped
-         * rows, partial record or schema sample has been read through the decoding reader, so the bytes start exactly
-         * where the next record does.
+         * Moves the direct path onto {@link CsvByteRecordScanner} at the first data record, when {@link ByteScanSource}
+         * can say exactly where in the bytes the decoding reader stopped.
          */
         private void maybeStartByteScan() {
             if (byteSource == null || byteScanner != null) {
                 return;
             }
-            if (byteSource.touched == false) {
+            byte[] unconsumed = byteSource.unconsumed(recordReader.bytesRead());
+            if (unconsumed != null) {
                 byteScanner = new CsvByteRecordScanner(
-                    byteSource,
+                    byteSource.stream(),
                     options.quoteChar(),
                     options.delimiter(),
                     options.escapeChar(),
                     options.quoting(),
                     byteScanEscapeAware,
+                    newlineSplitting(),
                     byteScanMaxRecordBytes,
                     recordReader.bytesRead(),
-                    CsvByteRecordScanner.DEFAULT_BUFFER_SIZE
+                    CsvByteRecordScanner.DEFAULT_BUFFER_SIZE,
+                    unconsumed
                 );
             }
+            byteSource.release();
             byteSource = null;
         }
 

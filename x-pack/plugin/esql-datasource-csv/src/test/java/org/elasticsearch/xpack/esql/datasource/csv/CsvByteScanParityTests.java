@@ -93,9 +93,47 @@ public class CsvByteScanParityTests extends ESTestCase {
                     projection.add("col" + c);
                 }
             }
-            Map<String, Object> config = new HashMap<>(
-                tsv ? Map.of("header_row", false) : Map.of("header_row", false, "mode", "quoted", "multiline_fields", true)
-            );
+            // What precedes the data, and how the split starts, decide where the byte scan can take over.
+            boolean firstSplit = frequently();
+            boolean header = firstSplit && randomBoolean();
+            int skipRows = firstSplit && rarely() ? between(1, 2) : 0;
+            Map<String, Object> config = new HashMap<>(Map.of("header_row", header));
+            if (tsv == false) {
+                config.put("mode", "quoted");
+                // Without it the read presumes one record per line and fails on a quoted line break.
+                if (randomBoolean()) {
+                    config.put("multiline_fields", true);
+                }
+            }
+            if (skipRows > 0) {
+                config.put("skip_rows", skipRows);
+            }
+            ByteArrayOutputStream file = new ByteArrayOutputStream();
+            if (firstSplit && rarely()) {
+                file.writeBytes(new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF });
+            }
+            for (int r = 0; r < skipRows; r++) {
+                // A malformed byte ahead of the data makes the decoding reader's byte count unusable as a position.
+                file.writeBytes(
+                    allowInvalidUtf8 && rarely()
+                        ? new byte[] { 's', (byte) 0xff }
+                        : randomFrom("skipped", "skipped,привет", "").getBytes(StandardCharsets.UTF_8)
+                );
+                file.writeBytes(terminator());
+            }
+            if (header) {
+                for (int c = 0; c < width; c++) {
+                    file.writeBytes(((c == 0 ? "" : tsv ? "\t" : ",") + "col" + c).getBytes(StandardCharsets.UTF_8));
+                }
+                file.writeBytes(terminator());
+            }
+            if (firstSplit == false && allowInvalidUtf8 && rarely()) {
+                file.write(0xB0); // a split that starts inside a multi-byte character
+            }
+            file.writeBytes(content);
+            content = file.toByteArray();
+            // A split that is not the first starts on a record, or anywhere, and then drops the record it starts inside.
+            boolean recordAligned = firstSplit || randomBoolean();
             if (randomBoolean()) {
                 config.put("max_field_size", between(3, 20));
             }
@@ -105,8 +143,8 @@ public class CsvByteScanParityTests extends ESTestCase {
                 default -> ErrorPolicy.STRICT;
             };
             int batch = between(1, 50);
-            String chars = read(false, tsv, content, config, schema, projection, policy, maxRecordBytes, batch);
-            String bytes = read(true, tsv, content, config, schema, projection, policy, maxRecordBytes, batch);
+            String chars = read(false, tsv, content, config, schema, projection, policy, maxRecordBytes, batch, firstSplit, recordAligned);
+            String bytes = read(true, tsv, content, config, schema, projection, policy, maxRecordBytes, batch, firstSplit, recordAligned);
             assertEquals(
                 "content hex="
                     + HexFormat.of().formatHex(content)
@@ -120,6 +158,10 @@ public class CsvByteScanParityTests extends ESTestCase {
                     + maxRecordBytes
                     + " tsv="
                     + tsv
+                    + " firstSplit="
+                    + firstSplit
+                    + " recordAligned="
+                    + recordAligned
                     + " config="
                     + config,
                 chars,
@@ -136,11 +178,40 @@ public class CsvByteScanParityTests extends ESTestCase {
      */
     public void testMalformedDataCountsItsRealBytesOnTheByteScan() throws IOException {
         Map<String, Object> multiline = Map.of("header_row", false, "mode", "quoted", "multiline_fields", true);
-        assertByteScanEngages(true, multiline, new byte[0]);
+        assertByteScanEngages(true, multiline, new byte[0], true, true);
+    }
+
+    /** The byte scan takes over after whatever the decoding reader has to read first, and in the default mode too. */
+    public void testByteScanTakesOverAfterTheDecodingReader() throws IOException {
+        Map<String, Object> plain = Map.of("header_row", false, "mode", "quoted");
+        assertByteScanEngages(true, plain, new byte[0], true, true);
+        assertByteScanEngages(true, Map.of("header_row", true, "mode", "quoted"), utf8("id,text\n"), true, true);
+        assertByteScanEngages(true, Map.of("header_row", false, "mode", "quoted", "skip_rows", 2), utf8("é\r\nskipped\n"), true, true);
+        assertByteScanEngages(true, plain, new byte[] { (byte) 0xEF, (byte) 0xBB, (byte) 0xBF }, true, true);
+        // A split that starts inside a record drops it; one that starts inside a malformed one cannot say where it ended.
+        assertByteScanEngages(true, plain, utf8("a tail\r\n"), false, false);
+        assertByteScanEngages(false, plain, new byte[] { (byte) 0xb0, 'x', '\n' }, false, false);
+        assertByteScanEngages(
+            false,
+            Map.of("header_row", false, "mode", "quoted", "skip_rows", 1),
+            new byte[] { 's', (byte) 0xff, '\n' },
+            true,
+            true
+        );
+    }
+
+    private static byte[] utf8(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
     }
 
     /** Reads a record of six malformed bytes under a cap only their real length fits, behind {@code prefix}. */
-    private void assertByteScanEngages(boolean engages, Map<String, Object> config, byte[] prefix) throws IOException {
+    private void assertByteScanEngages(
+        boolean engages,
+        Map<String, Object> config,
+        byte[] prefix,
+        boolean firstSplit,
+        boolean recordAligned
+    ) throws IOException {
         List<DatasetField> schema = List.of(datasetColumn("id", DataType.KEYWORD, true), datasetColumn("text", DataType.KEYWORD, true));
         ErrorPolicy skipRow = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, Long.MAX_VALUE, 0.0, false);
         ByteArrayOutputStream file = new ByteArrayOutputStream();
@@ -149,10 +220,44 @@ public class CsvByteScanParityTests extends ESTestCase {
         file.writeBytes(",kept\nx,y\n".getBytes(StandardCharsets.UTF_8));
         List<String> all = List.of("id", "text");
         String kept = "6b657074"; // "kept", as the rows are rendered
-        String chars = read(false, false, file.toByteArray(), config, schema, all, skipRow, 16, 10);
-        String bytes = read(true, false, file.toByteArray(), config, schema, all, skipRow, 16, 10);
+        String chars = read(false, false, file.toByteArray(), config, schema, all, skipRow, 16, 10, firstSplit, recordAligned);
+        String bytes = read(true, false, file.toByteArray(), config, schema, all, skipRow, 16, 10, firstSplit, recordAligned);
         assertThat(config + " decoding reader: " + chars, chars, not(containsString(kept)));
+        assertThat(config + " decoding reader: " + chars, chars, not(containsString("ERROR")));
         assertThat(config + " byte scan on: " + bytes, bytes, engages ? containsString(kept) : not(containsString(kept)));
+    }
+
+    /**
+     * The decoding reader reads what precedes the data and reports how many bytes it consumed, counting three for every
+     * malformed sequence whatever its length. The byte scan may not start from that count.
+     */
+    public void testMalformedBytesAheadOfTheDataParity() throws IOException {
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.INTEGER, true), datasetColumn("text", DataType.KEYWORD, true));
+        byte[] rows = "10,alpha\n20,beta\n30,gamma\n".getBytes(StandardCharsets.UTF_8);
+        ErrorPolicy policy = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, Long.MAX_VALUE, 0.0, false);
+
+        ByteArrayOutputStream skipped = new ByteArrayOutputStream();
+        skipped.writeBytes(new byte[] { 's', (byte) 0xff, '\n' });
+        skipped.writeBytes(rows);
+        Map<String, Object> skipOne = Map.of("header_row", false, "skip_rows", 1);
+        String chars = read(false, false, skipped.toByteArray(), skipOne, schema, List.of("id", "text"), policy, 1 << 20, 10, true, true);
+        assertThat(chars, containsString("616c706861")); // "alpha", as the rows are rendered
+        assertEquals(
+            chars,
+            read(true, false, skipped.toByteArray(), skipOne, schema, List.of("id", "text"), policy, 1 << 20, 10, true, true)
+        );
+
+        // A split that starts inside a multi-byte character, and so inside a record it drops.
+        ByteArrayOutputStream midCharacter = new ByteArrayOutputStream();
+        midCharacter.writeBytes(new byte[] { (byte) 0xb0, 'x', '\n' });
+        midCharacter.writeBytes(rows);
+        Map<String, Object> noHeader = Map.of("header_row", false);
+        chars = read(false, false, midCharacter.toByteArray(), noHeader, schema, List.of("id", "text"), policy, 1 << 20, 10, false, false);
+        assertThat(chars, containsString("616c706861")); // "alpha", as the rows are rendered
+        assertEquals(
+            chars,
+            read(true, false, midCharacter.toByteArray(), noHeader, schema, List.of("id", "text"), policy, 1 << 20, 10, false, false)
+        );
     }
 
     /**
@@ -207,7 +312,9 @@ public class CsvByteScanParityTests extends ESTestCase {
         List<String> projection,
         ErrorPolicy policy,
         int maxRecordBytes,
-        int batch
+        int batch,
+        boolean firstSplit,
+        boolean recordAligned
     ) throws IOException {
         CsvFormatReader base = tsv
             ? new CsvFormatReader(blockFactory, CsvFormatOptions.TSV, "tsv", List.of(".tsv"))
@@ -217,9 +324,9 @@ public class CsvByteScanParityTests extends ESTestCase {
             .projectedColumns(projection)
             .batchSize(batch)
             .readSchema(schema)
-            .firstSplit(true)
+            .firstSplit(firstSplit)
             .lastSplit(true)
-            .recordAligned(true)
+            .recordAligned(recordAligned)
             .errorPolicy(policy)
             .maxRecordBytes(maxRecordBytes)
             .build();

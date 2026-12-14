@@ -46,8 +46,9 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 /**
- * What a name under a map-like column means, see {@link MapLike}: the column of that name if there is one, else an expression that
- * reads the child from the most specific map-like column in scope, else an unmapped name.
+ * What a name under a map-like column means, see {@link org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads}: the
+ * column of that name if there is one, else an expression that reads the child from the most specific map-like column in scope,
+ * else an unmapped name.
  * <p>
  * The indices: {@code flat} maps {@code attrs} as {@code flattened}, {@code plain} has no {@code attrs}, and the lookup index
  * {@code lk} maps {@code attrs} as {@code flattened}.

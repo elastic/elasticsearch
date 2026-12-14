@@ -114,6 +114,16 @@ final class DictionaryPruning {
         return LogicalInverseRewriter.rewrite(predicate).accept(walker);
     }
 
+    /** Float, double, and float16 statistics do not include NaN in min/max. */
+    static boolean mayOmitNaN(ColumnChunkMetaData meta) {
+        PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
+        return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
+    }
+
+    private static boolean float16(ColumnChunkMetaData meta) {
+        return meta.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
+    }
+
     private enum Kind {
         /** Cannot prove the subtree false. */
         MIGHT,
@@ -479,12 +489,6 @@ final class DictionaryPruning {
             return stats == null || stats.isNumNullsSet() == false || stats.getNumNulls() > 0;
         }
 
-        /** Float, double, and float16 statistics do not include NaN in min/max. */
-        private static boolean mayOmitNaN(ColumnChunkMetaData meta) {
-            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-            return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
-        }
-
         private static boolean nanLiteral(ColumnChunkMetaData meta, Object value) {
             PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
             return switch (type) {
@@ -505,10 +509,6 @@ final class DictionaryPruning {
                 }
             }
             return false;
-        }
-
-        private static boolean float16(ColumnChunkMetaData meta) {
-            return meta.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
         }
 
         private static boolean containsNull(Set<?> values) {

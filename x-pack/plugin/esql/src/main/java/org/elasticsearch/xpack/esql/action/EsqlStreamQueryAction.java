@@ -10,11 +10,13 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
-import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -59,19 +61,55 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
      * <p>{@code originHeaders} are the security headers of the user who started the query, made safe to be stored in an index.
      * They are stored with the stream, so that a later request for it can be checked against its creator. They are empty when
      * security is off, and for a result stream that is not the one of a query a user started, which has no creator.</p>
+     *
+     * <p>{@code streamId} is the id of the stream, which the task of the query holds. The stream is stored under it, if it is
+     * stored. It is {@code null} for a result stream that has no task of a query and is not stored. For a stream that is read back
+     * from the storage, it is the id of the stream that is read.</p>
+     *
+     * <p>The last three fields describe a stream that is read back from the storage by {@code GET /_query/stream/{id}}. A running
+     * query leaves them at their defaults, see the shorter constructor.</p>
+     * <ul>
+     *   <li>{@code firstRow}: the position of the first row in the whole result. {@code next_offset} counts from it.</li>
+     *   <li>{@code complete}: whether the whole result was delivered, read when a stream that ended normally writes its last line.
+     *       Only the producer of the stream knows: a stored stream may still be running, or be read only up to {@code max_rows}.</li>
+     *   <li>{@code limitFooter}: the last line when the listener ends the response at {@code max_rows} or {@code max_bytes}, so that
+     *       a stored stream reports its stored time and warnings. It must be a line with status 200 and no error. {@code null}
+     *       lets the listener build the line.</li>
+     * </ul>
+     * <p>The two suppliers are read after the response is marked as ended, so they must not throw: nothing else would write the
+     * last line.</p>
      */
     public record ResultStream(
         List<ColumnInfoImpl> columns,
         PageStreamPublisher publisher,
         boolean[] nullColumns,
         ZoneId zoneId,
-        TaskId taskId,
+        @Nullable StreamId streamId,
         BooleanSupplier isPartial,
         Supplier<Set<String>> completedWarnings,
-        Map<String, String> originHeaders
+        Map<String, String> originHeaders,
+        long firstRow,
+        BooleanSupplier complete,
+        @Nullable Supplier<PageStreamPublisher.StreamFooter> limitFooter
     ) {
         public ResultStream {
             originHeaders = originHeaders == null ? Map.of() : Map.copyOf(originHeaders);
+            // read only when the stream ends, where a null would surface after the rows were sent
+            Objects.requireNonNull(complete, "[complete] must not be null: it says whether the whole result was delivered");
+        }
+
+        /** The stream of a running query: rows counted from 0, complete when it ends. */
+        public ResultStream(
+            List<ColumnInfoImpl> columns,
+            PageStreamPublisher publisher,
+            boolean[] nullColumns,
+            ZoneId zoneId,
+            @Nullable StreamId streamId,
+            BooleanSupplier isPartial,
+            Supplier<Set<String>> completedWarnings,
+            Map<String, String> originHeaders
+        ) {
+            this(columns, publisher, nullColumns, zoneId, streamId, isPartial, completedWarnings, originHeaders, 0L, () -> true, null);
         }
     }
 }

@@ -57,6 +57,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.index.mapper.DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -73,6 +74,7 @@ import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressCodecs("*") // require production codecs
 public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
+    private static final String PROMQL_QUERY_TIME = "2024-05-10T00:01:00Z";
 
     public void testEmpty() {
         Settings settings = Settings.builder().put("mode", "time_series").putList("routing_path", List.of("host")).build();
@@ -1410,6 +1412,8 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             Settings.builder()
                 .put(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey(), minRows)
                 .put(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey(), multiplier)
+                // the documents are older than the most recent day that TS_INFO reads by default
+                .put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE)
         );
         try {
             EsqlQueryRequest request = new EsqlQueryRequest();
@@ -1470,6 +1474,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 Settings.builder()
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey())
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey())
+                    .putNull(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey())
             );
         }
     }
@@ -1489,7 +1494,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                         .put(
                             IndexSettings.TIME_SERIES_START_TIME.getKey(),
-                            Instant.ofEpochMilli(now - TimeValue.timeValueHours(6).millis()).toString()
+                            Instant.ofEpochMilli(now - TimeValue.timeValueDays(3).millis()).toString()
                         )
                         .put(
                             IndexSettings.TIME_SERIES_END_TIME.getKey(),
@@ -1501,25 +1506,42 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=" + timestampType,
                     "host",
                     "type=keyword,time_series_dimension=true",
+                    "stale_metric",
+                    "type=double,time_series_metric=gauge",
                     "old_metric",
                     "type=double,time_series_metric=gauge",
                     "new_metric",
                     "type=double,time_series_metric=gauge"
                 )
                 .get();
+            long twoDaysAgo = now - TimeValue.timeValueDays(2).millis();
             long threeHoursAgo = now - TimeValue.timeValueHours(3).millis();
             long tenMinutesAgo = now - TimeValue.timeValueMinutes(10).millis();
             var bulk = client().prepareBulk();
+            bulk.add(client().prepareIndex(index).setSource("@timestamp", twoDaysAgo, "host", "h0", "stale_metric", 0.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", threeHoursAgo, "host", "h1", "old_metric", 1.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", tenMinutesAgo, "host", "h2", "new_metric", 2.0));
             var bulkResponse = bulk.get();
             assertFalse(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
             client().admin().indices().prepareRefresh(index).get();
 
+            // The cap is a day by default, so no time range in the request reads the last day
             assertInfo(index, null, "old_metric", "new_metric");
+            // A range wider than a day is narrowed to its most recent day
+            assertInfo(index, timestampRange(now - TimeValue.timeValueDays(3).millis(), now + 60_000), "old_metric", "new_metric");
+            // A range within a day is kept, however far back it is
+            long sixtyHoursAgo = now - TimeValue.timeValueHours(60).millis();
+            long fortyHoursAgo = now - TimeValue.timeValueHours(40).millis();
+            assertInfo(index, timestampRange(sixtyHoursAgo, fortyHoursAgo), "stale_metric");
+            // and so is one that a WHERE on @timestamp asks for
+            assertInfoWhere(index, timestampWhere(sixtyHoursAgo, fortyHoursAgo), null, "stale_metric");
 
-            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
             try {
+                // Without a cap, everything is read
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE));
+                assertInfo(index, null, "stale_metric", "old_metric", "new_metric");
+
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
                 // No time range in the request reads the last hour
                 assertInfo(index, null, "new_metric");
                 // A range wider than the cap is narrowed to its most recent hour
@@ -1600,6 +1622,58 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 }
             }
         }
+    }
+
+    /** Removing the metric name from the output must not merge histogram families before their quantiles. */
+    public void testPromqlHistogramMetricNameIsAnInternalGroupingDependency() {
+        String index = "promql-histogram-families";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "__name__",
+                    "type=keyword,time_series_dimension=true",
+                    "le",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        ensureGreen(index);
+        indexHistogramSample(index, "m1", "1", 2.0);
+        indexHistogramSample(index, "m1", "+Inf", 4.0);
+        indexHistogramSample(index, "m2", "1", 6.0);
+        indexHistogramSample(index, "m2", "+Inf", 8.0);
+        refresh(index);
+        String query = "PROMQL index="
+            + index
+            + " start=\""
+            + PROMQL_QUERY_TIME
+            + "\" end=\""
+            + PROMQL_QUERY_TIME
+            + "\" step=1m result=(histogram_quantile(0.5,sum by(le,__name__,cluster)(tx))) | KEEP result";
+        // m1: target count 2 in a bucket of count 2 gives 1. m2: target 4 in a bucket of count 6 gives 2/3.
+        try (EsqlQueryResponse response = run(query)) {
+            assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(List.of(1.0), List.of(2.0 / 3.0)));
+        }
+    }
+
+    private void indexHistogramSample(String index, String name, String le, double tx) {
+        client().prepareIndex(index)
+            .setSource("@timestamp", PROMQL_QUERY_TIME, "cluster", "prod", "host", "a", "__name__", name, "le", le, "tx", tx)
+            .get();
     }
 
     private static double round(double value) {

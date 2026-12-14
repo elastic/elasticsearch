@@ -11,6 +11,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.SecurityIntegTestCase;
@@ -18,9 +19,11 @@ import org.elasticsearch.test.SecuritySettingsSource;
 import org.elasticsearch.test.SecuritySettingsSourceField;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken;
+import org.elasticsearch.xpack.security.audit.AuditTrail;
 
 import java.io.IOException;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
 public abstract class AbstractAuditLoggingDynamicSwitchingTestCase extends SecurityIntegTestCase {
@@ -74,9 +77,36 @@ public abstract class AbstractAuditLoggingDynamicSwitchingTestCase extends Secur
         }
     }
 
+    void checkAuditEventIncludesXForwardedFor(String name) throws IOException {
+        final String xForwardedFor = "192.0.2.10";
+        try (var mockLog = MockLog.capture(LoggingAuditTrail.class)) {
+            mockLog.addExpectation(
+                new MockLog.PatternSeenEventExpectation(
+                    name,
+                    LoggingAuditTrail.class.getName(),
+                    Level.INFO,
+                    "(?=.*action=\"cluster:admin/xpack/security/user/authenticate\")(?=.*access_granted)(?=.*"
+                        + LoggingAuditTrail.X_FORWARDED_FOR_FIELD_NAME
+                        + "=\""
+                        + Pattern.quote(xForwardedFor)
+                        + "\").*"
+                )
+            );
+            authenticate(xForwardedFor);
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
     void authenticate() throws IOException {
+        authenticate(null);
+    }
+
+    void authenticate(@Nullable String xForwardedFor) throws IOException {
         Request req = new Request("GET", "/_security/_authenticate");
         RequestOptions.Builder options = req.getOptions().toBuilder();
+        if (xForwardedFor != null) {
+            options.addHeader(AuditTrail.X_FORWARDED_FOR_HEADER, xForwardedFor);
+        }
         options.addHeader(
             "Authorization",
             UsernamePasswordToken.basicAuthHeaderValue(

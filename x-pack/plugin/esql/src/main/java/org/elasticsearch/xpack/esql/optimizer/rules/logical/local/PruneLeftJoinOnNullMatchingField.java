@@ -61,6 +61,8 @@ public class PruneLeftJoinOnNullMatchingField extends OptimizerRules.Parameteriz
     }
 
     private static LogicalPlan replaceJoin(Join join) {
+        // A pruned join builds no lookup operator, so a pruned hash join (a JOIN on a subquery) doesn't report the "JOIN encountered
+        // multi-value" warning for multivalued build keys. With every probe key null, nothing could have matched those rows.
         var joinRightOutput = join.rightOutputFields();
         // can be empty when the join key is null and the rest of the right side entries pruned (such as by an agg)
         if (joinRightOutput.isEmpty()) {

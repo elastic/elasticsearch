@@ -30,7 +30,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.NavigableMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
@@ -258,6 +257,14 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
      */
     FooterByteCache.Key cacheKey() {
         return cacheKey;
+    }
+
+    /**
+     * Whether the whole object fits inside this adapter's sliding window ({@link #windowSize}), so
+     * a cold sync footer read fetches {@code [0, length)} in one GET rather than a 64 KiB tail.
+     */
+    boolean fitsInWindow() {
+        return length <= windowSize;
     }
 
     /**
@@ -670,15 +677,11 @@ public class ParquetStorageObjectAdapter implements org.apache.parquet.io.InputF
             if (chunks == null) {
                 return false;
             }
-            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = chunks.floorEntry(pos);
-            if (entry == null) {
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = ColumnChunkPrefetcher.findCoveringChunk(chunks, pos, 1);
+            if (chunk == null) {
                 return false;
             }
-            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
             long chunkEnd = chunk.offset() + chunk.length();
-            if (pos >= chunkEnd) {
-                return false;
-            }
             long availableInChunk = chunkEnd - pos;
             int copyLen = (int) Math.min(toRead, availableInChunk);
 

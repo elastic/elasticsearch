@@ -92,6 +92,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.Period;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
@@ -574,7 +575,67 @@ public class EsqlDataTypeConverter {
     }
 
     public static long chronoToLong(long dateTime, ChronoField chronoField, ZoneId zone) {
+        if (zone instanceof ZoneOffset offset) {
+            final long fast = fixedOffsetField(
+                Math.floorDiv(dateTime, MILLIS_PER_SECOND) + offset.getTotalSeconds(),
+                Math.floorMod(dateTime, MILLIS_PER_SECOND) * NANOS_PER_MILLI,
+                chronoField
+            );
+            if (fast != NOT_COMPUTED) {
+                return fast;
+            }
+        }
         return Instant.ofEpochMilli(dateTime).atZone(zone).getLong(chronoField);
+    }
+
+    private static final long MILLIS_PER_SECOND = 1_000L;
+    private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final long NANOS_PER_SECOND = 1_000_000_000L;
+    private static final long SECONDS_PER_DAY = 86_400L;
+
+    /** Returned by {@link #fixedOffsetField} for a field it does not compute. Every field it does compute is non-negative. */
+    private static final long NOT_COMPUTED = -1L;
+
+    /**
+     * Extracts the time-of-day fields, and the day of the week, with arithmetic from a local time, so a fixed offset zone does not
+     * allocate a {@code LocalDate} and a {@code LocalTime} per value as {@code Instant.atZone(zone).getLong(field)} does once the JIT
+     * has seen more than one kind of field in the process.
+     * Anything else, including every date based field, returns {@link #NOT_COMPUTED} so the caller uses {@code java.time}.
+     *
+     * @param localSecond the seconds since the epoch of the local date time, that is the instant plus the zone offset
+     * @param nanoOfSecond the nanoseconds within that second, from 0 to 999,999,999
+     */
+    private static long fixedOffsetField(long localSecond, long nanoOfSecond, ChronoField field) {
+        final long secondOfDay = Math.floorMod(localSecond, SECONDS_PER_DAY);
+        if (field == ChronoField.MINUTE_OF_HOUR) {
+            return (secondOfDay / 60) % 60;
+        }
+        if (field == ChronoField.HOUR_OF_DAY) {
+            return secondOfDay / 3600;
+        }
+        if (field == ChronoField.SECOND_OF_MINUTE) {
+            return secondOfDay % 60;
+        }
+        if (field == ChronoField.MILLI_OF_SECOND) {
+            return nanoOfSecond / NANOS_PER_MILLI;
+        }
+        if (field == ChronoField.MICRO_OF_SECOND) {
+            return nanoOfSecond / 1_000L;
+        }
+        if (field == ChronoField.NANO_OF_SECOND) {
+            return nanoOfSecond;
+        }
+        if (field == ChronoField.SECOND_OF_DAY) {
+            return secondOfDay;
+        }
+        if (field == ChronoField.MINUTE_OF_DAY) {
+            return secondOfDay / 60;
+        }
+        if (field == ChronoField.DAY_OF_WEEK) {
+            // The epoch day 0 is a Thursday, which is 4 with Monday as 1.
+            return Math.floorMod(Math.floorDiv(localSecond, SECONDS_PER_DAY) + 3, 7L) + 1;
+        }
+        return NOT_COMPUTED;
     }
 
     /**
@@ -597,6 +658,17 @@ public class EsqlDataTypeConverter {
      * @return - long representing the given ChronoField value
      */
     public static long chronoToLongNanos(long dateNanos, ChronoField chronoField, ZoneId zone) {
+        // A negative value is left to DateUtils.toInstant, which rejects it.
+        if (dateNanos >= 0 && zone instanceof ZoneOffset offset) {
+            final long fast = fixedOffsetField(
+                dateNanos / NANOS_PER_SECOND + offset.getTotalSeconds(),
+                dateNanos % NANOS_PER_SECOND,
+                chronoField
+            );
+            if (fast != NOT_COMPUTED) {
+                return fast;
+            }
+        }
         return DateUtils.toInstant(dateNanos).atZone(zone).getLong(chronoField);
     }
 

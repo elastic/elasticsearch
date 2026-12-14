@@ -90,9 +90,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     private final boolean singleNodeOptimizations;
     private final List<ExternalSplit> externalSplits;
     /**
-     * The cluster state version the coordinator planned from. A worker whose applied state is older and that cannot bind a
-     * dataset of the plan is behind the coordinator rather than missing the dataset, and waits for that state. {@code 0}
-     * means unknown (old coordinator).
+     * The cluster state version the coordinator planned from. A current worker executes the read the plan carries and does
+     * not consult it; an older worker that rebinds datasets from its own state uses it to tell a state it has not applied
+     * yet from a missing dataset, and waits. {@code 0} means unknown (old coordinator).
      */
     private final long requiredClusterStateVersion;
     @Nullable

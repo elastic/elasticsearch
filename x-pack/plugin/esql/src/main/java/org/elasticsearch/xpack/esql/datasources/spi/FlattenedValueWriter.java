@@ -34,9 +34,9 @@ import java.util.Arrays;
  *       the pairs added since the last {@link #finishRow} or {@link #discardRow}.</li>
  *   <li>Keys are full dotted names ({@code a.b}) at the top level of the object. Nested objects are
  *       never written; a caller walking a nested source object passes the dotted name itself.</li>
- *   <li>Keys are written sorted by their UTF-8 bytes (the {@link BytesRef} order), so two rows
- *       holding the same pairs give the same bytes whatever order they were added in. Grouping and
- *       equality compare these bytes.</li>
+ *   <li>Keys are written sorted by their UTF-8 bytes (the {@link BytesRef} order), so the order in
+ *       which keys are added does not change the bytes. Grouping and equality compare these
+ *       bytes.</li>
  *   <li>A key with one value writes it bare. A key with several writes a JSON array in the order
  *       they were added, keeping duplicates and nulls. A key's values are never sorted or
  *       de-duplicated.</li>
@@ -61,8 +61,8 @@ import java.util.Arrays;
  * values appends a null position. The writer is not thread-safe.
  * <p>
  * The pairs of a row and the row's output are kept in scratch space that is reused from row to row
- * and grows to the largest row seen, so adding a pair does not allocate once that space is large
- * enough (repairing ill-formed UTF-8 does). Writing a row allocates a JSON generator, one
+ * and only grows, so adding a pair does not allocate once that space is large enough (repairing
+ * ill-formed UTF-8 does). Writing a row allocates a JSON generator, one
  * {@code String} per key, and whatever the JSON layer allocates to format a double. The scratch
  * space is retained for the life of the writer and is not charged to any circuit breaker here:
  * {@link #ramBytesUsed} reports it, and the owner of the writer is expected to account for it.

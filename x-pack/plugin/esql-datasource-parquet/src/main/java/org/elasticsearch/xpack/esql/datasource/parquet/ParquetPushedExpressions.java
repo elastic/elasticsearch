@@ -12,6 +12,7 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
@@ -70,6 +71,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -229,7 +231,23 @@ final class ParquetPushedExpressions {
      *                            push a decoded-unit bound at raw stats and prune row groups the query matches.
      */
     FilterPredicate toFilterPredicate(MessageType schema, Map<String, String> declaredDateFormats) {
-        return toFilterPredicateInner(schema, declaredDateFormats == null ? Map.of() : declaredDateFormats);
+        return toFilterPredicateInner(schema, declaredDateFormats == null ? Map.of() : declaredDateFormats, true, null, null);
+    }
+
+    @Nullable
+    FilterPredicate toPruningFilterPredicate(
+        MessageType schema,
+        Map<String, String> declaredDateFormats,
+        @Nullable Set<String> boundColumns,
+        @Nullable Map<String, String[]> boundPhysicalPaths
+    ) {
+        return toFilterPredicateInner(
+            schema,
+            declaredDateFormats == null ? Map.of() : declaredDateFormats,
+            false,
+            boundColumns,
+            boundPhysicalPaths
+        );
     }
 
     /**
@@ -240,13 +258,19 @@ final class ParquetPushedExpressions {
      * translation's map, missing the lookup, and pushing a raw-unit bound. (An immutable final field set once in
      * {@code withDeclaredDateFormats} would be race-free too; threading keeps the map off this object's identity.)
      */
-    private FilterPredicate toFilterPredicateInner(MessageType schema, Map<String, String> formats) {
+    private FilterPredicate toFilterPredicateInner(
+        MessageType schema,
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Set<String> boundColumns,
+        @Nullable Map<String, String[]> boundPhysicalPaths
+    ) {
         List<FilterPredicate> translated = new ArrayList<>();
         for (Expression expr : expressions) {
             if (ParquetFilterPushdownSupport.canConvert(expr) == false) {
                 continue;
             }
-            FilterPredicate fp = translateExpression(expr, schema, formats);
+            FilterPredicate fp = translateExpression(expr, schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
             if (fp != null) {
                 translated.add(fp);
             }
@@ -305,7 +329,8 @@ final class ParquetPushedExpressions {
     boolean hasYesConjunctOutsideFilterPredicate(MessageType schema) {
         for (Expression expr : expressions) {
             // No formats needed: isFullyEvaluable admits only the LIKE family, which never reaches a temporal arm.
-            if (ParquetFilterPushdownSupport.isFullyEvaluable(expr) && translateExpression(expr, schema, Map.of()) == null) {
+            if (ParquetFilterPushdownSupport.isFullyEvaluable(expr)
+                && translateExpression(expr, schema, Map.of(), true, null, null) == null) {
                 return true;
             }
         }
@@ -372,8 +397,22 @@ final class ParquetPushedExpressions {
         return false;
     }
 
-    private FilterPredicate translateExpression(Expression expr, MessageType schema, Map<String, String> formats) {
+    private static boolean isBound(@Nullable Set<String> boundColumns, NamedExpression ne) {
+        return boundColumns == null || boundColumns.contains(ne.name());
+    }
+
+    private FilterPredicate translateExpression(
+        Expression expr,
+        MessageType schema,
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Set<String> boundColumns,
+        @Nullable Map<String, String[]> boundPhysicalPaths
+    ) {
         if (expr instanceof EsqlBinaryComparison bc && bc.left() instanceof NamedExpression ne && bc.right().foldable()) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             String name = ne.name();
             DataType dataType = ne.dataType();
             Object value = literalValueOf(bc.right());
@@ -383,26 +422,88 @@ final class ParquetPushedExpressions {
             }
 
             return switch (bc) {
-                case Equals ignored -> buildPredicate(name, dataType, value, PredicateOp.EQ, schema, formats);
-                case NotEquals ignored -> buildPredicate(name, dataType, value, PredicateOp.NOT_EQ, schema, formats);
-                case GreaterThan ignored -> buildPredicate(name, dataType, value, PredicateOp.GT, schema, formats);
-                case GreaterThanOrEqual ignored -> buildPredicate(name, dataType, value, PredicateOp.GTE, schema, formats);
-                case LessThan ignored -> buildPredicate(name, dataType, value, PredicateOp.LT, schema, formats);
-                case LessThanOrEqual ignored -> buildPredicate(name, dataType, value, PredicateOp.LTE, schema, formats);
+                case Equals ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.EQ,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
+                case NotEquals ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.NOT_EQ,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
+                case GreaterThan ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.GT,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
+                case GreaterThanOrEqual ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.GTE,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
+                case LessThan ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.LT,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
+                case LessThanOrEqual ignored -> buildPredicate(
+                    name,
+                    dataType,
+                    value,
+                    PredicateOp.LTE,
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundPhysicalPaths
+                );
                 default -> null;
             };
         }
         if (expr instanceof In inExpr && inExpr.value() instanceof NamedExpression ne) {
-            return translateIn(ne.name(), ne.dataType(), inExpr.list(), schema, formats);
+            return isBound(boundColumns, ne)
+                ? translateIn(ne.name(), ne.dataType(), inExpr.list(), schema, formats, allowBinary, boundPhysicalPaths)
+                : null;
         }
         if (expr instanceof IsNull isNull && isNull.field() instanceof NamedExpression ne) {
-            return buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.EQ, schema, formats);
+            return isBound(boundColumns, ne)
+                ? buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.EQ, schema, formats, allowBinary, boundPhysicalPaths)
+                : null;
         }
         if (expr instanceof IsNotNull isNotNull && isNotNull.field() instanceof NamedExpression ne) {
-            return buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.NOT_EQ, schema, formats);
+            return isBound(boundColumns, ne)
+                ? buildPredicate(ne.name(), ne.dataType(), null, PredicateOp.NOT_EQ, schema, formats, allowBinary, boundPhysicalPaths)
+                : null;
         }
         if (expr instanceof Range range && range.value() instanceof NamedExpression ne) {
-            return translateRange(ne.name(), ne.dataType(), range, schema, formats);
+            return isBound(boundColumns, ne)
+                ? translateRange(ne.name(), ne.dataType(), range, schema, formats, allowBinary, boundPhysicalPaths)
+                : null;
         }
         // ---- multivalue comparison functions -------------------------------------------------
         // STATISTICS path. Each bound here is the scalar sibling's, pushed inclusive where the form is one-sided or
@@ -411,13 +512,19 @@ final class ParquetPushedExpressions {
         // evaluateExpression. All are collected by collectColumnNames, which also drives the dictionary and bloom
         // pre-warm.
         if (expr instanceof MvContains mvContains && mvContains.left() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             Object value = scalarBoundOf(mvContains.right());
             if (value == null || value instanceof List) {
                 return null; // a list-valued mv_contains is "contains all of these" — not the equality bound
             }
-            return buildPredicate(ne.name(), ne.dataType(), value, PredicateOp.EQ, schema, formats);
+            return buildPredicate(ne.name(), ne.dataType(), value, PredicateOp.EQ, schema, formats, allowBinary, boundPhysicalPaths);
         }
         if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
             Object value = literalValueOrNull(mvIntersects.right());
             List<Object> rawValues = new ArrayList<>();
@@ -430,9 +537,14 @@ final class ParquetPushedExpressions {
             } else if (value != null) {
                 rawValues.add(value);
             }
-            return rawValues.isEmpty() ? null : translateRawIn(ne.name(), ne.dataType(), rawValues, schema, formats);
+            return rawValues.isEmpty()
+                ? null
+                : translateRawIn(ne.name(), ne.dataType(), rawValues, schema, formats, allowBinary, boundPhysicalPaths);
         }
         if (expr instanceof MvInRange mvInRange && mvInRange.field() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             // Both bounds pushed INCLUSIVE regardless of the include_lower / include_upper options: a closed interval
             // is a superset of a half-open one, so it prunes strictly fewer units and never drops a matching row,
             // and the retained FilterExec computes the exact answer.
@@ -441,8 +553,26 @@ final class ParquetPushedExpressions {
             if (lower == null || upper == null) {
                 return null;
             }
-            FilterPredicate lowerBound = buildPredicate(ne.name(), ne.dataType(), lower, PredicateOp.GTE, schema, formats);
-            FilterPredicate upperBound = buildPredicate(ne.name(), ne.dataType(), upper, PredicateOp.LTE, schema, formats);
+            FilterPredicate lowerBound = buildPredicate(
+                ne.name(),
+                ne.dataType(),
+                lower,
+                PredicateOp.GTE,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths
+            );
+            FilterPredicate upperBound = buildPredicate(
+                ne.name(),
+                ne.dataType(),
+                upper,
+                PredicateOp.LTE,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths
+            );
             // Mirrors translateRange: if either bound declines, the whole range declines.
             if (lowerBound != null && upperBound != null) {
                 return FilterApi.and(lowerBound, upperBound);
@@ -450,19 +580,29 @@ final class ParquetPushedExpressions {
             return null;
         }
         if (expr instanceof MvGreater mvGreater && mvGreater.field() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             Object bound = scalarBoundOf(mvGreater.bound());
-            return bound == null ? null : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.GTE, schema, formats);
+            return bound == null
+                ? null
+                : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.GTE, schema, formats, allowBinary, boundPhysicalPaths);
         }
         if (expr instanceof MvLess mvLess && mvLess.field() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             Object bound = scalarBoundOf(mvLess.bound());
-            return bound == null ? null : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.LTE, schema, formats);
+            return bound == null
+                ? null
+                : buildPredicate(ne.name(), ne.dataType(), bound, PredicateOp.LTE, schema, formats, allowBinary, boundPhysicalPaths);
         }
         if (expr instanceof And and) {
             // For AND, dropping an arm produces a LOOSER predicate (one that admits at least
             // as many rows). That is safe for stats pruning, RowRanges, and the
             // trivially-passes shortcut, all of which require a SUPERSET of the truth.
-            FilterPredicate leftPred = translateExpression(and.left(), schema, formats);
-            FilterPredicate rightPred = translateExpression(and.right(), schema, formats);
+            FilterPredicate leftPred = translateExpression(and.left(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
+            FilterPredicate rightPred = translateExpression(and.right(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
             if (leftPred != null && rightPred != null) {
                 return FilterApi.and(leftPred, rightPred);
             }
@@ -473,8 +613,8 @@ final class ParquetPushedExpressions {
             // arm yields a STRICTER predicate (the surviving arm alone), which would prune
             // rows the original would have matched via the dropped arm. Return null so the
             // shortcut/RowRanges path skips this expression entirely.
-            FilterPredicate leftPred = translateExpression(or.left(), schema, formats);
-            FilterPredicate rightPred = translateExpression(or.right(), schema, formats);
+            FilterPredicate leftPred = translateExpression(or.left(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
+            FilterPredicate rightPred = translateExpression(or.right(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
             if (leftPred != null && rightPred != null) {
                 return FilterApi.or(leftPred, rightPred);
             }
@@ -502,6 +642,19 @@ final class ParquetPushedExpressions {
             if (isExactlyTranslatable(not.field()) == false) {
                 return null;
             }
+            if (not.field() instanceof IsNotNull isNotNull) {
+                // NOT (x IS NOT NULL) inverts FilterApi.notEq(null) into FilterApi.eq(null),
+                // bypassing buildDatetimePredicate / nullPredicateOrDecline's decodeCanNull gate.
+                // Translate as IsNull so the decodeCanNull gate applies symmetrically.
+                return translateExpression(
+                    new IsNull(not.source(), isNotNull.field()),
+                    schema,
+                    formats,
+                    allowBinary,
+                    boundColumns,
+                    boundPhysicalPaths
+                );
+            }
             // parquet-java inverts FilterApi.not via LogicalInverseRewriter. For DOUBLE,
             // inversion of eq/gt/range/in becomes notEq/lte/... which can drop a
             // {finite, NaN} group because Parquet min/max omit NaN. IEEE NaN
@@ -509,10 +662,13 @@ final class ParquetPushedExpressions {
             if (isDoubleColumnPredicate(not.field())) {
                 return null;
             }
-            FilterPredicate inner = translateExpression(not.field(), schema, formats);
+            FilterPredicate inner = translateExpression(not.field(), schema, formats, allowBinary, boundColumns, boundPhysicalPaths);
             return inner != null ? FilterApi.not(inner) : null;
         }
-        if (expr instanceof StartsWith sw && sw.singleValueField() instanceof NamedExpression ne && sw.prefix().foldable()) {
+        if (allowBinary && expr instanceof StartsWith sw && sw.singleValueField() instanceof NamedExpression ne && sw.prefix().foldable()) {
+            if (isBound(boundColumns, ne) == false) {
+                return null;
+            }
             Object prefixValue = literalValueOf(sw.prefix());
             if (prefixValue == null) {
                 return null;
@@ -559,17 +715,32 @@ final class ParquetPushedExpressions {
         Object value,
         PredicateOp op,
         MessageType schema,
-        Map<String, String> formats
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
         if (value == null && op.isOrdered()) {
             return null;
         }
+        boolean pruning = allowBinary == false;
+        ResolvedLeaf resolved = resolveLeaf(schema, columnName, pruning);
         // IS NULL / IS NOT NULL (null-valued EQ/NOT_EQ) over a list must decline: a 3-level LIST
         // attribute is a group (resolver returns null); a 2-level repeated leaf is a primitive that
-        // parquet-mr still rejects (maxRepLevel > 0). resolveNestedPrimitive covers both.
+        // parquet-mr still rejects (maxRepLevel > 0). resolveLeaf covers both.
         // FilterExec's MV-safe evaluator answers instead of a false footer null_count.
-        if (value == null && resolveNestedPrimitive(schema, columnName) == null) {
+        if (resolved == null) {
             return null;
+        }
+        if (pruning) {
+            if (boundPhysicalPaths != null && boundPhysicalPaths.containsKey(columnName)) {
+                String[] scanPath = boundPhysicalPaths.get(columnName);
+                if (scanPath == null || Arrays.equals(scanPath, resolved.path()) == false) {
+                    return null;
+                }
+            }
+            if (isPruningDeclinedForTypeOrRepresentation(resolved.type(), dataType, formats.get(columnName))) {
+                return null;
+            }
         }
         return switch (dataType) {
             case INTEGER -> buildIntPredicate(columnName, value, op, schema);
@@ -591,11 +762,12 @@ final class ParquetPushedExpressions {
                 yield orderedPredicate(doubleColumn(schema, columnName), boxed, op);
             }
             // IS NULL / IS NOT NULL (value == null) only reads the null count, so the leaf's annotation is irrelevant.
-            case KEYWORD -> (value == null
-                ? physicalPrimitiveIs(schema, columnName, PrimitiveType.PrimitiveTypeName.BINARY)
-                : binaryStatsHoldKeyword(schema, columnName))
-                    ? orderedPredicate(binaryColumn(schema, columnName), value != null ? toBinary(value) : null, op)
-                    : null;
+            case KEYWORD -> (allowBinary
+                && (value == null
+                    ? physicalPrimitiveIs(schema, columnName, PrimitiveType.PrimitiveTypeName.BINARY)
+                    : binaryStatsHoldKeyword(schema, columnName)))
+                        ? orderedPredicate(binaryColumn(schema, columnName), value != null ? toBinary(value) : null, op)
+                        : null;
             case BOOLEAN -> {
                 if (physicalPrimitiveIs(schema, columnName, PrimitiveType.PrimitiveTypeName.BOOLEAN) == false) {
                     yield null;
@@ -835,7 +1007,7 @@ final class ParquetPushedExpressions {
      */
     @Nullable
     static PrimitiveType resolveNestedPrimitive(MessageType schema, String dottedName) {
-        ResolvedLeaf resolved = resolveLeaf(schema, dottedName);
+        ResolvedLeaf resolved = resolveLeaf(schema, dottedName, false);
         return resolved == null ? null : resolved.type();
     }
 
@@ -845,14 +1017,14 @@ final class ParquetPushedExpressions {
      */
     @Nullable
     static String[] resolveColumnPath(MessageType schema, String dottedName) {
-        ResolvedLeaf resolved = resolveLeaf(schema, dottedName);
+        ResolvedLeaf resolved = resolveLeaf(schema, dottedName, false);
         return resolved == null ? null : resolved.path();
     }
 
     private record ResolvedLeaf(PrimitiveType type, String[] path) {}
 
     @Nullable
-    private static ResolvedLeaf resolveLeaf(MessageType schema, String dottedName) {
+    private static ResolvedLeaf resolveLeaf(MessageType schema, String dottedName, boolean pruning) {
         if (schema.containsField(dottedName)) {
             PrimitiveType primitive = pushablePrimitive(schema.getType(dottedName));
             return primitive == null ? null : new ResolvedLeaf(primitive, new String[] { dottedName });
@@ -881,20 +1053,57 @@ final class ParquetPushedExpressions {
                     field = group.getType(segments[i]);
                     repeatedOnPath |= field.isRepetition(Type.Repetition.REPEATED);
                 }
-                if (repeatedOnPath == false) {
-                    PrimitiveType primitive = pushablePrimitive(field);
-                    if (primitive != null) {
-                        String[] path = new String[1 + segments.length - prefixLen];
-                        path[0] = topLevel;
-                        System.arraycopy(segments, prefixLen, path, 1, segments.length - prefixLen);
-                        return new ResolvedLeaf(primitive, path);
+                if (field != null) {
+                    // Stop at the first prefix match (matching buildProjectedSchema's first-match break)
+                    // instead of falling through a repeated or non-pushable path to a later literal-dot group.
+                    if (repeatedOnPath) {
+                        return null;
                     }
+                    PrimitiveType primitive = pushablePrimitive(field);
+                    if (primitive == null) {
+                        return null;
+                    }
+                    String[] path = new String[1 + segments.length - prefixLen];
+                    path[0] = topLevel;
+                    System.arraycopy(segments, prefixLen, path, 1, segments.length - prefixLen);
+                    if (pruning && isAmbiguousDottedLeaf(schema, dottedName, path)) {
+                        return null;
+                    }
+                    return new ResolvedLeaf(primitive, path);
                 }
             }
             probeDot = dottedName.indexOf('.', probeDot + 1);
             prefixLen++;
         }
         return null;
+    }
+
+    private static boolean isAmbiguousDottedLeaf(MessageType schema, String dottedName, String[] matchedPath) {
+        if (ParquetFormatReader.isMapOrVariantDescendedLeaf(schema, matchedPath)) {
+            return true;
+        }
+        for (ColumnDescriptor desc : schema.getColumns()) {
+            String[] path = desc.getPath();
+            if (Arrays.equals(path, matchedPath)) {
+                continue;
+            }
+            if (String.join(".", path).equals(dottedName) || ParquetFormatReader.logicalLeafName(schema, path).equals(dottedName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPruningDeclinedForTypeOrRepresentation(
+        PrimitiveType ptype,
+        DataType targetType,
+        @Nullable String declaredFormat
+    ) {
+        if (targetType == DataType.DATETIME || targetType == DataType.DATE_NANOS) {
+            return false;
+        }
+        DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
+        return DeclaredTypeCoercions.needsBlockCast(fileType, targetType, declaredFormat != null);
     }
 
     /**
@@ -976,7 +1185,10 @@ final class ParquetPushedExpressions {
                     // all-day-D row group that genuinely matches). boundToPhysicalUnit handles the direction and
                     // declines EQ/NOT_EQ on a non-midnight literal.
                     Long dayBound = boundToPhysicalUnit(millis, op, MILLIS_PER_DAY);
-                    yield dayBound == null ? null : orderedPredicate(intColumn(schema, columnName), (int) (long) dayBound, op);
+                    if (dayBound == null || dayBound < Integer.MIN_VALUE || dayBound > Integer.MAX_VALUE) {
+                        yield null;
+                    }
+                    yield orderedPredicate(intColumn(schema, columnName), (int) (long) dayBound, op);
                 }
                 if (logical instanceof LogicalTypeAnnotation.TimeLogicalTypeAnnotation) {
                     // TIME(MILLIS) stores the millisecond of day, which IS the epoch-millis value the literal is in,
@@ -1234,7 +1446,9 @@ final class ParquetPushedExpressions {
         DataType dataType,
         List<Expression> items,
         MessageType schema,
-        Map<String, String> formats
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
         List<Object> rawValues = new ArrayList<>();
         for (Expression item : items) {
@@ -1253,7 +1467,7 @@ final class ParquetPushedExpressions {
         if (rawValues.isEmpty()) {
             return null;
         }
-        return translateRawIn(columnName, dataType, rawValues, schema, formats);
+        return translateRawIn(columnName, dataType, rawValues, schema, formats, allowBinary, boundPhysicalPaths);
     }
 
     /**
@@ -1266,8 +1480,26 @@ final class ParquetPushedExpressions {
         DataType dataType,
         List<Object> rawValues,
         MessageType schema,
-        Map<String, String> formats
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
+        boolean pruning = allowBinary == false;
+        ResolvedLeaf resolved = resolveLeaf(schema, columnName, pruning);
+        if (resolved == null) {
+            return null;
+        }
+        if (pruning) {
+            if (boundPhysicalPaths != null && boundPhysicalPaths.containsKey(columnName)) {
+                String[] scanPath = boundPhysicalPaths.get(columnName);
+                if (scanPath == null || Arrays.equals(scanPath, resolved.path()) == false) {
+                    return null;
+                }
+            }
+            if (isPruningDeclinedForTypeOrRepresentation(resolved.type(), dataType, formats.get(columnName))) {
+                return null;
+            }
+        }
         return switch (dataType) {
             case INTEGER -> translateIntIn(columnName, rawValues, schema);
             case LONG -> translateLongIn(columnName, rawValues, schema);
@@ -1283,7 +1515,7 @@ final class ParquetPushedExpressions {
                 }
                 yield inPredicate(doubleColumn(schema, columnName), rawValues, v -> ((Number) v).doubleValue());
             }
-            case KEYWORD -> binaryStatsHoldKeyword(schema, columnName)
+            case KEYWORD -> allowBinary && binaryStatsHoldKeyword(schema, columnName)
                 ? inPredicate(binaryColumn(schema, columnName), rawValues, ParquetPushedExpressions::toBinary)
                 : null;
             case BOOLEAN -> physicalPrimitiveIs(schema, columnName, PrimitiveType.PrimitiveTypeName.BOOLEAN)
@@ -1413,7 +1645,10 @@ final class ParquetPushedExpressions {
                         for (Object v : rawValues) {
                             long m = ((Number) v).longValue();
                             if (m % MILLIS_PER_DAY == 0) {
-                                days.add((int) (m / MILLIS_PER_DAY));
+                                long day = m / MILLIS_PER_DAY;
+                                if (day >= Integer.MIN_VALUE && day <= Integer.MAX_VALUE) {
+                                    days.add((int) day);
+                                }
                             }
                         }
                         yield days.isEmpty() ? null : inPredicate(intColumn(schema, columnName), days, v -> (Integer) v);
@@ -1487,7 +1722,9 @@ final class ParquetPushedExpressions {
         DataType dataType,
         Range range,
         MessageType schema,
-        Map<String, String> formats
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
@@ -1498,7 +1735,9 @@ final class ParquetPushedExpressions {
             lower,
             range.includeLower() ? PredicateOp.GTE : PredicateOp.GT,
             schema,
-            formats
+            formats,
+            allowBinary,
+            boundPhysicalPaths
         );
         FilterPredicate upperBound = buildPredicate(
             columnName,
@@ -1506,7 +1745,9 @@ final class ParquetPushedExpressions {
             upper,
             range.includeUpper() ? PredicateOp.LTE : PredicateOp.LT,
             schema,
-            formats
+            formats,
+            allowBinary,
+            boundPhysicalPaths
         );
 
         if (lowerBound != null && upperBound != null) {

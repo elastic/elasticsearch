@@ -1522,7 +1522,7 @@ public class ExternalSourceResolver {
             // Capture the raw file schema: schemaMap describes the physical schema each reader actually
             // sees, not the user-facing projection. Partition columns are path-derived (injected by
             // VirtualColumnIterator at read time), so they are never part of the physical read schema.
-            // _file.* columns are request-driven. See ResolveExternalRelations.
+            // _file.* columns are request-driven. See Analyzer.ResolveExternalRelations.
             List<DatasetField> physicalSchema = extMetadata.schema();
             SourceStatistics fileStats = SourceStatisticsSerializer.fromSource(extMetadata);
             List<DatasetField> dataOnlySchema = physicalSchema;

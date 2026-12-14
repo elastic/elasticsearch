@@ -1738,8 +1738,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Files smaller than {@code 2 * minimumSegmentSize()} fall back to single-threaded reading;
      * the coordinator skips segment computation and forwards the original {@link StorageObject}
-     * directly. Verifies that NDJSON's bumped 4 MiB threshold (Stage 5) actually enforces the
-     * "no parallelism below ~8 MiB" contract documented on {@code minimumSegmentSize()}.
+     * directly.
      */
     public void testFallsBackToSingleThreadedReadWhenFileTooSmall() throws Exception {
         // 64 KiB minimum vs ~21 byte fixture: file is far below `2 * minSegmentSize`, must fall

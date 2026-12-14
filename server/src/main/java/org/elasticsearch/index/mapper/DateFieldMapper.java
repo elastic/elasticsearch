@@ -1299,6 +1299,33 @@ public final class DateFieldMapper extends FieldMapper {
         };
         // The converted column owns its buffers; register it once even though several views may wrap it.
         ctx.addResource(outData);
+        addLongColumns(ctx, outData);
+    }
+
+    /**
+     * Maps a batch whose values a parent mapper has already computed in this field's resolution (epoch milliseconds for
+     * {@code date}, epoch nanoseconds for {@code date_nanos}), so that no value is parsed or converted. The parent owns
+     * {@code resolved} and releases it. It must be a single-valued {@code LONG} column; the checks that
+     * {@link #mapColumnBatch} applies to source columns do not apply to it.
+     */
+    public void mapResolvedColumnBatch(BatchMappingContext ctx, EscfColumnData resolved) {
+        if (resolved.kind() != EscfColumnKind.LONG) {
+            throw new IllegalArgumentException(
+                "a resolved column for date field [" + fullPath() + "] must be LONG but was [" + EscfColumnKind.name(resolved.kind()) + "]"
+            );
+        }
+        addLongColumns(ctx, resolved);
+    }
+
+    /**
+     * Indexes one value that a parent mapper has already computed in this field's resolution, as {@link #parse} indexes
+     * a parsed value.
+     */
+    public void indexResolvedValue(DocumentParserContext context, long value) {
+        indexValue(context, value);
+    }
+
+    private void addLongColumns(BatchMappingContext ctx, EscfColumnData outData) {
         final IndexableFieldType columnFieldType;
         if (fieldType().hasDocValuesSkipper()) {
             columnFieldType = SORTED_NUMERIC_DV_INDEXED_FIELD_TYPE;

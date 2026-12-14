@@ -207,6 +207,11 @@ public final class BatchMappingContext implements Releasable {
      *     "data stream timestamp field [@timestamp] is missing" error from
      *     {@link DataStreamTimestampFieldMapper#extractTimestampValue})
      */
+    /** Whether the {@code @timestamp} column has been recorded, so that {@link #timestamps()} returns it. */
+    public boolean hasTimestamps() {
+        return timestamps != null;
+    }
+
     public EscfLongColumn timestamps() {
         ensureRoot("the timestamp");
         if (timestamps == null) {
@@ -286,6 +291,20 @@ public final class BatchMappingContext implements Releasable {
     public void removeColumnsIf(Predicate<String> nameFilter) {
         assert frozen == false;
         columns.removeIf(column -> nameFilter.test(column.toLuceneColumn().name()));
+    }
+
+    /**
+     * Whether a column for the Lucene field {@code luceneFieldName} is attached. Lets a group mapper refuse to emit a second column
+     * for a Lucene field that an earlier mapper of the same batch already emitted, since a field takes one column per batch.
+     */
+    public boolean hasColumn(String luceneFieldName) {
+        assert frozen == false;
+        for (LuceneColumn column : columns) {
+            if (column.toLuceneColumn().name().equals(luceneFieldName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

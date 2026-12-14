@@ -60,6 +60,7 @@ public final class MappingLookup {
     private final Map<String, ObjectMapper> objectMappers;
     private final Map<String, InferenceFieldMetadata> inferenceFields;
     private final Set<String> syntheticVectorFields;
+    private final Set<String> syntheticRecoverySourcePatchFields;
     private final Set<String> vectorEmbeddingFields;
     private final Map<String, FieldMapper> dimensionFieldMappers;
     private final Map<String, FieldMapper> metricFieldMappers;
@@ -269,6 +270,7 @@ public final class MappingLookup {
 
         Map<String, InferenceFieldMetadata> inferenceFields = new HashMap<>();
         Set<String> syntheticVectorFields = new LinkedHashSet<>();
+        Set<String> syntheticRecoverySourcePatchFields = new LinkedHashSet<>();
         Set<String> vectorEmbeddingFields = new LinkedHashSet<>();
         for (FieldMapper mapper : mappers) {
             if (mapper instanceof InferenceFieldMapper inferenceFieldMapper) {
@@ -277,12 +279,16 @@ public final class MappingLookup {
             if (mapper.syntheticVectorsLoader() != null) {
                 syntheticVectorFields.add(mapper.fullPath());
             }
+            if (mapper.syntheticRecoverySourcePatchLoader() != null) {
+                syntheticRecoverySourcePatchFields.add(mapper.fullPath());
+            }
             if (mapper.fieldType().isVectorEmbedding()) {
                 vectorEmbeddingFields.add(mapper.fullPath());
             }
         }
         this.inferenceFields = Collections.unmodifiableMap(inferenceFields);
         this.syntheticVectorFields = Collections.unmodifiableSet(syntheticVectorFields);
+        this.syntheticRecoverySourcePatchFields = Collections.unmodifiableSet(syntheticRecoverySourcePatchFields);
         this.vectorEmbeddingFields = Collections.unmodifiableSet(vectorEmbeddingFields);
 
         if (runtimeFields.isEmpty()) {
@@ -490,17 +496,37 @@ public final class MappingLookup {
      * aggregate their children, and excluding a path already excludes everything below it.
      */
     public SourceLoader.SyntheticVectorsLoader syntheticVectorsLoader(@Nullable SourceFilter filter) {
-        if (syntheticVectorFields.isEmpty()) {
+        return groupedPatchLoader(syntheticVectorFields, filter, FieldMapper::syntheticVectorsLoader);
+    }
+
+    /**
+     * Loader of the patches that only history snapshots apply to the synthetic {@code _source} they replay, or {@code null} when no
+     * field needs one. See {@link FieldMapper#syntheticRecoverySourcePatchLoader()}.
+     */
+    public SourceLoader.SyntheticVectorsLoader syntheticRecoverySourcePatchLoader() {
+        return groupedPatchLoader(syntheticRecoverySourcePatchFields, null, FieldMapper::syntheticRecoverySourcePatchLoader);
+    }
+
+    /**
+     * Combines the patch loaders of {@code fields} into one, grouping the fields under nested objects so that each nested object
+     * reports its patches per nested document.
+     */
+    private SourceLoader.SyntheticVectorsLoader groupedPatchLoader(
+        Set<String> fields,
+        @Nullable SourceFilter filter,
+        Function<FieldMapper, SourceLoader.SyntheticVectorsLoader> patchLoader
+    ) {
+        if (fields.isEmpty()) {
             return null;
         }
         // Grouped by the innermost nested object each field sits under, or "" for those under none.
         Map<String, List<SourceLoader.SyntheticVectorsLoader>> byNestedParent = new LinkedHashMap<>();
-        for (String field : syntheticVectorFields) {
+        for (String field : fields) {
             if (filter != null && filter.isPathFiltered(field, false)) {
                 continue;
             }
             if (getMapper(field) instanceof FieldMapper fieldMapper) {
-                var loader = fieldMapper.syntheticVectorsLoader();
+                var loader = patchLoader.apply(fieldMapper);
                 if (loader != null) {
                     groupUnder(byNestedParent, nestedLookup.getNestedParent(field), loader);
                 }

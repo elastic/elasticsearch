@@ -198,7 +198,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                     UsageReportingLogs.line(
                         UsageReportingLogs.SCHEDULE_FAILED,
                         "deployment",
-                        identity.deploymentId(),
+                        identity.logLabel(),
                         "detail",
                         "usage is not reported until the node restarts: " + e
                     ),
@@ -279,7 +279,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 "{}",
                 UsageReportingLogs.loss(
                     UsageReportingLogs.USAGE_LOST,
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     records.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
                     "store_failure",
                     records.size(),
@@ -323,7 +323,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.CYCLE_ERROR,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "stage",
                     "drain",
                     "detail",
@@ -346,7 +346,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 "{}",
                 UsageReportingLogs.loss(
                     UsageReportingLogs.USAGE_LOST,
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     UsageTypes.EXTERNAL_SOURCES_CPU,
                     "build_failed",
                     0,
@@ -381,7 +381,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.CYCLE_ERROR,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "stage",
                     "publish",
                     "detail",
@@ -440,7 +440,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                             UsageReportingLogs.line(
                                 UsageReportingLogs.REFUSAL_STARTED,
                                 "deployment",
-                                identity.deploymentId(),
+                                identity.logLabel(),
                                 "detail",
                                 failure.message()
                             )
@@ -454,7 +454,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
             }
             // Cleared by an answer that accepted something or had no failure: a retryable failure says nothing about the refusal.
             if (refused == false && (accepted.isEmpty() == false || result.failures().isEmpty())) {
-                refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.deploymentId()));
+                refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.logLabel()));
             }
             if (stop) {
                 return ok;
@@ -529,7 +529,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
         String text = left.isEmpty() ? detail + "; the usage of the open window may be lost" : detail;
         String line = UsageReportingLogs.loss(
             UsageReportingLogs.USAGE_LOST,
-            identity.deploymentId(),
+            identity.logLabel(),
             left.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
             reason,
             left.size(),
@@ -559,7 +559,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                     UsageReportingLogs.line(
                         UsageReportingLogs.REPORTING_FAILING,
                         "deployment",
-                        identity.deploymentId(),
+                        identity.logLabel(),
                         "cycles",
                         failedCyclesInARow,
                         "detail",
@@ -575,7 +575,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.REPORTING_RECOVERED,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "failed_cycles",
                     failedCyclesInARow
                 )
@@ -609,7 +609,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
             UsageReportingLogs.line(
                 UsageReportingLogs.SUMMARY,
                 "deployment",
-                identity.deploymentId(),
+                identity.logLabel(),
                 "node",
                 identity.nodeId(),
                 "interval_s",

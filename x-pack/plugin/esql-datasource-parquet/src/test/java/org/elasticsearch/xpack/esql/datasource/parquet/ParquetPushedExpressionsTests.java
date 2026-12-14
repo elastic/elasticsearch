@@ -2147,18 +2147,29 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             lit(1_704_067_200_000L, DataType.DATETIME),
             null
         );
-        assertTrue(new ParquetPushedExpressions(List.of(plainAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
+        assertTrue(
+            new ParquetPushedExpressions(List.of(plainAsDate)).toTranslatedFilter(declaredSchema, Map.of(), Set.of("plain_i64"))
+                .allConjunctsExact()
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(plainAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
         Expression microsAsDate = new GreaterThanOrEqual(
             Source.EMPTY,
             attr("ts_micros", DataType.DATETIME),
             lit(1_704_067_200_000L, DataType.DATETIME),
             null
         );
-        assertTrue(new ParquetPushedExpressions(List.of(microsAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
+        assertTrue(
+            new ParquetPushedExpressions(List.of(microsAsDate)).toTranslatedFilter(declaredSchema, Map.of(), Set.of("ts_micros"))
+                .allConjunctsExact()
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(microsAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
         Expression plainAsUnsigned = eq("plain_i64", DataType.UNSIGNED_LONG, ParquetColumnDecoding.encodeUnsignedLong(1L));
         ParquetPushedExpressions.TranslatedFilter unsignedTranslated = new ParquetPushedExpressions(List.of(plainAsUnsigned))
-            .toTranslatedFilter(declaredSchema, Map.of());
+            .toTranslatedFilter(declaredSchema, Map.of(), Set.of("plain_i64"));
         assertTrue(unsignedTranslated.allConjunctsExact());
+        assertFalse(
+            new ParquetPushedExpressions(List.of(plainAsUnsigned)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact()
+        );
 
         // Untranslatable YES conjunct and Not(In(..., null))
         Expression like = new WildcardLike(Source.EMPTY, attr("x", DataType.KEYWORD), new WildcardPattern("*a*"));
@@ -2168,6 +2179,31 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             new In(Source.EMPTY, attr("code", DataType.INTEGER), List.of(lit(10, DataType.INTEGER), lit(null, DataType.INTEGER)))
         );
         assertFalse(new ParquetPushedExpressions(List.of(notInWithNull)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+    }
+
+    public void testMvIntersectsNonLiteralWithConvertibleConjunctDeclinesArmOnly() {
+        MessageType schema = Types.buildMessage()
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tags")
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("other_col")
+            .required(INT32)
+            .named("code")
+            .named("schema");
+
+        Expression expr = new And(
+            Source.EMPTY,
+            new MvIntersects(Source.EMPTY, attr("tags", DataType.KEYWORD), attr("other_col", DataType.KEYWORD)),
+            eq("code", DataType.INTEGER, 10)
+        );
+        ParquetPushedExpressions.TranslatedFilter translated = new ParquetPushedExpressions(List.of(expr)).toTranslatedFilter(
+            schema,
+            Map.of()
+        );
+        assertEquals(FilterApi.eq(FilterApi.intColumn("code"), 10), translated.predicate());
+        assertFalse(translated.allConjunctsExact());
     }
 
     public void testNotStartsWithTranslatesToFilterPredicate() {

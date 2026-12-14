@@ -2527,9 +2527,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private ParquetPushedExpressions.TranslatedFilter resolveFilterPredicate(StorageObject object, MessageType schema) {
         if (pushedExpressions != null) {
             try {
-                // Pass the declared formats: without them the temporal arms cannot tell that the scan rescales a
-                // column relative to the statistics these predicates are compared against, and prune matching rows.
-                return pushedExpressions.toTranslatedFilter(schema, declaredDateFormats);
+                // Pass the declared formats and declared-type columns: without them the temporal and
+                // unsigned-long arms cannot tell whether the scan rescales vs null-fills a column.
+                return pushedExpressions.toTranslatedFilter(schema, declaredDateFormats, declaredTypeColumns);
             } catch (Exception e) {
                 logger.warn("Failed to resolve Parquet filter predicate for [{}], proceeding without pushdown: {}", object.path(), e);
                 return new ParquetPushedExpressions.TranslatedFilter(null, false, Set.of(), Set.of());

@@ -259,7 +259,15 @@ final class ParquetPushedExpressions {
      * </ul>
      */
     TranslatedFilter toTranslatedFilter(MessageType schema, Map<String, String> declaredDateFormats) {
-        return toTranslatedFilterInner(schema, declaredDateFormats == null ? Map.of() : declaredDateFormats);
+        return toTranslatedFilter(schema, declaredDateFormats, Set.of());
+    }
+
+    TranslatedFilter toTranslatedFilter(MessageType schema, Map<String, String> declaredDateFormats, Set<String> declaredTypeColumns) {
+        return toTranslatedFilterInner(
+            schema,
+            declaredDateFormats == null ? Map.of() : declaredDateFormats,
+            declaredTypeColumns == null ? Set.of() : declaredTypeColumns
+        );
     }
 
     /**
@@ -270,7 +278,7 @@ final class ParquetPushedExpressions {
      * translation's map, missing the lookup, and pushing a raw-unit bound. (An immutable final field set once in
      * {@code withDeclaredDateFormats} would be race-free too; threading keeps the map off this object's identity.)
      */
-    private TranslatedFilter toTranslatedFilterInner(MessageType schema, Map<String, String> formats) {
+    private TranslatedFilter toTranslatedFilterInner(MessageType schema, Map<String, String> formats, Set<String> declaredTypeColumns) {
         if (expressions.isEmpty()) {
             return new TranslatedFilter(null, false, Set.of(), Set.of());
         }
@@ -287,6 +295,7 @@ final class ParquetPushedExpressions {
                 expr,
                 schema,
                 formats,
+                declaredTypeColumns,
                 false,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -440,6 +449,7 @@ final class ParquetPushedExpressions {
         NamedExpression ne,
         MessageType schema,
         Map<String, String> formats,
+        Set<String> declaredTypeColumns,
         boolean valuePredicate,
         BinaryCheckMode binaryCheckMode,
         @Nullable Object binaryLiteral1,
@@ -457,12 +467,13 @@ final class ParquetPushedExpressions {
         }
         DataType declaredType = ne.dataType();
         DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
+        boolean isDeclared = declaredTypeColumns.contains(ne.name());
         if (declaredType == DataType.DATETIME || declaredType == DataType.DATE_NANOS) {
             if (ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT64) {
                 DeclaredTypeCoercions.RawDecodeRelation relation = ParquetColumnDecoding.rawDecodeRelation(ptype, declaredType, null);
                 if (relation instanceof DeclaredTypeCoercions.RawDecodeRelation.Identity
                     || relation instanceof DeclaredTypeCoercions.RawDecodeRelation.ScaleDown) {
-                    return true;
+                    return fileType == declaredType || isDeclared;
                 }
                 if (relation instanceof DeclaredTypeCoercions.RawDecodeRelation.ScaleUp) {
                     if (fileType == declaredType && valuePredicate && ParquetColumnDecoding.hasTemporalStatEncoding(ptype)) {
@@ -481,7 +492,8 @@ final class ParquetPushedExpressions {
         if (fileType == DataType.INTEGER && declaredType == DataType.LONG) {
             return true;
         }
-        if (fileType == DataType.LONG
+        if (isDeclared
+            && fileType == DataType.LONG
             && declaredType == DataType.UNSIGNED_LONG
             && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT64) {
             nonNegativeLongColumns.add(ColumnPath.get(filterPath(schema, ne.name())));
@@ -562,6 +574,7 @@ final class ParquetPushedExpressions {
         Expression expr,
         MessageType schema,
         Map<String, String> formats,
+        Set<String> declaredTypeColumns,
         boolean underNot,
         Set<ColumnPath> temporalBoundsColumns,
         Set<ColumnPath> nonNegativeLongColumns
@@ -594,6 +607,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     checkMode,
                     value,
@@ -612,6 +626,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     checkMode,
                     null,
@@ -629,6 +644,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     false,
                     BinaryCheckMode.NONE,
                     null,
@@ -646,6 +662,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     false,
                     BinaryCheckMode.NONE,
                     null,
@@ -663,6 +680,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     BinaryCheckMode.ASCII_ONLY,
                     literalValueOf(range.lower()),
@@ -692,6 +710,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     BinaryCheckMode.POSITIVE_EXACT,
                     value,
@@ -704,7 +723,7 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof NamedExpression ne) {
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
-            Object value = literalValueOf(mvIntersects.right());
+            Object value = literalValueOrNull(mvIntersects.right());
             List<Object> rawValues = new ArrayList<>();
             if (value instanceof List<?> values) {
                 for (Object v : values) {
@@ -724,6 +743,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     BinaryCheckMode.POSITIVE_EXACT,
                     null,
@@ -753,6 +773,7 @@ final class ParquetPushedExpressions {
                         ne,
                         schema,
                         formats,
+                        declaredTypeColumns,
                         true,
                         BinaryCheckMode.ASCII_ONLY,
                         lower,
@@ -774,6 +795,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     BinaryCheckMode.ASCII_ONLY,
                     bound,
@@ -793,6 +815,7 @@ final class ParquetPushedExpressions {
                     ne,
                     schema,
                     formats,
+                    declaredTypeColumns,
                     true,
                     BinaryCheckMode.ASCII_ONLY,
                     bound,
@@ -812,6 +835,7 @@ final class ParquetPushedExpressions {
                 and.left(),
                 schema,
                 formats,
+                declaredTypeColumns,
                 underNot,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -820,6 +844,7 @@ final class ParquetPushedExpressions {
                 and.right(),
                 schema,
                 formats,
+                declaredTypeColumns,
                 underNot,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -839,6 +864,7 @@ final class ParquetPushedExpressions {
                 or.left(),
                 schema,
                 formats,
+                declaredTypeColumns,
                 underNot,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -847,6 +873,7 @@ final class ParquetPushedExpressions {
                 or.right(),
                 schema,
                 formats,
+                declaredTypeColumns,
                 underNot,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -889,6 +916,7 @@ final class ParquetPushedExpressions {
                 not.field(),
                 schema,
                 formats,
+                declaredTypeColumns,
                 true,
                 temporalBoundsColumns,
                 nonNegativeLongColumns
@@ -917,6 +945,7 @@ final class ParquetPushedExpressions {
                 ne,
                 schema,
                 formats,
+                declaredTypeColumns,
                 true,
                 checkMode,
                 prefix,

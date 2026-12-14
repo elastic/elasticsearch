@@ -5224,6 +5224,18 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
@@ -5352,6 +5364,14 @@ public class EsqlCapabilities {
          * The usage information for ESQL has a {@code source_commands} section.
          */
         USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
 
         /**
          * The usage information for ESQL reports the size of the files found by external-source listing as

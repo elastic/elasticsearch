@@ -248,7 +248,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             null,
             driverContext,
             config,
-            false
+            false,
+            new HashAggregationKeyStats().newTracker()
         );
         ParallelHashAggregationOperator op = new ParallelHashAggregationOperator(config, hash);
         hash.close();
@@ -366,7 +367,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             null,
             driverContext,
             parallelConfig,
-            randomBoolean()
+            randomBoolean(),
+            new HashAggregationKeyStats().newTracker()
         );
         try (
             Driver d = TestDriverFactory.create(
@@ -404,7 +406,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                 null,
                 driverContext,
                 parallelConfig,
-                allowPartitionedOutput
+                allowPartitionedOutput,
+                new HashAggregationKeyStats().newTracker()
             );
             try (Driver d = TestDriverFactory.create(driverContext, rawInputSource, List.of(initialHash), new PageConsumerOperator(p -> {
                 p.allowPassingToDifferentDriver();
@@ -424,7 +427,8 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
                     null,
                     finalDriveContext,
                     parallelConfig,
-                    true
+                    true,
+                    new HashAggregationKeyStats().newTracker()
                 );
                 try (
                     Driver d = TestDriverFactory.create(

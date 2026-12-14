@@ -273,6 +273,7 @@ public class HashAggregationOperator implements Operator {
         private final TopAggregation topAggregation;
         private final ParallelConfig parallelConfig;
         private final boolean allowPartitionedOutput;
+        private final HashAggregationKeyStats keyStats = new HashAggregationKeyStats();
 
         protected Factory(Builder builder) {
             this.groups = requireNonNull(builder.groups, "groups");
@@ -304,7 +305,8 @@ public class HashAggregationOperator implements Operator {
                     topAggregation,
                     driverContext,
                     parallelConfig,
-                    allowPartitionedOutput
+                    allowPartitionedOutput,
+                    keyStats.newTracker()
                 );
             }
             return new HashAggregationOperator(
@@ -317,7 +319,8 @@ public class HashAggregationOperator implements Operator {
                 topAggregation,
                 driverContext,
                 parallelConfig,
-                allowPartitionedOutput
+                allowPartitionedOutput,
+                keyStats.newTracker()
             );
         }
 
@@ -347,6 +350,7 @@ public class HashAggregationOperator implements Operator {
     private final int partitioningRowThreshold;
     private final long partitioningMemoryThreshold;
     private final ParallelConfig parallelConfig;
+    private final HashAggregationKeyStats.Tracker keyTracker;
 
     // The blockHash and aggregators can be re-initialized when partial results are emitted periodically
     protected BlockHash blockHash;
@@ -409,7 +413,8 @@ public class HashAggregationOperator implements Operator {
         TopAggregation topAggregation,
         DriverContext driverContext,
         ParallelConfig parallelConfig,
-        boolean allowPartitionedOutput
+        boolean allowPartitionedOutput,
+        HashAggregationKeyStats.Tracker keyTracker
     ) {
         if (partialEmitKeysThreshold <= 0) {
             throw new IllegalArgumentException("partialEmitKeysThreshold must be greater than 0; got " + partialEmitKeysThreshold);
@@ -426,6 +431,7 @@ public class HashAggregationOperator implements Operator {
         this.parallelConfig = parallelConfig;
         this.partitioningRowThreshold = parallelConfig != null ? parallelConfig.partitionKeysThreshold : Integer.MAX_VALUE;
         this.partitioningMemoryThreshold = parallelConfig != null ? parallelConfig.partitioningMemoryThreshold : Long.MAX_VALUE;
+        this.keyTracker = keyTracker;
         boolean success = false;
         try {
             this.blockHash = blockHashSupplier.apply(driverContext);
@@ -468,7 +474,8 @@ public class HashAggregationOperator implements Operator {
                 topAggregation,
                 workerDriverContext,
                 parallelConfig,
-                false
+                false,
+                new HashAggregationKeyStats().newTracker()
             ) {
                 @Override
                 public void close() {
@@ -615,6 +622,9 @@ public class HashAggregationOperator implements Operator {
                 hashNanos += System.nanoTime() - add.hashStart;
             }
             rowsAddedInCurrentBatch += page.getPositionCount();
+            if (partitionedPartialOutput) {
+                keyTracker.update(blockHash.numKeys(), estimatedBytesForPartitioning());
+            }
         } finally {
             pagesProcessed++;
             rowsReceived += page.getPositionCount();
@@ -709,6 +719,7 @@ public class HashAggregationOperator implements Operator {
             }
         } finally {
             rowsAddedInCurrentBatch = 0;
+            keyTracker.batchEmitted();
             Releasables.close(prepared);
             emitNanos += System.nanoTime() - startInNanos;
             emitCount++;
@@ -727,10 +738,16 @@ public class HashAggregationOperator implements Operator {
         if (partitioningThresholdReached()) {
             return true;
         }
-        // For the final batch, partition at 75% of the threshold.
+        // For the final batch, look at the operators of all drivers rather than at this batch alone: partition
+        // when the keys they have emitted or still hold reach 150% of the threshold.
         return finished
-            && (blockHash.numKeys() >= Math.toIntExact((partitioningRowThreshold * 3L + 3L) / 4L)
-                || estimatedBytesForPartitioning() >= partitioningMemoryThreshold - partitioningMemoryThreshold / 4);
+            && (keyTracker.totalKeys() >= oneAndHalf(partitioningRowThreshold)
+                || keyTracker.totalBytes() >= oneAndHalf(partitioningMemoryThreshold));
+    }
+
+    private static long oneAndHalf(long threshold) {
+        final long half = threshold / 2;
+        return threshold > Long.MAX_VALUE - half ? Long.MAX_VALUE : threshold + half;
     }
 
     /**

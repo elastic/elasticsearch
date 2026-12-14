@@ -399,11 +399,6 @@ tests:
   issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
   issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.action.search.QueryPhaseTopHitsLeakIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTopHitsReleasedAfterSuccessfulHighlight
-  issue: https://github.com/elastic/elasticsearch/issues/166292
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testSignificantTermsBackgroundFilters
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -701,3 +696,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
   issue: https://github.com/elastic/elasticsearch/issues/170050
+- class: org.elasticsearch.xpack.esql.action.ExternalPagedReducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testZeroSplitPageOneStillRefills
+  issue: https://github.com/elastic/elasticsearch/issues/170136

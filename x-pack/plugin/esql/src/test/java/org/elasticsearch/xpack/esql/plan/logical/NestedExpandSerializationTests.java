@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.esql.plan.logical;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -17,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -27,6 +30,7 @@ import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttribut
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 
 /** Only a bound {@link NestedExpand} is serialized, and it is read back without the name the user wrote. */
 public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializationTests<NestedExpand> {
@@ -75,6 +79,26 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         }
     }
 
+    public void testPeerWithoutSourcesReadsTheFormatBeforeTheyWereAdded() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(NestedExpand.SOURCES_VERSION);
+        assertThat(before.supports(NestedExpand.VERSION), is(true));
+        NestedExpand original = createTestInstance();
+        NestedExpand copy = copyInstance(original, before);
+        assertThat(copy.expanded(), equalTo(original.expanded()));
+        assertThat(copy.paths(), equalTo(original.paths()));
+        assertThat(copy.sources(), equalTo(original.expanded()));
+    }
+
+    public void testSourcesAreNotWrittenToAPeerWithoutThem() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(NestedExpand.SOURCES_VERSION);
+        NestedExpand original = createTestInstance();
+        int withoutSources = serializedSize(original, before);
+        int withSources = serializedSize(original, NestedExpand.SOURCES_VERSION);
+        assertThat(withoutSources < withSources || original.expanded().isEmpty(), is(true));
+        NestedExpand empty = new NestedExpand(Source.EMPTY, original.child(), null, "p", List.of(), List.of(), List.of());
+        assertThat(serializedSize(empty, NestedExpand.SOURCES_VERSION) - serializedSize(empty, before), equalTo(1));
+    }
+
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedExpand("FROM ne_types | NESTED_EXPAND items | KEEP items.small | LIMIT 10"));
     }
@@ -96,6 +120,15 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         assertThat(match.field(), instanceOf(ReferenceAttribute.class));
         assertThat(((ReferenceAttribute) match.field()).valuesAnalyzer(), equalTo("standard"));
         SerializationTestUtils.assertSerialization(plan);
+    }
+
+    private static int serializedSize(NestedExpand expand, TransportVersion version) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setTransportVersion(version);
+            PlanStreamOutput planOut = new PlanStreamOutput(out, EsqlTestUtils.TEST_CFG);
+            planOut.writeNamedWriteable(expand);
+            return Math.toIntExact(out.size());
+        }
     }
 
     public static NestedExpand analyzedExpand(String query) {

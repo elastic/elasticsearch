@@ -42,6 +42,7 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  */
 public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
+    public static final TransportVersion SOURCES_VERSION = TransportVersion.fromName("esql_nested_expand_sources");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
         "NestedExpand",
@@ -81,15 +82,18 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     }
 
     private NestedExpand(StreamInput in) throws IOException {
-        this(
-            Source.readFrom((PlanStreamInput) in),
-            in.readNamedWriteable(LogicalPlan.class),
-            null,
-            in.readString(),
-            in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList()
-        );
+        this(in, Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(LogicalPlan.class), in.readString());
+    }
+
+    private NestedExpand(StreamInput in, Source source, LogicalPlan child, String path) throws IOException {
+        super(source, child);
+        this.target = null;
+        this.path = path;
+        this.expanded = List.copyOf(in.readNamedWriteableCollectionAsList(Attribute.class));
+        this.sources = in.getTransportVersion().supports(SOURCES_VERSION)
+            ? List.copyOf(in.readNamedWriteableCollectionAsList(Attribute.class))
+            : expanded;
+        this.paths = List.copyOf(in.readStringCollectionAsList());
     }
 
     /** Reject older peers before writing the expansion. */
@@ -109,7 +113,9 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         out.writeNamedWriteable(child());
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
-        out.writeNamedWriteableCollection(sources);
+        if (out.getTransportVersion().supports(SOURCES_VERSION)) {
+            out.writeNamedWriteableCollection(sources);
+        }
         out.writeStringCollection(paths);
     }
 

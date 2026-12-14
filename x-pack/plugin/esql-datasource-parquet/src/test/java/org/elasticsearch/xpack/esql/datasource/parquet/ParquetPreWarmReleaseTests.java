@@ -41,7 +41,6 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -50,6 +49,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -85,6 +85,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -251,7 +252,7 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         byte[] file = parquetFile(57_344, 512 * 1024);
         ParquetIoWatermark watermark = new ParquetIoWatermark(1024L * 1024 * 1024);
         CountingAsyncStorage storage = new CountingAsyncStorage(file, asyncIo);
-        ReferenceAttribute category = keyword("category");
+        DatasetField category = datasetColumn("category", DataType.KEYWORD, false);
         long rangeEnd = ParquetFormatReader.DEFAULT_ROW_GROUP_MACRO_SPLIT_TARGET_BYTES;
         long used;
         try (
@@ -812,10 +813,10 @@ public class ParquetPreWarmReleaseTests extends ESTestCase {
         ParquetReaderCounters counters,
         boolean extraPredicate
     ) throws IOException {
-        ReferenceAttribute category = keyword("category");
-        List<Attribute> schema = new ArrayList<>();
+        DatasetField category = datasetColumn("category", DataType.KEYWORD, false);
+        List<DatasetField> schema = new ArrayList<>();
         for (String name : projection) {
-            schema.add(name.equals("id") ? new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER) : category);
+            schema.add(name.equals("id") ? datasetColumn("id", DataType.INTEGER, false) : category);
         }
         var builder = FormatReadContext.builder().projectedColumns(projection).readSchema(schema).batchSize(64);
         if (counters != null) {

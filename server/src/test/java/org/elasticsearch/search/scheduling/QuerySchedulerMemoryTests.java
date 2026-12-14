@@ -61,11 +61,13 @@ public class QuerySchedulerMemoryTests extends ESTestCase {
             breaker.addWithoutBreaking(-120, "test");
             breaker.addEstimateBytesAndMaybeBreak(20, "test");
             assertThat(part.memoryBytes(), equalTo(50L));
+            assertThat(scheduler.memoryBytes(), equalTo(50L));
             assertThat(request.getUsed(), equalTo(50L));
             assertThat(part.peakMemoryBytes(), equalTo(150L));
             breaker.addWithoutBreaking(-50);
         }
         assertThat(request.getUsed(), equalTo(0L));
+        assertThat(scheduler.memoryBytes(), equalTo(0L));
         assertThat(scheduler.queries(), equalTo(0));
     }
 
@@ -92,12 +94,15 @@ public class QuerySchedulerMemoryTests extends ESTestCase {
             assertThat(onNode.memoryBytes(queryId("q")), equalTo(1000L));
             assertThat(onNode.memoryBytes(queryId("other")), equalTo(30_000L));
             assertThat(onNode.memoryBytes(queryId("none")), equalTo(0L));
+            assertThat(onNode.memoryBytes(), equalTo(31_000L));
             expectThrows(CircuitBreakingException.class, () -> breaker.circuitBreak("query", nodeRequest.getLimit() + 1));
 
             breaker.addWithoutBreaking(-1000);
             other.breaker().addWithoutBreaking(-30_000);
+            assertThat(onNode.memoryBytes(), equalTo(0L));
         }
         assertThat(nodeRequest.getUsed(), equalTo(0L));
+        assertThat(onNode.memoryBytes(), equalTo(0L));
     }
 
     /**

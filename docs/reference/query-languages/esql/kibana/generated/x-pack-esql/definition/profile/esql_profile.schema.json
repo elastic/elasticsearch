@@ -194,6 +194,8 @@
         "planning_cpu_nanos",
         "field_caps_calls",
         "unmapped_fields",
+        "split_discovery_nanos",
+        "split_discovery_cpu_nanos",
         "drivers",
         "plans",
         "minimumTransportVersion"

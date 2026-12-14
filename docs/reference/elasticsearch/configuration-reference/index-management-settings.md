@@ -91,7 +91,7 @@ stack: ga 9.6
 
 ### Elasticsearch OTLP endpoint settings
 ```{applies_to}
-stack: preview 9.2
+stack: preview =9.2, ga 9.3+
 ```
 
 The following settings can be used to customize the [OTLP endpoint](docs-content://manage-data/data-store/data-streams/tsds-ingest-otlp.md):
@@ -99,12 +99,17 @@ The following settings can be used to customize the [OTLP endpoint](docs-content
 `xpack.otel_data.registry.enabled`
 :   Specifies whether OpenTelemetry related index templates should be created on startup. Defaults to *true*.
 
-`xpack.otel_data.histogram_field_type` {applies_to}`stack: preview 9.3, ga 9.4+` {applies_to}`serverless: ga`
+`xpack.otel_data.histogram_field_type` {applies_to}`stack: preview =9.3, ga 9.4+`
 :   Defines how OTLP histograms are mapped in Elasticsearch.
     Valid values are:
 
-* `histogram`: Map histograms as T-Digests using the `histogram` field type (Default on {applies_to}`stack: preview =9.3`)
-* `exponential_histogram`: Map histograms as exponential histograms using the `exponential_histogram` field type (Default on {applies_to}`stack: ga 9.4+` {applies_to}`serverless: ga`)
+    * `histogram`: Map histograms as T-Digests using the `histogram` field type.
+    * `exponential_histogram`: Map histograms as exponential histograms using the `exponential_histogram` field type.
+
+    The default depends on the version of your deployment:
+
+    * {applies_to}`stack: ga 9.4+` `exponential_histogram`
+    * {applies_to}`stack: preview =9.3` `histogram`
 
 ## Reindex settings [reindex-settings]
 

@@ -99,7 +99,7 @@ public class StatelessConcurrentRefreshIT extends AbstractStatelessPluginIntegTe
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

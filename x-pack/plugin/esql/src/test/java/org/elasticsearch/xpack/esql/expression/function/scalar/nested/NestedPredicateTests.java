@@ -15,14 +15,19 @@ import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.SurrogateExpression;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
@@ -32,8 +37,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -69,6 +76,23 @@ public class NestedPredicateTests extends ESTestCase {
         NestedPredicate predicate = analyzedPredicate(QUERY);
         assertThat(predicate.body().references(), is(not(empty())));
         assertThat(predicate.references(), is(empty()));
+    }
+
+    public void testAPredicateOverAChildFieldCanBeNull() {
+        assertThat(analyzedPredicate(EVALUABLE_QUERY).nullable(), is(Nullability.TRUE));
+    }
+
+    public void testAPredicateThatIsNeverNullIsNeverNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.qty IS NULL) | LIMIT 10").nullable(), is(Nullability.FALSE));
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, true) | LIMIT 10").nullable(), is(Nullability.FALSE));
+    }
+
+    public void testAPredicateThatIsNeverNullButCanBeMultivaluedCanBeNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, [true, false]) | LIMIT 10").nullable(), is(Nullability.TRUE));
+        assertThat(
+            analyzedPredicate("FROM ne | WHERE NESTED_ANY(COALESCE(items.qty > 2, [true, false])) | LIMIT 10").nullable(),
+            is(Nullability.TRUE)
+        );
     }
 
     public void testReplacingTheChildKeepsEveryOtherArgument() {
@@ -187,6 +211,75 @@ public class NestedPredicateTests extends ESTestCase {
         };
 
         expectThrows(UnsupportedOperationException.class, () -> predicate.toEvaluator(context));
+    }
+
+    public void testEveryConjunctOverChildFieldsIsKeptOverTheChildFieldsThemselves() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\" AND items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(2));
+        assertThat(
+            childConjuncts.conjuncts().stream().flatMap(conjunct -> conjunct.references().stream()).map(Object::getClass).toList(),
+            contains(FieldAttribute.class, FieldAttribute.class)
+        );
+    }
+
+    public void testOnlyTopLevelConjunctsAreSplit() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\" OR items.qty > 1) | LIMIT 10");
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+    }
+
+    public void testAConjunctOverAnAttributeThatIsNotAChildFieldIsLeftOut() {
+        NestedPredicate predicate = withParentFieldConjunct(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10"));
+
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(false));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        assertThat(
+            childConjuncts.conjuncts().getFirst().references().stream().map(r -> ((FieldAttribute) r).name()).toList(),
+            contains("items.sku")
+        );
+    }
+
+    public void testNoConjunctIsKeptWhenEveryOneReadsAnAttributeThatIsNotAChildField() {
+        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10");
+        NestedPredicate onlyTheParent = new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            parentFieldConjunct(),
+            predicate.inputs(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
+
+        NestedPredicate.ChildConjuncts childConjuncts = onlyTheParent.childConjuncts();
+
+        assertThat(childConjuncts.complete(), is(false));
+        assertThat(childConjuncts.conjuncts(), is(empty()));
+    }
+
+    public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {
+        return new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            new And(Source.EMPTY, predicate.body(), parentFieldConjunct()),
+            predicate.inputs(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
+    }
+
+    private static Expression parentFieldConjunct() {
+        return new Equals(Source.EMPTY, new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD), Literal.keyword(Source.EMPTY, "x"));
     }
 
     public void testTheMapperPassesTheSettingsItWasGiven() {

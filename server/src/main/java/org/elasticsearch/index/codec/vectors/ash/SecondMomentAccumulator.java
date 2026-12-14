@@ -17,6 +17,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -38,15 +39,17 @@ import java.util.function.Consumer;
  * building meanwhile is dropped when its build ends. Either way a flush, and a refresh waiting on it, spends at most its own
  * batch and one completing batch in the accumulator; it never learns the shared W, and trains as without the accumulator.
  * <p>
- * The buffer holds {@link #BUFFER_ROWS} rows. A flush deposits as many rows of its sample as fit, a smaller random sample,
+ * The buffer holds up to {@link #BUFFER_ROWS} rows. A flush deposits as many rows of its sample as fit, a smaller random sample,
  * and none once the buffer is full while a batch builds: only a sample is needed, and there are many flushes, so dropping
  * rows only delays the sum. If the completed sum has no variance, every summed vector being its centroid, it is discarded
  * rather than handed off. {@link #discard} doesn't wait for a batch building: the batch is dropped when its build ends.
  * <p>
  * The memory used, all counted in {@link #ramBytesUsed}, from the first deposit until the sum is handed off or the
- * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768); the
- * buffer, {@code BUFFER_ROWS x dims} floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their
- * transpose and their {@code dims x dims} matrix. A matrix a flush adds is the flush's own, as in training.
+ * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
+ * the first batch summed; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
+ * floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their transpose and their {@code dims x dims}
+ * matrix. A field whose flushes never complete the sample, as in a small shard, holds its sum and buffer until the shard
+ * closes. A matrix a flush adds is the flush's own, as in training.
  */
 public final class SecondMomentAccumulator implements Accountable {
 
@@ -133,7 +136,7 @@ public final class SecondMomentAccumulator implements Accountable {
             }
             int rows = Math.min(sampleRows, BUFFER_ROWS - buffered);
             if (rows > 0) {
-                float[] dest = buffer == null ? new float[BUFFER_ROWS * originalDim] : buffer;
+                float[] dest = withCapacity(buffered + rows);
                 quantizer.sampleTrainingRows(vectors, count, centroids, originalDim, rows, dest, buffered);
                 buffer = dest;
                 buffered += rows;
@@ -142,6 +145,19 @@ public final class SecondMomentAccumulator implements Accountable {
             updateRamBytesUsed();
             return batch;
         }
+    }
+
+    /**
+     * Returns the buffer, or a copy of it, with room for {@code rows} rows: grown at least twofold, to at most
+     * {@link #BUFFER_ROWS} rows. Not assigned to the buffer, so that a failed deposit leaves it as it was.
+     */
+    private float[] withCapacity(int rows) {
+        int capacity = buffer == null ? 0 : buffer.length / originalDim;
+        if (rows <= capacity) {
+            return buffer;
+        }
+        int grown = Math.min(BUFFER_ROWS, Math.max(rows, 2 * capacity));
+        return buffer == null ? new float[grown * originalDim] : Arrays.copyOf(buffer, grown * originalDim);
     }
 
     /** Takes the buffered rows as a batch if they make one and none is building. */

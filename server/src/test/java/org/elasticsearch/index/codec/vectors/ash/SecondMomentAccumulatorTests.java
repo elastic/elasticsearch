@@ -34,8 +34,10 @@ import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresentWith;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /** Summing the training samples flushes deposit, see {@link SecondMomentAccumulator}. */
 public class SecondMomentAccumulatorTests extends ESTestCase {
@@ -134,9 +136,14 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         }
     }
 
-    /** The memory of a batch of {@code rows} building: its buffer, their transpose and their matrix. */
-    private static long buildingBytes(int rows) {
-        return BUFFER_BYTES + RamUsageEstimator.sizeOf(new float[rows * DIM]) + SUM_BYTES;
+    /** The memory of {@code batch} building: its buffer, the transpose of its rows and their matrix. */
+    private static long buildingBytes(Batch batch) {
+        return RamUsageEstimator.sizeOf(batch.rows()) + RamUsageEstimator.sizeOf(new float[batch.size() * DIM]) + SUM_BYTES;
+    }
+
+    /** The memory of a buffer of {@code rows} rows. */
+    private static long bufferBytes(int rows) {
+        return RamUsageEstimator.sizeOf(new float[rows * DIM]);
     }
 
     /**
@@ -159,7 +166,10 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             flushed += flush.size();
             assertThat("handed off once the flushes cover the sample", completed.isEmpty(), is(flushed < required));
             if (flushed < BATCH_ROWS) {
-                assertThat("buffered, not summed, before a batch", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + BUFFER_BYTES));
+                // a buffer that grows with the rows, at least twofold
+                long buffer = accumulator.ramBytesUsed() - SHALLOW_BYTES;
+                assertThat("buffered, not summed, before a batch", buffer, greaterThanOrEqualTo(bufferBytes(flushed)));
+                assertThat(buffer, lessThanOrEqualTo(bufferBytes(Math.min(2 * flushed, BUFFER_ROWS))));
             }
         }
         assertThat("released", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
@@ -216,7 +226,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             deposited += flush.size();
         }
         assertThat(batch.get().size(), equalTo(deposited));
-        long building = SHALLOW_BYTES + buildingBytes(deposited);
+        long building = SHALLOW_BYTES + buildingBytes(batch.get());
         assertThat(accumulator.ramBytesUsed(), equalTo(building));
 
         int buffered = 0;
@@ -228,7 +238,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         if (completes == false) {
             assertThat("dropped", Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
         }
-        assertThat(accumulator.ramBytesUsed(), equalTo(building + BUFFER_BYTES));
+        assertThat(accumulator.ramBytesUsed() - building, greaterThanOrEqualTo(bufferBytes(buffered)));
+        assertThat(accumulator.ramBytesUsed() - building, lessThanOrEqualTo(BUFFER_BYTES));
 
         if (randomBoolean()) {
             accumulator.discard();
@@ -436,7 +447,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             flushes.add(flush);
             deposited += flush.size();
         }
-        long building = SHALLOW_BYTES + buildingBytes(deposited);
+        long building = SHALLOW_BYTES + buildingBytes(batch.get());
 
         accumulator.addSecondMoment(quantizer, first.secondMoment(quantizer), first.size());
         assertThat(accumulator.ramBytesUsed(), equalTo(building + SUM_BYTES));

@@ -1043,7 +1043,7 @@ POST my-dfs-index/_bulk?refresh=true
 { "my-keyword" : "b" }
 ```
 
-1. {{serverless-short}} doesn't support the `number_of_shards` and `number_of_replicas` settings and sets the shard count for you, so leave out the `settings` block there.
+1. {{serverless-short}} sets the shard count for you and doesn't support the `number_of_shards` and `number_of_replicas` settings. Leave out the `settings` block when you run this on {{serverless-short}}.
 2. The `my-dfs-index` is created with multiple shards.
 
 

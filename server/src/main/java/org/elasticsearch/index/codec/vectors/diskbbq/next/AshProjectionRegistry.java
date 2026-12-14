@@ -61,12 +61,16 @@ final class AshProjectionRegistry implements Accountable {
     /**
      * Offers the W a segment of the field was just written with: it becomes the field's shared W if learned from at least
      * {@code requiredSampleSize} vectors and the field has none of its shape.
+     *
+     * @return the field's shared W of {@code matrix}'s shape, which another flush or merge may have shared first, or
+     *         {@code matrix} if there is none
      */
-    void offer(String field, AshProjectionMatrix matrix, int requiredSampleSize) {
+    AshProjectionMatrix offer(String field, AshProjectionMatrix matrix, int requiredSampleSize) {
         if (shareable(matrix, requiredSampleSize)) {
             shared.compute(field, (f, current) -> current == null || sameShape(current, matrix) == false ? matrix : current);
             dropSum(field);
         }
+        return shared(field, matrix.originalDim(), matrix.nDims()).orElse(matrix);
     }
 
     /**

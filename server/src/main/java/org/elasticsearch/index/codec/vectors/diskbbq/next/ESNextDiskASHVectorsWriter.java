@@ -311,7 +311,10 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         return new AshPostingsListWriter.ProjectionSource.Train();
     }
 
-    /** Learns W from the field's pending sum, if it has one, and shares it; only where flushes accumulate. */
+    /**
+     * Learns W from the field's pending sum, if it has one, and shares it; only where flushes accumulate. Returns the W the
+     * field shares then, which is another one if shared first.
+     */
     private Optional<AshProjectionMatrix> learnedFromPendingSum(
         String field,
         IvfSegmentConfig.AshConfig config,
@@ -330,8 +333,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         try {
             AshProjectionMatrix learned = AsymmetricHashingQuantizer.of(config, config.trainingFactor(), quantizerExec)
                 .learnedFromSecondMoment(sum.secondMoment(), sum.sampleSize(), originalDim);
-            projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim));
-            return Optional.of(learned);
+            // another flush or merge may have shared a W while this one learned
+            return Optional.of(projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim)));
         } catch (Exception e) {
             // best-effort: this merge falls back to its usual choice, and later merges share a W as before
             logger.warn(() -> Strings.format("failed to learn a shared W from [%d] summed vectors of [%s]", sum.sampleSize(), field), e);

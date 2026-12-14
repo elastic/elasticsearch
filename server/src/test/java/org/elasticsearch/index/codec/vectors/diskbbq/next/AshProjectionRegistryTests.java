@@ -194,6 +194,19 @@ public class AshProjectionRegistryTests extends ESTestCase {
         assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
     }
 
+    /** A merge learning W from the taken sum gets the W shared meanwhile by a full-sample flush, not its own. */
+    public void testOfferReturnsProjectionSharedWhileLearning() {
+        AshProjectionRegistry registry = registry();
+        registry.completed("f", pendingSum());
+        registry.takePendingSum("f", DIMS, N_DIMS).orElseThrow();
+        AshProjectionMatrix flushed = learned(N_DIMS, FULL_SAMPLE);
+        assertThat(registry.offer("f", flushed, FULL_SAMPLE), sameInstance(flushed));
+        assertThat(registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE), sameInstance(flushed));
+        AshProjectionMatrix unshared = learned(N_DIMS + 1, FULL_SAMPLE - 1);
+        assertThat("none of its shape", registry.offer("f", unshared, FULL_SAMPLE), sameInstance(unshared));
+        assertThat(shared(registry), isPresentWith(sameInstance(flushed)));
+    }
+
     /** Sharing a W, offered or as a replacement, drops the pending sum; a sum completed after that is dropped too. */
     public void testSharedProjectionDropsPendingSum() {
         AshProjectionRegistry registry = registry();

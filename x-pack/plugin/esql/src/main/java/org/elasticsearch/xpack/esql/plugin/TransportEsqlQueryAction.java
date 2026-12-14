@@ -420,8 +420,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         }
         queryInterceptor.wrapAndRun(
             listener,
-            new EsqlCaptureContextBuilder(task, request, executionInfo),
-            (l) -> ActionListener.run(EsqlFailureBounds.wrap(l, request.query()), query)
+            () -> new EsqlCaptureContextBuilder(task, request, executionInfo),
+            (l, builder) -> ActionListener.run(EsqlFailureBounds.wrap(l, request.query()), query)
         );
     }
 

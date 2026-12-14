@@ -247,8 +247,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         AtomicReference<Result> resultRef = new AtomicReference<>();
         queryInterceptor.wrapAndRun(
             listener,
-            new EsqlStreamCaptureContextBuilder(task, request, executionInfo, publisher, resultRef::get),
-            l -> innerExecute(task, request, originHeaders, executionInfo, publisher, resultRef, l)
+            () -> new EsqlStreamCaptureContextBuilder(task, request, executionInfo, publisher, resultRef::get),
+            (l, builder) -> innerExecute(task, request, originHeaders, executionInfo, publisher, resultRef, l)
         );
     }
 

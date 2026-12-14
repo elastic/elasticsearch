@@ -291,8 +291,8 @@ public final class TransportEqlSearchAction extends HandledTransportAction<EqlSe
     ) {
         activityInterceptor.wrapAndRun(
             operationListener,
-            new EqlCaptureContextBuilder(task, request),
-            (l) -> operation(planExecutor, task, request, username, transportService, clusterService, l)
+            () -> new EqlCaptureContextBuilder(task, request),
+            (l, builder) -> operation(planExecutor, task, request, username, transportService, clusterService, l)
         );
     }
 

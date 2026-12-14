@@ -17,7 +17,6 @@ import org.elasticsearch.logging.Logger;
 
 import java.util.List;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -109,20 +108,8 @@ public final class QueryInterceptor<Context extends QueryCaptureContext> {
 
     /**
      * Wrap the listener to capture the query response and execute the {@code action}.
-     * If no sink is enabled the action is run without any wrapping
-     */
-    public <Req, R> void wrapAndRun(
-        ActionListener<R> listener,
-        QueryCaptureContextBuilder<Context, Req, R> contextBuilder,
-        Consumer<ActionListener<R>> action
-    ) {
-        wrapAndRun(listener, () -> contextBuilder, (l, builder) -> action.accept(l));
-    }
-
-    /**
-     * Like {@link #wrapAndRun(ActionListener, QueryCaptureContextBuilder, Consumer)} but the context builder is only created if the
-     * listener is going to be wrapped. The {@code action} receives the builder so it can refine what is captured as the query
-     * progresses, or {@code null} if no sink is enabled and the listener is not wrapped.
+     * The context builder is only created if the listener is going to be wrapped. The {@code action} receives the builder so it can
+     * refine what is captured as the query progresses, or {@code null} if no sink is enabled and the listener is not wrapped.
      */
     public <Req, R, B extends QueryCaptureContextBuilder<Context, Req, R>> void wrapAndRun(
         ActionListener<R> listener,

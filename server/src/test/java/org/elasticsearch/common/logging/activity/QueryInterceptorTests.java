@@ -46,7 +46,7 @@ public class QueryInterceptorTests extends ESTestCase {
         var sink = new RecordingSink(false);
         var received = new ArrayList<ActionListener<String>>();
 
-        interceptor(List.of(sink.sink)).wrapAndRun(listener, new TestContextBuilder(), received::add);
+        interceptor(List.of(sink.sink)).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> received.add(l));
 
         assertThat(received.size(), equalTo(1));
         assertThat(received.get(0), sameInstance(listener));
@@ -55,7 +55,7 @@ public class QueryInterceptorTests extends ESTestCase {
     public void testWrapAndRunDoesNotWrapWithoutSinks() {
         var received = new ArrayList<ActionListener<String>>();
 
-        interceptor(List.of()).wrapAndRun(listener, new TestContextBuilder(), received::add);
+        interceptor(List.of()).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> received.add(l));
 
         assertThat(received.size(), equalTo(1));
         assertThat(received.get(0), sameInstance(listener));
@@ -65,7 +65,7 @@ public class QueryInterceptorTests extends ESTestCase {
         var sink = new RecordingSink(true);
         var received = new ArrayList<ActionListener<String>>();
 
-        interceptor(List.of(sink.sink)).wrapAndRun(listener, new TestContextBuilder(), received::add);
+        interceptor(List.of(sink.sink)).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> received.add(l));
 
         assertThat(received.size(), equalTo(1));
         assertThat(received.get(0), not(sameInstance(listener)));
@@ -200,7 +200,7 @@ public class QueryInterceptorTests extends ESTestCase {
 
         var thrown = expectThrows(
             IllegalStateException.class,
-            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, new ThrowingContextBuilder(), l -> {
+            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, ThrowingContextBuilder::new, (l, builder) -> {
                 throw failure;
             })
         );
@@ -215,7 +215,7 @@ public class QueryInterceptorTests extends ESTestCase {
 
         var thrown = expectThrows(
             IllegalStateException.class,
-            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, new TestContextBuilder(), l -> {
+            () -> interceptor(List.of(sink.sink)).wrapAndRun(listener, TestContextBuilder::new, (l, builder) -> {
                 throw failure;
             })
         );

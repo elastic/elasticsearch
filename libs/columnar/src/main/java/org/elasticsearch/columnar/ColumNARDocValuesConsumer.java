@@ -301,10 +301,11 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     /**
      * How a merged column's vocabulary is settled, without reading a value where that is possible.
      *
-     * <p>Tried in order: the union of the segments' own dictionaries, which names every value between them;
+     * <p>With deletions in any input, the values: the records of the inputs still name deleted values.
+     * Otherwise, tried in order: the union of the segments' own dictionaries, which names every value between them;
      * what the segments summarised, whose summed counts can prove a dictionary worth keeping and whose best
      * coverage can prove none is, and which decides the layout either way while it was allowed the
-     * dictionary's bytes; and the values, where deletions, a missing summary or a tighter cap leave the
+     * dictionary's bytes; and the values, where a missing summary or a tighter cap leave the
      * records unable to speak.
      */
     MergedVocabulary mergedVocabulary(
@@ -328,7 +329,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
      * in flight.
      *
      * @param inputColumns the columns the merge reads, each one this codec wrote
-     * @param hasDeletions whether any input still carries deleted documents
+     * @param hasDeletions whether any input still carries deleted documents, which sends the merge to the live values
      */
     static MergedVocabulary vocabularyFrom(
         List<StringColumnReader> inputColumns,
@@ -336,15 +337,17 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         DictionaryPolicy dictionaryPolicy,
         SummaryPolicy summaryPolicy
     ) throws IOException {
+        // NOTE: asked before anything is read from the inputs. A deleted value is still named by its segment's
+        // dictionary and counted in its summary, so neither could be used as it stands: a term whose last document
+        // was deleted would survive every merge, and the terms enum API would keep suggesting it. Surveying the
+        // live values costs one hashing pass over them, which a merge with deletions mostly pays already to
+        // recount the column, and it is what drops the dead terms.
+        if (hasDeletions) {
+            return SURVEYED;
+        }
         final Vocabulary.Terms union = unionOfDictionaries(inputColumns, dictionaryPolicy);
         if (union != null) {
             return new MergedVocabulary(MergedVocabulary.Source.DICTIONARY_UNION, union);
-        }
-        // NOTE: asked before the summaries are opened. A deleted value is still counted in what its segment
-        // summarised, so nothing read here could be used, and reading it would allocate every term only to
-        // throw the lot away.
-        if (hasDeletions) {
-            return SURVEYED;
         }
         final SummaryMerger.Decision decision = readSummaries(inputColumns, dictionaryPolicy, summaryPolicy).decide(true);
         return switch (decision.outcome()) {

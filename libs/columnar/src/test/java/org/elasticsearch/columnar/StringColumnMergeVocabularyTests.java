@@ -101,6 +101,84 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         }
     }
 
+    // NOTE: every input names all of its values, so without deletions the union of the dictionaries settles the merge.
+    // That union also names a value whose last document was deleted, so with deletions the merge reads the live values.
+    public void testADeletedTermDoesNotSurviveTheMergeOfCompleteDictionaries() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail-dead", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(segment, segment), policy, StringColumnOptions.DEFAULT_SUMMARY);
+            assertEquals(MergedVocabulary.Source.DICTIONARY_UNION, settledBy(dir, policy, StringColumnOptions.DEFAULT_SUMMARY));
+            deleteTails(dir, policy, StringColumnOptions.DEFAULT_SUMMARY);
+            assertEquals(MergedVocabulary.Source.SURVEY, settledBy(dir, policy, StringColumnOptions.DEFAULT_SUMMARY));
+            forceMerge(dir, policy, StringColumnOptions.DEFAULT_SUMMARY);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals("the deleted term is not named", List.of("head"), dictionaryTerms(column));
+            });
+        }
+    }
+
+    // NOTE: a deletion alone rewrites nothing, so the dead term is still named until a merge reads the segment that holds it.
+    public void testADeletedTermIsNamedUntilAMergeAndDroppedByTheNextOne() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<String> withDeadTerm = repeated("head", 100);
+        withDeadTerm.addAll(repeated("tail-dead", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(withDeadTerm), policy, summaryPolicy);
+            deleteTails(dir, policy, summaryPolicy);
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals(100, reader.numDocs());
+                assertEquals(
+                    "the segment is untouched by the deletion, so its dictionary still names the dead term",
+                    List.of("head", "tail-dead"),
+                    dictionaryTerms(stringColumn(reader.leaves().get(0).reader()))
+                );
+            }
+            flushMarked(dir, List.of(repeated("head", 100)), policy, summaryPolicy);
+            forceMerge(dir, policy, summaryPolicy);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals("the merge read the deletions and dropped the dead term", List.of("head"), dictionaryTerms(column));
+            });
+        }
+    }
+
+    // NOTE: a term loses its place in the dictionary only with its last live document, so deleting some of its documents
+    // sends the merge to the values but leaves the term named.
+    public void testATermWithALiveDocumentSurvivesTheMergeThatReadsDeletions() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail-partly-deleted", 50));
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, List.of(segment, segment), policy, summaryPolicy);
+            try (
+                IndexWriter writer = new IndexWriter(dir, writerConfig(NoMergePolicy.INSTANCE, policy, summaryPolicy));
+                DirectoryReader reader = DirectoryReader.open(writer)
+            ) {
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    for (int doc = 100; doc < 125; doc++) {
+                        assertTrue(writer.tryDeleteDocument(reader, leaf.docBase + doc) >= 0);
+                    }
+                }
+                writer.commit();
+            }
+            assertEquals(MergedVocabulary.Source.SURVEY, settledBy(dir, policy, summaryPolicy));
+            forceMerge(dir, policy, summaryPolicy);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals(
+                    "half of its documents are still live, so the term stays named",
+                    List.of("head", "tail-partly-deleted"),
+                    dictionaryTerms(column)
+                );
+            });
+        }
+    }
+
     private static final String MARKER = "marker";
     private static final String FIELD = "keyword";
     private static final int SEGMENTS = 10;

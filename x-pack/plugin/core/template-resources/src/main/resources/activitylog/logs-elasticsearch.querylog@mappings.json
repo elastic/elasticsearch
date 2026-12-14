@@ -159,14 +159,7 @@
                       "ignore_above": 256
                     },
                     "time_range_filter": {
-                      "properties": {
-                        "from": {
-                          "type": "date"
-                        },
-                        "to": {
-                          "type": "date"
-                        }
-                      }
+                      "type": "date_range"
                     }
                   }
                 },

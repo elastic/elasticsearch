@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -38,12 +39,14 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
     public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.views";
     public static final String PROFILE_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.profile.";
     /**
-     * The bounds of the {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself,
-     * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather
-     * than as a length so that the length, the age of the data, or whether the range is in the past can all be derived.
+     * The {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself, with relative
+     * bounds resolved against the query's now. Logged as a {@code date_range} with inclusive {@link #TIME_RANGE_FILTER_GTE} and
+     * {@link #TIME_RANGE_FILTER_LTE} bounds, each absent if the query does not bound that end, rather than as a length so that the
+     * length, the age of the data, or whether the range is in the past can all be derived.
      */
-    public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.from";
-    public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter.to";
+    public static final String TIME_RANGE_FILTER_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.time_range_filter";
+    public static final String TIME_RANGE_FILTER_GTE = "gte";
+    public static final String TIME_RANGE_FILTER_LTE = "lte";
 
     @Override
     public Optional<ESLogMessage> produce(
@@ -59,11 +62,15 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         msg.field(DATA_SOURCES_FIELD, context.getDataSources());
         msg.field(VIEWS_FIELD, context.getViews());
         context.getRequestedTimeRange().ifPresent(range -> {
+            Map<String, String> bounds = new LinkedHashMap<>();
             if (range.from() != null) {
-                msg.field(TIME_RANGE_FILTER_FROM_FIELD, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.from()));
+                bounds.put(TIME_RANGE_FILTER_GTE, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.from()));
             }
             if (range.to() != null) {
-                msg.field(TIME_RANGE_FILTER_TO_FIELD, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.to()));
+                bounds.put(TIME_RANGE_FILTER_LTE, DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.format(range.to()));
+            }
+            if (bounds.isEmpty() == false) {
+                msg.field(TIME_RANGE_FILTER_FIELD, bounds);
             }
         });
         context.getQueryProfile().ifPresent(profile -> {

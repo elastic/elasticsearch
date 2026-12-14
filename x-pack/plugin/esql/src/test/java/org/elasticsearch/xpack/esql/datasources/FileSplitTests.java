@@ -16,11 +16,8 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -31,6 +28,8 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class FileSplitTests extends ESTestCase {
 
@@ -248,14 +247,14 @@ public class FileSplitTests extends ESTestCase {
      * encoding. Critical because {@code FileSplit} crosses the wire inside {@code DataNodeRequest} on a
      * {@code RecyclerBytesStreamOutput} (not a {@code PlanStreamOutput}); the encoding therefore
      * cannot delegate to {@code writeNamedWriteableCollection(Attribute)}, which would cast.
-     * Mixes {@code Nullability.TRUE} and {@code FALSE} attributes to prove the bit round-trips faithfully.
+     * Mixes nullable and non-nullable fields to prove the bit round-trips faithfully.
      */
     public void testNamedWriteableRoundTripWithNonNullReadSchema() throws IOException {
         StoragePath path = StoragePath.of("s3://bucket/data.csv");
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "col0", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "col1", DataType.INTEGER, Nullability.FALSE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "col2", DataType.DOUBLE, Nullability.TRUE, null, false)
+        List<DatasetField> schema = List.of(
+            datasetColumn("col0", DataType.KEYWORD, true),
+            datasetColumn("col1", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.DOUBLE, true)
         );
         FileSplit original = FileSplit.withReadSchema("file", path, 0, 2048, ".csv", Map.of(), Map.of(), null, schema);
 
@@ -282,10 +281,10 @@ public class FileSplitTests extends ESTestCase {
      * written shows up here rather than as a mixed-cluster failure.
      */
     public void testReadSchemaWireBytes() throws IOException {
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD, Nullability.TRUE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG, Nullability.FALSE, null, false),
-            new ReferenceAttribute(Source.EMPTY, null, "c", DataType.DOUBLE, Nullability.TRUE, null, false)
+        List<DatasetField> schema = List.of(
+            datasetColumn("a", DataType.KEYWORD, true),
+            datasetColumn("b", DataType.LONG, false),
+            datasetColumn("c", DataType.DOUBLE, true)
         );
         StoragePath path = StoragePath.of("s3://b/f.csv");
         FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, schema);
@@ -306,7 +305,7 @@ public class FileSplitTests extends ESTestCase {
         StreamInput in = out.bytes().streamInput();
         in.setTransportVersion(TransportVersion.current());
         FileSplit deserialized = new FileSplit(in);
-        assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(Attribute::name).toList());
+        assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(DatasetField::name).toList());
         assertEquals(expected, wireHex(deserialized));
     }
 

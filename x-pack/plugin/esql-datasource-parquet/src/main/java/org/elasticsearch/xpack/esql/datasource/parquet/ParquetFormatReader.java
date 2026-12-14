@@ -3498,7 +3498,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // path probes this same set.
         // Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and preloads
         // nothing here (no predicate column names). withSkipFilterLevelUsefulness preloads every
-        // predicate column. All-false masks still fetch ColumnIndex/OffsetIndex.
+        // predicate column. All-false dictionary/bloom masks still fetch ColumnIndex/OffsetIndex for
+        // groups STATISTICS kept; groups STATISTICS dropped fetch none.
         if (FilterCompat.isFilteringRequired(recordFilter)
             && predicateColumnPaths != null
             && filterPredicate != null
@@ -3524,7 +3525,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             externalIoThreads,
             dictUseful,
             bloomUseful,
-            dictionaryColumns
+            dictionaryColumns,
+            statsSurvivors
         );
         boolean metadataHandedOff = false;
         try {

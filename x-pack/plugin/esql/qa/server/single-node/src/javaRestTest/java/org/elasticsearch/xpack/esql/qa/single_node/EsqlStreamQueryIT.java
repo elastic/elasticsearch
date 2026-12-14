@@ -24,6 +24,7 @@ import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
@@ -42,7 +43,6 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.parseNdjson;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.tolerateDefaultLimitWarning;
-import static org.elasticsearch.xpack.esql.core.util.TestUtils.isServerless;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -54,17 +54,17 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
-import static org.junit.Assume.assumeFalse;
 import static org.junit.Assume.assumeTrue;
 
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class EsqlStreamQueryIT extends ESRestTestCase {
 
     @ClassRule
-    public static ElasticsearchCluster cluster = Clusters.testCluster();
+    public static ElasticsearchCluster cluster = Clusters.testCluster(spec -> spec.plugin("inference-service-test"));
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -506,13 +506,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
      * would. With a small page size the result is many pages, so the query is still producing when the limit is reached.
      */
     public void testQueryStopsWhenTheResponseEndsAtALimit() throws Exception {
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 5000; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        indexManyDocs(5000);
 
         // 5 rows falls inside the first page of 10 rows; 10 rows fills it exactly and the next page shows there is more.
         for (int maxRows : new int[] { 5, 10 }) {
@@ -531,27 +525,205 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     /**
      * The last line of a response that ended inside a page is built while the page is written to the HTTP channel, so it must
-     * still carry the warnings the query raised when it was planned. The query has no LIMIT, which raises the default-limit warning.
+     * still carry the warnings the query raised when it was planned. The query folds a failing conversion while it is planned,
+     * which raises a warning. The same warnings are also sent as HTTP warning headers, which the request allows explicitly.
      */
     @SuppressWarnings("unchecked")
     public void testLimitFooterKeepsWarningsWhenTheLimitIsInsideAPage() throws Exception {
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 100; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        indexManyDocs(100);
 
-        Streamed streamed = stream(
-            "{\"query\": \"FROM stream-many | KEEP v\", \"max_rows\": 5, \"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}"
+        Response response = EsqlStreamTestUtils.rawStream(
+            client(),
+            "{\"query\": \"FROM stream-many | EVAL x = TO_INT(\\\"a\\\") | KEEP v, x\", \"max_rows\": 5, "
+                + "\"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}",
+            // The header form of a warning escapes the quotes, so the text is matched loosely.
+            warnings -> warnings.stream()
+                .anyMatch(w -> w.contains("evaluation of [TO_INT(") == false && w.contains("Cannot parse number [a]") == false)
         );
+        Streamed streamed = new Streamed(parseNdjson(response));
 
         assertThat(streamed.rows(), hasSize(5));
         assertThat(streamed.footer().get("complete"), equalTo(false));
         assertThat(streamed.footer().get("next_offset"), equalTo(5));
-        assertThat((List<String>) streamed.footer().get("warnings"), hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING));
+        assertTrue(
+            "the footer must carry the warning raised while planning: " + streamed.footer().get("warnings"),
+            ((List<String>) streamed.footer().get("warnings")).stream().anyMatch(w -> w.contains("evaluation of [TO_INT(\"a\")] failed"))
+        );
         assertBusy(() -> assertThat("the streaming query must have been cancelled", runningStreamTasks(), equalTo(0)));
+    }
+
+    /**
+     * With {@code store} {@code none} no page is kept, so the query is not capped to the default limit of 1000 rows: every row of
+     * a query with no LIMIT reaches the client, and no default limit warning is raised. The query has no pipeline breaker, so it
+     * must still run as a coordinator plan over a data node plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStoreNoneReturnsMoreThanTheDefaultLimit() throws Exception {
+        indexManyDocs(5000);
+
+        Streamed streamed = stream("{\"query\": \"FROM stream-many | KEEP v\"}");
+
+        assertThat(streamed.rows(), hasSize(5000));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertThat((List<String>) streamed.footer().get("warnings"), not(hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING)));
+    }
+
+    /**
+     * With no LIMIT and no KEEP nothing in the data node plan references {@code v}, so the data node must still load it for the
+     * output of the query.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStoreNoneReturnsFieldsWithoutKeep() throws Exception {
+        indexManyDocs(5000);
+
+        Streamed streamed = stream("{\"query\": \"FROM stream-many | WHERE v >= 2500\"}");
+
+        List<Map<String, Object>> columns = (List<Map<String, Object>>) streamed.header().get("columns");
+        assertThat(columns.stream().map(c -> c.get("name")).toList(), hasItem("v"));
+        assertThat(streamed.rows(), hasSize(2500));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+    }
+
+    public void testStoreNoneRejectsAnUnboundedSort() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | SORT value\"}",
+            "SORT [SORT value] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                + "add a LIMIT after the SORT, or remove the SORT"
+        );
+    }
+
+    /**
+     * A SORT in the subquery of a LEFT OUTER JOIN is redundant, as the join reads the subquery into a hash table, and
+     * {@code PruneRedundantOrderBy} drops it, so the query is accepted as it is by {@code _query}.
+     */
+    public void testStoreNoneAcceptsASortInAJoinSubquery() throws IOException {
+        String esql = "FROM stream-test | LEFT OUTER JOIN (FROM stream-test | EVAL d2 = description | KEEP value, d2 | SORT value) "
+            + "ON value";
+        Streamed streamed = stream(streamBody(esql));
+        assertThat(streamed.rows(), hasSize(4));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertStreamAgreesWithQueryIgnoringRowOrder(esql);
+    }
+
+    /** A SORT in an IN subquery is not made redundant, so it is rejected as it is by {@code _query}. */
+    public void testStoreNoneRejectsAnUnboundedSortInAnInSubquery() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | WHERE value IN (FROM stream-test | SORT value | KEEP value)\"}",
+            "cannot yet have an unbounded SORT [SORT value]"
+        );
+    }
+
+    /** A SORT whose input is capped by a LIMIT is bounded by it, so it is accepted as it is by {@code _query}. */
+    public void testStoreNoneAcceptsASortBoundedByALimit() throws IOException {
+        Streamed streamed = stream("{\"query\": \"FROM stream-test | LIMIT 2 | SORT value | KEEP value\"}");
+        List<List<Object>> rows = streamed.rows();
+        assertThat(rows, hasSize(2));
+        // Which two rows the LIMIT lets through is not defined, but they come out in the order of the SORT.
+        assertThat((Integer) rows.get(0).get(0), lessThanOrEqualTo((Integer) rows.get(1).get(0)));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+    }
+
+    /** An unresolved column is reported instead of the unbounded SORT, as it is by {@code _query}. */
+    public void testStoreNoneReportsAnUnknownColumnInAnUnboundedSort() {
+        assertStreamRejected("{\"query\": \"FROM stream-test | SORT nonexistent\"}", "Unknown column [nonexistent]");
+    }
+
+    /**
+     * RERANK and COMPLETION limit the rows they process to their row limit, which bounds a SORT before them, so the SORT is accepted
+     * as it is by {@code _query}.
+     */
+    public void testStoreNoneAcceptsASortBoundedByAnInferenceCommand() throws IOException {
+        List<String> endpoints = List.of("test_reranker", "test_completion");
+        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), endpoints);
+        try {
+            for (String command : List.of(
+                "RERANK \\\"number\\\" ON description WITH { \\\"inference_id\\\" : \\\"test_reranker\\\" }",
+                "COMPLETION description WITH { \\\"inference_id\\\" : \\\"test_completion\\\" }"
+            )) {
+                Streamed streamed = stream("{\"query\": \"FROM stream-test | SORT value DESC | " + command + "\"}");
+                assertThat(command, streamed.rows(), hasSize(4));
+                assertThat(command, streamed.footer().get("complete"), equalTo(true));
+            }
+        } finally {
+            for (String endpoint : endpoints) {
+                CsvTestsDataLoader.deleteInferenceEndpoint(adminClient(), endpoint);
+            }
+        }
+    }
+
+    /**
+     * With {@code store} {@code none} no implicit LIMIT is added, so a {@code knn} with neither a {@code k} option nor a LIMIT after
+     * it has nothing to take its k from. Before {@code store} {@code none} dropped the implicit limit, such a query got k=1000 from it.
+     */
+    public void testStoreNoneRejectsKnnWithoutKOrLimit() throws IOException {
+        initVectorIndex();
+
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2])\"}",
+            "[KNN] function must specify a k option or be used with a LIMIT clause"
+        );
+    }
+
+    /**
+     * Either a {@code k} option or a LIMIT after the {@code knn} gives it a k. {@code knn} is approximate, so the test checks
+     * only how many rows come back, not which. The count of the {@code k} case depends on the single shard set up in
+     * {@link #initVectorIndex()}, as {@code k} applies per shard.
+     */
+    public void testStoreNoneAcceptsKnnWithKOrLimit() throws IOException {
+        initVectorIndex();
+
+        for (String query : List.of(
+            "FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2], {\\\"k\\\": 2})",
+            "FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2]) | LIMIT 2"
+        )) {
+            Streamed streamed = stream("{\"query\": \"" + query + "\"}");
+            assertThat(query, streamed.rows(), hasSize(2));
+            assertThat(query, streamed.footer().get("complete"), equalTo(true));
+        }
+    }
+
+    /**
+     * Creates {@code stream-knn}, with an explicit mapping so it does not rely on dynamic mapping, and puts four vectors in it.
+     * The index has one shard because the {@code k} of a {@code knn} applies per shard: without a LIMIT, ES|QL does not cap the
+     * result to {@code k} across shards, so a build whose default is more than one shard would return more rows.
+     */
+    private void initVectorIndex() throws IOException {
+        Request createIndex = new Request("PUT", "/stream-knn");
+        createIndex.setJsonEntity("""
+            {
+              "settings": { "index": { "number_of_shards": 1 } },
+              "mappings": {
+                "properties": {
+                  "v": { "type": "dense_vector", "dims": 3, "similarity": "l2_norm" }
+                }
+              }
+            }
+            """);
+        assertOK(client().performRequest(createIndex));
+
+        Request bulk = new Request("POST", "/_bulk?index=stream-knn&refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {}}
+            {"v": [0, 1, 2]}
+            {"index": {}}
+            {"v": [1, 2, 3]}
+            {"index": {}}
+            {"v": [5, 5, 5]}
+            {"index": {}}
+            {"v": [9, 9, 9]}
+            """);
+        assertOK(client().performRequest(bulk));
+    }
+
+    /** Puts {@code count} documents with a single integer field {@code v} into the index {@code stream-many}. */
+    private void indexManyDocs(int count) throws IOException {
+        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
+        StringBuilder docs = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
+        }
+        bulk.setJsonEntity(docs.toString());
+        assertOK(client().performRequest(bulk));
     }
 
     @SuppressWarnings("unchecked")
@@ -913,7 +1085,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testSubqueryIn() throws IOException {
-        String esql = "FROM stream-test | WHERE value IN (FROM stream-test | KEEP value | WHERE value > 2) | SORT value";
+        String esql = "FROM stream-test | WHERE value IN (FROM stream-test | KEEP value | WHERE value > 2) | SORT value | LIMIT 100";
         assertStreamAgreesWithQuery(esql);
 
         Streamed streamed = stream(streamBody(esql), "drop_null_columns=true");
@@ -936,7 +1108,8 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     public void testBucketColumnMetadataAgreesWithQueryEndpoint() throws IOException {
         initBucketIndex();
-        String esql = "SET column_metadata=true; FROM stream-bucket-test | STATS c = COUNT(*) BY b = BUCKET(date, 1 month) | SORT b";
+        String esql =
+            "SET column_metadata=true; FROM stream-bucket-test | STATS c = COUNT(*) BY b = BUCKET(date, 1 month) | SORT b | LIMIT 100";
 
         // Guard: confirm /_query actually emits _meta for the BUCKET column before comparing with the stream
         Map<String, Object> queryResponse = query(esql);
@@ -967,7 +1140,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     public void testTimeZoneAgreesWithQueryEndpoint() throws IOException {
         initTimeZoneIndex();
-        assertStreamAgreesWithQuery("SET time_zone=\"Europe/Paris\"; FROM stream-tz-test | SORT date | KEEP date, date_ns");
+        assertStreamAgreesWithQuery("SET time_zone=\"Europe/Paris\"; FROM stream-tz-test | SORT date | LIMIT 100 | KEEP date, date_ns");
     }
 
     private void initTimeZoneIndex() throws IOException {
@@ -1087,7 +1260,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testStoredStreamCanBeReadWithGet() throws Exception {
-        assumeStreamGetIsAuthorized();
         Streamed posted = storeQueryResult();
         Streamed read = getStoredStream(posted.streamId());
         assertThat("the first line is the one of the POST", read.header(), equalTo(posted.header()));
@@ -1099,7 +1271,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testStoredStreamCanBeReadFromAnOffsetAndInParts() throws Exception {
-        assumeStreamGetIsAuthorized();
         String streamId = storeQueryResult().streamId();
         Streamed first = getStoredStream(streamId, "offset=1", "max_rows=2");
         assertThat(first.rows(), equalTo(List.of(List.of(2), List.of(3))));
@@ -1112,7 +1283,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testOverflowIsReadWithGetFromWhereThePostEnded() throws Exception {
-        assumeStreamGetIsAuthorized();
         enableBatchIndexing();
         Streamed posted = stream("""
             {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "store": "overflow", "max_rows": 2}
@@ -1131,7 +1301,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testGetBelowTheStoredOverflowIsRejected() throws Exception {
-        assumeStreamGetIsAuthorized();
         enableBatchIndexing();
         Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
         StringBuilder docs = new StringBuilder();
@@ -1162,8 +1331,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(all.stream().map(row -> (Integer) row.get(0)).sorted().toList(), equalTo(IntStream.range(0, 100).boxed().toList()));
     }
 
-    public void testGetOfAnUnknownStreamIsNotFound() throws IOException {
-        assumeStreamGetIsAuthorized();
+    public void testGetOfAnUnknownStreamIsNotFound() {
         ResponseException e = expectThrows(
             ResponseException.class,
             () -> client().performRequest(new Request("GET", "/_query/stream/an-id-that-is-not-a-stream"))
@@ -1332,17 +1500,6 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         long headerFrameCount() {
             return lines.stream().filter(line -> line instanceof Map<?, ?> object && object.containsKey("columns")).count();
         }
-    }
-
-    /**
-     * Skips a test of {@code GET /_query/stream/{id}} on serverless, which runs this suite with security. The request carries a stream id
-     * and no indices, and {@code RBACEngine} does not know the action as one of those yet, so it fails the request with an assertion that
-     * stops the node.
-     * <p>
-     * TODO (follow-up): remove once the action is added to {@code RBACEngine#isAsyncRelatedAction}.
-     */
-    private static void assumeStreamGetIsAuthorized() throws IOException {
-        assumeFalse("RBACEngine does not authorize the stream GET yet, and serverless always has security", isServerless(adminClient()));
     }
 
     /**

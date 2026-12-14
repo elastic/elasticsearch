@@ -39,7 +39,6 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
@@ -99,8 +98,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     public static final ActionType<Response> TYPE = new ActionType<>(NAME);
 
     static final String BREAKER_LABEL = "esql_stored_result_pages";
-    public static final int MAX_BATCH_ROWS = 1000;
-    public static final long MAX_BATCH_BYTES = ByteSizeValue.ofMb(1).getBytes();
 
     private final IndicesService indicesService;
     private final CircuitBreaker breaker;
@@ -537,16 +534,18 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         private final int maxRows;
         private final long maxBytes;
 
-        public static Request fromSeq(String streamId, int fromSeq) {
-            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        /**
+         * Reads from a page, at most {@code maxRows} rows and {@code maxBytes} bytes. The reader of a stored result takes them from
+         * {@link TransportEsqlStreamGetResultsAction#STREAM_MAX_BATCH_ROWS_SETTING} and
+         * {@link TransportEsqlStreamGetResultsAction#STREAM_MAX_BATCH_BYTES_SETTING}.
+         */
+        public static Request fromSeq(String streamId, int fromSeq, int maxRows, long maxBytes) {
+            return new Request(streamId, fromSeq, -1, maxRows, maxBytes);
         }
 
-        public static Request fromRow(String streamId, long fromRow) {
-            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
-        }
-
-        public Request withMaxBytes(long maxBytes) {
-            return new Request(streamId, fromSeq, fromRow, maxRows, maxBytes);
+        /** Reads from the page that holds a row, at most {@code maxRows} rows and {@code maxBytes} bytes. */
+        public static Request fromRow(String streamId, long fromRow, int maxRows, long maxBytes) {
+            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes);
         }
 
         private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes) {

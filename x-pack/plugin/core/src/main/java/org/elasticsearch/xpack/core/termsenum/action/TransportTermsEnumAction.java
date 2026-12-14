@@ -17,6 +17,7 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.ResolvedIndexExpressions;
 import org.elasticsearch.action.ShardOperationFailedException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.DefaultShardOperationFailedException;
 import org.elasticsearch.action.support.HandledTransportAction;
@@ -34,6 +35,7 @@ import org.elasticsearch.cluster.routing.ShardIterator;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
@@ -41,6 +43,8 @@ import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexService;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -80,6 +84,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -549,6 +554,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         private final Map<String, OriginalIndices> remoteClusterIndices;
         private final boolean resolveCrossProject;
         private final Map<String, Exception> remoteExceptions = new ConcurrentHashMap<>();
+        private volatile SearchSliceMissingException sliceMissing;
         private final Map<String, ResolvedIndexExpressions> resolvedRemotely = new ConcurrentHashMap<>();
 
         protected AsyncBroadcastAction(Task task, TermsEnumRequest request, ActionListener<TermsEnumResponse> listener) {
@@ -578,6 +584,19 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
             if (blockException != null) {
                 throw blockException;
             }
+
+            // this request cannot select a slice, so on a slice-enabled index it would return the terms of every slice
+            final boolean anySliceEnabled = Arrays.stream(concreteIndices)
+                .map(project.metadata()::index)
+                .anyMatch(indexMetadata -> indexMetadata != null && IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings()));
+            SliceIndexing.validateAndResolveSliceRoutingRequirement(
+                anySliceEnabled,
+                false,
+                null,
+                null,
+                "terms enum request",
+                Strings.arrayToCommaDelimitedString(request.indices())
+            );
 
             nodes = project.cluster().nodes();
             logger.trace("resolving shards based on cluster state version [{}]", project.cluster().version());
@@ -734,6 +753,10 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
 
         private void onRemoteClusterFailure(String clusterAlias, int opsIndex, Exception exc) {
             logger.trace("received failure {} for cluster {}", exc, clusterAlias);
+            // the coordinator cannot see remote index settings, so a remote slice rejection must fail the request, not be dropped
+            if (exc != null && sliceMissing == null) {
+                sliceMissing = (SearchSliceMissingException) ExceptionsHelper.unwrap(exc, SearchSliceMissingException.class);
+            }
             if (exc != null && resolveCrossProject) {
                 remoteExceptions.put(clusterAlias, exc);
             }
@@ -748,6 +771,10 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 return;
             }
             try {
+                if (sliceMissing != null) {
+                    listener.onFailure(sliceMissing);
+                    return;
+                }
                 if (resolveCrossProject) {
                     ResolvedIndexExpressions localResolved = request.getResolvedIndexExpressions();
                     if (localResolved != null) {
@@ -796,6 +823,11 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
         final XPackLicenseState frozenLicenseState = licenseState.copyCurrentLicenseState();
         for (ShardId shardId : request.shardIds().toArray(new ShardId[0])) {
+            // the coordinator rejects these requests; this keeps the terms of every slice unreadable if one gets here anyway
+            final IndexService indexService = indicesService.indexService(shardId.getIndex());
+            if (indexService != null && indexService.getIndexSettings().isSliceEnabled()) {
+                throw new SearchSliceMissingException("terms enum request");
+            }
             if (canAccess(shardId, request, frozenLicenseState, threadContext) == false || canMatchShard(shardId, request) == false) {
                 // Permission denied or can't match, remove shardID from request
                 request.remove(shardId);

@@ -295,8 +295,8 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Integer> MIN_DOCS_PER_SLICE = Setting.intSetting("min_docs_per_slice", -1, -1);
 
     /**
-     * Turns the fetch phase on or off for one query, whatever {@code esql.query.fetch_phase.enabled} says. A build
-     * without the fetch phase ignores it. Without the pragma the cluster setting decides.
+     * Turns the fetch phase on or off for one query, whatever {@code esql.query.fetch_phase.enabled} says. Without the
+     * pragma the cluster setting decides.
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
@@ -416,6 +416,17 @@ public final class QueryPragmas implements Writeable {
      */
     public TimeValue statusInterval() {
         return STATUS_INTERVAL.get(settings);
+    }
+
+    /**
+     * These pragmas with a status interval that is at most {@link Driver#DEFAULT_STATUS_INTERVAL}. The query CPU cap of an external
+     * source reads the CPU from that status, so a pragma must not be able to postpone its checks.
+     */
+    public QueryPragmas withStatusIntervalAtMostDefault() {
+        if (statusInterval().compareTo(Driver.DEFAULT_STATUS_INTERVAL) <= 0) {
+            return this;
+        }
+        return new QueryPragmas(Settings.builder().put(settings).put(STATUS_INTERVAL.getKey(), Driver.DEFAULT_STATUS_INTERVAL).build());
     }
 
     /**

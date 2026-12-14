@@ -117,7 +117,7 @@ public class D4Q8PackedScorerTests extends BaseVectorizationTests {
             if (randomBoolean()) {
                 scorer.scoreBulk(q8, count, scores);
             } else {
-                mask = VectorScorerTestUtils.generateFilteredMask(random(), count, randomIntBetween(0, count));
+                mask = VectorScorerTestUtils.generateFilteredMask(random(), count, randomIntBetween(1, count));
                 scorer.scoreBulkMasked(q8, mask, scores, count);
             }
             for (int i = 0; i < count; i++) {

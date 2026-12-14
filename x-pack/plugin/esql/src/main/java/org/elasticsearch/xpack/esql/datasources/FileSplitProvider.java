@@ -3034,6 +3034,8 @@ public class FileSplitProvider implements SplitProvider {
                 Map<String, Object> listingValues = Collections.unmodifiableMap(scratch);
                 SchemaReconciliation.FileSchemaInfo fileSchemaInfo = schemaInfo.get(filePath);
 
+                // Read errors and warnings apply only to files the query actually reads (same rule as literal
+                // partition filters): pruned files are skipped here before any split or format reader runs.
                 if (filterHints.isEmpty() == false) {
                     Map<String, Object> filterValues = copyFilterValues
                         ? discoveryFilterValues(listingValues, metadataColumnNames, overlayPerFileConstants, unboundFileMetadataNames)

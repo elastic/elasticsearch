@@ -28,6 +28,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -726,19 +727,23 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         );
     }
 
+    static ShutdownPrepareService shutdownServiceWithReadyHandler(String nodeName) {
+        return shutdownServiceWithReadyHandler(internalCluster(), nodeName);
+    }
+
     /**
      * A shutdown service for the node like the one it is built with, but with a termination handler that confirms the node is safe to
      * shut down, so the plugin drains run. A node only gets a termination handler from a service provider, and one on the test
      * classpath would be found through every plugin of every node of this source set.
      */
-    static ShutdownPrepareService shutdownServiceWithReadyHandler(String nodeName) {
-        List<ShutdownAwarePlugin> plugins = internalCluster().getInstance(PluginsService.class, nodeName)
+    static ShutdownPrepareService shutdownServiceWithReadyHandler(InternalTestCluster cluster, String nodeName) {
+        List<ShutdownAwarePlugin> plugins = cluster.getInstance(PluginsService.class, nodeName)
             .filterPlugins(ShutdownAwarePlugin.class)
             .toList();
         return new ShutdownPrepareService(
-            internalCluster().getInstance(ClusterService.class, nodeName).getSettings(),
-            internalCluster().getInstance(HttpServerTransport.class, nodeName),
-            internalCluster().getInstance(TransportService.class, nodeName),
+            cluster.getInstance(ClusterService.class, nodeName).getSettings(),
+            cluster.getInstance(HttpServerTransport.class, nodeName),
+            cluster.getInstance(TransportService.class, nodeName),
             () -> TerminationHandler.Outcome.READY,
             plugins.stream().flatMap(p -> p.getActionsToAwaitOnShutdown().stream()).toList(),
             plugins.stream().map(p -> new ShutdownPrepareService.PluginDrain(p.getClass().getName(), p::startDrainOnShutdown)).toList()

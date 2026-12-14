@@ -163,7 +163,7 @@ public class CrossClusterNodeShutdownIT extends AbstractCrossClusterTestCase {
             ActionFuture<EsqlQueryResponse> query = client(LOCAL_CLUSTER).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(QUERY));
             safeAwait(clusterRequestHeld);
             assertFalse("the open created the sink", gatewayExchanges.isEmpty());
-            // as the drain on shutdown does: the internal clusters have no termination handler, so they do not drain
+            // directly: once the cluster request runs, the shutdown would wait for its task anyway, which hides the drain
             SubscribableListener<DrainSummary> drained = gatewayExchanges.closeAdmission();
             assertFalse("the cross-cluster open was recorded", drained.isDone());
 
@@ -179,6 +179,45 @@ public class CrossClusterNodeShutdownIT extends AbstractCrossClusterTestCase {
         } finally {
             releaseClusterRequest.countDown();
             releaseDataRequest.countDown();
+        }
+    }
+
+    /**
+     * The gateway admits the cross-cluster open of a query and holds its reply, so the cluster request only follows once the gateway
+     * prepares for shutdown. No task the shutdown awaits runs on the gateway meanwhile, as a held cluster request would, so only the
+     * drain holds the shutdown back. It completes once the cluster request, which arrives after the cutoff, has run and the query is done.
+     */
+    public void testShutdownWaitsForCrossClusterExchangeAdmittedBeforeCutoff() throws Exception {
+        String gateway = setUpGatewayAndDataNode()[0];
+        InternalTestCluster remote = cluster(REMOTE_CLUSTER_1);
+        ExchangeService gatewayExchanges = remote.getInstance(ExchangeService.class, gateway);
+        TransportService gatewayTransport = remote.getInstance(TransportService.class, gateway);
+
+        CountDownLatch openAdmitted = new CountDownLatch(1);
+        SubscribableListener<Void> releaseOpenReply = new SubscribableListener<>();
+        EsqlUnclaimedExchangeSinkIT.holdReplies(
+            List.of((MockTransportService) gatewayTransport),
+            ExchangeService.OPEN_EXCHANGE_ACTION_NAME,
+            openAdmitted,
+            releaseOpenReply
+        );
+        try {
+            ActionFuture<EsqlQueryResponse> query = client(LOCAL_CLUSTER).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(QUERY));
+            safeAwait(openAdmitted);
+            PlainActionFuture<Void> shutdown = EsqlNodeShutdownIT.prepareForShutdownAsync(
+                EsqlNodeShutdownIT.shutdownServiceWithReadyHandler(remote, gateway),
+                gateway
+            );
+            assertBusy(() -> assertTrue(gatewayExchanges.isAdmissionClosed()));
+            assertFalse(hasTask(gatewayTransport.getTaskManager(), ComputeService.CLUSTER_ACTION_NAME));
+            expectThrows(TimeoutException.class, () -> shutdown.get(1, TimeUnit.SECONDS));
+
+            releaseOpenReply.onResponse(null);
+            assertCompleteResult(query);
+            safeGet(shutdown);
+            assertTrue(gatewayExchanges.isEmpty());
+        } finally {
+            releaseOpenReply.onResponse(null);
         }
     }
 

@@ -2222,3 +2222,19 @@ Connected to 10.1.0.1! | null                  | fork2
 Connected to 10.1.0.2! | null                  | fork2
 Connected to 10.1.0.3! | null                  | fork2
 ;
+
+nullifyLeftJoinIndexUnmappedLeftKey
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| WHERE message == "42"
+| LEFT JOIN keyword_languages_lookup ON language_code
+| KEEP message, language_code, language_name
+;
+
+message:keyword | language_code:null | language_name:keyword
+42              | null               | null
+;

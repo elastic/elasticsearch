@@ -9359,3 +9359,44 @@ Connected to 10.1.0.1! | Disconnected from 10.1.0.1 | fork2
 Connected to 10.1.0.2! | Disconnected from 10.1.0.2 | fork2
 Connected to 10.1.0.3! | Disconnected from 10.1.0.3 | fork2
 ;
+
+// Explicit references to _unmapped_fields name an ordinary source field, not the column of extra fields.
+loadAllSubqueryJoinExplicitUnmappedFieldsOnBothSides
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data
+| WHERE message == "42"
+| EVAL k = 1
+| LEFT OUTER JOIN (
+    FROM partial_mapping_sample_data
+    | WHERE message != "42"
+    | EVAL k = 1, bag = _unmapped_fields
+    | KEEP k, bag
+  ) ON k
+| KEEP message, bag, _unmapped_fields
+| SORT message
+| LIMIT 1
+;
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
+
+message:keyword | bag:keyword | _unmapped_fields:keyword
+42              | null        | null
+;
+
+loadAllLeftJoinIndexUnmappedFieldsFromLeftSide
+required_capability: join_on_subquery
+required_capability: join_on_subquery_short_forms
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM unmapped_multi_stored_foo
+| EVAL message = "42"
+| LEFT JOIN partial_mapping_sample_data ON message
+| DROP @timestamp, client_ip
+;
+
+id:keyword | message:keyword | event_duration:long | _unmapped_fields:_source
+1          | 42              | 1232381             | "{""unmapped.foo"":""foo1""}"
+;

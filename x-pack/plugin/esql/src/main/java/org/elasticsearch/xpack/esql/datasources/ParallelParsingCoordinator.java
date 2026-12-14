@@ -1460,54 +1460,58 @@ public final class ParallelParsingCoordinator {
                 && sharedQueue.isEmpty()
                 && buffered == null;
             closed = true;
-            // Wake any consumer parked on waitForReady(); isReadyNow() now returns true on closed.
-            signalReady();
-            // Abort leftover GETs before waiting for workers. Skip on a clean drain — those streams
-            // already unregistered from close(). Otherwise LIMIT/cancel sits on allDone.await(60s).
-            if (cleanCompletion == false) {
-                try {
-                    storageObject.close();
-                } catch (IOException e) {
-                    logger.warn(
-                        "Failed to close storage object for [{}]",
-                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
-                        e
-                    );
-                }
-                abortLiveStreams();
-            }
-            // Release the page parked by a hasNext() with no following next(); drainQueue() only sees the shared
-            // queue, so without this its Blocks leak against the breaker on every early close.
-            if (buffered != null) {
-                buffered.releaseBlocks();
-                buffered = null;
-            }
-            drainQueue();
+            // The header charge is released however the steps below end, so a throw from one cannot leak it.
             try {
-                if (allDone.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS) == false) {
-                    logger.warn("Timed out waiting for parallel parsing threads to finish after [{}]s", CLOSE_TIMEOUT_SECONDS);
+                // Wake any consumer parked on waitForReady(); isReadyNow() now returns true on closed.
+                signalReady();
+                // Abort leftover GETs before waiting for workers. Skip on a clean drain — those streams
+                // already unregistered from close(). Otherwise LIMIT/cancel sits on allDone.await(60s).
+                if (cleanCompletion == false) {
+                    try {
+                        storageObject.close();
+                    } catch (IOException e) {
+                        logger.warn(
+                            "Failed to close storage object for [{}]",
+                            ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                            e
+                        );
+                    }
+                    abortLiveStreams();
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                // Release the page parked by a hasNext() with no following next(); drainQueue() only sees the shared
+                // queue, so without this its Blocks leak against the breaker on every early close.
+                if (buffered != null) {
+                    buffered.releaseBlocks();
+                    buffered = null;
+                }
+                drainQueue();
+                try {
+                    if (allDone.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS) == false) {
+                        logger.warn("Timed out waiting for parallel parsing threads to finish after [{}]s", CLOSE_TIMEOUT_SECONDS);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                drainQueue();
+                // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
+                // the only place that can tell whether another read completes them. The wait above USUALLY means
+                // every segment has finished, but it can time out and leave one running, so a piece may arrive after
+                // this and never be staged. That costs coverage, not correctness, and only on a path that has
+                // already failed cleanCompletion and poisons the file anyway.
+                if (stripeStaging != null) {
+                    stripeStaging.flush();
+                }
+                // Coverage tiling at the reconciler establishes completeness for a clean scan; an early/error
+                // close can leave a segment with a partial count under a full range, so discard the file's
+                // contributions when the scan did not drain cleanly.
+                if (cleanCompletion == false && captureSink != null) {
+                    Map<String, Object> poison = new HashMap<>();
+                    poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+                    ExternalStatsCapture.record(storageObject.path().toString(), poison);
+                }
+            } finally {
+                Releasables.close(retainedHeader);
             }
-            drainQueue();
-            // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
-            // the only place that can tell whether another read completes them. The wait above USUALLY means
-            // every segment has finished, but it can time out and leave one running, so a piece may arrive after
-            // this and never be staged. That costs coverage, not correctness, and only on a path that has
-            // already failed cleanCompletion and poisons the file anyway.
-            if (stripeStaging != null) {
-                stripeStaging.flush();
-            }
-            // Coverage tiling at the reconciler establishes completeness for a clean scan; an early/error
-            // close can leave a segment with a partial count under a full range, so discard the file's
-            // contributions when the scan did not drain cleanly.
-            if (cleanCompletion == false && captureSink != null) {
-                Map<String, Object> poison = new HashMap<>();
-                poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
-                ExternalStatsCapture.record(storageObject.path().toString(), poison);
-            }
-            Releasables.close(retainedHeader);
         }
 
         private void drainQueue() {

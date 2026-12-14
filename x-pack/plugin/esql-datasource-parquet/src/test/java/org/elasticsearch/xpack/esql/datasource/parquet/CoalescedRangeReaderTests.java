@@ -319,6 +319,20 @@ public class CoalescedRangeReaderTests extends ESTestCase {
         assertEquals(List.of(second), merged.get(1).constituents());
     }
 
+    public void testMergeRangesKeepsDuplicateOffsetsTogetherPastCap() {
+        long oversized = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES + 1;
+        ByteRange shortRange = new ByteRange(100, 10);
+        ByteRange longRange = new ByteRange(100, oversized);
+
+        for (List<ByteRange> ranges : List.of(List.of(shortRange, longRange), List.of(longRange, shortRange))) {
+            List<MergedRange> merged = CoalescedRangeReader.mergeRanges(ranges, 0);
+            assertEquals(1, merged.size());
+            assertEquals(100L, merged.getFirst().offset());
+            assertEquals(oversized, merged.getFirst().length());
+            assertEquals(ranges, merged.getFirst().constituents());
+        }
+    }
+
     public void testMergeRangesStartsNewGroupAtOverlappingConstituentWhenCapped() {
         long cap = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES;
         ByteRange first = new ByteRange(0, cap);

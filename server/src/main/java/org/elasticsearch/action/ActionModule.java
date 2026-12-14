@@ -182,6 +182,7 @@ import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
@@ -746,6 +747,7 @@ public class ActionModule extends AbstractModule {
         actions.register(TransportSearchScrollAction.TYPE, TransportSearchScrollAction.class);
         actions.register(TransportOpenPointInTimeAction.TYPE, TransportOpenPointInTimeAction.class);
         actions.register(TransportClosePointInTimeAction.TYPE, TransportClosePointInTimeAction.class);
+        actions.register(TransportRenewPointInTimeAction.TYPE, TransportRenewPointInTimeAction.class);
         actions.register(TransportSearchShardsAction.TYPE, TransportSearchShardsAction.class);
         actions.register(TransportMultiSearchAction.TYPE, TransportMultiSearchAction.class);
         actions.register(TransportExplainAction.TYPE, TransportExplainAction.class);

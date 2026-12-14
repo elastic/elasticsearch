@@ -48,6 +48,7 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
 
     static {
         PARSER.declareString(CollapseBuilder::setField, FIELD_FIELD);
+        PARSER.declareRequiredFieldSet(FIELD_FIELD.getPreferredName());
         PARSER.declareInt(CollapseBuilder::setMaxConcurrentGroupRequests, MAX_CONCURRENT_GROUP_REQUESTS_FIELD);
         PARSER.declareField((parser, builder, context) -> {
             XContentParser.Token currentToken = parser.currentToken();

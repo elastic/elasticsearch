@@ -219,6 +219,8 @@ public class ServiceAccountService {
         List<String> roles,
         boolean enabled,
         @Nullable String description,
+        @Nullable String fullName,
+        @Nullable String initials,
         Authentication authentication,
         WriteRequest.RefreshPolicy refreshPolicy,
         ActionListener<UserManagedServiceAccountStore.PutResult> listener
@@ -229,7 +231,17 @@ public class ServiceAccountService {
         }
         userManagedServiceAccountStore.getByPrincipal(accountId.asPrincipal(), listener.delegateFailureAndWrap((delegate, account) -> {
             if (account != null) {
-                userManagedServiceAccountStore.putAccount(accountId, roles, enabled, description, authentication, refreshPolicy, delegate);
+                userManagedServiceAccountStore.putAccount(
+                    accountId,
+                    roles,
+                    enabled,
+                    description,
+                    fullName,
+                    initials,
+                    authentication,
+                    refreshPolicy,
+                    delegate
+                );
                 return;
             }
             indexServiceAccountTokenStore.hasTokensFor(accountId, delegate.delegateFailureAndWrap((inner, hasTokens) -> {
@@ -242,7 +254,17 @@ public class ServiceAccountService {
                         )
                     );
                 } else {
-                    userManagedServiceAccountStore.putAccount(accountId, roles, enabled, description, authentication, refreshPolicy, inner);
+                    userManagedServiceAccountStore.putAccount(
+                        accountId,
+                        roles,
+                        enabled,
+                        description,
+                        fullName,
+                        initials,
+                        authentication,
+                        refreshPolicy,
+                        inner
+                    );
                 }
             }));
         }));
@@ -299,6 +321,8 @@ public class ServiceAccountService {
             account.roles(),
             account.enabled(),
             account.description(),
+            account.fullName(),
+            account.initials(),
             account.createdBy(),
             account.createdAt(),
             account.updatedBy(),

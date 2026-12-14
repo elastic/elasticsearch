@@ -14,6 +14,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.BoundSemantics;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.OpenTimestampBounds;
@@ -34,6 +35,8 @@ import org.elasticsearch.xpack.esql.session.QueryTimeRangeExtractor.TimeRange;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Caps how far back {@code METRICS_INFO} and {@code TS_INFO} read, see {@link EsqlFlags#ESQL_METRICS_INFO_MAX_TIME_RANGE}.
@@ -45,55 +48,107 @@ final class MetricsInfoTimeRangeRewriter {
     private MetricsInfoTimeRangeRewriter() {}
 
     /**
+     * The range of {@code @timestamp} that the query itself restricts each {@code METRICS_INFO} and {@code TS_INFO} to, with
+     * a {@code WHERE} ahead of it. A command with no such {@code WHERE} has the range with no ends.
+     * <p>
+     * The ranges are read from the parsed plan and used on the analyzed one, so a command is found by the id of its first
+     * column. The command makes its columns when it is parsed and analysis keeps them, and no two commands share an id, also
+     * in a plan that is built rather than parsed, where every command has the same source. Each command has a range of its
+     * own: two branches of a {@code FORK} can read time ranges that are far apart, and a cap that goes by a range covering
+     * both would leave nothing of the earlier one.
+     */
+    record QueryTimeRanges(Map<NameId, TimeRange> byCommand) {
+        /** No range from the query, for a plan with none of these commands or when the cap is off. */
+        static final QueryTimeRanges NONE = new QueryTimeRanges(Map.of());
+
+        /**
+         * The range of an info command of the analyzed plan. A command that is not found gets the range that covers the ones
+         * of all the commands, which is at least as wide as its own.
+         */
+        TimeRange of(LogicalPlan infoCommand) {
+            TimeRange range = byCommand.get(id(infoCommand));
+            if (range != null) {
+                return range;
+            }
+            return byCommand.values().stream().reduce(TimeRange::cover).orElse(TimeRange.UNBOUNDED);
+        }
+
+        /** What tells an info command apart, in the parsed plan and in the analyzed one: the id of its first column. */
+        static NameId id(LogicalPlan infoCommand) {
+            return infoCommand.output().getFirst().id();
+        }
+    }
+
+    /**
      * The range of {@code @timestamp} that the query itself restricts {@code METRICS_INFO} and {@code TS_INFO} to, with a
      * {@code WHERE} ahead of them. It is the time range that the query asks for, just like the one of the request filter, so
      * that a query reads the same data whichever of the two carries its time range.
      * <p>
-     * The range is read from the parsed plan, see {@link QueryTimeRangeExtractor}, which is why it is not found while capping
-     * the analyzed plan. A query with more than one of these commands gets the range that covers what each of them asks for.
+     * The ranges are read from the parsed plan, see {@link QueryTimeRangeExtractor}, which is why they are not found while
+     * capping the analyzed plan.
      * <p>
-     * The range is only of use to {@link #capTimeRange}, so the plan is not looked at when {@code maxTimeRange} leaves the
+     * The ranges are only of use to {@link #capTimeRange}, so the plan is not looked at when {@code maxTimeRange} leaves the
      * cap off.
      */
-    static TimeRange queryTimeRange(
+    static QueryTimeRanges queryTimeRanges(
         LogicalPlan parsed,
         TimeValue maxTimeRange,
         Configuration configuration,
         EsqlFunctionRegistry functionRegistry
     ) {
         if (isCapped(maxTimeRange) == false) {
-            return TimeRange.UNBOUNDED;
+            return QueryTimeRanges.NONE;
         }
-        TimeRange covering = null;
+        Map<NameId, TimeRange> byCommand = new HashMap<>();
         for (LogicalPlan info : parsed.collect(MetricsInfoTimeRangeRewriter::isInfoCommand)) {
+            TimeRange covering = null;
             // Only what sits below the command filters the data that it reads
             for (LogicalPlan child : info.children()) {
                 for (TimeRange range : QueryTimeRangeExtractor.ranges(child, configuration, functionRegistry).values()) {
                     covering = covering == null ? range : covering.cover(range);
                 }
             }
+            // A command ahead of a FORK is in the plan once for each branch
+            byCommand.merge(QueryTimeRanges.id(info), covering == null ? TimeRange.UNBOUNDED : covering, TimeRange::cover);
         }
-        return covering == null ? TimeRange.UNBOUNDED : covering;
+        return byCommand.isEmpty() ? QueryTimeRanges.NONE : new QueryTimeRanges(byCommand);
     }
 
     /**
      * Caps the time range filter of {@code METRICS_INFO} and {@code TS_INFO} to {@code maxTimeRange}, and warns if that narrows
-     * the time range.
+     * the time range of any of them.
      *
-     * @param queryTimeRange the time range that the query restricts these commands to, see {@link #queryTimeRange}. The
-     *                       requested time range is what both this and the range of {@code requestFilter} allow.
+     * @param queryTimeRanges the time range that the query restricts each of these commands to, see {@link #queryTimeRanges}.
+     *                        The requested time range of a command is what both this and the range of {@code requestFilter}
+     *                        allow.
      */
     static LogicalPlan capTimeRange(
         LogicalPlan plan,
         TimeValue maxTimeRange,
         @Nullable QueryBuilder requestFilter,
-        TimeRange queryTimeRange,
+        QueryTimeRanges queryTimeRanges,
         Instant now
     ) {
         if (isCapped(maxTimeRange) == false || plan.anyMatch(MetricsInfoTimeRangeRewriter::isInfoCommand) == false) {
             return plan;
         }
-        return capTimeRange(plan, maxTimeRange, queryTimeRange.intersect(requestedRange(requestFilter, now)), now);
+        TimeRange requestRange = requestedRange(requestFilter, now);
+        var rewritten = plan.transformUp(UnaryPlan.class, p -> {
+            if (isInfoCommand(p)) {
+                Instant from = cappedStart(maxTimeRange, queryTimeRanges.of(p).intersect(requestRange), now);
+                if (from == null) {
+                    return p;
+                }
+                LogicalPlan capped = p.child().transformUp(EsRelation.class, r -> capRelation(r, from));
+                return capped == p.child() ? p : p.replaceChild(capped);
+            }
+            return p;
+        });
+        if (rewritten != plan) {
+            rewritten.forEachDown(LogicalPlan.class, LogicalPlan::setAnalyzed);
+            HeaderWarning.addWarning(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX + "[{}]", maxTimeRange);
+        }
+        return rewritten;
     }
 
     private static boolean isCapped(TimeValue maxTimeRange) {
@@ -122,32 +177,27 @@ final class MetricsInfoTimeRangeRewriter {
     }
 
     /**
+     * The start of what an info command reads of its requested range, or {@code null} if the range is within the cap.
+     * <p>
      * Reads {@code [max(t1, t2 - cap), t2]} of a requested range {@code [t1, t2]}. A range with no end is taken to end now, and
      * one with no start to go back further than the cap.
      * <p>
      * So is a range that ends later than now, such as this week or {@code now+2h}: the cap is counted back from now, and
      * the range still ends where it was asked to. Counted back from an end that is days ahead, the cap would only leave time
      * that has no data yet.
+     * <p>
+     * The start that the cap leaves can be before the epoch, as a {@code date} field holds such timestamps too: a range
+     * back then is capped like any other, rather than cut off at the epoch.
      */
-    private static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, TimeRange requested, Instant now) {
+    @Nullable
+    private static Instant cappedStart(TimeValue maxTimeRange, TimeRange requested, Instant now) {
         long end = requested.to() == null ? now.toEpochMilli() : Math.min(requested.to(), now.toEpochMilli());
-        long fromMillis = end > maxTimeRange.millis() ? end - maxTimeRange.millis() : 0;
+        // the cap is positive, so only the subtraction can overflow
+        long fromMillis = end >= Long.MIN_VALUE + maxTimeRange.millis() ? end - maxTimeRange.millis() : Long.MIN_VALUE;
         if (requested.from() != null && fromMillis <= requested.from()) {
-            return plan;
+            return null;
         }
-        Instant from = Instant.ofEpochMilli(fromMillis);
-        var rewritten = plan.transformUp(UnaryPlan.class, p -> {
-            if (isInfoCommand(p)) {
-                LogicalPlan capped = p.child().transformUp(EsRelation.class, r -> capRelation(r, from));
-                return capped == p.child() ? p : p.replaceChild(capped);
-            }
-            return p;
-        });
-        if (rewritten != plan) {
-            rewritten.forEachDown(LogicalPlan.class, LogicalPlan::setAnalyzed);
-            HeaderWarning.addWarning(InfoCommandPlanUtils.TIME_RANGE_LIMIT_WARNING_PREFIX + "[{}]", maxTimeRange);
-        }
-        return rewritten;
+        return Instant.ofEpochMilli(fromMillis);
     }
 
     private static LogicalPlan capRelation(EsRelation r, Instant from) {
@@ -171,6 +221,10 @@ final class MetricsInfoTimeRangeRewriter {
             return Literal.dateTime(source, from);
         }
         if (timestampType == DataType.DATE_NANOS) {
+            if (from.isBefore(Instant.EPOCH)) {
+                // date_nanos holds nothing before the epoch, so there is nothing to leave out
+                return null;
+            }
             return new Literal(source, ChronoUnit.NANOS.between(Instant.EPOCH, from), DataType.DATE_NANOS);
         }
         return null;

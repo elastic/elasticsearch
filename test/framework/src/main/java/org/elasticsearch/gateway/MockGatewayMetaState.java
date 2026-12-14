@@ -27,6 +27,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -60,6 +61,46 @@ public class MockGatewayMetaState extends GatewayMetaState {
         ExecutorService executor
     ) {
         return new AsyncPersistedState(diskState, executor);
+    }
+
+    /**
+     * Simulates the one disk write that a coordinating-only node may make when it observes a fresher commit.
+     */
+    public static CoordinationState.PersistedState newCoordinatingOnlyPersistedState(
+        CoordinationState.PersistedState diskState,
+        Runnable beforeWrite
+    ) {
+        final var lastAcceptedState = diskState.getLastAcceptedState();
+        final var localNode = lastAcceptedState.nodes().getLocalNode();
+        final var metadata = lastAcceptedState.metadata();
+        final var onDiskState = new PersistedClusterStateService.OnDiskState(
+            localNode.getId(),
+            null,
+            diskState.getCurrentTerm(),
+            lastAcceptedState.version(),
+            metadata.clusterUUID(),
+            metadata.clusterUUIDCommitted(),
+            metadata
+        );
+        final var simulatedDisk = new PersistedClusterStateService(
+            new Path[0],
+            localNode.getId(),
+            NamedXContentRegistry.EMPTY,
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            () -> 0L,
+            () -> false
+        ) {
+            @Override
+            void writeFullStateAndLegacyNodeMetadata(long currentTerm, ClusterState clusterState) {
+                beforeWrite.run();
+                assert currentTerm == diskState.getCurrentTerm();
+                // The restart simulator serializes the whole ClusterState, so include the local node for deserialization.
+                diskState.setLastAcceptedState(
+                    ClusterStateUpdaters.setLocalNode(clusterState, localNode, CompatibilityVersionsUtils.staticCurrent())
+                );
+            }
+        };
+        return new CoordinatingOnlyPersistedState(onDiskState, lastAcceptedState, simulatedDisk);
     }
 
     @Override

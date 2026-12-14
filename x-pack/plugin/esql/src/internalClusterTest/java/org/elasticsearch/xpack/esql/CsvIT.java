@@ -804,7 +804,7 @@ public class CsvIT extends ESTestCase {
                     cluster.client().admin().indices().prepareCreate(dataset.indexName()).setMapping(mapping).setSettings(settings)
                 );
             }
-            if (dataset.dataFileName() != null) {
+            if (dataset.hasData()) {
                 var bulk = cluster.client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
 
                 for (var document : CsvTestsDataLoader.readCsvDocuments(dataset.streamData(), dataset.allowSubFields())) {

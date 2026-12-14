@@ -13,8 +13,10 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class NamedExpressions {
     /**
@@ -58,6 +60,27 @@ public class NamedExpressions {
             NamedExpression field = fields.get(i);
             if (lastPositions.get(field.name()) == i) {
                 output.add(field);
+            }
+        }
+        return output;
+    }
+
+    /**
+     * Appends to {@code fields} the {@code additions} whose names {@code fields} does not already use. Unlike
+     * {@link #mergeOutputExpressions}, {@code fields} keep their positions and win name collisions, so this passes columns through a
+     * command whose own output is already fixed, such as a {@code Project}.
+     * @param fields the command's own output, kept as is
+     * @param additions the expressions to pass through unless one of {@code fields} shadows them
+     */
+    public static List<NamedExpression> appendUnshadowedExpressions(
+        List<? extends NamedExpression> fields,
+        List<? extends NamedExpression> additions
+    ) {
+        Set<String> names = new HashSet<>(Expressions.names(fields));
+        List<NamedExpression> output = new ArrayList<>(fields);
+        for (NamedExpression addition : additions) {
+            if (names.contains(addition.name()) == false) {
+                output.add(addition);
             }
         }
         return output;

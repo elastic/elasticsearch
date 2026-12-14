@@ -277,7 +277,16 @@ public final class EqlRequests {
      * command's own {@code WITH} options, so an EQL source honors the same contract as a {@code FROM} source in the
      * same query: the partial-results contract, cross-project routing, and the out-of-band request {@code filter}.
      */
-    public record EnclosingQuery(boolean allowPartialSearchResults, @Nullable String projectRouting, @Nullable QueryBuilder filter) {}
+    public record EnclosingQuery(
+        boolean allowPartialSearchResults,
+        boolean crossProjectEnabled,
+        @Nullable String projectRouting,
+        @Nullable QueryBuilder filter
+    ) {
+        public EnclosingQuery {
+            assert projectRouting == null || crossProjectEnabled : "project_routing [" + projectRouting + "] requires cross-project search";
+        }
+    }
 
     public static EqlSearchRequest build(
         String query,
@@ -294,10 +303,9 @@ public final class EqlRequests {
         // Split as RestEqlSearchAction and ES|QL's own field-caps request (IndexResolver) do, so schema resolution
         // and the delegated search see the identical index set. The leading blank-pattern guard above rejects empties.
         request.indices(Strings.splitStringByCommaToArray(indices));
-        // Resolve and execute over the same index set: ES|QL resolved the schema under IndexResolver.DEFAULT_OPTIONS, so
-        // pin the same options here (the command surface differs from standalone _eql/search defaults). This is also the
-        // prerequisite that makes reusing the resolved field-caps sound.
-        request.indicesOptions(IndexResolver.DEFAULT_OPTIONS);
+        // Pin the options ES|QL resolved the schema with, so resolution and execution see the same index set (the command surface differs
+        // from standalone _eql/search defaults). This is also the prerequisite that makes reusing the resolved field-caps sound.
+        request.indicesOptions(enclosing.crossProjectEnabled() ? IndexResolver.FLAT_STRICT_OPTIONS : IndexResolver.DEFAULT_OPTIONS);
         // Run every cross-cluster search here rather than hand a single-remote one to that cluster: only then does the response
         // name the clusters its searches skipped and the cluster each failed shard belongs to.
         request.ccsMinimizeRoundtrips(false);
@@ -315,6 +323,8 @@ public final class EqlRequests {
         if (fetchFields.isEmpty() == false) {
             request.fetchFields(fetchFields);
         }
+        // Without _source fetched, FetchPhase reads an include_unmapped field from the stored _source, which a synthetic index lacks.
+        request.fetchSource(EqlPageConverter.readsSource(schema) || loadsUnmapped(fetchFields));
         applyOptions(request, options);
         if (pushedLimit != null) {
             request.size(Math.min(pushedLimit, request.size()));
@@ -351,6 +361,15 @@ public final class EqlRequests {
             }
         }
         return fields;
+    }
+
+    private static boolean loadsUnmapped(List<FieldAndFormat> fetchFields) {
+        for (FieldAndFormat field : fetchFields) {
+            if (Boolean.TRUE.equals(field.includeUnmapped)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Applies each supported option present in {@code options}; unknown keys were already rejected by parse-time validation. */

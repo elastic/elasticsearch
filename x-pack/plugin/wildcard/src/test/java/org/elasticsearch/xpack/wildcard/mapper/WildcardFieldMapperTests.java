@@ -36,6 +36,7 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
@@ -112,6 +113,8 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.wildcard.Wildcard;
 import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.Builder;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType;
+import org.elasticsearch.xpack.wildcard.mapper.WildcardFieldMapper.WildcardFieldType.QueryNgram;
 import org.junit.After;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
@@ -124,7 +127,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
@@ -251,8 +257,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         // The real trip path (child breaker -> parent real-heap sampling) cannot be triggered deterministically from a unit test, so we
         // substitute a breaker that trips on the confirmation query's doc-values checkpoint to verify it consults the request breaker
-        // and passes 0 bytes. Non-zero calls (e.g. the guarded wildcard automaton build) are let through: they are covered elsewhere and
-        // would otherwise trip before the checkpoint under test ever runs.
+        // and reserves the decode buffer size. Calls under other labels (e.g. the guarded wildcard automaton build) are let through: they
+        // are
+        // covered elsewhere and would otherwise trip before the charge under test ever runs.
         AtomicLong checkpointedBytes = new AtomicLong(-1);
         CircuitBreaker breaker = new NoopCircuitBreaker("test") {
             @Override
@@ -275,8 +282,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery("*a*", null, null);
         expectThrows(CircuitBreakingException.class, () -> searcher.count(wildcardFieldQuery));
-        // Checkpointed with 0 bytes so the child breaker never accumulates and nothing needs releasing.
-        assertThat(checkpointedBytes.get(), equalTo(0L));
+        // The decode buffer is reserved up front, before any buffer is allocated.
+        assertThat(checkpointedBytes.get(), greaterThan(0L));
 
         // With no breaker configured the confirmation query runs normally.
         searcher.setCircuitBreaker(null);
@@ -827,6 +834,54 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     }
 
     /**
+     * A transposition changes two adjacent characters, so it can break two of the disjoint ngrams that the approximation of a
+     * fuzzy query requires, when the characters are the last of one ngram and the first of the next.
+     */
+    public void testFuzzyTranspositionAcrossNgramBoundary() throws IOException {
+        withIndex(List.of("acgeik", "acegik", "xxxxxx"), randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            assertSameHits(
+                searcher,
+                kw.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT),
+                wc.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT)
+            );
+        });
+    }
+
+    /**
+     * Queries are an indexed value with two adjacent characters swapped, so the value is within one edit when transpositions are
+     * allowed. A wide alphabet keeps the ngrams that a swap breaks from matching by chance elsewhere in the value, which would
+     * hide a swap that breaks two of the ngrams the approximation requires.
+     */
+    public void testFuzzyTranspositionsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = "abcdefghijkl".codePoints().boxed().toList();
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(4, 12)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String value = randomFrom(values);
+                int prefixLength = between(0, 2);
+                int swapAt = between(prefixLength, value.length() - 2);
+                char[] chars = value.toCharArray();
+                char swapped = chars[swapAt];
+                chars[swapAt] = chars[swapAt + 1];
+                chars[swapAt + 1] = swapped;
+                String query = new String(chars);
+                // Keep the keyword field from stopping at its maximum number of expansions, which the wildcard field does not have
+                MultiTermQuery.RewriteMethod rewrite = MultiTermQuery.CONSTANT_SCORE_REWRITE;
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
+                    wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
+                );
+            }
+        });
+    }
+
+    /**
      * Index analysis folds a supplementary character that is not a letter or digit into two characters, so ngrams and short
      * fragments containing one have a different length than the characters they are made of.
      */
@@ -1204,11 +1259,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             { "..foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { "(maynotexist)?foobar", "+eoo +ooa +oaa +aaq +aq_ +q__" },
             { ".*/etc/passw.*", "+\\/es +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw" },
-            { ".*etc/passwd", " +esc +sc\\/ +c\\/o +\\/oa +oas +ass +ssw +swc +wc_ +c__" },
+            { ".*etc/passwd", "+esc +sc\\/ +\\/oa +oas +ass +ssw +wc_ +c__" },
             { "(http|ftp)://foo.*", "+\\/\\/\\/ +\\/\\/e +\\/eo +eoo +((+gss +sso) eso)" },
-            {
-                "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]",
-                "+_oo +oow +owe +weq +eqs +qsg +sge +gek +ekk +kk\\/ +k\\/e +\\/ew +ewe +we_ +e__" },
+            { "[Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]\\.[Ee][Xx][Ee]", "+_oo +owe +eqs +sge +ekk +k\\/e +ewe +e__" },
             { "foo<1-100>bar", "+_eo +eoo +aaq +aq_ +q__" },
             { "(aaa.+&.+bbb)cat", "+cas +as_ +s__" },
             { ".a", "a__" } };
@@ -1425,7 +1478,102 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 totalQueries[0]++;
             }
         });
-        assertThat(totalQueries[0], equalTo(11));
+        // the value has more ngrams than a value is looked up by, plus the query that confirms them
+        assertThat(totalQueries[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1));
+    }
+
+    public void testRegexpLiteralsAreLookedUpByFewNgrams() {
+        String literal = randomAlphaOfLength(randomIntBetween(40, 200));
+        Query query = wildcardFieldType.fieldType().regexpQuery(".*" + literal + ".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT);
+        int[] terms = new int[] { 0 };
+        query.visit(new QueryVisitor() {
+            @Override
+            public void consumeTerms(Query query, Term... queryTerms) {
+                terms[0] += queryTerms.length;
+            }
+        });
+        assertThat(terms[0], equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+    }
+
+    private static LinkedHashSet<QueryNgram> ngrams(int count, boolean constrained) {
+        LinkedHashSet<QueryNgram> ngrams = new LinkedHashSet<>();
+        for (int i = 0; i < count; i++) {
+            ngrams.add(new QueryNgram(constrained ? Set.of(String.format(Locale.ROOT, "%03d", i)) : Set.of(), false));
+        }
+        return ngrams;
+    }
+
+    public void testValuesWithFewNgramsAreLookedUpByAllOfThem() {
+        LinkedHashSet<QueryNgram> ngrams = ngrams(randomIntBetween(1, WildcardFieldMapper.MAX_NGRAMS_PER_VALUE), true);
+        assertThat(WildcardFieldType.selectNgrams(ngrams), equalTo(List.copyOf(ngrams)));
+    }
+
+    public void testValuesWithMoreNgramsAreLookedUpBySpreadNotByPrefix() {
+        int count = randomIntBetween(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1, 500);
+        List<QueryNgram> all = List.copyOf(ngrams(count, true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(new LinkedHashSet<>(all));
+
+        assertThat(selected.size(), equalTo(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE));
+        assertThat(selected.getFirst(), equalTo(all.getFirst()));
+        assertThat(selected.getLast(), equalTo(all.getLast()));
+        int previous = -1;
+        for (QueryNgram ngram : selected) {
+            int position = all.indexOf(ngram);
+            assertThat("the ngrams stay in the order of the value", position, greaterThan(previous));
+            previous = position;
+        }
+    }
+
+    public void testUnconstrainedNgramsAreNotChosenWhenOthersAreAvailable() {
+        // A set holds each unconstrained ngram once, so there are at most two: partial or not
+        LinkedHashSet<QueryNgram> mixed = new LinkedHashSet<>();
+        mixed.add(new QueryNgram(Set.of(), false));
+        List<QueryNgram> constrained = List.copyOf(ngrams(randomIntBetween(1, 100), true));
+        mixed.addAll(constrained);
+        mixed.add(new QueryNgram(Set.of(), true));
+
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(mixed);
+
+        assertThat(selected.isEmpty(), equalTo(false));
+        for (QueryNgram ngram : selected) {
+            assertThat(ngram.forms().isEmpty(), equalTo(false));
+        }
+        assertThat(selected.getFirst(), equalTo(constrained.getFirst()));
+        assertThat(selected.getLast(), equalTo(constrained.getLast()));
+    }
+
+    public void testOneUnconstrainedNgramIsKeptWhenNothingElseIsLeft() {
+        LinkedHashSet<QueryNgram> unconstrained = new LinkedHashSet<>();
+        unconstrained.add(new QueryNgram(Set.of(), false));
+        unconstrained.add(new QueryNgram(Set.of(), true));
+
+        assertThat(WildcardFieldType.selectNgrams(unconstrained), equalTo(List.of(unconstrained.getFirst())));
+        assertThat(WildcardFieldType.selectNgrams(new LinkedHashSet<>()), equalTo(List.of()));
+    }
+
+    public void testQueriesForTheSameValueAreEqual() {
+        String value = "http://" + randomAlphaOfLength(randomIntBetween(30, 200));
+        assertEquals(
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().termQuery(value, MOCK_CONTEXT)
+        );
+        assertEquals(
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT),
+            wildcardFieldType.fieldType().wildcardQuery("*" + value + "*", null, MOCK_CONTEXT)
+        );
+    }
+
+    /** The index analysis folds characters together, so the tails use letters and digits, which are never folded into each other. */
+    public void testLongValuesWithTheSamePrefixAreLookedUpByDifferentNgrams() {
+        String prefix = "http://www.example.com/path/";
+        Query first = wildcardFieldType.fieldType().termQuery(prefix + "zyxwvutsrqzyxwvutsrq", MOCK_CONTEXT);
+        Query second = wildcardFieldType.fieldType().termQuery(prefix + "56789056789056789056", MOCK_CONTEXT);
+
+        assertNotEquals(
+            ((BinaryDvConfirmedQuery) first).getApproximationQuery(),
+            ((BinaryDvConfirmedQuery) second).getApproximationQuery()
+        );
     }
 
     @Override
@@ -1453,6 +1601,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         String pattern;
         int prefixLength;
         Fuzziness fuzziness;
+        boolean transpositions;
         String expectedPrefixQuery;
         int expectedMinShouldMatch;
         String ngrams;
@@ -1461,6 +1610,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             String pattern,
             int prefixLength,
             Fuzziness fuzziness,
+            boolean transpositions,
             String expectedPrefixQuery,
             int expectedMinShouldMatch,
             String ngrams
@@ -1469,13 +1619,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             this.pattern = pattern;
             this.prefixLength = prefixLength;
             this.fuzziness = fuzziness;
+            this.transpositions = transpositions;
             this.expectedPrefixQuery = expectedPrefixQuery;
             this.expectedMinShouldMatch = expectedMinShouldMatch;
             this.ngrams = ngrams;
         }
 
         Query getFuzzyQuery() {
-            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, true, MOCK_CONTEXT);
+            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT);
         }
 
         Query getExpectedApproxQuery() throws ParseException {
@@ -1516,17 +1667,25 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 nq.setMinimumNumberShouldMatch(expectedMinShouldMatch);
                 bq.add(nq.build(), Occur.MUST);
             }
+            if (expectedPrefixQuery == null && ngrams == null) {
+                return Queries.ALL_DOCS_INSTANCE;
+            }
             return bq.build();
         }
     }
 
     public void testFuzzyAcceleration() throws IOException, ParseException {
 
+        // With transpositions the ngrams are every 4th, not every 3rd, as a transposition could change two ngrams that follow each other
         FuzzyTest[] tests = {
-            new FuzzyTest("123456", 0, Fuzziness.ONE, null, 1, "113 355"),
-            new FuzzyTest("1234567890", 2, Fuzziness.ONE, "_11", 1, "335 577"),
-            new FuzzyTest("12345678901", 2, Fuzziness.ONE, "_11", 2, "335 577 901"),
-            new FuzzyTest("12345678", 4, Fuzziness.ONE, "_11 113 133", 0, null) };
+            new FuzzyTest("123456", 0, Fuzziness.ONE, false, null, 1, "113 355"),
+            new FuzzyTest("123456", 0, Fuzziness.ONE, true, null, 0, null),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, false, "_11", 1, "335 577"),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, false, "_11", 2, "335 577 901"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, false, "_11 113 133", 0, null),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, true, "_11 113 133", 0, null) };
         for (FuzzyTest test : tests) {
             Query wildcardFieldQuery = test.getFuzzyQuery();
             testExpectedAccelerationQuery(test.pattern, wildcardFieldQuery, getSimplifiedApproximationQuery(test.getExpectedApproxQuery()));
@@ -1663,7 +1822,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             return randomValue;
         }
 
-        if (randomValue.length() > prefixLength) {
+        // A transposition of two adjacent characters is one edit, but it changes two ngrams when they are on the boundary of two
+        if (randomValue.length() - prefixLength >= 2 && randomBoolean()) {
+            int swapAt = randomIntBetween(prefixLength, randomValue.length() - 2);
+            char[] chars = randomValue.toCharArray();
+            char swapped = chars[swapAt];
+            chars[swapAt] = chars[swapAt + 1];
+            chars[swapAt + 1] = swapped;
+            randomValue = new String(chars);
+            edits--;
+        }
+
+        if (edits > 0 && randomValue.length() > prefixLength) {
             randomValue = randomValue.substring(0, prefixLength) + "C" + randomValue.substring(prefixLength);
             edits--;
         }

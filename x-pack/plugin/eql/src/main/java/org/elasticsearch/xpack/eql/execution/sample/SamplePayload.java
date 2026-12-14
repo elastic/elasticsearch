@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.eql.execution.sample;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.execution.payload.AbstractPayload;
+import org.elasticsearch.xpack.eql.execution.search.FetchedHits;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,9 +27,10 @@ class SamplePayload extends AbstractPayload {
         List<List<SearchHit>> docs,
         boolean timedOut,
         TimeValue timeTook,
-        List<ShardSearchFailure> shardFailures
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
     ) {
-        super(timedOut, timeTook, shardFailures);
+        super(timedOut, timeTook, shardFailures, clusterShards);
         values = new ArrayList<>(samples.size());
 
         for (int i = 0; i < samples.size(); i++) {
@@ -36,13 +39,29 @@ class SamplePayload extends AbstractPayload {
             List<Event> events = new ArrayList<>(hits.size());
             for (SearchHit hit : hits) {
                 try {
-                    // Event(SearchHit) retains _source; decRef only releases the hit wrapper.
+                    // Event(SearchHit) owns _source and fetch fields; then release the hit.
                     events.add(new Event(hit));
                 } finally {
                     hit.decRef();
                 }
             }
             values.add(new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), events));
+        }
+    }
+
+    SamplePayload(
+        List<Sample> samples,
+        boolean timedOut,
+        TimeValue timeTook,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        super(timedOut, timeTook, shardFailures, clusterShards);
+        values = new ArrayList<>(samples.size());
+        for (Sample s : samples) {
+            values.add(
+                new org.elasticsearch.xpack.eql.action.EqlSearchResponse.Sequence(s.key().asList(), FetchedHits.referencedEvents(s.hits()))
+            );
         }
     }
 

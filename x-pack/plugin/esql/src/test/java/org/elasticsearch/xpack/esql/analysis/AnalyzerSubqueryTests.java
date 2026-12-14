@@ -21,7 +21,6 @@ import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -38,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
@@ -74,9 +74,9 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
@@ -107,14 +107,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
 
     private static final String SALARIES_INT_RESOURCE = "s3://bucket/salaries_int.parquet";
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
-
-    private static void requireExternalDatasetSupport() {
-        assumeTrue("Requires external dataset in FROM command support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-    }
-
-    private static void requireNullifySupport() {
-        assumeTrue("Requires OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW", EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.isEnabled());
-    }
 
     /*
      * Casts the same field ({@code emp_no}) to multiple types in one query, producing several synthetic
@@ -576,7 +568,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      *           \_ExternalRelation[s3://bucket/salaries_long.parquet][parquet][emp_no{r}#6, name{r}#7, salary{r}#8]
      */
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueries() {
-        requireExternalDatasetSupport();
         LogicalPlan plan = analyzeExternalDatasetSubquery("""
             FROM (FROM salaries_int), (FROM salaries_long)
             | KEEP salary
@@ -608,7 +599,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      *         \_ExternalRelation[s3://bucket/salaries_long.parquet][parquet][emp_no{r}#5, name{r}#6, salary{r}#7]
      */
     public void testUnionAllWithConflictingTypesFromExternalDatasetSubqueriesWithoutUsage() {
-        requireExternalDatasetSupport();
         LogicalPlan plan = analyzeExternalDatasetSubquery("""
             FROM (FROM salaries_int), (FROM salaries_long)
             """);
@@ -731,7 +721,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * equal conversion must be replaced with that same union output attribute instead of pushing another same-named alias.
      */
     public void testSameConversionResolvedOnLaterPassOverSubqueryUnionNullify() {
-        requireNullifySupport();
         assertSameConversionResolvedOnLaterPassOverSubqueryUnion("nullify");
     }
 
@@ -747,7 +736,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * The subquery union is allowed, so analysis has to terminate and reuse the converted attribute.
      */
     public void testSameConversionResolvedOnLaterPassOverSubqueryUnionLoadAll() {
-        assumeTrue("Requires OPTIONAL_FIELDS_LOAD_ALL_V2", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
         assertSameConversionResolvedOnLaterPassOverSubqueryUnion("LOAD_ALL");
     }
 
@@ -1650,7 +1638,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * Same shape as {@code testSubqueryRenameKeepOnDateAndLongTimestampWithExplicitCast()} with {@code SET unmapped_fields="nullify"}.
      */
     public void testSubqueryRenameKeepOnDateAndLongTimestampWithExplicitCastAndNullify() {
-        requireNullifySupport();
         LogicalPlan plan = analyzer().addSampleData().addIndex(sampleDataTsLongIndex()).statement("""
             SET unmapped_fields="nullify";
             FROM sample_data, (FROM sample_data_ts_long)
@@ -2081,10 +2068,10 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
 
     /** A resolved external source named {@code emp_no}/{@code name}/{@code salary} with the given salary type. */
     private static ExternalSourceResolution.ResolvedSource externalSource(String path, DataType salaryType) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", INTEGER),
-            referenceAttribute("name", KEYWORD),
-            referenceAttribute("salary", salaryType)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", INTEGER, false),
+            datasetColumn("name", KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -2093,7 +2080,7 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -2166,7 +2153,6 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
      * The union must still return it, right after the column that precedes it in the subquery, as the subquery does on its own.
      */
     public void testUnionAllKeepsImplicitTimeSeriesColumnOfBareTimeSeriesAggregate() {
-        assumeTrue("Requires TS in subqueries", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         LogicalPlan plan = analyzer().addEmployees("test").addK8s().query("""
             FROM test, (TS k8s | STATS rate = rate(network.total_bytes_in) BY tbucket = TBUCKET(1 hour))
             """);

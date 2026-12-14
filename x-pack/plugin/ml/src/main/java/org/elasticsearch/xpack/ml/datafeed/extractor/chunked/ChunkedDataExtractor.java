@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 
 /**
  * A wrapper {@link DataExtractor} that can be used with other extractors in order to perform
@@ -47,7 +46,6 @@ public class ChunkedDataExtractor implements DataExtractor {
 
     private final DataExtractorFactory dataExtractorFactory;
     private final ChunkedDataExtractorContext context;
-    private final ChunkedDataExtractorEsqlSizing esqlSizing;
     private long currentStart;
     private long currentEnd;
     private long chunkSpan;
@@ -58,7 +56,6 @@ public class ChunkedDataExtractor implements DataExtractor {
     ChunkedDataExtractor(DataExtractorFactory dataExtractorFactory, ChunkedDataExtractorContext context) {
         this.dataExtractorFactory = Objects.requireNonNull(dataExtractorFactory);
         this.context = Objects.requireNonNull(context);
-        this.esqlSizing = new ChunkedDataExtractorEsqlSizing(context);
         this.currentStart = context.start();
         this.currentEnd = context.start();
         this.isCancelled = false;
@@ -93,20 +90,6 @@ public class ChunkedDataExtractor implements DataExtractor {
     }
 
     private void setUpChunkedSearch() {
-        if (context.hasEsqlQuery() && context.end() - currentStart <= context.singleChunkSpan()) {
-            // The whole window is one chunk: query it directly instead of paying for a summary. If it is truncated, the
-            // existing shrink path splits it.
-            // Realtime costs one query per cycle only in the steady state, where window == frequency == singleChunkSpan. The first
-            // cycle after lookback and late cycles have window > frequency, take the summary path below and cost two queries.
-            long window = context.end() - currentStart;
-            chunkSpan = context.chunkSpan() != null
-                ? Math.min(window, context.timeAligner().alignToCeil(context.chunkSpan().getMillis()))
-                : window;
-            currentEnd = currentStart;
-            esqlSizing.captureInitialChunkSpan(chunkSpan);
-            LOGGER.debug("[{}] Chunked search configured: single chunk of {} ms, no summary", context.jobId(), chunkSpan);
-            return;
-        }
         // Keep a reference so that if getSummary() throws (e.g. because a remote cluster was skipped)
         // we can still recover the cluster states it observed and expose them via getLinkedClusterStates().
         DataExtractor summaryExtractor = dataExtractorFactory.newExtractor(currentStart, context.end());
@@ -117,18 +100,9 @@ public class ChunkedDataExtractor implements DataExtractor {
             recordFailedExtractorStates(summaryExtractor);
             throw e;
         }
-        if (context.hasEsqlQuery()) {
-            // A cycle that only runs the summary (no data) returns these states, so a recovered remote is not reported as skipped.
-            lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(
-                lastLinkedClusterStates,
-                summaryExtractor.getLinkedClusterStates()
-            );
-        }
         if (dataSummary.hasData()) {
             long earliestTime = context.timeAligner().alignToFloor(dataSummary.earliestTime());
-            // ES|QL summary MIN may precede the queried window (e.g. DATE_TRUNC). Jump forward so an
-            // unbounded range skips empty chunks.
-            currentStart = context.hasEsqlQuery() ? Math.max(currentStart, earliestTime) : earliestTime;
+            currentStart = earliestTime;
             currentEnd = currentStart;
 
             if (context.chunkSpan() != null) {
@@ -136,17 +110,6 @@ public class ChunkedDataExtractor implements DataExtractor {
             } else if (context.hasAggregations()) {
                 // This heuristic is a direct copy of the manual chunking config auto-creation done in {@link DatafeedConfig}
                 chunkSpan = DatafeedConfig.DEFAULT_AGGREGATION_CHUNKING_BUCKETS * context.histogramInterval();
-            } else if (context.hasEsqlQuery()) {
-                long timeSpread = dataSummary.latestTime() - dataSummary.earliestTime();
-                if (timeSpread <= 0) {
-                    chunkSpan = context.end() - currentEnd;
-                } else {
-                    // Same uniform-density heuristic as DSL below: totalHits over timeSpread, target DEFAULT_ESQL_CHUNK_DOCS rows.
-                    chunkSpan = Math.max(
-                        MIN_CHUNK_SPAN,
-                        ChunkedDataExtractorEsqlSizing.DEFAULT_ESQL_CHUNK_DOCS * timeSpread / dataSummary.totalHits()
-                    );
-                }
             } else {
                 long timeSpread = dataSummary.latestTime() - dataSummary.earliestTime();
                 if (timeSpread <= 0) {
@@ -163,9 +126,6 @@ public class ChunkedDataExtractor implements DataExtractor {
             }
 
             chunkSpan = context.timeAligner().alignToCeil(chunkSpan);
-            if (context.hasEsqlQuery()) {
-                esqlSizing.captureInitialChunkSpan(chunkSpan);
-            }
             LOGGER.debug("[{}] Chunked search configured: chunk span = {} ms", context.jobId(), chunkSpan);
         } else {
             // search is over
@@ -174,19 +134,13 @@ public class ChunkedDataExtractor implements DataExtractor {
         }
     }
 
-    /**
-     * Remembers the cluster states of an extractor whose query failed. For ES|QL the failed query's states replace the earlier ones, so
-     * a remote that was available in a previous chunk but skipped in the failing one is still reported as skipped. The richer-state
-     * preference stays for other extractors, where it keeps a newly linked remote visible.
-     */
+    /** Remembers the cluster states of an extractor whose query failed, so DatafeedJob can report them. */
     private void recordFailedExtractorStates(DataExtractor failed) {
         List<LinkedClusterState> failedStates = failed.getLinkedClusterStates();
         if (failedStates.isEmpty()) {
             return;
         }
-        lastLinkedClusterStates = context.hasEsqlQuery()
-            ? List.copyOf(failedStates)
-            : DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
+        lastLinkedClusterStates = DataExtractorUtils.preferRicherLinkedClusterStates(lastLinkedClusterStates, failedStates);
     }
 
     private Result getNextStream() throws IOException {
@@ -218,12 +172,6 @@ public class ChunkedDataExtractor implements DataExtractor {
                     result.linkedClusterStates()
                 );
             }
-            if (handleTruncatedEsqlResult(result)) {
-                continue;
-            }
-            if (context.hasEsqlQuery() && result.data().isPresent()) {
-                chunkSpan = esqlSizing.regrownSpan(chunkSpan, result.rowCount());
-            }
             if (result.data().isPresent()) {
                 return result;
             }
@@ -250,33 +198,7 @@ public class ChunkedDataExtractor implements DataExtractor {
                 setUpChunkedSearch();
             }
         }
-        return new Result(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
-    }
-
-    private boolean handleTruncatedEsqlResult(Result result) throws IOException {
-        if (context.hasEsqlQuery() == false || esqlSizing.isTruncated(result.rowCount()) == false) {
-            return false;
-        }
-        OptionalLong shrunkEnd = esqlSizing.onTruncated(currentStart, currentEnd, isCancelled(), result.searchInterval());
-        if (shrunkEnd.isEmpty()) {
-            return false;
-        }
-        long newEnd = shrunkEnd.getAsLong();
-        if (result.data().isPresent()) {
-            result.data().get().close();
-        }
-        currentExtractor.destroy();
-        currentEnd = newEnd;
-        chunkSpan = esqlSizing.alignChunkSpanAfterShrink(chunkSpan, currentStart, currentEnd);
-        installExtractor(dataExtractorFactory.newExtractor(currentStart, currentEnd));
-        LOGGER.debug(
-            "[{}] shrinks ES|QL chunk to [{}, {}) after receiving [{}] rows",
-            context.jobId(),
-            currentStart,
-            currentEnd,
-            result.rowCount()
-        );
-        return true;
+        return new DataResult(lastSearchInterval, Optional.empty(), lastLinkedClusterStates);
     }
 
     /** Installs a new delegate extractor for the current chunk window. */
@@ -296,7 +218,6 @@ public class ChunkedDataExtractor implements DataExtractor {
         currentStart = currentEnd;
         currentEnd = Math.min(currentStart + chunkSpan, context.end());
         installExtractor(dataExtractorFactory.newExtractor(currentStart, currentEnd));
-        esqlSizing.onNewChunk();
         LOGGER.debug("[{}] advances time to [{}, {})", context.jobId(), currentStart, currentEnd);
     }
 
@@ -330,12 +251,6 @@ public class ChunkedDataExtractor implements DataExtractor {
     @Override
     public List<LinkedClusterState> getLinkedClusterStates() {
         return lastLinkedClusterStates;
-    }
-
-    /** Span covering every truncated chunk; complete chunks between them may fall inside it. */
-    @Override
-    public Optional<SearchInterval> getIncompleteSearchInterval() {
-        return esqlSizing.incompleteInterval();
     }
 
     ChunkedDataExtractorContext getContext() {

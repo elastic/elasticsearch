@@ -826,34 +826,9 @@ public abstract class FullTextFunction extends Function
                 }
             }
 
-            // MergePlan's own output exposes ReferenceAttributes, so to reach the underlying
-            // FieldAttribute we look inside each branch's output and match by name.
-            if (p instanceof MergePlan mergePlan) {
-                String currentName = current.get().name();
-                // resolve when current field is part of the merge output
-                boolean inMergeOutput = mergePlan.output().stream().anyMatch(a -> a.id().equals(current.get().id()));
-                if (inMergeOutput == false) {
-                    breakEarly.set(true);
-                    return;
-                }
-
-                // Every branch must contain this field, or a column that a JOIN on a subquery adds, not just one. The column of the
-                // last branch decides.
-                FieldAttribute candidate = null;
-                Join candidateJoin = null;
-                for (LogicalPlan branch : mergePlan.children()) {
-                    Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
-                    candidate = match instanceof FieldAttribute fieldAttribute ? fieldAttribute : null;
-                    candidateJoin = match == null || candidate != null ? null : joinSupplying(branch, match);
-                    if (candidate == null && candidateJoin == null) {
-                        break;
-                    }
-                }
-                if (candidate != null) {
-                    resolved.set(candidate);
-                } else if (candidateJoin != null && searchesConvertedValues == false) {
-                    subqueryJoin.set(candidateJoin);
-                }
+            // A search above FORK or UNION ALL runs on the merged values, not on any branch's index.
+            // Post-optimization verification checks filters pushed into a branch against that branch's columns.
+            if (p instanceof MergePlan) {
                 breakEarly.set(true);
                 return;
             }
@@ -875,27 +850,6 @@ public abstract class FullTextFunction extends Function
 
         });
         return new SearchedColumn(resolved.get(), subqueryJoin.get());
-    }
-
-    /**
-     * The join in {@code plan} that adds {@code column} from a query of its own, or {@code null} if none does or a {@code FILLNULL}
-     * fills the column after the join.
-     */
-    @Nullable
-    private static Join joinSupplying(LogicalPlan plan, Attribute column) {
-        Holder<Join> join = new Holder<>();
-        plan.forEachDownMayReturnEarly((p, breakEarly) -> {
-            if (p instanceof FillNull fillNull && fillNull.fills(column)) {
-                breakEarly.set(true);
-            } else {
-                Join suppliedBy = subqueryJoinSupplying(p, column);
-                if (suppliedBy != null) {
-                    join.set(suppliedBy);
-                    breakEarly.set(true);
-                }
-            }
-        });
-        return join.get();
     }
 
     @Override

@@ -120,21 +120,18 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * The {@code LIMIT}s keep the search above the {@code FORK}, which merges the subquery's column of each branch.
+     * The {@code LIMIT}s keep the search above the {@code FORK}, so it runs on the merged values.
      */
-    public void testSearchOnSubqueryColumnAfterForkIsRejected() {
-        assertRejectedForEachJoin("""
+    public void testSearchOnSubqueryColumnAfterFork() {
+        assertRowsForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(info, "Britain")
-            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+            | KEEP key, info
+            """, List.of(List.of("uk", "Britain")));
     }
 
-    /**
-     * The optimizer would push the search into the branches of the {@code FORK}. It is rejected before that, naming the column the
-     * query searches.
-     */
     public void testSearchOnSubqueryColumnPushedIntoForkIsRejected() {
         assertRejectedForEachJoin("""
             FROM data
@@ -144,10 +141,6 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    /**
-     * Each branch of the {@code FORK} outputs the copy, not the subquery column, so the search is of the values of each row, as for a
-     * copy of a field of a {@code LOOKUP JOIN}.
-     */
     public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
         assertRowsForEachJoin("""
             FROM data

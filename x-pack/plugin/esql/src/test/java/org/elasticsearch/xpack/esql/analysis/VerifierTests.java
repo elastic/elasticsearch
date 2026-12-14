@@ -6471,6 +6471,24 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testFullTextFunctionOnLookupFieldAfterMerge() {
+        analyzerWithLanguagesLookup().query("""
+            FROM test
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "English")
+            """);
+        analyzerWithLanguagesLookup().addLanguages().query("""
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """);
+    }
+
     public void testHighlightAnalyzerOption() {
         supportsHighlight(defaultAnalyzer()).error(
             "FROM test | HIGHLIGHT \"search\" ON first_name WITH { \"analyzer\": \"not_a_real_analyzer\" }",

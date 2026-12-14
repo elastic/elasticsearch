@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -49,12 +50,11 @@ public class PushDownFiltersIntoFork extends OptimizerRules.OptimizerRule<Filter
     private static LogicalPlan pushDownFilterIntoForkBranch(Fork fork, LogicalPlan forkChild, Filter filter) {
         Map<Expression, Expression> outputMap = PushDownUtils.outputMap(fork, forkChild);
 
-        Expression newFilterExpression = filter.condition().transformDown(exp -> {
-            if (outputMap.containsKey(exp)) {
-                return outputMap.get(exp);
-            }
-            return exp;
-        });
+        Expression newFilterExpression = filter.condition()
+            .transformDown(
+                Attribute.class,
+                attr -> outputMap.get(attr) instanceof Attribute branch ? branch.withLocation(attr.source()) : attr
+            );
 
         return new Filter(filter.source(), forkChild, newFilterExpression);
     }

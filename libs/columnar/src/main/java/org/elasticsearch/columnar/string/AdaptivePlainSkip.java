@@ -21,8 +21,9 @@ package org.elasticsearch.columnar.string;
  * nothing. A merge takes over a recorded rejection from its inputs and does not collect again, see
  * {@link InheritedRejection}. A reader uses the region of a column for every term, range, prefix and terms query.
  *
- * <p>None of it is recorded in the column. A reader takes the length of each bound from the region, so these settings
- * change what a writer does and nothing a reader needs.
+ * <p>These settings are write-time choices and are not recorded in the column. The column records only the result, the
+ * region or the rejection. A reader takes the length of each bound from the region, so these settings change what a
+ * writer does and nothing a reader needs.
  *
  * @param enabled     whether any plain column that is not written as an ordered one records the bounds of the values each
  *                    compressed chunk owns, where those bounds rule chunks out. Without effect for a column that gets the

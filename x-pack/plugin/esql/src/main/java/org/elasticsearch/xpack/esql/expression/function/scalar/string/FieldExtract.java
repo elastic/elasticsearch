@@ -239,19 +239,26 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     private static void extractTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
-        if (appendTopLevelKey(builder, str, key) == false) {
+        List<BytesRef> values = new ArrayList<>();
+        if (collectTopLevelKey(str, key, values) == false) {
             throw new IllegalArgumentException("path [" + key + "] does not exist");
         }
+        appendValues(builder, values);
     }
 
     /**
-     * Appends the value that the JSON object {@code str} holds under {@code key} to {@code builder}: a position with the value,
-     * or a {@code null} position where the key holds {@code null} or an object. {@code str} is only read up to the key.
+     * Adds the values that the JSON object {@code str} holds under {@code key} to {@code values}, in the order of the document.
+     * What is added mirrors what the flattened mapper indexes under the key, so that parsing the value and loading the key from
+     * the index agree: a scalar is one value, with a number or a boolean as its text, and an array is its scalar leaves, see
+     * {@link #collectScalarLeavesFromCurrentArray}. A JSON {@code null} and a JSON object add nothing: the leaves of an object
+     * are indexed under the dotted keys below {@code key} and not under {@code key} itself.
+     * <p>
+     * {@code str} is only read up to the key.
      *
-     * @return {@code false}, with nothing appended, when {@code str} is no JSON object or does not hold {@code key}
+     * @return {@code false} when {@code str} is no JSON object or does not hold {@code key}
      * @throws IllegalArgumentException when {@code str} cannot be parsed up to the key
      */
-    public static boolean appendTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
+    public static boolean collectTopLevelKey(BytesRef str, String key, List<BytesRef> values) {
         try (
             XContentParser parser = XContentType.JSON.xContent()
                 .createParser(XContentParserConfiguration.EMPTY, str.bytes, str.offset, str.length)
@@ -265,7 +272,7 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
                     String name = parser.currentName();
                     parser.nextToken(); // advance to the value token
                     if (name.equals(key)) {
-                        appendValueAtCurrentToken(builder, parser, key);
+                        collectValueAtCurrentToken(parser, values, key);
                         return true;
                     }
                     parser.skipChildren();
@@ -277,67 +284,36 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
         }
     }
 
-    /**
-     * Emits the JSON value at the parser's current token to {@code builder}. Mirrors the
-     * keyed sub-field block-loader's per-cell shape so the parse-path output is interchangeable
-     * with the pushdown path's output for the same source: scalars produce a single-value
-     * position and JSON arrays produce a multi-value position with one keyword per scalar leaf.
-     * A nested JSON object at the requested key produces a {@code null} position because the
-     * flattened mapper indexes its leaves under dotted child keys ({@code key.a},
-     * {@code key.a.b}, ...) and therefore stores no value at {@code key} itself; the same
-     * dotted child paths still address the inner leaves directly. {@code VALUE_NULL} appends a
-     * null position.
-     */
-    private static void appendValueAtCurrentToken(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
+    private static void collectValueAtCurrentToken(XContentParser parser, List<BytesRef> values, String key) throws IOException {
         XContentParser.Token token = parser.currentToken();
         switch (token) {
-            case VALUE_STRING, VALUE_NUMBER -> builder.appendBytesRef(new BytesRef(parser.text()));
-            case VALUE_BOOLEAN -> builder.appendBytesRef(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
-            case VALUE_NULL -> builder.appendNull();
-            case START_OBJECT -> {
-                parser.skipChildren();
-                builder.appendNull();
+            case VALUE_STRING, VALUE_NUMBER -> values.add(new BytesRef(parser.text()));
+            case VALUE_BOOLEAN -> values.add(parser.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
+            case VALUE_NULL -> {
+                // no value
             }
-            case START_ARRAY -> appendArrayAsMultiValue(builder, parser, key);
+            case START_OBJECT -> parser.skipChildren();
+            case START_ARRAY -> collectScalarLeavesFromCurrentArray(parser, values, key);
             default -> throw new IllegalArgumentException("unexpected token [" + token + "] at path [" + key + "]");
         }
     }
 
     /**
-     * Walks the current JSON array and emits the scalar leaves at the requested key as a
-     * single block-builder position. Mirrors how the flattened mapper iterates leaf-array
-     * elements without extending the storage key: nested arrays are walked recursively
-     * because their scalar contents would also be indexed under the outer key, while
-     * embedded objects are skipped because their leaves would be indexed under
-     * <em>extended</em> dotted keys ({@code key.a}, {@code key.a.b}, ...) and never under
-     * {@code key} itself. JSON null elements are dropped because a {@code BytesRefBlock}
-     * multi-value position cannot represent {@code null} as one of its elements, and
-     * dropping is the only representable option that does not silently substitute an empty
-     * {@link BytesRef} for a missing value.
-     * <p>
-     * Buffers the rendered scalars first so the choice between scalar position, multi-value
-     * position, and null can be made once the array is exhausted: an empty result (the
-     * source array was empty, held only JSON nulls, or held only embedded objects whose
-     * leaves live at extended keys) maps to a null position; a single-element result
-     * collapses to a scalar position so the block is shaped identically to a doc whose
-     * source already held a single value (symmetric to the single-element collapse
-     * {@code CsvTestsDataLoader.parseDocument} performs on the way in); multi-element
-     * results use a begin/end position-entry pair on the block builder.
+     * Appends {@code values} as one position: {@code null} when there is none, a single value when there is one, so that the
+     * block has the shape of one whose source held a single value, and a multivalue otherwise.
      */
-    private static void appendArrayAsMultiValue(BytesRefBlock.Builder builder, XContentParser parser, String key) throws IOException {
-        List<BytesRef> elements = new ArrayList<>();
-        collectScalarLeavesFromCurrentArray(parser, elements, key);
-        if (elements.isEmpty()) {
+    public static void appendValues(BytesRefBlock.Builder builder, List<BytesRef> values) {
+        if (values.isEmpty()) {
             builder.appendNull();
             return;
         }
-        if (elements.size() == 1) {
-            builder.appendBytesRef(elements.get(0));
+        if (values.size() == 1) {
+            builder.appendBytesRef(values.get(0));
             return;
         }
         builder.beginPositionEntry();
-        for (BytesRef e : elements) {
-            builder.appendBytesRef(e);
+        for (BytesRef value : values) {
+            builder.appendBytesRef(value);
         }
         builder.endPositionEntry();
     }

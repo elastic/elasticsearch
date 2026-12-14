@@ -21,6 +21,7 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.search.aggregations.metrics.AbstractHyperLogLog;
+import org.elasticsearch.search.aggregations.metrics.AbstractLinearCounting;
 import org.elasticsearch.search.aggregations.metrics.HyperLogLogPlusPlus;
 
 import java.util.Arrays;
@@ -38,19 +39,6 @@ final class CountDistinctStates {
 
     static int threshold(int precision) {
         return (int) ((1 << precision) / (double) 4 * 0.75f);
-    }
-
-    /**
-     * Encodes a hash on 32 bits that keep its register and its run length at any precision up to {@link #ENCODED_PRECISION}.
-     * @return a non-zero encoded hash
-     */
-    private static int encode(long hash, int precision) {
-        final long index = hash >>> (Long.SIZE - ENCODED_PRECISION);
-        if ((index & ((1L << (ENCODED_PRECISION - precision)) - 1)) == 0) {
-            final int runLen = 1 + Math.min(Long.numberOfLeadingZeros(hash << ENCODED_PRECISION), Long.SIZE - ENCODED_PRECISION);
-            return (int) ((index << 7) | (runLen << 1) | 1);
-        }
-        return (int) (index << 1);
     }
 
     private static void addHashToRegisters(byte[] registers, int precision, long hash) {
@@ -177,7 +165,7 @@ final class CountDistinctStates {
             if (registers != null) {
                 addHashToRegisters(registers, precision, hash);
             } else {
-                addEncoded(encode(hash, precision));
+                addEncoded(AbstractLinearCounting.encodeHash(hash, precision));
             }
         }
 
@@ -320,7 +308,7 @@ final class CountDistinctStates {
             if (reference >= 0 && registers[reference] != null) {
                 addHashToRegisters(registers[reference], precision, hash);
             } else {
-                add(inlinePage, slot, reference, encode(hash, precision));
+                add(inlinePage, slot, reference, AbstractLinearCounting.encodeHash(hash, precision));
             }
         }
 

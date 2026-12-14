@@ -11,13 +11,17 @@ package org.elasticsearch.index.query;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.queries.intervals.FilteredIntervalsSource;
 import org.apache.lucene.queries.intervals.IntervalIterator;
+import org.apache.lucene.queries.intervals.IntervalMatchesIterator;
 import org.apache.lucene.queries.intervals.IntervalQuery;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
@@ -29,6 +33,8 @@ import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.analysis.MockTokenizer;
@@ -44,6 +50,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Checks which documents {@link FirstIntervalsSource} matches on a real index.
@@ -51,6 +58,11 @@ import static org.hamcrest.Matchers.equalTo;
 public class FirstIntervalsSourceTests extends ESTestCase {
 
     private static final String FIELD = "field";
+    private static final FieldType WITH_OFFSETS = new FieldType(TextField.TYPE_NOT_STORED);
+    static {
+        WITH_OFFSETS.setIndexOptions(IndexOptions.DOCS_AND_FREQS_AND_POSITIONS_AND_OFFSETS);
+        WITH_OFFSETS.freeze();
+    }
 
     public void testMatchesMustEndBeforeEnd() throws IOException {
         try (Directory dir = newDirectory()) {
@@ -131,6 +143,59 @@ public class FirstIntervalsSourceTests extends ESTestCase {
     }
 
     /**
+     * The width of an interval can be lower than the positions it covers, e.g. for a repeated term, and an enclosing source
+     * counts the other positions as gaps. In {@code a x x a b}, the two {@code a} are an interval of width 2 with two gaps, so
+     * that interval followed by {@code b} has more than one gap.
+     */
+    public void testKeepsWidth() throws IOException {
+        try (Directory dir = newDirectory()) {
+            index(dir, List.of(List.of("a x x a b")), 0);
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = newSearcher(reader);
+                IntervalsSource twoA = Intervals.ordered(Intervals.term("a"), Intervals.term("a"));
+                IntervalsSource withoutFirst = Intervals.maxgaps(1, Intervals.ordered(twoA, Intervals.term("b")));
+                IntervalsSource withFirst = Intervals.maxgaps(1, Intervals.ordered(new FirstIntervalsSource(twoA, 4), Intervals.term("b")));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, withoutFirst)), equalTo(Set.of()));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, withFirst)), equalTo(Set.of()));
+                assertNull(withFirst.matches(FIELD, reader.leaves().get(0), 0));
+
+                IntervalsSource twoGaps = Intervals.maxgaps(2, Intervals.ordered(new FirstIntervalsSource(twoA, 4), Intervals.term("b")));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, twoGaps)), equalTo(Set.of(0)));
+                assertNotNull(twoGaps.matches(FIELD, reader.leaves().get(0), 0));
+            }
+        }
+    }
+
+    /**
+     * Matches, which highlighting reads, stop at the first one that starts at or after {@code end}, like intervals do, and keep
+     * the positions and offsets of the source.
+     */
+    public void testMatches() throws IOException {
+        try (Directory dir = newDirectory()) {
+            index(dir, List.of(List.of("x a a a a a a a a a")), 0);
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                LeafReaderContext leaf = reader.leaves().get(0);
+                CountingSource counting = new CountingSource(Intervals.term("a"));
+                assertNull(new FirstIntervalsSource(counting, 1).matches(FIELD, leaf, 0));
+                assertThat(counting.count, lessThanOrEqualTo(2));
+
+                IntervalMatchesIterator it = new FirstIntervalsSource(Intervals.term("a"), 3).matches(FIELD, leaf, 0);
+                assertNotNull(it);
+                assertTrue(it.next());
+                assertThat(it.startPosition(), equalTo(1));
+                assertThat(it.endPosition(), equalTo(1));
+                assertThat(it.startOffset(), equalTo(2));
+                assertThat(it.endOffset(), equalTo(3));
+                assertTrue(it.next());
+                assertThat(it.startPosition(), equalTo(2));
+                assertThat(it.startOffset(), equalTo(4));
+                assertFalse(it.next());
+                assertFalse(it.next());
+            }
+        }
+    }
+
+    /**
      * Counts the intervals read from a source.
      */
     private static class CountingSource extends FilteredIntervalsSource {
@@ -188,11 +253,10 @@ public class FirstIntervalsSourceTests extends ESTestCase {
                         }
                         default -> throw new AssertionError();
                     }
-                    assertThat(
-                        "end=" + end + " terms=" + Arrays.toString(terms) + " source=" + source,
-                        docs(searcher, first(source, end)),
-                        equalTo(docs(searcher, new SpanFirstQuery(expected, end)))
-                    );
+                    Set<Integer> hits = docs(searcher, first(source, end));
+                    String message = "end=" + end + " terms=" + Arrays.toString(terms) + " source=" + source;
+                    assertThat(message, hits, equalTo(docs(searcher, new SpanFirstQuery(expected, end))));
+                    assertThat(message, docsWithMatches(searcher, first(source, end)), equalTo(hits));
                 }
             }
         }
@@ -223,11 +287,24 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             for (List<String> values : docs) {
                 Document doc = new Document();
                 for (String value : values) {
-                    doc.add(new TextField(FIELD, value, Field.Store.NO));
+                    doc.add(new Field(FIELD, value, WITH_OFFSETS));
                 }
                 writer.addDocument(doc);
             }
         }
+    }
+
+    private static Set<Integer> docsWithMatches(IndexSearcher searcher, Query query) throws IOException {
+        Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1);
+        Set<Integer> docs = new TreeSet<>();
+        for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+            for (int doc = 0; doc < leaf.reader().maxDoc(); doc++) {
+                if (weight.matches(leaf, doc) != null) {
+                    docs.add(leaf.docBase + doc);
+                }
+            }
+        }
+        return docs;
     }
 
     private static Set<Integer> docs(IndexSearcher searcher, Query query) throws IOException {

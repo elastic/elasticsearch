@@ -12,8 +12,11 @@ package org.elasticsearch.index.query;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.queries.intervals.FilteredIntervalsSource;
 import org.apache.lucene.queries.intervals.IntervalIterator;
+import org.apache.lucene.queries.intervals.IntervalMatchesIterator;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
+import org.apache.lucene.search.MatchesIterator;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
@@ -1693,6 +1696,17 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             return it == null ? null : new FirstIntervalIterator(it, end);
         }
 
+        @Override
+        public IntervalMatchesIterator matches(String field, LeafReaderContext ctx, int doc) throws IOException {
+            IntervalMatchesIterator mi = in.matches(field, ctx, doc);
+            if (mi == null) {
+                return null;
+            }
+            FirstIntervalMatchesIterator first = new FirstIntervalMatchesIterator(mi, end);
+            // a source returns null for a document without matches
+            return first.advanceToNextMatch() ? first : null;
+        }
+
         /**
          * Pulls the alternatives of a disjunction in the source up through this source, so that an enclosing ordered,
          * unordered or {@code max_gaps} source can combine each of them. Otherwise the disjunction only returns its
@@ -1745,6 +1759,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         }
 
         @Override
+        public int width() {
+            // an enclosing source counts the positions of an interval outside of its width as gaps
+            return in.width();
+        }
+
+        @Override
         public int nextInterval() throws IOException {
             if (exhausted) {
                 return NO_MORE_INTERVALS;
@@ -1784,6 +1804,95 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         @Override
         public long cost() {
             return in.cost();
+        }
+    }
+
+    /**
+     * Returns the matches of a matches iterator that end before {@code end}. Like {@link FirstIntervalIterator}, it stops at the
+     * first match that starts at or after {@code end}.
+     */
+    private static class FirstIntervalMatchesIterator implements IntervalMatchesIterator {
+
+        private final IntervalMatchesIterator in;
+        private final int end;
+        private boolean exhausted;
+        // whether the iterator is already on the match that the next call to next() returns
+        private boolean positioned;
+
+        FirstIntervalMatchesIterator(IntervalMatchesIterator in, int end) {
+            this.in = in;
+            this.end = end;
+        }
+
+        /**
+         * Moves to the next match that ends before {@code end}, and returns whether there is one. The next call to
+         * {@link #next()} returns this match.
+         */
+        boolean advanceToNextMatch() throws IOException {
+            positioned = moveToNextMatch();
+            return positioned;
+        }
+
+        private boolean moveToNextMatch() throws IOException {
+            if (exhausted) {
+                return false;
+            }
+            while (in.next() && in.startPosition() < end) {
+                if (in.endPosition() < end) {
+                    return true;
+                }
+            }
+            exhausted = true;
+            return false;
+        }
+
+        @Override
+        public boolean next() throws IOException {
+            if (positioned) {
+                positioned = false;
+                return true;
+            }
+            return moveToNextMatch();
+        }
+
+        @Override
+        public int startPosition() {
+            return in.startPosition();
+        }
+
+        @Override
+        public int endPosition() {
+            return in.endPosition();
+        }
+
+        @Override
+        public int startOffset() throws IOException {
+            return in.startOffset();
+        }
+
+        @Override
+        public int endOffset() throws IOException {
+            return in.endOffset();
+        }
+
+        @Override
+        public MatchesIterator getSubMatches() throws IOException {
+            return in.getSubMatches();
+        }
+
+        @Override
+        public Query getQuery() {
+            return in.getQuery();
+        }
+
+        @Override
+        public int gaps() {
+            return in.gaps();
+        }
+
+        @Override
+        public int width() {
+            return in.width();
         }
     }
 

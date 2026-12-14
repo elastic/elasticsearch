@@ -13,13 +13,10 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeStatsSink;
@@ -32,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentMap;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * What a read stages for a stripe its chunks each saw part of. A chunk is cut on buffer fill, never on the
@@ -49,9 +48,9 @@ public class StripeStatsStagingTests extends ESTestCase {
     /** The stripe grid the identity cases measure their first piece on; the grid case varies it on the second. */
     private static final long IDENTITY_STRIPE = 1024L;
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
-        new ReferenceAttribute(Source.EMPTY, null, "k", DataType.KEYWORD, Nullability.TRUE, null, false)
+    private static final List<DatasetField> SCHEMA = List.of(
+        datasetColumn("n", DataType.LONG, true),
+        datasetColumn("k", DataType.KEYWORD, true)
     );
 
     /** One record of the fixture file: where it starts, and its two column values. */
@@ -720,7 +719,7 @@ public class StripeStatsStagingTests extends ESTestCase {
         StripeStatsHarvester harvester = new StripeStatsHarvester(1024, fileFinal, staging, maxExtremumBytes);
         StripeStatsHarvester.StripeAccum accum = harvester.getOrCreate(harvester.ordinalOf(start));
         accum.rows++;
-        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(SCHEMA.toArray(new Attribute[0]));
+        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(SCHEMA.toArray(new DatasetField[0]));
         accum.cols.acceptLongAt(0, 1L);
         accum.cols.acceptBytesRefAt(1, keyword);
         harvester.emit(PATH, start, end - start, MTIME, FINGERPRINT, READ_CONFIG, true, SCHEMA);
@@ -736,7 +735,7 @@ public class StripeStatsStagingTests extends ESTestCase {
         );
         StripeStatsHarvester.StripeAccum accum = harvester.getOrCreate(harvester.ordinalOf(start));
         accum.rows++;
-        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { SCHEMA.get(0) });
+        accum.cols = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { SCHEMA.get(0) });
         accum.cols.acceptLongAt(0, number);
         harvester.emit(PATH, start, end - start, MTIME, FINGERPRINT, READ_CONFIG, true, SCHEMA);
     }
@@ -757,8 +756,8 @@ public class StripeStatsStagingTests extends ESTestCase {
         ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
         StripeStatsStaging staging = new StripeStatsStaging(sink);
 
-        List<Attribute> both = SCHEMA;
-        List<Attribute> onlyN = List.of(SCHEMA.get(0));
+        List<DatasetField> both = SCHEMA;
+        List<DatasetField> onlyN = List.of(SCHEMA.get(0));
         assertNotEquals("the fixture must hand the two chunks schemas naming different columns", both, onlyN);
 
         chunk(staging, 1024, false, MTIME, 0, 512, READ_CONFIG, true, both, row(0, 7L, "m"));
@@ -852,7 +851,7 @@ public class StripeStatsStagingTests extends ESTestCase {
         long end,
         @Nullable String readConfig,
         boolean licensed,
-        List<Attribute> schema,
+        List<DatasetField> schema,
         Row... rows
     ) {
         StripeStatsHarvester harvester = new StripeStatsHarvester(
@@ -865,7 +864,7 @@ public class StripeStatsStagingTests extends ESTestCase {
             StripeStatsHarvester.StripeAccum accum = harvester.getOrCreate(harvester.ordinalOf(r.offset()));
             accum.rows++;
             if (accum.cols == null) {
-                accum.cols = ColumnStatsAccumulator.forProjectedAttributes(schema.toArray(new Attribute[0]));
+                accum.cols = ColumnStatsAccumulator.forProjectedAttributes(schema.toArray(new DatasetField[0]));
             }
             if (r.number() == null) {
                 accum.cols.acceptNullAt(0);
@@ -941,7 +940,7 @@ public class StripeStatsStagingTests extends ESTestCase {
         for (Row r : rows) {
             StripeStatsHarvester.StripeAccum accum = harvester.getOrCreate(harvester.ordinalOf(r.offset()));
             accum.rows++;
-            accum.cols = ColumnStatsAccumulator.forProjectedAttributes(SCHEMA.toArray(new Attribute[0]));
+            accum.cols = ColumnStatsAccumulator.forProjectedAttributes(SCHEMA.toArray(new DatasetField[0]));
             accum.cols.acceptLongAt(0, r.number());
             accum.cols.acceptBytesRefAt(1, r.keyword());
         }

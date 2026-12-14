@@ -24,6 +24,7 @@ teardown:
           elasticsearch.querylog.resources.load_ns: 3000
           elasticsearch.querylog.resources.cpu_ns: 2000
           elasticsearch.querylog.resources.wait_ns: 1000
+          elasticsearch.querylog.resources.peak_memory_bytes: 4000
 
   - do:
       indices.get_data_stream:
@@ -36,6 +37,7 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.resources.properties.load_ns: { type: long, index: false } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.resources.properties.cpu_ns: { type: long, index: false } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.resources.properties.wait_ns: { type: long, index: false } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.resources.properties.peak_memory_bytes: { type: long, index: false } }
 
 ---
 "Datasets, data sources and views are mapped as keywords under esql":

@@ -25,8 +25,9 @@ import static org.hamcrest.Matchers.hasItem;
 /**
  * Integration tests for {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery across clusters (CCS). Covers a left side,
  * a subquery, or both, that read remote clusters; that the join runs on the coordinator when its left side reads a remote cluster,
- * so the subquery's result never leaves the coordinating cluster; and a {@code LOOKUP JOIN} around such a join. The data is
- * described in {@link AbstractCrossClusterSubqueryJoinTestCase}.
+ * so the subquery's result never leaves the coordinating cluster; a {@code LOOKUP JOIN} around such a join; and the short forms
+ * {@code LEFT JOIN} and {@code JOIN} on a bare, possibly remote, name. The data is described in
+ * {@link AbstractCrossClusterSubqueryJoinTestCase}.
  */
 public class CrossClusterSubqueryJoinIT extends AbstractCrossClusterSubqueryJoinTestCase {
 
@@ -99,6 +100,92 @@ public class CrossClusterSubqueryJoinIT extends AbstractCrossClusterSubqueryJoin
             """, randomBoolean())) {
             assertThat(getValuesList(resp), equalTo(List.of(List.of(3L, "remote-b-blue"), List.of(3L, "remote-b-red"))));
             assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1));
+        }
+    }
+
+    /**
+     * {@code LEFT JOIN cluster-a:colors} is short for {@code LEFT OUTER JOIN (FROM cluster-a:colors)}, so the bare remote name
+     * reads that remote cluster.
+     */
+    public void testLeftJoinRemoteTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | LEFT JOIN cluster-a:colors ON color
+            | KEEP id, label
+            | SORT id
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(1, "cluster-a-red"),
+                        List.of(2, "cluster-a-blue"),
+                        List.of(3, "cluster-a-red"),
+                        List.of(4, "cluster-a-blue"),
+                        List.of(5, "cluster-a-red"),
+                        List.of(6, "cluster-a-blue")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
+        }
+    }
+
+    /**
+     * {@code JOIN colors} is short for {@code INNER JOIN (FROM colors)}. The left side reads both remote clusters and the bare name
+     * the local cluster.
+     */
+    public void testJoinRemoteLeftLocalTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM *:events
+            | JOIN colors ON color
+            | STATS c = COUNT(*) BY tag, label
+            | SORT tag, label
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(3L, "cluster-a", "local-blue"),
+                        List.of(3L, "cluster-a", "local-red"),
+                        List.of(3L, "remote-b", "local-blue"),
+                        List.of(3L, "remote-b", "local-red")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
+        }
+    }
+
+    /**
+     * A bare {@code *:colors} reads every remote cluster, as {@code FROM *:colors} does, so each local event matches the label of
+     * its color on both remote clusters.
+     */
+    public void testJoinWildcardRemoteTarget() {
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | JOIN *:colors ON color
+            | STATS c = COUNT(*) BY label
+            | SORT label
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(
+                    List.of(
+                        List.of(3L, "cluster-a-blue"),
+                        List.of(3L, "cluster-a-red"),
+                        List.of(3L, "remote-b-blue"),
+                        List.of(3L, "remote-b-red")
+                    )
+                )
+            );
+            assertCCSExecutionInfoDetailsWithShards(
+                resp.getExecutionInfo(),
+                Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1, REMOTE_CLUSTER_2, 1)
+            );
         }
     }
 

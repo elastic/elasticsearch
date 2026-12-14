@@ -422,6 +422,15 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertWarnings(notReportedFallbackWarning("items.legacy"));
     }
 
+    public void testHighlightOnTextExpandedChildWithPerIndexAnalyzersRoutesByIndex() {
+        assumeHighlightImplicitQueryAndFieldsEnabled();
+        Highlight highlight = soleHighlight(
+            nestedAnalyzer().query("FROM ne_analyzers | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.note")
+        );
+        assertThat(highlight.fieldMappings().get("items.note").analyzerGroups(), hasSize(2));
+        assertNotNull(highlight.indexKey());
+    }
+
     public void testNonNativeAggregationOnAnAggregateMetricDoubleChildReadsItsDefaultMetric() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_metric | NESTED_EXPAND items | STATS s = STD_DEV(items.m)");
         List<FromAggregateMetricDouble> reads = new ArrayList<>();
@@ -950,6 +959,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             )
             .addIndex("ne_text", resolution("ne_text", textIndex()))
+            .addIndex("ne_analyzers", resolution("ne_analyzers", noteIndex("ne_std", "standard"), noteIndex("ne_ws", "whitespace")))
             .addIndex(
                 "ne_metric",
                 resolution(
@@ -1021,6 +1031,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 .indexAnalyzerPositionIncrementGap(100)
                 .build(),
             field("items.legacy", "text")
+        );
+    }
+
+    private static FieldCapabilitiesIndexResponse noteIndex(String name, String analyzer) {
+        return index(
+            name,
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer(analyzer).indexAnalyzerPositionIncrementGap(100).build()
         );
     }
 

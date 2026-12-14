@@ -107,7 +107,9 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AbsentFunction;
@@ -247,6 +249,10 @@ public class ApproximationSupportTests extends ESTestCase {
         SemiJoin.class,
         SparklineGenerateEmptyBuckets.class,
         SubqueryJoin.class,
+
+        // These stand for a sub-plan only while the session runs the query in phases, after the query was verified.
+        PendingSubPlan.class,
+        SubPlanHolder.class,
 
         // internals
         Fetch.class,

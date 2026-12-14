@@ -17,6 +17,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.sourcebatch.LeafSink;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -31,7 +32,6 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -422,7 +422,7 @@ public class EscfEncoderMapTests extends ESTestCase {
             new java.sql.Timestamp(0),
             new BigDecimal("1E+400"),
             new char[] { 'a' },
-            Path.of("a", "b"),
+            PathUtils.get("a", "b"),
             Map.of(1, "a key that is not a string") }) {
             expectThrows(EscfMapWalker.UnsupportedValueException.class, () -> walk(Map.of("v", value)));
             expectThrows(

@@ -163,19 +163,6 @@ public final class NestedReference {
         return result;
     }
 
-    /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */
-    @Nullable
-    public static String referencedPath(LogicalPlan input, String name) {
-        FieldAttribute origin = origin(input, name);
-        return origin == null ? null : origin.name();
-    }
-
-    /** Whether a column of the rows, not a private schema entry or a collection column, has this name. */
-    public static boolean replacedByColumn(List<Attribute> output, Set<NameId> references, String name) {
-        return output.stream()
-            .anyMatch(column -> column.synthetic() == false && column.name().equals(name) && references.contains(column.id()) == false);
-    }
-
     /**
      * The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. Where a node does not
      * know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which is the same

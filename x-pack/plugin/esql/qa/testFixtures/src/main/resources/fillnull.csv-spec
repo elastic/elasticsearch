@@ -1326,6 +1326,76 @@ d:datetime | a:ip | i:integer
 null       | null | 0
 ;
 
+fillNullAllColumnsReportsColumnWithConflictingTypes
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+// The two indices map languages to different types, so no value can fill it and it is reported; the cast emp_no is filled as usual.
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, x = TO_INTEGER(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, x
+| FILLNULL DEFAULT ON *
+;
+warning:Line 5:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: [languages]; provide an explicit value
+
+emp_no:long | languages:unsupported | x:integer
+10001       | null                  | 0
+10001       | null                  | 0
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesWithOtherUnfillableColumns
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, d = TO_DATETIME(null)
+| WHERE emp_no == 10001
+| KEEP emp_no, languages, d
+| FILLNULL 7 ON *
+;
+warning:Line 5:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [languages, d]
+
+emp_no:long | languages:unsupported | d:datetime
+10001       | null                  | null
+10001       | null                  | null
+;
+
+fillNullAllColumnsFillsColumnWithConflictingTypesOnceCast
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+
+FROM employees, employees_incompatible
+| EVAL emp_no = emp_no::long, languages = languages::integer
+| WHERE emp_no == 10001
+| KEEP emp_no, languages
+| EVAL languages = CASE(languages > 0, null, languages)
+| FILLNULL 9 ON *
+;
+
+emp_no:long | languages:integer
+10001       | 9
+10001       | 9
+;
+
+fillNullAllColumnsReportsColumnWithConflictingTypesInSubqueries
+required_capability: fillnull
+required_capability: fillnull_reports_unsupported_columns
+required_capability: subquery_in_from_command
+
+// ROWs only: the multi-cluster tests put a subquery that reads an index on one line, which would move the position in the warning.
+FROM (ROW id = 1, x = 1),
+     (ROW id = 2, x = "a")
+| FILLNULL 0 ON *
+| SORT id
+;
+warning:Line 3:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [x]
+
+id:integer | x:unsupported
+1          | null
+2          | null
+;
+
 fillNullExplicitValueForUnsignedLong
 required_capability: fillnull
 

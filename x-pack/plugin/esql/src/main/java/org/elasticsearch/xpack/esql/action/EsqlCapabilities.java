@@ -4694,6 +4694,14 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
+         */
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
+
+        /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the
          * field-caps request, so the coordinator never plans nested subfields. Shard extraction
          * and {@code SearchContextStats} treat those fields as absent (constant nulls) instead of

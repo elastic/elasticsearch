@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
@@ -21,8 +20,8 @@ public class ColumnarStringCompressionSettingsTests extends ESTestCase {
     private static final String CHUNK_SIZE = "index.columnar.string.compression.chunk_size";
     private static final String LEVEL = "index.columnar.string.compression.level";
 
-    public void testTheSettingsAreRegisteredOnlyInSnapshotBuildsWithTheFeatureFlagEnabled() {
-        final boolean enabled = Build.current().isSnapshot() && IndexSettings.COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG.isEnabled();
+    public void testTheSettingsAreRegisteredOnlyWhileTheFeatureFlagIsEnabled() {
+        final boolean enabled = IndexSettings.COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG.isEnabled();
         assertEquals(enabled, IndexSettings.columnarStringCompressionAvailable());
         assertEquals(enabled, IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.get(CHUNK_SIZE) != null);
         assertEquals(enabled, IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.get(LEVEL) != null);

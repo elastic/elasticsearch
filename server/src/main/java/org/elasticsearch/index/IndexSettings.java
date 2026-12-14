@@ -1501,12 +1501,11 @@ public final class IndexSettings {
     public static final FeatureFlag COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG = new FeatureFlag("columnar_string_compression");
 
     /**
-     * Whether the two ColumNAR string compression settings exist. They are registered only in snapshot builds, and only while the
-     * {@code columnar_string_compression} feature flag is enabled. Setting the feature flag property does not expose them in a release
-     * build.
+     * Whether the two ColumNAR string compression settings exist. They are registered only while the
+     * {@code columnar_string_compression} feature flag is enabled, which is the default in snapshot builds only.
      */
     public static boolean columnarStringCompressionAvailable() {
-        return Build.current().isSnapshot() && COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG.isEnabled();
+        return COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG.isEnabled();
     }
 
     /**

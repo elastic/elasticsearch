@@ -396,14 +396,12 @@ abstract class BinaryDvConfirmedQuery extends Query {
             this.terms = terms;
         }
 
-        /** The approximation is not counted: the query visitor reaches it separately. */
+        /**
+         * BytesRef bytes are owned by the caller, so we only return the size of the byte array
+         */
         @Override
         public long ramBytesUsed() {
-            long bytes = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(terms);
-            for (final BytesRef term : terms) {
-                bytes += RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes);
-            }
-            return bytes;
+            return RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(terms);
         }
 
         @Override

@@ -515,6 +515,11 @@ public final class SchemaReconciliation {
      * are NULL-filled in whichever file lacks them. A dot is an ordinary character in a column name, which
      * holds even for the formats that flatten nested data into dotted names, since their readers resolve
      * both spellings of one name to one column and take no position on a name that only prefixes others.
+     * <p>
+     * A list of structs keeps the union of its element fields as its children when every file that has the column
+     * has it as a list of structs. Each element field takes the joined type of its files' types and is nullable. A
+     * column that is a list of structs in one file and anything else in another has no children. Element fields
+     * change no column's name, type or nullability, no per-file mapping and no warning.
      *
      * @param fileMetadata ordered map of file path → metadata (insertion order = file sort order)
      * @param warningSink where the widening notices (keyword fallback, long/double precision loss) go. Reconciliation
@@ -548,7 +553,8 @@ public final class SchemaReconciliation {
      * than {@code maxFields} columns. Each file is already held to the schema cap by its reader, but files whose
      * columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does not bound
      * it. The check runs as columns are added, so a merge that is too wide stops before the rest of it is built. It
-     * also bounds the merge scratch below, which has one entry per merged column.
+     * also bounds the merge scratch below, which has one entry per merged column. Element fields count toward the cap
+     * too, but never refuse: a list of structs whose element fields do not fit is described without them.
      *
      * @param maxFields the most columns the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
@@ -586,7 +592,12 @@ public final class SchemaReconciliation {
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable();
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
+                    MergeEntry created = new MergeEntry(attr.dataType(), attrNullable, filePath);
+                    if (isListOfStructs(attr)) {
+                        created.elementFields = new HashMap<>();
+                        created.mergeElementFields(attr, maxFields);
+                    }
+                    unified.put(name, created);
                     if (unified.size() > maxFields) {
                         throw ExternalClientException.schemaTooWide(
                             "the union of the files' columns has more than [" + maxFields + "] columns; "
@@ -603,6 +614,7 @@ public final class SchemaReconciliation {
                     }
                     boolean fileIsNullable = attr.nullable();
                     existing.nullable = existing.nullable || fileIsNullable;
+                    existing.mergeElementFields(attr, maxFields);
                 }
             }
         }
@@ -624,10 +636,23 @@ public final class SchemaReconciliation {
         }
 
         List<DatasetField> unifiedSchema = new ArrayList<>(unified.size());
+        // Element fields count toward the width cap with the columns. A list of structs whose element fields would take
+        // the schema past it, counting the columns and the element fields kept before it in column order, is described
+        // without them: a query that does not expand it reads it the same either way, so nothing is refused here.
+        long width = unified.size();
         for (Map.Entry<String, MergeEntry> e : unified.entrySet()) {
             String name = e.getKey();
             MergeEntry me = e.getValue();
-            unifiedSchema.add(DatasetField.value(name, me.type, me.nullable));
+            Map<String, DatasetField> elementFields = Map.of();
+            if (me.elementFields != null && width + me.elementFields.size() <= maxFields) {
+                width += me.elementFields.size();
+                elementFields = Maps.newHashMapWithExpectedSize(me.elementFields.size());
+                for (Map.Entry<String, DataType> field : me.elementFields.entrySet()) {
+                    // Nullable whatever the files say: a file that lacks the field, or lacks the column, reads it as null.
+                    elementFields.put(field.getKey(), DatasetField.value(field.getKey(), field.getValue(), true));
+                }
+            }
+            unifiedSchema.add(new DatasetField(name, me.type, me.nullable, elementFields));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -852,12 +877,47 @@ public final class SchemaReconciliation {
         DataType type;
         boolean nullable;
         final StoragePath firstSeenIn;
+        /**
+         * The union of the element fields, by name, with their joined types, while every file that has the column has
+         * it as a list of structs. {@code null} once a file has it as anything else, or once the union alone is wider
+         * than the cap allows any column: the unified column then describes no element.
+         */
+        @Nullable
+        Map<String, DataType> elementFields;
 
         MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
             this.type = type;
             this.nullable = nullable;
             this.firstSeenIn = firstSeenIn;
         }
+
+        /**
+         * Folds one file's description of the column into {@link #elementFields}. Element field types join as column
+         * types do, but reconciliation reports nothing about them, so a query that does not expand the column sees the
+         * same warnings whether or not its files describe element fields. The scratch held here is bounded by the
+         * element fields of the file schemas, which the caller already holds.
+         */
+        void mergeElementFields(DatasetField fileColumn, int maxFields) {
+            if (elementFields == null) {
+                return;
+            }
+            if (isListOfStructs(fileColumn) == false) {
+                elementFields = null;
+                return;
+            }
+            for (DatasetField field : fileColumn.children().values()) {
+                elementFields.merge(field.name(), field.dataType(), TypeWidening::join);
+            }
+            // The column itself takes one column of the cap, so a union this wide can never be kept.
+            if (elementFields.size() >= maxFields) {
+                elementFields = null;
+            }
+        }
+    }
+
+    /** A list of structs whose element fields a file describes, which is the only column that has children. */
+    private static boolean isListOfStructs(DatasetField column) {
+        return column.dataType() == DataType.UNSUPPORTED && column.children().isEmpty() == false;
     }
 
     private static boolean isStringType(DataType type) {

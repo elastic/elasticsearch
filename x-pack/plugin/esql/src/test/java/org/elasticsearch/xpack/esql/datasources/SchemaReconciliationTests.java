@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
@@ -1902,6 +1903,323 @@ public class SchemaReconciliationTests extends ESTestCase {
             );
             assertThat(e.getMessage(), containsString("per-file read schemas"));
         }
+    }
+
+    // === Element fields of a list of structs ===
+
+    /** Under union_by_name a list of structs in every file keeps the union of its element fields, by name. */
+    public void testUnionByNameKeepsChildrenOfACollectionInEveryFile() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(attr("id", DataType.LONG), items(element("sku", DataType.KEYWORD), element("qty", DataType.LONG)))),
+            f2,
+            meta(List.of(attr("id", DataType.LONG), items(element("sku", DataType.KEYWORD), element("price", DataType.DOUBLE))))
+        );
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        DatasetField unified = column(result, "items");
+        assertThat(unified.dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(
+            unified.children(),
+            equalTo(
+                Map.of(
+                    "sku",
+                    DatasetField.value("sku", DataType.KEYWORD, true),
+                    "qty",
+                    DatasetField.value("qty", DataType.LONG, true),
+                    "price",
+                    DatasetField.value("price", DataType.DOUBLE, true)
+                )
+            )
+        );
+    }
+
+    /** An element field's type is the join of its files' types, the rule columns use, and no warning says so. */
+    public void testUnionByNameJoinsChildTypes() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(items(element("a", DataType.INTEGER), element("b", DataType.LONG)))),
+            f2,
+            meta(List.of(items(element("a", DataType.LONG), element("b", DataType.KEYWORD))))
+        );
+        List<String> warnings = new ArrayList<>();
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, warnings::add);
+
+        Map<String, DatasetField> children = column(result, "items").children();
+        assertThat(children.get("a").dataType(), equalTo(DataType.LONG));
+        assertThat(children.get("b").dataType(), equalTo(DataType.KEYWORD));
+        assertEquals(List.of(), warnings);
+        assertNoResponseWarnings();
+    }
+
+    /** Every element field of the unified column is nullable, including one a file does not carry. */
+    public void testUnionByNameChildMissingInAFileIsNullable() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(items(DatasetField.value("sku", DataType.KEYWORD, false), DatasetField.value("qty", DataType.LONG, false)))),
+            f2,
+            meta(List.of(items(DatasetField.value("sku", DataType.KEYWORD, false))))
+        );
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        Map<String, DatasetField> children = column(result, "items").children();
+        assertThat(children.keySet(), equalTo(Set.of("sku", "qty")));
+        for (DatasetField child : children.values()) {
+            assertTrue("[" + child + "] is nullable", child.nullable());
+        }
+    }
+
+    /**
+     * A column that is a list of structs in one file and keyword in another reconciles exactly as it did before element
+     * fields were described, in either file order: keyword, no children, the same warning.
+     */
+    public void testUnionByNameCollectionInOneFileKeywordInAnotherIsUnchanged() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        DatasetField collection = items(element("sku", DataType.KEYWORD));
+        DatasetField keyword = datasetColumn("items", DataType.KEYWORD, true);
+        for (boolean collectionFirst : new boolean[] { true, false }) {
+            List<String> warnings = new ArrayList<>();
+            SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(
+                orderedMap(
+                    f1,
+                    meta(List.of(collectionFirst ? collection : keyword)),
+                    f2,
+                    meta(List.of(collectionFirst ? keyword : collection))
+                ),
+                warnings::add
+            );
+
+            DatasetField unified = column(result, "items");
+            assertThat(unified.dataType(), equalTo(DataType.KEYWORD));
+            assertThat(unified.children(), equalTo(Map.of()));
+            String collectionFile = collectionFirst ? "f1.parquet" : "f2.parquet";
+            String keywordFile = collectionFirst ? "f2.parquet" : "f1.parquet";
+            assertEquals(
+                List.of(
+                    "Columns whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
+                    "column [items]: "
+                        + (collectionFirst
+                            ? collectionFile + " (unsupported), " + keywordFile + " (keyword); types [unsupported, keyword]"
+                            : keywordFile + " (keyword), " + collectionFile + " (unsupported); types [keyword, unsupported]")
+                ),
+                warnings
+            );
+        }
+    }
+
+    /** A file that does not have the column does not stop the files that have it from describing its element fields. */
+    public void testUnionByNameFileWithoutTheColumnKeepsChildren() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(attr("id", DataType.LONG))),
+            f2,
+            meta(List.of(attr("id", DataType.LONG), items(element("sku", DataType.KEYWORD))))
+        );
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        DatasetField unified = column(result, "items");
+        assertTrue(unified.nullable());
+        assertThat(unified.children(), equalTo(Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true))));
+        assertThat(result.perFileInfo().get(f1).mapping().localIndex(1), equalTo(-1));
+    }
+
+    /**
+     * Element fields count toward the width cap but never refuse the merge. A list of structs whose element fields do
+     * not fit, after the columns and the element fields of the lists before it, is left without them; so is one whose
+     * element fields alone are wider than the cap.
+     */
+    public void testUnionByNameChildrenPastTheWidthCapLeaveTheColumnChildless() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(attr("id", DataType.LONG), items(element("a", DataType.LONG), element("b", DataType.LONG)))),
+            f2,
+            meta(List.of(attr("id", DataType.LONG), listOfStructs("other", element("c", DataType.LONG), element("d", DataType.LONG))))
+        );
+
+        // Three columns, then items' two element fields fit at five, and other's two would make seven.
+        SchemaReconciliation.Result atFive = SchemaReconciliation.reconcileUnionByName(
+            metadata,
+            WarningSinks.FAILING,
+            new SchemaInterner(null, 0),
+            5
+        );
+        assertThat(names(atFive), equalTo(List.of("id", "items", "other")));
+        assertThat(column(atFive, "items").children().keySet(), equalTo(Set.of("a", "b")));
+        assertThat(column(atFive, "other").children(), equalTo(Map.of()));
+
+        SchemaReconciliation.Result atThree = SchemaReconciliation.reconcileUnionByName(
+            metadata,
+            WarningSinks.FAILING,
+            new SchemaInterner(null, 0),
+            3
+        );
+        assertThat(names(atThree), equalTo(List.of("id", "items", "other")));
+        assertThat(column(atThree, "items").children(), equalTo(Map.of()));
+        assertThat(column(atThree, "other").children(), equalTo(Map.of()));
+
+        // items' element fields alone take the whole cap of two, so it can never keep them, whatever else fits.
+        SchemaReconciliation.Result alone = SchemaReconciliation.reconcileUnionByName(
+            orderedMap(f1, meta(List.of(items(element("a", DataType.LONG)))), f2, meta(List.of(items(element("b", DataType.LONG))))),
+            WarningSinks.FAILING,
+            new SchemaInterner(null, 0),
+            2
+        );
+        assertThat(column(alone, "items").children(), equalTo(Map.of()));
+    }
+
+    /**
+     * Under strict the reference file's element fields pass through, and element fields that differ between files are
+     * not a mismatch: only top-level types are compared.
+     */
+    public void testStrictKeepsReferenceChildrenAndIgnoresChildDifferences() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        DatasetField reference = items(element("a", DataType.LONG));
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(attr("id", DataType.LONG), reference)),
+            f2,
+            meta(List.of(attr("id", DataType.LONG), items(element("b", DataType.KEYWORD))))
+        );
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileStrict(f1, metadata);
+
+        assertThat(column(result, "items").children(), equalTo(reference.children()));
+    }
+
+    /**
+     * The same files with their element fields stripped reconcile to the same columns, per-file mappings and warnings,
+     * under union_by_name at any width cap and under strict. Element fields add to the unified schema and change
+     * nothing a query that does not expand them can see.
+     */
+    public void testTopLevelSchemaIsIdenticalWithAndWithoutChildren() {
+        StoragePath f1 = path("s3://b/d/f1.parquet");
+        StoragePath f2 = path("s3://b/d/f2.parquet");
+        StoragePath f3 = path("s3://b/d/f3.parquet");
+        Map<StoragePath, SourceMetadata> withChildren = new LinkedHashMap<>();
+        withChildren.put(
+            f1,
+            meta(
+                List.of(
+                    attr("id", DataType.INTEGER),
+                    items(element("sku", DataType.KEYWORD), element("qty", DataType.INTEGER)),
+                    listOfStructs("tags", element("t", DataType.KEYWORD))
+                )
+            )
+        );
+        withChildren.put(
+            f2,
+            meta(
+                List.of(
+                    attrNullable("id", DataType.LONG, Nullability.TRUE),
+                    items(element("sku", DataType.KEYWORD), element("price", DataType.DOUBLE)),
+                    datasetColumn("tags", DataType.KEYWORD, true),
+                    attr("extra", DataType.DOUBLE)
+                )
+            )
+        );
+        withChildren.put(f3, meta(List.of(items(element("qty", DataType.KEYWORD)), attr("extra", DataType.LONG))));
+        Map<StoragePath, SourceMetadata> stripped = new LinkedHashMap<>();
+        for (Map.Entry<StoragePath, SourceMetadata> e : withChildren.entrySet()) {
+            List<DatasetField> columns = new ArrayList<>();
+            for (DatasetField column : e.getValue().schema()) {
+                columns.add(DatasetField.value(column.name(), column.dataType(), column.nullable()));
+            }
+            stripped.put(e.getKey(), meta(columns));
+        }
+
+        for (int maxFields : new int[] { Integer.MAX_VALUE, 7, 6, 4 }) {
+            List<String> warningsWith = new ArrayList<>();
+            List<String> warningsWithout = new ArrayList<>();
+            SchemaReconciliation.Result with = SchemaReconciliation.reconcileUnionByName(
+                withChildren,
+                warningsWith::add,
+                new SchemaInterner(null, 0),
+                maxFields
+            );
+            SchemaReconciliation.Result without = SchemaReconciliation.reconcileUnionByName(
+                stripped,
+                warningsWithout::add,
+                new SchemaInterner(null, 0),
+                maxFields
+            );
+            assertSameTopLevel(without, with);
+            assertFalse("the fixture warns, so the comparison covers warnings", warningsWithout.isEmpty());
+            assertEquals(warningsWithout, warningsWith);
+        }
+        assertTrue(
+            "the uncapped union describes element fields",
+            column(SchemaReconciliation.reconcileUnionByName(withChildren, warning -> {}), "items").children().isEmpty() == false
+        );
+
+        Map<StoragePath, SourceMetadata> strictWith = orderedMap(f1, withChildren.get(f1), f3, meta(withChildren.get(f1).schema()));
+        Map<StoragePath, SourceMetadata> strictWithout = orderedMap(f1, stripped.get(f1), f3, meta(stripped.get(f1).schema()));
+        assertSameTopLevel(SchemaReconciliation.reconcileStrict(f1, strictWithout), SchemaReconciliation.reconcileStrict(f1, strictWith));
+    }
+
+    private static void assertSameTopLevel(SchemaReconciliation.Result expected, SchemaReconciliation.Result actual) {
+        assertEquals(topLevel(expected.unifiedSchema().attributes()), topLevel(actual.unifiedSchema().attributes()));
+        assertEquals(expected.perFileInfo().keySet(), actual.perFileInfo().keySet());
+        for (Map.Entry<StoragePath, SchemaReconciliation.FileSchemaInfo> e : expected.perFileInfo().entrySet()) {
+            SchemaReconciliation.FileSchemaInfo other = actual.perFileInfo().get(e.getKey());
+            assertEquals(topLevel(e.getValue().fileSchema().attributes()), topLevel(other.fileSchema().attributes()));
+            assertEquals(e.getValue().mapping(), other.mapping());
+            assertEquals(e.getValue().inferredTypes(), other.inferredTypes());
+        }
+    }
+
+    /** Name, type and nullability of each column, in order. */
+    private static List<String> topLevel(List<DatasetField> columns) {
+        List<String> described = new ArrayList<>(columns.size());
+        for (DatasetField column : columns) {
+            described.add(column.name() + ":" + column.dataType().typeName() + ":" + column.nullable());
+        }
+        return described;
+    }
+
+    private static List<String> names(SchemaReconciliation.Result result) {
+        return topLevel(result.unifiedSchema().attributes()).stream().map(c -> c.substring(0, c.indexOf(':'))).toList();
+    }
+
+    private static DatasetField column(SchemaReconciliation.Result result, String name) {
+        for (DatasetField column : result.unifiedSchema()) {
+            if (column.name().equals(name)) {
+                return column;
+            }
+        }
+        throw new AssertionError("no column [" + name + "] in " + result.unifiedSchema());
+    }
+
+    /** A nullable list of structs named {@code items}, as the Parquet reader describes one. */
+    private static DatasetField items(DatasetField... elementFields) {
+        return listOfStructs("items", elementFields);
+    }
+
+    private static DatasetField listOfStructs(String name, DatasetField... elementFields) {
+        Map<String, DatasetField> children = new LinkedHashMap<>();
+        for (DatasetField field : elementFields) {
+            children.put(field.name(), field);
+        }
+        return new DatasetField(name, DataType.UNSUPPORTED, true, children);
+    }
+
+    private static DatasetField element(String name, DataType type) {
+        return DatasetField.value(name, type, true);
     }
 
     private static ExternalSchema listColumnSchema(Map<String, DatasetField> children) {

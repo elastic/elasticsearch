@@ -103,9 +103,11 @@ import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.junit.Before;
 
@@ -148,6 +150,8 @@ import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -943,6 +947,112 @@ public class ExternalSourceResolverTests extends ESTestCase {
         capped.put("schema_max_fields", 4);
         ExternalSourceResolution atCap = resolveMultiFileWithConfig(DECLARED_GLOB, schemasByPath, listing, capped);
         assertEquals(4, soleResolvedSource(atCap, DECLARED_GLOB).metadata().schema().size());
+    }
+
+    /**
+     * The element fields of a list of structs reach the relation the analyzer binds, under every schema resolution,
+     * through a Hive layout whose partition key shadows a file column, so the step that drops shadowed columns runs.
+     * Under union_by_name the files' element fields are merged; the other modes take one file's, which is the same here.
+     */
+    public void testElementFieldsOfAListOfStructsReachTheAnalyzedRelation() throws Exception {
+        String glob = "s3://bucket/data/year=*/*.parquet";
+        String first = "s3://bucket/data/year=2023/file1.parquet";
+        String second = "s3://bucket/data/year=2024/file2.parquet";
+        List<StorageEntry> listing = List.of(entry(first, 100), entry(second, 100));
+        DatasetField skuQty = listOfStructs("items", "sku", DataType.KEYWORD, "qty", DataType.LONG);
+        for (FormatReader.SchemaResolution mode : FormatReader.SchemaResolution.values()) {
+            boolean merges = mode == FormatReader.SchemaResolution.UNION_BY_NAME;
+            DatasetField secondItems = merges ? listOfStructs("items", "sku", DataType.KEYWORD, "price", DataType.DOUBLE) : skuQty;
+            Map<String, List<DatasetField>> schemasByPath = Map.of(
+                first,
+                List.of(attr("year", DataType.KEYWORD), attr("id", DataType.LONG), skuQty),
+                second,
+                List.of(attr("year", DataType.KEYWORD), attr("id", DataType.LONG), secondItems)
+            );
+            Map<String, Object> config = configFor(mode);
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(
+                resolveMultiFileWithConfig(glob, schemasByPath, listing, config),
+                glob
+            );
+
+            DatasetField items = analyzedColumn(glob, config, resolved, "items");
+            assertEquals(mode.name(), DataType.UNSUPPORTED, items.dataType());
+            assertEquals(mode.name(), merges ? Set.of("sku", "qty", "price") : Set.of("sku", "qty"), items.children().keySet());
+            assertEquals(mode.name(), DataType.KEYWORD, items.children().get("sku").dataType());
+        }
+    }
+
+    /** A declared mapping retypes the columns it names; an undeclared list of structs keeps its element fields. */
+    public void testElementFieldsOfAnUndeclaredListOfStructsSurviveTheDeclaredOverlay() throws Exception {
+        String first = "s3://bucket/data/file1.parquet";
+        String second = "s3://bucket/data/file2.parquet";
+        Map<String, List<DatasetField>> schemasByPath = Map.of(
+            first,
+            List.of(attr("id", DataType.INTEGER), listOfStructs("items", "sku", DataType.KEYWORD, "qty", DataType.LONG)),
+            second,
+            List.of(attr("id", DataType.INTEGER), listOfStructs("items", "sku", DataType.KEYWORD, "qty", DataType.INTEGER))
+        );
+        Map<String, List<StorageEntry>> listingsByPrefix = Map.of(
+            StoragePath.of(DECLARED_GLOB).patternPrefix().toString(),
+            List.of(entry(first, 100), entry(second, 100))
+        );
+        Map<String, DatasetFieldMapping> properties = Map.of("id", new DatasetFieldMapping("long", null));
+        DatasetMapping mapping = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, properties));
+        Map<String, Object> config = configFor(FormatReader.SchemaResolution.UNION_BY_NAME);
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(
+            createResolver(schemasByPath, listingsByPrefix),
+            List.of(DECLARED_GLOB),
+            Map.of(DECLARED_GLOB, new HashMap<>(config)),
+            null,
+            Map.of(DECLARED_GLOB, mapping),
+            null,
+            future
+        );
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), DECLARED_GLOB);
+
+        assertEquals(DataType.LONG, analyzedColumn(DECLARED_GLOB, config, resolved, "id").dataType());
+        DatasetField items = analyzedColumn(DECLARED_GLOB, config, resolved, "items");
+        assertEquals(Set.of("sku", "qty"), items.children().keySet());
+        assertEquals(DataType.LONG, items.children().get("qty").dataType());
+    }
+
+    /**
+     * Binds {@code resolved} as the analyzer does for a relation over {@code path} and returns the bound relation's
+     * schema column {@code name}.
+     */
+    private static DatasetField analyzedColumn(
+        String path,
+        Map<String, Object> config,
+        ExternalSourceResolution.ResolvedSource resolved,
+        String name
+    ) {
+        ExternalSourceResolution resolution = new ExternalSourceResolution(Map.of(new ExternalSourceSpec(path, config), resolved));
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales | LIMIT 10")
+            .transformUp(
+                UnresolvedRelation.class,
+                r -> new UnresolvedExternalRelation(r.source(), Literal.keyword(r.source(), path), config)
+            );
+        LogicalPlan analyzed = analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
+        List<ExternalRelation> relations = new ArrayList<>();
+        analyzed.forEachDown(ExternalRelation.class, relations::add);
+        assertEquals(1, relations.size());
+        for (DatasetField field : relations.getFirst().metadata().schema()) {
+            if (field.name().equals(name)) {
+                return field;
+            }
+        }
+        throw new AssertionError("no column [" + name + "] in " + relations.getFirst().metadata().schema());
+    }
+
+    /** A nullable list of structs with two element fields, as the Parquet reader describes one. */
+    private static DatasetField listOfStructs(String name, String a, DataType aType, String b, DataType bType) {
+        return new DatasetField(
+            name,
+            DataType.UNSUPPORTED,
+            true,
+            Map.of(a, DatasetField.value(a, aType, true), b, DatasetField.value(b, bType, true))
+        );
     }
 
     /**

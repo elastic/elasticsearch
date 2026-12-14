@@ -128,6 +128,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
+import org.elasticsearch.xpack.esql.datasources.DatasetSourceFunction;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FederationLicense;
@@ -658,14 +659,6 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             services.client(),
             services.crossProjectModeDecider()
         );
-        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
-        // registry acquiring one on every function's behalf.
-        SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
-            new SourceFunctionRegistry(sourceFunctions(), snapshotSourceFunctions()),
-            services.threadPool().executor(ThreadPool.Names.SEARCH),
-            services.threadPool().getThreadContext(),
-            viewResolver::viewsNamedIn
-        );
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
         capabilities.set(EsqlCapabilities.capabilities(functionRegistry, false));
 
@@ -749,6 +742,23 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 }
             });
         }
+        DatasetService datasetService = new DatasetService(
+            services.clusterService(),
+            crudValidators,
+            dataSourceModule.externalSourceMetrics()
+        );
+        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
+        // registry acquiring one on every function's behalf.
+        List<SourceFunction> released = new ArrayList<>(sourceFunctions());
+        if (DatasetSourceFunction.FEATURE_FLAG.isEnabled() && Federation.isAvailable(settings)) {
+            released.add(new DatasetSourceFunction(datasetService.definitionValidator(), new FederationLicense(this::getLicenseState)));
+        }
+        SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(released, snapshotSourceFunctions()),
+            services.threadPool().executor(ThreadPool.Names.SEARCH),
+            services.threadPool().getThreadContext(),
+            viewResolver::viewsNamedIn
+        );
         Set<String> secretNames = new HashSet<>();
         allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));
         this.dataSourceSecretSettingNames = Set.copyOf(secretNames);
@@ -815,7 +825,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new MlAnomaliesView(viewService),
             new FederationLicense(this::getLicenseState),
             dataSourceService,
-            new DatasetService(services.clusterService(), crudValidators, dataSourceModule.externalSourceMetrics()),
+            datasetService,
             inventoryCounters,
             inventoryMetrics,
             new PluginComponentBinding<>(QueryMetricsListener.class, collector),

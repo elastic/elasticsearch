@@ -2864,6 +2864,23 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /**
+     * A read that charged the leader's header names and then fails before the iterator is handed over, here because the
+     * executor throws on the first segment it is given, refunds the charge itself: nobody holds an iterator to close.
+     */
+    public void testLeaderHeaderColumnsAreRefundedWhenTheReadFailsBeforeHandOver() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        Executor throwing = task -> { throw new IllegalStateException("executor refused the segment"); };
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), throwing, breaker)
+        );
+        assertEquals("executor refused the segment", e.getMessage());
+        assertEquals("the header was read, so the charge was made", 1, reader.headerReadsOf.size());
+        assertEquals(0L, breaker.getUsed());
+    }
+
     private static CloseableIterator<Page> readWithHeaderBreaker(
         HeaderReadingLineReader reader,
         StorageObject obj,

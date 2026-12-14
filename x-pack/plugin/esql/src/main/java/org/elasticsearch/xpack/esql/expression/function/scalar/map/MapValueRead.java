@@ -45,8 +45,9 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * does: a child that some rows lack is not an error.
  * <p>
  * How the child is read depends on the type of the map. For a {@code flattened} value it is parsed out of the value. Where the map
- * is a field of an index, a data node can read the child from the index instead, without the rest of the map. That is an
- * optimization of this expression and gives the same result.
+ * is a field of an index, a data node reads the child from the index instead, without the rest of the map, see
+ * {@link org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyRead}. That is an optimization of this
+ * expression and gives the same result.
  */
 public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(

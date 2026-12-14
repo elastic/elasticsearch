@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -24,11 +25,13 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDenseVector;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
 import org.elasticsearch.xpack.esql.expression.function.vector.DotProduct;
@@ -37,7 +40,9 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
@@ -59,6 +64,7 @@ import java.util.Map;
 import static org.elasticsearch.test.TransportVersionUtils.randomVersionSupporting;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -864,6 +870,75 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             as(input.field(), FunctionEsField.class).functionConfig().function(),
             is(BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD)
         );
+    }
+
+    // ---- the read of a key from a flattened field (MapValueRead), which a data node lowers to a field_extract ----
+
+    public void testMapValueReadInEvalIsLoadedAsAKey() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | EVAL h = field_extract(data, "host.name")
+            | SORT id
+            | LIMIT 10
+            | KEEP h
+            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
+        assertThat("the read of a key should be loaded as the key, without the rest of the field", pushed, hasSize(1));
+        assertNoMapValueRead(plan);
+        assertResolved(plan);
+    }
+
+    public void testMapValueReadInWhereIsLoadedAsAKey() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        // LENGTH has no query, so the filter stays in the compute engine and reads the key
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | WHERE LENGTH(field_extract(data, "host.name")) > 1
+            | KEEP id
+            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        List<FieldAttribute> pushed = findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD);
+        assertThat(pushed, hasSize(1));
+        assertNotNull("the filter stays in the compute engine", findFirst(plan, FilterExec.class));
+        assertNoMapValueRead(plan);
+    }
+
+    public void testComparisonWithMapValueReadIsPushedToLucene() {
+        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
+        PhysicalPlan plan = flattenedPlannerOptimizer.plan("""
+            FROM test
+            | WHERE field_extract(data, "host.name") == "a"
+            | KEEP id
+            """, PushExpressionsToFieldLoadTests::asMapValueReads, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        EsQueryExec query = findFirst(plan, EsQueryExec.class);
+        assertNotNull("Should find an EsQueryExec", query);
+        assertNotNull("the comparison should be a query on the key", query.query());
+        assertThat(query.query().toString(), containsString("data.host.name"));
+    }
+
+    /**
+     * The analyzed plan with every {@code field_extract} replaced by the {@link MapValueRead} of the same key, as the analyzer
+     * makes it for a name under a map column. No query can write a {@link MapValueRead}.
+     */
+    private static LogicalPlan asMapValueReads(LogicalPlan analyzed) {
+        return analyzed.transformExpressionsDown(
+            FieldExtract.class,
+            extract -> new MapValueRead(
+                extract.source(),
+                extract.children().get(0),
+                BytesRefs.toString(as(extract.children().get(1), Literal.class).value())
+            )
+        );
+    }
+
+    private static void assertNoMapValueRead(PhysicalPlan plan) {
+        List<Expression> reads = new ArrayList<>();
+        plan.forEachExpressionDown(MapValueRead.class, reads::add);
+        plan.forEachExpressionDown(FieldExtract.class, reads::add);
+        assertThat("the read should be part of the field load", reads, hasSize(0));
     }
 
     // ---- field_extract into a full-text function (must fuse the loader but stay a runtime match) ----

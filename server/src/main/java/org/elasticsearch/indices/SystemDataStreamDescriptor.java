@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.indices.system.SystemResourceDescriptor;
 
@@ -64,11 +65,11 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
      * @param description a brief description of what the data stream is used for. Must not be {@code null}
      * @param type the {@link Type} of the data stream which determines how the data stream can be accessed. Must not be {@code null}
      * @param composableIndexTemplate the {@link ComposableIndexTemplate} that contains the mappings and settings for the data stream.
-     *                                Required for managed types, must be {@code null} for unmanaged types
+     *                                Must not be {@code null} for managed types, and must be {@code null} for unmanaged types
      * @param componentTemplates a map that contains {@link ComponentTemplate} instances corresponding to those references in the
      *                           {@link ComposableIndexTemplate}. Must be empty for unmanaged types
      * @param allowedElasticProductOrigins a list of product origin values that are allowed to access this data stream if the
-     *                                     type is {@link Type#EXTERNAL}. Must not be {@code null}
+     *                                     type is {@link Type#isExternal() external}. Must not be {@code null}
      * @param origin specifies the origin to use when creating or updating the data stream
      * @param executorNames thread pools that should be used for operations on the system data stream
      */
@@ -93,10 +94,8 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
         this.type = Objects.requireNonNull(type, "type must be specified");
         if (type.isManaged()) {
             Objects.requireNonNull(composableIndexTemplate, "composableIndexTemplate must be provided");
-        } else {
-            assert composableIndexTemplate == null : "Unmanaged data stream descriptors should not have a composable index template";
-            assert componentTemplates == null || componentTemplates.isEmpty()
-                : "Unmanaged data stream descriptors should not have component templates";
+        } else if (composableIndexTemplate != null || (componentTemplates != null && componentTemplates.isEmpty() == false)) {
+            throw new IllegalArgumentException("Unmanaged system data stream with templates is not a valid combination");
         }
         this.composableIndexTemplate = composableIndexTemplate;
         this.componentTemplates = componentTemplates == null ? Map.of() : Map.copyOf(componentTemplates);
@@ -147,8 +146,7 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
         return description;
     }
 
-    public ComposableIndexTemplate getComposableIndexTemplate() {
-        assert isAutomaticallyManaged() : "Do not request the template of unmanaged system data stream [" + dataStreamName + "]";
+    public @Nullable ComposableIndexTemplate getComposableIndexTemplate() {
         return composableIndexTemplate;
     }
 
@@ -181,7 +179,6 @@ public class SystemDataStreamDescriptor implements SystemResourceDescriptor {
     }
 
     public Map<String, ComponentTemplate> getComponentTemplates() {
-        assert isAutomaticallyManaged() : "Do not request the templates of unmanaged system data stream [" + dataStreamName + "]";
         return componentTemplates;
     }
 

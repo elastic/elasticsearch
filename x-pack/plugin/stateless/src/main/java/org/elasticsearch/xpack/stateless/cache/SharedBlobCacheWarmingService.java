@@ -1226,6 +1226,7 @@ public class SharedBlobCacheWarmingService {
         if (indexShard.state() == IndexShardState.CLOSED) {
             logger.debug("{} ending the wait on search recovery warming, the shard closed before the wait started", indexShard.shardId());
             recoveryWait.onResponse(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+            return ActionListener.noop();
         }
 
         // warming finishing completes the wait with WARMING_COMPLETE, unless something else did first; warming failures propagate (after

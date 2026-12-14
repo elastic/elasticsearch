@@ -21,7 +21,6 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
@@ -68,7 +67,8 @@ public final class ReindexSettings {
     /**
      * Roughly the most bytes a worker puts into one bulk request. A search page that would build a bigger bulk is split into several, and a
      * single document over the value goes in a bulk of its own. The default of {@code -1} means no splitting. A project value overrides the
-     * cluster-wide one, and both are capped at half the coordinating indexing pressure limit.
+     * cluster-wide one. Nothing stops an operator setting this above what a node's coordinating indexing pressure limit admits, and such
+     * a bulk is never accepted, so choose it with the smallest nodes in mind.
      */
     public static final Setting<ByteSizeValue> REINDEX_BULK_MAX_SIZE_SETTING = Setting.byteSizeSetting(
         REINDEX_BULK_MAX_SIZE_SETTING_KEY,
@@ -96,7 +96,6 @@ public final class ReindexSettings {
 
     private volatile TimeValue pitKeepAlive;
     private volatile long memoryAccountingThresholdInBytes;
-    private final long ceilingInBytes;
     private volatile long clusterBulkMaxSizeInBytes;
     @Nullable
     private final ClusterService clusterService;
@@ -105,7 +104,7 @@ public final class ReindexSettings {
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * Pages are never split, with no ceiling, no watch and no project, so enrich reindex ({@code TransportEnrichReindexAction})
+     * Pages are never split, with no watch and no project, so enrich reindex ({@code TransportEnrichReindexAction})
      * ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
      */
     public ReindexSettings() {
@@ -114,7 +113,6 @@ public final class ReindexSettings {
         // This uses the static default and skips dynamic updates.
         this.pitKeepAlive = REINDEX_PIT_KEEP_ALIVE_SETTING.get(Settings.EMPTY);
         this.memoryAccountingThresholdInBytes = REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.EMPTY).getBytes();
-        this.ceilingInBytes = Long.MAX_VALUE;
         this.clusterBulkMaxSizeInBytes = NO_SPLITTING;
         this.clusterService = null;
         this.projectResolver = null;
@@ -122,10 +120,9 @@ public final class ReindexSettings {
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
-     * Pages are never split, with no ceiling and no project, like {@link #ReindexSettings()}.
+     * Pages are never split, with no project, like {@link #ReindexSettings()}.
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
-        this.ceilingInBytes = Long.MAX_VALUE;
         this.clusterBulkMaxSizeInBytes = NO_SPLITTING;
         this.clusterService = null;
         this.projectResolver = null;
@@ -135,13 +132,11 @@ public final class ReindexSettings {
 
     /**
      * Also watches the cluster-wide {@link #REINDEX_BULK_MAX_SIZE_SETTING}. {@link #bulkMaxSizeForCurrentProject()} reads a project
-     * value from the cluster state of {@code clusterService}, and caps whichever value applies at half of the coordinating limit of
-     * {@code indexingPressure}.
+     * value from the cluster state of {@code clusterService}.
      */
-    public ReindexSettings(ClusterService clusterService, IndexingPressure indexingPressure, ProjectResolver projectResolver) {
+    public ReindexSettings(ClusterService clusterService, ProjectResolver projectResolver) {
         this.clusterService = Objects.requireNonNull(clusterService, "clusterService");
         this.projectResolver = Objects.requireNonNull(projectResolver, "projectResolver");
-        this.ceilingInBytes = indexingPressure.coordinatingLimit() / 2;
         ClusterSettings clusterSettings = clusterService.getClusterSettings();
         clusterSettings.initializeAndWatch(REINDEX_PIT_KEEP_ALIVE_SETTING, this::setPitKeepAlive);
         clusterSettings.initializeAndWatch(REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING, this::setMemoryAccountingThreshold);
@@ -173,11 +168,15 @@ public final class ReindexSettings {
     /**
      * Binds the project of the calling thread, so the returned supplier can be read later from a thread that has no project context.
      * Must be called on the thread that carries the request's project. When the project can't be resolved the supplier uses the
-     * cluster-wide value. The setting is read on each call so a change reaches a job that is already running.
+     * cluster-wide value. The setting is read on each call so a change reaches a job that is already running. A project value wins over
+     * the cluster-wide one, and a configured {@code -1} gives {@link Long#MAX_VALUE} so that a page is never split.
      */
     public LongSupplier bulkMaxSizeForCurrentProject() {
         final ProjectId projectId = currentProjectId();
-        return () -> bulkMaxSizeInBytes(projectId);
+        return () -> {
+            long configured = settingValueInBytes(projectId);
+            return configured == NO_SPLITTING ? Long.MAX_VALUE : configured;
+        };
     }
 
     @Nullable
@@ -195,22 +194,6 @@ public final class ReindexSettings {
 
     private void setClusterBulkMaxSize(ByteSizeValue bulkMaxSize) {
         this.clusterBulkMaxSizeInBytes = bulkMaxSize.getBytes();
-    }
-
-    /**
-     * The configured size, capped at the ceiling. A project value wins over the cluster-wide one, and a configured {@code -1} gives
-     * {@link Long#MAX_VALUE} so that a page is never split and the ceiling doesn't apply.
-     */
-    private long bulkMaxSizeInBytes(@Nullable ProjectId projectId) {
-        long configured = settingValueInBytes(projectId);
-        if (configured == NO_SPLITTING) {
-            return Long.MAX_VALUE;
-        }
-        if (configured > ceilingInBytes) {
-            logger.debug("[{}] of [{}] bytes is capped at [{}] bytes", REINDEX_BULK_MAX_SIZE_SETTING.getKey(), configured, ceilingInBytes);
-            return ceilingInBytes;
-        }
-        return configured;
     }
 
     private long settingValueInBytes(@Nullable ProjectId projectId) {

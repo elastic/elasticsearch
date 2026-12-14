@@ -21,7 +21,6 @@ import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -230,37 +229,15 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Assert a size above half of the coordinating limit is capped at that half, whether it is set cluster-wide or for a project.
-     */
-    public void testBulkMaxSizeAboveTheCeilingIsCapped() {
-        ProjectId projectId = randomUniqueProjectId();
-        long ceiling = ByteSizeValue.of(4, ByteSizeUnit.MB).getBytes();
-        Settings tooBig = bulkMaxSize(ByteSizeValue.ofBytes(ceiling + between(1, 1000)));
-        boolean setForProject = randomBoolean();
-        ReindexSettings reindexSettings = reindexSettings(
-            setForProject ? Settings.EMPTY : tooBig,
-            ByteSizeValue.of(8, ByteSizeUnit.MB),
-            TestProjectResolvers.singleProject(projectId)
-        );
-        if (setForProject) {
-            setProjectSettings(projectId, tooBig);
-        }
-
-        assertThat(budgetInBytes(reindexSettings), equalTo(ceiling));
-    }
-
-    /**
      * Assert a project's own value is used instead of the cluster value, and that -1 turns splitting off for that project.
      */
     public void testProjectValueWinsOverClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        long projectValue = clusterValue + between(1, (int) (limit.getBytes() / 4));
+        long clusterValue = randomLongBetween(1, 1L << 30);
+        long projectValue = clusterValue + randomLongBetween(1, 1L << 30);
         boolean projectTurnsSplittingOff = randomBoolean();
         ReindexSettings reindexSettings = reindexSettings(
             bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
             TestProjectResolvers.singleProject(projectId)
         );
         setProjectSettings(
@@ -275,15 +252,14 @@ public class ReindexSettingsTests extends ESTestCase {
      * Assert the cluster value is used whenever the project has no usable value of its own.
      */
     public void testProjectWithoutUsableValueUsesClusterValue() {
-        ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = between(1, (int) (limit.getBytes() / 4));
+        long clusterValue = randomLongBetween(1, 1L << 30);
         Settings cluster = bulkMaxSize(ByteSizeValue.ofBytes(clusterValue));
         ReindexSettings reindexSettings;
         switch (between(0, 3)) {
             case 0 -> {
                 // The project's settings don't mention the bulk size
-                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
+                reindexSettings = reindexSettings(cluster, TestProjectResolvers.singleProject(projectId));
                 setProjectSettings(
                     projectId,
                     Settings.builder().put(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING.getKey(), "1m").build()
@@ -291,15 +267,15 @@ public class ReindexSettingsTests extends ESTestCase {
             }
             case 1 -> {
                 // A single-project cluster resolves to the default project, which has no value of its own
-                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+                reindexSettings = reindexSettings(cluster, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
             }
             case 2 -> {
                 // The calling thread's project can't be resolved
-                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.mustExecuteFirst());
+                reindexSettings = reindexSettings(cluster, TestProjectResolvers.mustExecuteFirst());
             }
             default -> {
                 // The project's value can't be read
-                reindexSettings = reindexSettings(cluster, limit, TestProjectResolvers.singleProject(projectId));
+                reindexSettings = reindexSettings(cluster, TestProjectResolvers.singleProject(projectId));
                 setProjectSettings(
                     projectId,
                     Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), randomFrom("garbage", "-2")).build()
@@ -314,13 +290,11 @@ public class ReindexSettingsTests extends ESTestCase {
      * Assert a change to a project's value, and removing it, reaches a budget that was bound before the change.
      */
     public void testProjectValueChangeAppliesToNextBulk() {
-        ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId projectId = randomUniqueProjectId();
-        long clusterValue = between(1, (int) (limit.getBytes() / 4));
-        long projectValue = clusterValue + between(1, (int) (limit.getBytes() / 4));
+        long clusterValue = randomLongBetween(1, 1L << 30);
+        long projectValue = clusterValue + randomLongBetween(1, 1L << 30);
         ReindexSettings reindexSettings = reindexSettings(
             bulkMaxSize(ByteSizeValue.ofBytes(clusterValue)),
-            limit,
             TestProjectResolvers.singleProject(projectId)
         );
         LongSupplier bulkMaxSize = reindexSettings.bulkMaxSizeForCurrentProject();
@@ -337,13 +311,12 @@ public class ReindexSettingsTests extends ESTestCase {
      * Assert the supplier keeps the project it was created for, because the thread that later reads it may carry a different project.
      */
     public void testBulkMaxSizeStaysBoundToTheProjectItWasCreatedFor() {
-        ByteSizeValue limit = randomCoordinatingLimit();
         ProjectId bound = randomUniqueProjectId();
         ProjectId other = randomUniqueProjectId();
-        long boundValue = between(1, (int) (limit.getBytes() / 4));
-        long otherValue = boundValue + between(1, (int) (limit.getBytes() / 4));
+        long boundValue = randomLongBetween(1, 1L << 30);
+        long otherValue = boundValue + randomLongBetween(1, 1L << 30);
         AtomicReference<ProjectId> current = new AtomicReference<>(bound);
-        ReindexSettings reindexSettings = reindexSettings(Settings.EMPTY, limit, TestProjectResolvers.singleProject(current::get));
+        ReindexSettings reindexSettings = reindexSettings(Settings.EMPTY, TestProjectResolvers.singleProject(current::get));
         setProjectSettings(bound, bulkMaxSize(ByteSizeValue.ofBytes(boundValue)));
         setProjectSettings(other, bulkMaxSize(ByteSizeValue.ofBytes(otherValue)));
 
@@ -365,10 +338,6 @@ public class ReindexSettingsTests extends ESTestCase {
         return reindexSettings.bulkMaxSizeForCurrentProject().getAsLong();
     }
 
-    private static ByteSizeValue randomCoordinatingLimit() {
-        return ByteSizeValue.of(between(2, 64), ByteSizeUnit.MB);
-    }
-
     private ThreadPool threadPool;
     private ClusterService clusterService;
 
@@ -386,10 +355,9 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Creates the settings over a real cluster service, whose state can be changed with {@link #setProjectSettings}. The ceiling is
-     * half of {@code coordinatingLimit}.
+     * Creates the settings over a real cluster service, whose state can be changed with {@link #setProjectSettings}.
      */
-    private ReindexSettings reindexSettings(Settings nodeSettings, ByteSizeValue coordinatingLimit, ProjectResolver projectResolver) {
+    private ReindexSettings reindexSettings(Settings nodeSettings, ProjectResolver projectResolver) {
         ClusterSettings clusterSettings = new ClusterSettings(
             nodeSettings,
             Sets.union(
@@ -402,7 +370,7 @@ public class ReindexSettingsTests extends ESTestCase {
             )
         );
         clusterService = ClusterServiceUtils.createClusterService(threadPool, clusterSettings);
-        return new ReindexSettings(clusterService, indexingPressure(coordinatingLimit), projectResolver);
+        return new ReindexSettings(clusterService, projectResolver);
     }
 
     private void setProjectSettings(ProjectId projectId, Settings settings) {
@@ -417,10 +385,6 @@ public class ReindexSettingsTests extends ESTestCase {
 
     private static Settings bulkMaxSize(ByteSizeValue size) {
         return Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size.getStringRep()).build();
-    }
-
-    private static IndexingPressure indexingPressure(ByteSizeValue coordinatingLimit) {
-        return new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit).build());
     }
 
     private static ClusterSettings clusterSettings(Settings nodeSettings) {

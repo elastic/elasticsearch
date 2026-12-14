@@ -112,7 +112,7 @@ public class ReindexPlugin extends Plugin implements ActionPlugin, ExtensiblePlu
         components.add(
             new PluginComponentBinding<>(ReindexRelocationNodePicker.class, getReindexRelocationNodePicker(services.environment()))
         );
-        components.add(new ReindexSettings(services.clusterService(), services.indexingPressure(), services.projectResolver()));
+        components.add(new ReindexSettings(services.clusterService(), services.projectResolver()));
         if (DiscoveryNode.canContainData(services.environment().settings())) {
             // the .tasks cleanup service only needs to run on data nodes (which are the nodes hosting the primary)
             components.add(

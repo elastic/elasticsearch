@@ -70,7 +70,6 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
-import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.reindex.AbstractBulkByPaginatedSearchRequest;
@@ -3378,11 +3377,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.getClusterSettings()).thenReturn(bulkClusterSettings);
         when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
-        reindexSettings = new ReindexSettings(
-            clusterService,
-            new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), ByteSizeValue.ofGb(1)).build()),
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY
-        );
+        reindexSettings = new ReindexSettings(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
     }
 
     private static Settings bulkSizeSettings(long budgetInBytes) {

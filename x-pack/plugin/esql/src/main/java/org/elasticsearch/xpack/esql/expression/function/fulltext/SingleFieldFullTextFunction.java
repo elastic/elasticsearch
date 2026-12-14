@@ -43,8 +43,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
-import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
@@ -55,7 +53,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -274,18 +271,6 @@ public abstract class SingleFieldFullTextFunction extends FullTextFunction
             super.postAnalysisPlanVerification().accept(plan, failures);
             fieldVerifier(plan, this, field, analysisRegistry, failures);
         };
-    }
-
-    @Override
-    public BiConsumer<LogicalPlan, Failures> postAnalysisPlanVerification(
-        AnalysisRegistry analysisRegistry,
-        QueryPragmas pragmas,
-        EsqlFlags flags,
-        Consumer<String> warnings
-    ) {
-        return postAnalysisPlanVerification(analysisRegistry, pragmas, flags).andThen(
-            (plan, failures) -> warnOnStandardFallback(plan, this, field, warnings)
-        );
     }
 
     @Override

@@ -186,8 +186,8 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /**
      * The column of the expanded rows that reads {@code source}. It is a new {@link ReferenceAttribute} with the type of the child,
      * not the field the {@link EsRelation} reads, so a full-text function over it has no index to search and takes the per-row
-     * runtime search. A {@code text} child carries the name of its mapped analyzer, or none when the analyzer is unknown, which
-     * the search replaces with {@code standard}. Its mapped position gap and search analyzer do not apply to the search.
+     * runtime search. A {@code text} child carries the name of its mapped analyzer, or none when it is unknown. Its mapped position
+     * gap and search analyzer do not apply to the search.
      * These children are their own column: the children whose types conflict across indices and the conversions that the analyzer
      * generates for them, which its type-conflict resolution works on; and children of an unsupported type.
      */
@@ -196,10 +196,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             && child.field() instanceof UnionTypeEsField == false
             && child.field() instanceof TypeConflictedField == false
             && child.field() instanceof UnsupportedEsField == false) {
-            if (child.field() instanceof TextEsField text) {
-                return referenceTo(child, text.analyzerName());
-            }
-            return referenceTo(child, null);
+            return referenceTo(child, child.field() instanceof TextEsField text ? text.analyzerName() : null);
         }
         return source;
     }

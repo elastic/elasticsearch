@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 
 /**
  * Interface implemented by expressions or plans that require validation after query plan analysis,
@@ -79,19 +78,5 @@ public interface PostAnalysisPlanVerificationAware {
         EsqlFlags flags
     ) {
         return postAnalysisPlanVerification(analysisRegistry);
-    }
-
-    /**
-     * Overload that also receives {@code warnings}, which are returned to the user with the response of a query that passes
-     * verification. By default it delegates to {@link #postAnalysisPlanVerification(AnalysisRegistry, QueryPragmas, EsqlFlags)};
-     * implementers that warn about a plan that is valid override this method instead.
-     */
-    default BiConsumer<LogicalPlan, Failures> postAnalysisPlanVerification(
-        AnalysisRegistry analysisRegistry,
-        QueryPragmas pragmas,
-        EsqlFlags flags,
-        Consumer<String> warnings
-    ) {
-        return postAnalysisPlanVerification(analysisRegistry, pragmas, flags);
     }
 }

@@ -189,29 +189,25 @@ public final class HighlightAnalyzers {
     ) {
         TextEsField text = mappingOf(field, fieldMappings);
         if (text != null) {
+            String fallbackReason = switch (text.unknownAnalyzer()) {
+                case NONE -> null;
+                case CONFLICT -> CONFLICT_REASON;
+                case INDEX_LOCAL -> INDEX_LOCAL_REASON;
+                case NOT_REPORTED -> NOT_REPORTED_REASON;
+                case BRANCH_CONFLICT -> BRANCH_CONFLICT_REASON;
+            };
             return mappingAnalyzer(
                 field.name(),
                 Set.of(),
                 text.analyzerName(),
                 text.positionIncrementGap(),
-                fallbackReason(text.unknownAnalyzer()),
+                fallbackReason,
                 analysisRegistry,
                 warnings
             );
         }
         String declared = AnalyzedTextExpression.valuesAnalyzerOf(field);
         return PlannerUtils.resolveAnalyzer(Objects.requireNonNullElse(declared, DEFAULT_ANALYZER_NAME), analysisRegistry);
-    }
-
-    /** Why a text field whose analyzer is unknown is analyzed with {@code standard}, or {@code null} when the analyzer is known. */
-    public static @Nullable String fallbackReason(TextEsField.UnknownAnalyzer unknownAnalyzer) {
-        return switch (unknownAnalyzer) {
-            case NONE -> null;
-            case CONFLICT -> CONFLICT_REASON;
-            case INDEX_LOCAL -> INDEX_LOCAL_REASON;
-            case NOT_REPORTED -> NOT_REPORTED_REASON;
-            case BRANCH_CONFLICT -> BRANCH_CONFLICT_REASON;
-        };
     }
 
     /**

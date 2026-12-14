@@ -26,7 +26,6 @@ import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.ne
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 
 /** Only a bound {@link NestedExpand} is serialized, and it is read back without the name the user wrote. */
@@ -78,13 +77,6 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedExpand("FROM ne_types | NESTED_EXPAND items | KEEP items.small | LIMIT 10"));
-    }
-
-    public void testRoundTripsTheSourceFieldsOfTheExpandedColumns() throws IOException {
-        NestedExpand expand = analyzedExpand("FROM ne_text | NESTED_EXPAND items | LIMIT 10");
-        assertThat(expand.sources(), hasSize(expand.expanded().size()));
-        assertThat(expand.sources().getFirst(), instanceOf(FieldAttribute.class));
-        SerializationTestUtils.assertSerialization(expand);
     }
 
     public void testRoundTripsAChildTheExpansionConverts() throws IOException {

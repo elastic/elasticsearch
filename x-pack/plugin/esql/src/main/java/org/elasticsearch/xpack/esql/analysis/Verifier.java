@@ -610,7 +610,7 @@ public class Verifier {
         List<BiConsumer<LogicalPlan, Failures>> planCheckers = new ArrayList<>();
         Consumer<? super Node<?>> collectPlanCheckers = p -> {
             if (p instanceof PostAnalysisPlanVerificationAware pva) {
-                planCheckers.add(pva.postAnalysisPlanVerification(analysisRegistry, pragmas, flags, warnings));
+                planCheckers.add(pva.postAnalysisPlanVerification(analysisRegistry, pragmas, flags));
             }
         };
         plan.forEachDown(p -> {

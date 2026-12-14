@@ -6986,6 +6986,9 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
             () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | WHERE x IS NOT NULL | STATS c = COUNT(*)"), TIMEOUT).close()
         );
         assertThat(filtered.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+        // COUNT(*) alone reads no column, so the files' row counts still answer it without reading the files.
+        assertThat(firstRowOf("FROM bool_declared_fail_fast | STATS c = COUNT(*)"), equalTo(List.of(4L)));
+        assertThat(documentsReadBy("FROM bool_declared_fail_fast | STATS c = COUNT(*)"), equalTo(0L));
 
         List<String> dropWarnings = collectWarningsContaining("FROM bool_declared_skip_row | STATS c = COUNT(x)", "the query");
         assertThat(dropWarnings, hasItem(containsString("part-b.parquet")));

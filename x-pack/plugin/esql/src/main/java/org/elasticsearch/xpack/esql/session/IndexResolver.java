@@ -1178,9 +1178,12 @@ public class IndexResolver {
         return isObject(fc) || isNested(fc) || holdsKeys(fc);
     }
 
-    /** Whether the field is a nested object that no other nested object holds. */
+    /**
+     * Whether the field is a nested object that no other nested object holds, and so the parent column of a collection. A build that
+     * does not know the nested type yet has no such column.
+     */
     private static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
-        if (isNested(fc) == false) {
+        if (isNested(fc) == false || NESTED.supportedVersion().supportedLocally() == false) {
             return false;
         }
         int dot = fc.name().lastIndexOf('.');

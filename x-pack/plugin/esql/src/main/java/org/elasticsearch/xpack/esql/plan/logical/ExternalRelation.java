@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
@@ -31,6 +32,8 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -266,7 +269,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeGenericValue(metadata.sourceMetadata());
         // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
-            out.writeNamedWriteableCollection(metadata.schema());
+            out.writeNamedWriteableCollection(schemaAttributes());
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
             out.writeOptionalString(datasetName);
@@ -286,6 +289,28 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         } else if (paged) {
             throw new IllegalArgumentException("paged listing is not supported on all nodes in the cluster; retry after the upgrade");
         }
+    }
+
+    /**
+     * {@code metadata.schema()} as the attributes the wire carries. A column the relation outputs is written as that output
+     * attribute, which the stream then writes as a reference to the one already in {@code output}; other columns are written
+     * as they are.
+     */
+    private List<Attribute> schemaAttributes() {
+        Map<String, Attribute> outputByName = new HashMap<>();
+        for (Attribute attribute : output) {
+            outputByName.putIfAbsent(attribute.name(), attribute);
+        }
+        List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
+        for (Attribute column : metadata.schema()) {
+            Attribute same = outputByName.get(column.name());
+            if (same instanceof ReferenceAttribute && same.dataType() == column.dataType() && same.nullable() == column.nullable()) {
+                attributes.add(same);
+            } else {
+                attributes.add(column);
+            }
+        }
+        return attributes;
     }
 
     @Override

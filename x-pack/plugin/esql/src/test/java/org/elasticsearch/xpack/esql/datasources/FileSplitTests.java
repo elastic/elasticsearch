@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
@@ -26,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -273,6 +275,46 @@ public class FileSplitTests extends ESTestCase {
                 deserialized.readSchema().get(i).nullable()
             );
         }
+    }
+
+    /**
+     * Pins the {@code readSchema} wire bytes at the current transport version, so a change to how a column is
+     * written shows up here rather than as a mixed-cluster failure.
+     */
+    public void testReadSchemaWireBytes() throws IOException {
+        List<Attribute> schema = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.KEYWORD, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG, Nullability.FALSE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "c", DataType.DOUBLE, Nullability.TRUE, null, false)
+        );
+        StoragePath path = StoragePath.of("s3://b/f.csv");
+        FileSplit split = FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, schema);
+        String schemaBytes = "01" // a read schema follows
+            + "03" // of three columns
+            + "0161076b6579776f726401" // a, keyword, nullable
+            + "0162046c6f6e6700" // b, long, not nullable
+            + "016306646f75626c6501"; // c, double, nullable
+        // The read schema is written last, where a split without one writes false.
+        String withoutSchema = wireHex(FileSplit.withReadSchema("file", path, 0, 10, ".csv", Map.of(), Map.of(), null, null));
+        String expected = withoutSchema.substring(0, withoutSchema.length() - 2) + schemaBytes;
+
+        assertEquals(expected, wireHex(split));
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(TransportVersion.current());
+        split.writeTo(out);
+        StreamInput in = out.bytes().streamInput();
+        in.setTransportVersion(TransportVersion.current());
+        FileSplit deserialized = new FileSplit(in);
+        assertEquals(List.of("a", "b", "c"), deserialized.readSchema().stream().map(Attribute::name).toList());
+        assertEquals(expected, wireHex(deserialized));
+    }
+
+    private static String wireHex(FileSplit split) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(TransportVersion.current());
+        split.writeTo(out);
+        return HexFormat.of().formatHex(BytesReference.toBytes(out.bytes()));
     }
 
     public void testFrozenPartitionMapIsReusedAndNullsRoundTrip() throws IOException {

@@ -416,6 +416,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final Map<Expression, boolean[]> dictionaryBitmaps;
     private int dictionaryBitmapsRowGroup = -1;
     private long rowsEliminatedByLateMaterialization;
+
+    long rowsEliminatedByLateMaterializationForTests() {
+        return rowsEliminatedByLateMaterialization;
+    }
+
     /**
      * When {@code true}, row-group statistics prove every row in the current row group satisfies
      * the pushed filter, so late materialization is bypassed for this row group: filter
@@ -1868,11 +1873,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return true;
     }
 
-    private static boolean[] classifyPredicateColumns(
-        List<DatasetField> attributes,
-        ColumnInfo[] columnInfos,
-        ParquetPushedExpressions pushed
-    ) {
+    static boolean[] classifyPredicateColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, ParquetPushedExpressions pushed) {
         boolean[] predicate = new boolean[columnInfos.length];
         if (pushed == null) {
             return predicate;
@@ -1886,7 +1887,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return predicate;
     }
 
-    private record EvalStage(List<Expression> expressions, int[] newColumns, int[] requiredColumns) {}
+    record EvalStage(List<Expression> expressions, int[] newColumns, int[] requiredColumns) {}
 
     private record StagedPredicateResult(int[] finalPositions, int finalCount) {}
 
@@ -1894,17 +1895,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private static final int[] EMPTY_INT_ARRAY = new int[0];
 
-    private static boolean needsCastOrWarn(ColumnInfo info) {
+    static boolean needsCastOrWarn(ColumnInfo info) {
         return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
             || ParquetColumnDecoding.decodeCanFailOrWarn(info);
     }
 
     /**
-     * Partitions pushed conjuncts into ordered evaluation stages so non-cast predicates run first
-     * and each deferred scalar cast predicate column narrows survivors before the next cast column
-     * (with {@code DataType.IP} placed last). {@code LIST} predicate columns ({@code maxRepLevel() > 0})
-     * are placed in the eager decode set before the first filter mask so their casts remain
-     * deterministic across batch boundaries.
+     * Partitions pushed conjuncts into a two-phase evaluation schedule:
+     * <ol>
+     *   <li>Phase 1 reproduces the exact parent ({@code canConvertWithoutIp}) schedule over
+     *       {@code P}, keeping every {@code LIST} column referenced by {@code P} in the eager
+     *       decode set before the first mask so parent expressions preserve their stage placement.</li>
+     *   <li>Phase 2 appends newly admitted expressions ({@code N}) strictly after all parent stages
+     *       so no cast or warning column introduced only by {@code N} (scalar or {@code LIST},
+     *       {@code IP} or non-{@code IP}) is decoded before any rejecting parent stage.</li>
+     * </ol>
      *
      * <p>Note on standalone mixed {@code OR} (e.g. {@code (keep == 1 AND src_ip == ...) OR tag == "ok"}):
      * {@code ParquetFilterPushdownSupport} pushes the whole {@code OR} as one top-level conjunct,
@@ -1912,73 +1917,86 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * {@code OR}s are already evaluated in a single cast stage as on {@code main}; do not alter
      * {@code columnNamesOf} without preserving that contract.
      */
-    private static List<EvalStage> buildEvalStages(
+    static List<EvalStage> buildEvalStages(
         List<DatasetField> attributes,
         ColumnInfo[] columnInfos,
         boolean[] isPredicateColumn,
         ParquetPushedExpressions pushed
     ) {
-        boolean anyDeferredScalarCast = false;
-        for (int col = 0; col < columnInfos.length; col++) {
-            ColumnInfo info = columnInfos[col];
-            if (isPredicateColumn[col] && info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
-                anyDeferredScalarCast = true;
-                break;
-            }
-        }
-        if (anyDeferredScalarCast == false) {
-            return List.of();
-        }
-
         Map<String, Integer> predNameToCol = new HashMap<>();
-        boolean[] eagerCol = new boolean[columnInfos.length];
         for (int col = 0; col < columnInfos.length; col++) {
-            if (isPredicateColumn[col] == false) {
-                continue;
-            }
-            predNameToCol.put(attributes.get(col).name(), col);
-            if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
-                eagerCol[col] = true;
+            if (isPredicateColumn[col]) {
+                predNameToCol.put(attributes.get(col).name(), col);
             }
         }
 
-        List<Expression> stage0Exprs = new ArrayList<>();
-        List<Integer> stage0ReqCols = new ArrayList<>();
-        List<ExprCols> nonIpCast = new ArrayList<>();
-        List<ExprCols> ipCast = new ArrayList<>();
+        List<ExprCols> parentExprs = new ArrayList<>();
+        List<ExprCols> newExprs = new ArrayList<>();
+        boolean[] eagerCol = new boolean[columnInfos.length];
         for (Expression expr : pushed.expressions()) {
             Set<String> names = ParquetPushedExpressions.columnNamesOf(expr);
             int[] cols = new int[names.size()];
             int count = 0;
-            boolean touchesScalarCast = false;
-            boolean touchesIp = false;
             for (String name : names) {
                 Integer col = predNameToCol.get(name);
-                if (col == null) {
-                    continue;
-                }
-                cols[count++] = col;
-                ColumnInfo info = columnInfos[col];
-                if (info != null && info.maxRepLevel() == 0 && needsCastOrWarn(info)) {
-                    touchesScalarCast = true;
-                    if (info.esqlType() == DataType.IP) {
-                        touchesIp = true;
-                    }
+                if (col != null) {
+                    cols[count++] = col;
                 }
             }
             if (count < cols.length) {
                 cols = Arrays.copyOf(cols, count);
             }
-            if (touchesScalarCast == false) {
-                stage0Exprs.add(expr);
+            ExprCols entry = new ExprCols(expr, cols);
+            if (ParquetFilterPushdownSupport.canConvertWithoutIp(expr)) {
+                parentExprs.add(entry);
                 for (int col : cols) {
+                    if (columnInfos[col] != null && columnInfos[col].maxRepLevel() > 0) {
+                        eagerCol[col] = true;
+                    }
+                }
+            } else {
+                newExprs.add(entry);
+            }
+        }
+
+        boolean[] deferredCastCol = new boolean[columnInfos.length];
+        boolean anyDeferredCast = false;
+        for (int col = 0; col < columnInfos.length; col++) {
+            ColumnInfo info = columnInfos[col];
+            if (isPredicateColumn[col] && info != null && eagerCol[col] == false && needsCastOrWarn(info)) {
+                deferredCastCol[col] = true;
+                anyDeferredCast = true;
+            }
+        }
+        if (anyDeferredCast == false) {
+            return List.of();
+        }
+
+        List<Expression> stage0Exprs = new ArrayList<>();
+        List<Integer> stage0ReqCols = new ArrayList<>();
+        List<ExprCols> parentNonIpCast = new ArrayList<>();
+        List<ExprCols> parentIpCast = new ArrayList<>();
+        for (ExprCols entry : parentExprs) {
+            boolean touchesDeferredCast = false;
+            boolean touchesIp = false;
+            for (int col : entry.cols()) {
+                if (deferredCastCol[col]) {
+                    touchesDeferredCast = true;
+                    if (columnInfos[col].esqlType() == DataType.IP) {
+                        touchesIp = true;
+                    }
+                }
+            }
+            if (touchesDeferredCast == false) {
+                stage0Exprs.add(entry.expr());
+                for (int col : entry.cols()) {
                     eagerCol[col] = true;
                     stage0ReqCols.add(col);
                 }
             } else if (touchesIp == false) {
-                nonIpCast.add(new ExprCols(expr, cols));
+                parentNonIpCast.add(entry);
             } else {
-                ipCast.add(new ExprCols(expr, cols));
+                parentIpCast.add(entry);
             }
         }
 
@@ -1996,10 +2014,44 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             stages.add(new EvalStage(List.copyOf(stage0Exprs), toSortedUniqueIntArray(eagerCols), toSortedUniqueIntArray(stage0ReqCols)));
             eagerCols.clear();
         }
+        List<ExprCols> parentOrdered = new ArrayList<>(parentNonIpCast.size() + parentIpCast.size());
+        parentOrdered.addAll(parentNonIpCast);
+        parentOrdered.addAll(parentIpCast);
+        appendCastStages(parentOrdered, decoded, eagerCols, stages);
 
-        List<ExprCols> orderedCast = new ArrayList<>(nonIpCast.size() + ipCast.size());
-        orderedCast.addAll(nonIpCast);
-        orderedCast.addAll(ipCast);
+        if (newExprs.isEmpty() == false) {
+            List<ExprCols> newNoNewCast = new ArrayList<>();
+            List<ExprCols> newNonIpCast = new ArrayList<>();
+            List<ExprCols> newIpCast = new ArrayList<>();
+            for (ExprCols entry : newExprs) {
+                boolean introducesCast = false;
+                boolean introducesIp = false;
+                for (int col : entry.cols()) {
+                    if (deferredCastCol[col] && decoded[col] == false) {
+                        introducesCast = true;
+                        if (columnInfos[col].esqlType() == DataType.IP) {
+                            introducesIp = true;
+                        }
+                    }
+                }
+                if (introducesCast == false) {
+                    newNoNewCast.add(entry);
+                } else if (introducesIp == false) {
+                    newNonIpCast.add(entry);
+                } else {
+                    newIpCast.add(entry);
+                }
+            }
+            List<ExprCols> newOrdered = new ArrayList<>(newExprs.size());
+            newOrdered.addAll(newNoNewCast);
+            newOrdered.addAll(newNonIpCast);
+            newOrdered.addAll(newIpCast);
+            appendCastStages(newOrdered, decoded, eagerCols, stages);
+        }
+        return stages;
+    }
+
+    private static void appendCastStages(List<ExprCols> orderedCast, boolean[] decoded, List<Integer> eagerCols, List<EvalStage> stages) {
         boolean[] assigned = new boolean[orderedCast.size()];
         for (int i = 0; i < orderedCast.size(); i++) {
             if (assigned[i]) {
@@ -2030,7 +2082,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             stages.add(new EvalStage(List.copyOf(stageExprs), toSortedUniqueIntArray(newCols), toSortedUniqueIntArray(reqCols)));
         }
-        return stages;
     }
 
     private static boolean allColsDecoded(int[] cols, boolean[] decoded) {
@@ -3002,6 +3053,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 for (int col : stage.newColumns()) {
                     if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                         pageColumnReaders[col].skipRows(rowsToRead);
+                    } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                        ParquetColumnDecoding.skipListValues(listColumnReaders[col], rowsToRead);
                     }
                 }
                 continue;
@@ -3012,8 +3065,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 } else if (positions == null) {
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
-                } else {
+                } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                     blocks[col] = pageColumnReaders[col].readSurvivors(rowsToRead, blockFactory, positions, survivorCount);
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, rowsToRead, positions, survivorCount);
+                } else {
+                    Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
+                    blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
                 }
                 blockSourcePositions[col] = positions;
             }
@@ -4585,6 +4643,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     if (pageColumnReaders[col].lastReadWasBulk()) {
                         bulkDecodedColumns++;
                     }
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, sourceRows, survivorPositions, emitCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
@@ -4862,6 +4922,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
                     blocks[col] = pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
+                } else if (listColumnReaders != null && listColumnReaders[col] != null) {
+                    blocks[col] = readListColumnSurvivorsNoCleanup(col, info, rowsToRead, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
@@ -5001,6 +5063,34 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         ParquetColumnDecoding.skipValues(cr, rowsToRead);
         return blockFactory.newConstantNullBlock(rowsToRead);
+    }
+
+    private Block readListColumnSurvivorsNoCleanup(
+        int colIndex,
+        ColumnInfo info,
+        int rowsToRead,
+        int[] survivorPositions,
+        int survivorCount
+    ) {
+        try {
+            return ParquetColumnDecoding.readListColumnSurvivors(
+                listColumnReaders[colIndex],
+                info,
+                rowsToRead,
+                blockFactory,
+                attributes.get(colIndex).name(),
+                coercionWarnings(),
+                listColumnSink,
+                warningSink,
+                nullListElementWarnings(),
+                survivorPositions,
+                survivorCount
+            );
+        } catch (CircuitBreakingException e) {
+            throw e;
+        } catch (Exception e) {
+            throw wrapColumnReadException(colIndex, e);
+        }
     }
 
     private void validateListColumnsExhausted() {

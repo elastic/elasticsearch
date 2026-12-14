@@ -921,6 +921,11 @@ public class EsqlSession {
             fallback.run();
             return;
         }
+        if (request.unlimitedResults()) {
+            // The full pipeline leaves out the default limit, rejects an unbounded sort and shapes the plan for that.
+            fallback.run();
+            return;
+        }
         if (PlanJsonLog.isEnabled()) {
             // The plan of every stage is logged, and the full pipeline is what goes through all of them.
             fallback.run();

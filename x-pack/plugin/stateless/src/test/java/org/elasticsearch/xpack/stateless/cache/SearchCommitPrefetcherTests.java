@@ -30,6 +30,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.ThreadLocalDirectoryMetricHolder;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -368,6 +369,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 x -> x,
                 threadPool,
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
                 clusterSettings,
                 new SearchCommitPrefetcherDynamicSettings(clusterSettings),
                 SearchCommitPrefetcherMetrics.register(meterRegistry)
@@ -633,6 +635,39 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         }
     }
 
+    /// At most [MergeBlobPrefetchHarness#mergeRegionCap] regions of a merge blob are reserved in the cache and fetched at a time, and
+    /// each held back region starts once an earlier one is fetched.
+    public void testPrefetchMergeBlobHoldsBackRegionsBeyondCap() throws Exception {
+        // more regions than the largest cap, fewer than the cache holds
+        final int numberOfRegions = between(6, 8);
+        final byte[] blob = randomByteArrayOfLength(
+            between((numberOfRegions - 1) * MERGE_BLOB_REGION_SIZE + 1, numberOfRegions * MERGE_BLOB_REGION_SIZE)
+        );
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            final int cap = harness.mergeRegionCap;
+            assertThat(harness.expectedRegionStartOffsets(), hasSize(numberOfRegions));
+            harness.reader.positionsToHold.addAll(harness.expectedRegionStartOffsets());
+
+            final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            assertThat(harness.reader.heldGets.keySet(), hasSize(cap));
+            assertThat("only the regions being fetched are reserved", harness.cachedRegionStartOffsets(), hasSize(cap));
+            assertThat(harness.reader.servedRanges, empty());
+
+            for (int released = 1; released <= numberOfRegions; released++) {
+                assertFalse(future.isDone());
+                harness.reader.releaseHeldGet(randomFrom(harness.reader.heldGets.keySet()));
+                harness.taskQueue.runAllRunnableTasks();
+                assertThat(harness.reader.heldGets.keySet(), hasSize(Math.min(cap, numberOfRegions - released)));
+                assertThat(harness.cachedRegionStartOffsets(), hasSize(Math.min(numberOfRegions, released + cap)));
+            }
+
+            safeGet(future);
+            assertThat(harness.reader.servedRanges, containsInAnyOrder(harness.expectedServedRanges().toArray(ByteRange[]::new)));
+            assertArrayEquals(blob, harness.readCachedBlob());
+        }
+    }
+
     private static final int MERGE_BLOB_REGION_SIZE = ByteSizeValue.ofMb(1).bytesAsInt();
 
     /// A [SearchCommitPrefetcher] on a [DeterministicTaskQueue], backed by a real cache with small regions, prefetching a merge blob
@@ -645,6 +680,8 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         );
         private final ShardId shardId = new ShardId(randomIdentifier(), randomUUID(), between(0, 10));
         private final FileCacheKey cacheKey = new FileCacheKey(shardId, mergeBlob);
+        /// How many regions of merge blobs are fetched at a time
+        private final int mergeRegionCap = between(1, 5);
         private final long blobLength;
         private final InMemoryCacheBlobReader reader;
         /// The blobs the prefetcher asked readers for, all of which must be uploaded
@@ -689,6 +726,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 taskQueue.getThreadPool(),
                 // fetch in the forked thread, so only the fork keeps the listener from completing on the calling thread
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new MergeBlobRegionPrefetchScheduler(mergeRegionCap, taskQueue.getThreadPool(), MeterRegistry.NOOP),
                 clusterSettings,
                 new SearchCommitPrefetcherDynamicSettings(clusterSettings),
                 SearchCommitPrefetcherMetrics.NOOP

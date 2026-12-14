@@ -19,6 +19,7 @@ import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherMetrics;
+import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.reshard.ReshardSearchFilters;
 
@@ -71,6 +72,7 @@ public class SearchEngineHeapBudgetLeakInvariantTests extends AbstractEngineTest
             sharedBlobCacheService,
             clusterSettings,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
             new SearchCommitPrefetcherDynamicSettings(clusterSettings),
             newReaderHeapBreaker(),
             StatelessReaderHeapMetrics.NOOP,

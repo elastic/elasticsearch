@@ -1615,26 +1615,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * raising it is rejected too. Declaring the dataset's columns does not help either: the planner still reads a declared
      * dataset's footer to check the declared types, at this ceiling. So say the file is wider than any Parquet schema the
      * reader supports instead.
-     *
-     * @param countsElementFields whether the fields of list elements counted toward the cap, so a file with fewer columns
-     *                            than the cap is refused; the message then says so
      */
-    static String schemaWidthMessage(int maxFields, boolean countsElementFields) {
-        String counted = countsElementFields ? ", counting the fields of list elements" : "";
+    static String schemaWidthMessage(int maxFields) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
             return "Parquet schema has more than ["
                 + maxFields
-                + "] columns"
-                + counted
-                + ", the most ["
+                + "] columns, the most ["
                 + CONFIG_SCHEMA_MAX_FIELDS
                 + "] allows; the file is wider than any Parquet schema that can be read, even when the dataset declares its columns";
         }
         return "Parquet schema has more than ["
             + maxFields
-            + "] columns"
-            + counted
-            + "; raise [esql.external.schema_max_fields] or the dataset's ["
+            + "] columns; raise [esql.external.schema_max_fields] or the dataset's ["
             + CONFIG_SCHEMA_MAX_FIELDS
             + "] to read a wider schema";
     }
@@ -2924,8 +2916,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * This file's column types, flattened exactly as {@link #metadata} infers them from the same footer, so split
      * discovery can interpret the footer statistics of a file whose types resolution never captured. {@code null}
-     * when the footer has more columns than the schema cap, and without types its statistics are simply left untrusted.
-     * The fields of list elements do not count here, so this can type a file that inference refuses for them.
+     * when the footer is wider than the schema cap: inference would reject that file too, and without types its
+     * statistics are simply left untrusted.
      */
     @Nullable
     private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
@@ -4898,9 +4890,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * (e.g. {@code COALESCE} simplification, {@code IS NULL}/{@code IS NOT NULL} rewriting) to
      * drop legitimate null rows for {@code OPTIONAL} columns.
      *
-     * @param describeElements whether a {@code LIST<STRUCT>} attribute carries its element's fields as children, which
-     *                         then count toward the width cap. Only schema inference needs them; split typing and the
-     *                         read path use the top-level names and types alone.
+     * @param describeElements whether a {@code LIST<STRUCT>} attribute carries its element's fields as children. Only
+     *                         schema inference needs them; split typing and the read path use the top-level names and
+     *                         types alone.
      */
     private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema, boolean describeElements) {
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
@@ -4915,10 +4907,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
-    /** The columns a footer flattens into, and how many of them the width cap counts. */
+    /** The columns a footer flattens into, and how many element fields are described under them. */
     private static final class FlattenedSchema {
         private final List<DatasetField> columns = new ArrayList<>();
-        /** Element fields described under list columns so far; they count toward the width cap with the columns. */
+        /**
+         * Element fields described under list columns so far. They never cause a refusal, which counts columns alone; they
+         * only leave a later list less room to describe its element.
+         */
         private int elementFields;
 
         int width() {
@@ -4976,8 +4971,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     ) {
         // Stop at the cap rather than finish the list: a schema is flattened to one attribute per leaf, so a narrow
         // footer of deeply nested groups can still describe far more columns than it has fields.
-        if (out.width() >= schemaMaxFields) {
-            throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields, out.elementFields > 0));
+        if (out.columns.size() >= schemaMaxFields) {
+            throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields));
         }
         budget.add(dottedPath);
         if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
@@ -4999,7 +4994,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             GroupType element = describeElements ? structListElement(group) : null;
             Map<String, DatasetField> children = Map.of();
             if (element != null) {
-                // The columns the cap leaves for this element's fields once the list column itself is counted.
+                // The fields the cap leaves for this element once the list column itself is counted; past them the list
+                // describes no element rather than refusing a file whose columns fit.
                 int allowance = schemaMaxFields - out.width() - 1;
                 children = describeElement(element, dottedPath, depth, allowance, budget);
             }
@@ -5055,9 +5051,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * The fields of a list's struct element, keyed by their dotted name relative to the element ({@code addr.city}).
      * Nested structs flatten as at top level; a list, map or variant inside the element, a repeated field, or a struct
      * past {@link #MAX_STRUCT_FLATTENING_DEPTH}, is one {@link DataType#UNSUPPORTED} field without children. Every field
-     * is nullable. Empty when two fields would share a name, so the list column then describes no element. Refuses the
-     * schema as too wide at the first field past {@code allowance}, so a wide element is not walked to its end; a name
-     * collision found after that point is never reached.
+     * is nullable. Empty when two fields would share a name, or at the first field past {@code allowance}, so the list
+     * column then describes no element and a wide element is not walked to its end.
      */
     private Map<String, DatasetField> describeElement(
         GroupType element,
@@ -5066,7 +5061,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         int allowance,
         SchemaBudget budget
     ) {
-        ElementWalk walk = new ElementWalk(allowance, schemaMaxFields);
+        ElementWalk walk = new ElementWalk(allowance);
         for (Type field : element.getFields()) {
             if (collectElementFields(field, field.getName(), listDepth + 1, listPath, walk, budget) == false) {
                 return Map.of();
@@ -5075,31 +5070,26 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return walk.fields;
     }
 
-    /** One list element's fields as they are described, up to the columns the width cap leaves for them. */
+    /** One list element's fields as they are described, up to the number the width cap leaves for them. */
     private static final class ElementWalk {
         private final int allowance;
-        private final int schemaMaxFields;
         private final Map<String, DatasetField> fields = new HashMap<>();
 
-        ElementWalk(int allowance, int schemaMaxFields) {
+        ElementWalk(int allowance) {
             this.allowance = allowance;
-            this.schemaMaxFields = schemaMaxFields;
         }
 
-        /** {@code false} when {@code name} is already taken; refuses the schema as too wide past the allowance. */
+        /** {@code false} when {@code name} is already taken or the allowance is spent: the element is then not described. */
         boolean add(String name, DataType type) {
-            if (fields.containsKey(name)) {
+            if (fields.containsKey(name) || fields.size() >= allowance) {
                 return false;
-            }
-            if (fields.size() >= allowance) {
-                throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields, true));
             }
             fields.put(name, DatasetField.value(name, type, true));
             return true;
         }
     }
 
-    /** Adds {@code field} and anything it flattens into to {@code out}; {@code false} on a name collision. */
+    /** Adds {@code field} and anything it flattens into to {@code out}; {@code false} once the element is not described. */
     private static boolean collectElementFields(Type field, String name, int depth, String listPath, ElementWalk out, SchemaBudget budget) {
         boolean withinDepth = depth <= MAX_STRUCT_FLATTENING_DEPTH;
         // An element field holds one value per element, so a repeated one is neither typed nor flattened through.

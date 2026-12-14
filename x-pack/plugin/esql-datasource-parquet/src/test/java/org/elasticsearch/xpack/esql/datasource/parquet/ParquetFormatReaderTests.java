@@ -6495,8 +6495,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    public void testElementFieldsCountTowardTheWidthCap() throws Exception {
-        MessageType messageType = MessageTypeParser.parseMessageType("""
+    /**
+     * A list column keeps its element's fields only while the columns so far, the element fields described so far, the
+     * list column and this element's fields all fit the cap; otherwise it describes no element. Only columns are refused.
+     */
+    public void testListColumnsKeepTheirElementWhileTheCapAllows() throws Exception {
+        byte[] data = createParquetFile(MessageTypeParser.parseMessageType("""
             message test_schema {
               optional int64 id;
               optional group items (LIST) {
@@ -6508,21 +6512,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 }
               }
             }
-            """);
-        byte[] data = createParquetFile(messageType, factory -> List.of(factory.newGroup()));
-        for (int cap : new int[] { 2, 3 }) {
-            ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap);
-            ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.metadata(createStorageObject(data)));
-            assertThat(e.getMessage(), containsString("more than [" + cap + "] columns"));
-        }
-        List<DatasetField> schema = new ParquetFormatReader(blockFactory).withSchemaMaxFields(4)
-            .metadata(createStorageObject(data))
-            .schema();
-        assertEquals(2, schema.size());
-        assertEquals(2, schema.get(1).children().size());
+            """), factory -> List.of(factory.newGroup()));
+        assertWidthRefused(data, 1);
+        assertEquals(List.of(0, 0), elementFieldCounts(data, 2));
+        assertEquals(List.of(0, 0), elementFieldCounts(data, 3));
+        assertEquals(List.of(0, 2), elementFieldCounts(data, 4));
 
-        // Element fields of earlier list columns keep counting for the columns that follow them.
-        MessageType twoLists = MessageTypeParser.parseMessageType("""
+        // Element fields described for an earlier list leave less room for a later one, but never refuse a column.
+        byte[] twoLists = createParquetFile(MessageTypeParser.parseMessageType("""
             message test_schema {
               optional group a (LIST) {
                 repeated group list {
@@ -6542,19 +6539,14 @@ public class ParquetFormatReaderTests extends ESTestCase {
               }
               optional int64 id;
             }
-            """);
-        byte[] twoListsData = createParquetFile(twoLists, factory -> List.of(factory.newGroup()));
-        expectThrows(
-            ExternalClientException.class,
-            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(6).metadata(createStorageObject(twoListsData))
-        );
-        assertEquals(
-            3,
-            new ParquetFormatReader(blockFactory).withSchemaMaxFields(7).metadata(createStorageObject(twoListsData)).schema().size()
-        );
+            """), factory -> List.of(factory.newGroup()));
+        assertWidthRefused(twoLists, 2);
+        assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 3));
+        assertEquals(List.of(2, 0, 0), elementFieldCounts(twoLists, 5));
+        assertEquals(List.of(2, 2, 0), elementFieldCounts(twoLists, 6));
 
-        // With nothing after the last list column, only the check made after its element is described can refuse it.
-        MessageType twoListsLast = MessageTypeParser.parseMessageType("""
+        // With the lists last, the first list too can be left undescribed while both columns are read.
+        byte[] twoListsLast = createParquetFile(MessageTypeParser.parseMessageType("""
             message test_schema {
               optional group a (LIST) {
                 repeated group list {
@@ -6573,17 +6565,83 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 }
               }
             }
-            """);
-        byte[] twoListsLastData = createParquetFile(twoListsLast, factory -> List.of(factory.newGroup()));
-        ExternalClientException tooWide = expectThrows(
+            """), factory -> List.of(factory.newGroup()));
+        assertWidthRefused(twoListsLast, 1);
+        assertEquals(List.of(0, 0), elementFieldCounts(twoListsLast, 2));
+        assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 3));
+        assertEquals(List.of(2, 0), elementFieldCounts(twoListsLast, 5));
+        assertEquals(List.of(2, 2), elementFieldCounts(twoListsLast, 6));
+    }
+
+    /**
+     * The width refusal counts columns alone, as it does for a file without lists: any cap at or above the column count
+     * reads the file whatever its lists' elements hold, and one below refuses it with the plain column message. A list
+     * describes its whole element or none of it.
+     */
+    public void testColumnsAloneDecideTheWidthRefusal() throws Exception {
+        byte[] data = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group a (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 x;
+                    optional int64 y;
+                    optional int64 z;
+                  }
+                }
+              }
+              optional int64 id;
+              optional group s {
+                optional int64 p;
+                optional int64 q;
+              }
+              optional group b (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 u;
+                    optional int64 v;
+                  }
+                }
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        List<String> columns = List.of("a", "id", "s.p", "s.q", "b");
+        Map<String, Integer> elementWidths = Map.of("a", 3, "b", 2);
+        boolean bothDescribed = false;
+        for (int cap = columns.size(); cap <= columns.size() + 12; cap++) {
+            List<DatasetField> schema = new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap)
+                .metadata(createStorageObject(data))
+                .schema();
+            assertEquals("cap " + cap, columns, schema.stream().map(DatasetField::name).toList());
+            int described = 0;
+            for (DatasetField field : schema) {
+                int children = field.children().size();
+                if (children > 0) {
+                    assertEquals("cap " + cap + " describes all of " + field.name(), elementWidths.get(field.name()).intValue(), children);
+                    described++;
+                }
+            }
+            bothDescribed |= described == 2;
+        }
+        assertTrue("the widest cap tried must describe both lists", bothDescribed);
+        assertWidthRefused(data, columns.size() - 1);
+    }
+
+    /** The element field counts of the columns a {@code cap} reads from {@code data}, in column order. */
+    private List<Integer> elementFieldCounts(byte[] data, int cap) throws Exception {
+        List<DatasetField> schema = new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap)
+            .metadata(createStorageObject(data))
+            .schema();
+        return schema.stream().map(field -> field.children().size()).toList();
+    }
+
+    /** {@code data} is refused at {@code cap} with the message a file without lists gets. */
+    private void assertWidthRefused(byte[] data, int cap) {
+        ExternalClientException e = expectThrows(
             ExternalClientException.class,
-            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(twoListsLastData))
+            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap).metadata(createStorageObject(data))
         );
-        assertThat(tooWide.getMessage(), containsString("more than [5] columns"));
-        assertEquals(
-            2,
-            new ParquetFormatReader(blockFactory).withSchemaMaxFields(6).metadata(createStorageObject(twoListsLastData)).schema().size()
-        );
+        assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(cap)), e.getMessage());
     }
 
     public void testCollidingElementFieldNamesDescribeNoElement() throws Exception {
@@ -6599,22 +6657,17 @@ public class ParquetFormatReaderTests extends ESTestCase {
         byte[] data = createParquetFile(messageType, factory -> List.of(factory.newGroup()));
         List<DatasetField> schema = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema();
         assertEquals(List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)), schema);
-        // A collision within the allowance still describes no element, so its fields do not make the schema too wide.
+        // A collision within the allowance describes no element, and so does a cap with no room for the first field.
         assertEquals(schema, new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(data)).schema());
-        // The cap is checked first: with no room for the first element field the schema is refused before the collision.
-        ExternalClientException e = expectThrows(
-            ExternalClientException.class,
-            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(1).metadata(createStorageObject(data))
-        );
-        assertThat(e.getMessage(), containsString("more than [1] columns, counting the fields of list elements"));
+        assertEquals(schema, new ParquetFormatReader(blockFactory).withSchemaMaxFields(1).metadata(createStorageObject(data)).schema());
     }
 
     /**
-     * An element far wider than the cap is refused at the first field past the allowance, before its fields reach the
-     * breaker: a breaker that refuses every schema charge is never asked. Past a charge batch, everything charged before
-     * the refusal is released.
+     * An element far wider than the cap leaves its list column without children, and the walk stops at the first field
+     * past the allowance: a breaker that refuses every schema charge is never asked, as it would be had the element been
+     * walked to its end. Past a charge batch, everything charged before the walk stopped is released.
      */
-    public void testWideElementIsRefusedBeforeItIsWalked() throws Exception {
+    public void testWideElementLeavesTheListUndescribedBeforeItIsWalked() throws Exception {
         int fieldCount = 2_000;
         Types.GroupBuilder<GroupType> element = Types.optionalGroup();
         for (int i = 0; i < fieldCount; i++) {
@@ -6637,8 +6690,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         };
         ParquetFormatReader small = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays())).withSchemaMaxFields(5);
         small.clearFooterCachesForTests();
-        ExternalClientException e = expectThrows(ExternalClientException.class, () -> small.metadata(createStorageObject(data)));
-        assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(5, true)), e.getMessage());
+        List<DatasetField> undescribed = List.of(DatasetField.value("items", DataType.UNSUPPORTED, true));
+        assertEquals(undescribed, small.metadata(createStorageObject(data)).schema());
         assertEquals(0, refusing.getUsed());
 
         AtomicBoolean charged = new AtomicBoolean();
@@ -6654,14 +6707,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
         int cap = fieldCount - 1;
         ParquetFormatReader large = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays())).withSchemaMaxFields(cap);
         large.clearFooterCachesForTests();
-        e = expectThrows(ExternalClientException.class, () -> large.metadata(createStorageObject(data)));
-        assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(cap, true)), e.getMessage());
-        assertTrue("the element fields before the refusal must be charged", charged.get());
+        assertEquals(undescribed, large.metadata(createStorageObject(data)).schema());
+        assertTrue("the element fields walked before stopping must be charged", charged.get());
         assertEquals(0, roomy.getUsed());
     }
 
-    /** A file with no lists that is too wide gets the refusal without the clause about list elements. */
-    public void testWidthMessageWithoutListsDoesNotMentionElements() throws Exception {
+    /** A file with more columns than the cap is refused with a message naming the cap and the settings that raise it. */
+    public void testWidthRefusalMessage() throws Exception {
         ExternalClientException e = expectThrows(
             ExternalClientException.class,
             () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(wideOptionalLongFile(6)))
@@ -6675,8 +6727,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
         );
     }
 
-    /** Element fields counted earlier in the footer make a later refusal say they counted. */
-    public void testWidthMessageAfterElementFieldsMentionsElements() throws Exception {
+    /**
+     * A described list and a column after it are read while both columns fit; as the cap tightens the list is read without
+     * its element, and only a cap below the column count refuses the file.
+     */
+    public void testDescribedListAndColumnsWithinTheCapAreRead() throws Exception {
         byte[] data = createParquetFile(MessageTypeParser.parseMessageType("""
             message test_schema {
               optional group items (LIST) {
@@ -6690,17 +6745,24 @@ public class ParquetFormatReaderTests extends ESTestCase {
               optional int64 id;
             }
             """), factory -> List.of(factory.newGroup()));
-        ExternalClientException e = expectThrows(
-            ExternalClientException.class,
-            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data))
+        DatasetField id = DatasetField.value("id", DataType.LONG, true);
+        assertEquals(
+            List.of(
+                new DatasetField(
+                    "items",
+                    DataType.UNSUPPORTED,
+                    true,
+                    Map.of("x", DatasetField.value("x", DataType.LONG, true), "y", DatasetField.value("y", DataType.LONG, true))
+                ),
+                id
+            ),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data)).schema()
         );
         assertEquals(
-            widthRefusal(
-                "Parquet schema has more than [3] columns, counting the fields of list elements; raise [esql.external.schema_max_fields]"
-                    + " or the dataset's [schema_max_fields] to read a wider schema"
-            ),
-            e.getMessage()
+            List.of(DatasetField.value("items", DataType.UNSUPPORTED, true), id),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(data)).schema()
         );
+        assertWidthRefused(data, 1);
     }
 
     /** The message of a width refusal with {@code detail}, as {@link ExternalClientException#schemaTooWide} frames it. */
@@ -6765,10 +6827,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Only schema inference describes elements, so only it counts their fields toward the width cap. Split typing still
-     * types a file whose columns fit, and the read path still reads it.
+     * At a cap that leaves no room for a list's element fields, schema inference reads the file with the list undescribed,
+     * split typing types it, and the read path reads it: none of the three refuses a file whose columns fit.
      */
-    public void testOnlySchemaInferenceCountsElementFieldsTowardTheWidthCap() throws Exception {
+    public void testElementFieldsPastTheCapRefuseNeitherInferenceNorSplitsNorReads() throws Exception {
         MessageType messageType = MessageTypeParser.parseMessageType("""
             message test_schema {
               optional int64 id;
@@ -6787,11 +6849,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
             g.add("id", 7L);
             return List.of(g);
         });
-        ExternalClientException e = expectThrows(
-            ExternalClientException.class,
-            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data))
+        assertEquals(
+            List.of(DatasetField.value("id", DataType.LONG, true), DatasetField.value("items", DataType.UNSUPPORTED, true)),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data)).schema()
         );
-        assertThat(e.getMessage(), containsString("more than [3] columns"));
 
         ParquetFormatReader splits = new ParquetFormatReader(blockFactory).withSchemaMaxFields(3);
         splits.clearFooterCachesForTests();

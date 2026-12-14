@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.internal;
 
+import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -30,7 +31,7 @@ public class FieldUsageTrackingDirectoryReaderTests extends ESTestCase {
 
     public void testTermsMinAndMax() throws IOException {
         Directory dir = newDirectory();
-        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(null));
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig((Analyzer) null));
         Document doc = new Document();
         StringField fooField = new StringField("foo", "bar", Field.Store.NO);
         doc.add(fooField);
@@ -58,7 +59,7 @@ public class FieldUsageTrackingDirectoryReaderTests extends ESTestCase {
     }
 
     public void testDocValuesSkipperUsage() throws IOException {
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(null))) {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig((Analyzer) null))) {
             Document doc = new Document();
             doc.add(NumericDocValuesField.indexedField("skipped", 42L));
             doc.add(new NumericDocValuesField("plain", 7L));
@@ -88,7 +89,7 @@ public class FieldUsageTrackingDirectoryReaderTests extends ESTestCase {
     }
 
     public void testSequentialVectorsUsage() throws IOException {
-        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(null))) {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig((Analyzer) null))) {
             Document doc = new Document();
             doc.add(new KnnFloatVectorField("vector", new float[] { 1f, 2f }));
             w.addDocument(doc);

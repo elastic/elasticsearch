@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search.internal;
 
+import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.codecs.StoredFieldsReader;
 import org.apache.lucene.document.Document;
@@ -304,7 +305,7 @@ public class ContextIndexSearcherTests extends ESTestCase {
 
     public void doTestContextIndexSearcher(boolean sparse, boolean deletions) throws IOException {
         Directory dir = newDirectory();
-        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(null));
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig((Analyzer) null));
         Document doc = new Document();
         StringField allowedField = new StringField("allowed", "yes", Field.Store.NO);
         doc.add(allowedField);
@@ -493,7 +494,7 @@ public class ContextIndexSearcherTests extends ESTestCase {
 
     public void testExitableTermsMinAndMax() throws IOException {
         Directory dir = newDirectory();
-        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(null));
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig((Analyzer) null));
         Document doc = new Document();
         StringField fooField = new StringField("foo", "bar", Field.Store.NO);
         doc.add(fooField);

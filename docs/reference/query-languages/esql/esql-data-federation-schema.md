@@ -255,3 +255,26 @@ When a declared column can't be found, it reads as null for each file that lacks
 For Parquet, a declared type must match the file's type or be one it can be converted to. An incompatible type makes the query fail. With `dynamic: false`, this check uses one file. With `dynamic: true`, it uses the merged schema.
 
 {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` If another file has a type that can't be read as the declared type, [`error_mode`](esql-data-federation-dataset-settings.md#error-mode) decides, as described in [How `first_file_wins` handles type mismatches](#first-file-wins-type-mismatches). With `dynamic: true` and `schema_resolution` set to `union_by_name`, the types of every file are known when the query is planned, so `fail_fast` fails the query then, whether or not the query reads the column.
+
+## Schema width limits [schema-width-limits]
+```{applies_to}
+stack: preview 9.6+
+serverless: preview
+```
+
+The `schema_max_fields` dataset setting (for [CSV and TSV](esql-data-federation-dataset-settings.md#csv-schema-max-fields), [NDJSON](esql-data-federation-dataset-settings.md#ndjson-schema-max-fields), and [Parquet](esql-data-federation-dataset-settings.md#parquet-schema-max-fields)), and the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md#esql-external-schema-max-fields) that sets its default, limit how many fields or columns a schema can have. If a file's schema exceeds the limit, the query fails with an HTTP 400 error.
+
+The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read.
+
+{applies_to}`stack: preview =9.6` With `dynamic: true`, each file's inferred schema is held to the limit as well.
+
+{applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: true`, each file's inferred schema is held to the limit under `union_by_name` and `strict`. Under `first_file_wins`, only the first file's is. A later file with more columns or fields than the limit isn't refused for its width, and is read with the first file's schema. A CSV or TSV file with a header row, and an NDJSON file, skip the columns and fields that schema doesn't name. In a CSV or TSV file without a header row, each row with more fields than the schema is handled according to [`error_mode`](esql-data-federation-dataset-settings.md#error-mode), as described in [How `first_file_wins` matches columns in CSV and TSV files](#first-file-wins-csv-tsv).
+
+With a declared schema, a Parquet file with more than 100,000 columns, the highest value the limit accepts, can still fail the query whatever the limit is set to, because the planner reads the file's footer to check the declared types.
+
+{applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to, with or without a declared schema:
+
+- **CSV and TSV:** A file whose header names more than 100,000 columns. A file without a header (`header_row: false`) whose sampled rows have more than 100,000 columns also fails when it's parsed in parallel, which applies to a file compressed with gzip or zstd and to an uncompressed file with `multi_value_syntax` set to `brackets`.
+- **NDJSON:** A file compressed with gzip or zstd with more than 100,000 fields, when it's parsed in parallel.
+
+When a file read with a fixed schema isn't parsed in parallel, the width of its sampled rows isn't checked. That happens, for example, when the query's `LIMIT` is applied while the file is read, or on a node with a single allocated processor.

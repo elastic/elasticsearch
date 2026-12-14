@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -46,6 +47,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
@@ -83,6 +86,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
@@ -1801,6 +1805,74 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * An unpinned file-leading split under an empty projection resolves the file's schema through a reader carrying no
+     * schema, so {@code schema_max_fields} bounds it. The reader a read is configured with carries the query's
+     * projection, which {@link CsvFormatReader} would take for a settled schema and bound only by the ceiling. The file
+     * is large enough to be split into segments: the single-threaded read resolves the header itself at the cap, so a
+     * file read whole would be refused whichever reader the resolve went through.
+     */
+    public void testParallelReadEmptyProjectionUnpinnedResolveIsHeldToTheColumnCap() throws Exception {
+        String header = "a,b,c\n";
+        String row = "1,2,3\n";
+        StringBuilder sb = new StringBuilder(header);
+        while (sb.length() < 3 * 1024 * 1024) {
+            sb.append(row);
+        }
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        StorageObject obj = new InMemoryStorageObject(bytes);
+        // Plain mode, so the read reaches the segmented path, whose segments take the resolved schema as given and
+        // never check its width themselves.
+        SegmentableFormatReader capped = ((CsvFormatReader) new CsvFormatReader(blockFactory()).withConfig(Map.of("mode", "plain")))
+            .withSchemaMaxFields(2)
+            .withSchema(List.of(datasetColumn("a", DataType.INTEGER, true)));
+        assertTrue("payload must exceed 2*minimumSegmentSize to reach the segmented path", bytes.length > 2L * capped.minimumSegmentSize());
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> {
+                try (CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(capped, obj, List.of(), 500, 2, exec)) {
+                    while (iter.hasNext()) {
+                        iter.next().releaseBlocks();
+                    }
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("more than [2] columns"));
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    /**
+     * The copy minted only to resolve an unpinned file-leading split's schema is closed once the resolve is done, and the
+     * caller's reader is not.
+     */
+    public void testParallelReadEmptyProjectionUnpinnedResolveClosesItsCopy() throws Exception {
+        byte[] bytes = "a\nb\nc\n".getBytes(StandardCharsets.UTF_8);
+        CloseCountingLineReader reader = new CloseCountingLineReader(blockFactory());
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try (
+            CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(
+                reader,
+                new InMemoryStorageObject(bytes),
+                List.of(),
+                500,
+                2,
+                exec
+            )
+        ) {
+            while (iter.hasNext()) {
+                iter.next().releaseBlocks();
+            }
+        } finally {
+            exec.shutdown();
+        }
+        CloseCountingLineReader resolving = reader.metadataReader.get();
+        assertNotNull("the split resolves its schema", resolving);
+        assertNotSame("the resolve runs on a minted copy", reader, resolving);
+        assertEquals("the resolve copy is closed once", 1, resolving.closes.get());
+        assertEquals("the caller's reader is not closed", 0, reader.closes.get());
+    }
+
+    /**
      * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not sample
      * the object. File width then comes from {@code FormatReadContext.readSchema}; this test does not
      * wrap the reader to observe {@code withSchema} separately.
@@ -2721,6 +2793,156 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * Header names read here from the leader segment are kept for every segment until the read closes, so they stay
+     * charged to the breaker until then, whether the read is drained or closed early.
+     */
+    public void testLeaderHeaderColumnsStayChargedUntilTheReadCloses() throws Exception {
+        long charged = HeapEstimates.stringBytes("line-0000");
+        for (boolean drain : new boolean[] { true, false }) {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+            ExecutorService exec = Executors.newFixedThreadPool(4);
+            try {
+                try (CloseableIterator<Page> iter = readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)) {
+                    assertEquals(charged, breaker.getUsed());
+                    while (iter.hasNext()) {
+                        iter.next().releaseBlocks();
+                        assertEquals(charged, breaker.getUsed());
+                        if (drain == false) {
+                            break;
+                        }
+                    }
+                    if (drain) {
+                        assertThat("the fixture must drive the multi-segment path", reader.contexts.size(), Matchers.greaterThan(1));
+                    }
+                }
+                assertEquals(0L, breaker.getUsed());
+            } finally {
+                exec.shutdown();
+            }
+        }
+    }
+
+    /** Header names too large to keep under the breaker fail the read as a 429 and leave nothing charged. */
+    public void testLeaderHeaderColumnsTooLargeForTheBreakerFailTheRead() throws Exception {
+        long charged = HeapEstimates.stringBytes("line-0000");
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(charged - 1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            CircuitBreakingException e = expectThrows(
+                CircuitBreakingException.class,
+                () -> readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)
+            );
+            assertEquals(charged, e.getBytesWanted());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    /** A leader segment that yields no header names charges nothing and the read goes on without them. */
+    public void testNoLeaderHeaderColumnsChargeNothing() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.NULL);
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            int rows = 0;
+            try (CloseableIterator<Page> iter = readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                    assertEquals(0L, breaker.getUsed());
+                }
+            }
+            assertEquals(200, rows);
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    /**
+     * A read that charged the leader's header names and then fails before the iterator is handed over, here because the
+     * executor throws on the first segment it is given, refunds the charge itself: nobody holds an iterator to close.
+     */
+    public void testLeaderHeaderColumnsAreRefundedWhenTheReadFailsBeforeHandOver() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        Executor throwing = task -> { throw new IllegalStateException("executor refused the segment"); };
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), throwing, breaker)
+        );
+        assertEquals("executor refused the segment", e.getMessage());
+        assertEquals("the header was read, so the charge was made", 1, reader.headerReadsOf.size());
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * A close step that throws does not keep the leader's header names charged: the storage object's close throws an
+     * unchecked exception on an early close, and the charge is still refunded.
+     */
+    public void testLeaderHeaderColumnsAreRefundedWhenACloseStepThrows() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        StorageObject obj = new InMemoryStorageObject(lines(200)) {
+            @Override
+            public void close() {
+                throw new IllegalStateException("close step failed");
+            }
+        };
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            CloseableIterator<Page> iter = readWithHeaderBreaker(reader, obj, exec, breaker);
+            assertTrue(iter.hasNext());
+            iter.next().releaseBlocks();
+            assertEquals(HeapEstimates.stringBytes("line-0000"), breaker.getUsed());
+            IllegalStateException e = expectThrows(IllegalStateException.class, iter::close);
+            assertEquals("close step failed", e.getMessage());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    private static CloseableIterator<Page> readWithHeaderBreaker(
+        HeaderReadingLineReader reader,
+        StorageObject obj,
+        Executor exec,
+        CircuitBreaker breaker
+    ) throws IOException {
+        return ParallelParsingCoordinator.parallelRead(
+            reader,
+            obj,
+            List.of("line"),
+            50,
+            4,
+            exec,
+            null,
+            true,
+            true,
+            SCHEMA,
+            0L,
+            ParallelParsingCoordinator.DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            -1L,
+            StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+            true,
+            ExternalSourceMetrics.NOOP,
+            null,
+            ExternalReadCounters.NOOP,
+            null,
+            null,
+            null,
+            breaker
+        );
+    }
+
+    /**
      * Two arms for the two context builds: per segment, and the single-segment fallback.
      */
     public void testTheConfiguredExtremumWidthReachesEverySegmentContext() throws Exception {
@@ -2839,7 +3061,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         /** Drains the stream, as a reader cut off by the end of a range does. */
         READ_TO_END,
         /** Finds no header line. */
-        NONE
+        NONE,
+        /** Answers {@code null}, as a reader that reads no header does. */
+        NULL
     }
 
     /**
@@ -2873,6 +3097,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                         yield List.of(new String(first, StandardCharsets.UTF_8));
                     }
                     case NONE -> List.of();
+                    case NULL -> null;
                 };
             } finally {
                 file.abortStream(stream);
@@ -2952,6 +3177,40 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
             reads.incrementAndGet();
             return super.read(object, context);
+        }
+    }
+
+    /** Mints a distinct copy per {@code withSchema} and counts each instance's closes. */
+    private static class CloseCountingLineReader extends LineFormatReader {
+        final AtomicInteger closes = new AtomicInteger();
+        /** The instance {@code metadata()} last ran on, shared with every {@code withSchema} copy. */
+        final AtomicReference<CloseCountingLineReader> metadataReader;
+        private final BlockFactory blockFactory;
+
+        CloseCountingLineReader(BlockFactory blockFactory) {
+            this(blockFactory, new AtomicReference<>());
+        }
+
+        private CloseCountingLineReader(BlockFactory blockFactory, AtomicReference<CloseCountingLineReader> metadataReader) {
+            super(blockFactory);
+            this.blockFactory = blockFactory;
+            this.metadataReader = metadataReader;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            metadataReader.set(this);
+            return null;
+        }
+
+        @Override
+        public FormatReader withSchema(List<DatasetField> schema) {
+            return new CloseCountingLineReader(blockFactory, metadataReader);
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
         }
     }
 

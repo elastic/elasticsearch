@@ -90,14 +90,23 @@ public class NdJsonSchemaInferrer {
     static final String BREAKER_LABEL = "ndjson_schema_inference";
 
     private final int maxFields;
+    /** Whether a sample over the cap means the file itself is too wide to read; see {@link #fieldCapMessage}. */
+    private final boolean fileTooWide;
     private final DateFormatter dateFormatter;
     private final CircuitBreaker breaker;
     private long reservedBytes = 0;
 
     private final int maxRecordBytes;
 
-    private NdJsonSchemaInferrer(int maxFields, DateFormatter dateFormatter, CircuitBreaker breaker, int maxRecordBytes) {
+    private NdJsonSchemaInferrer(
+        int maxFields,
+        boolean fileTooWide,
+        DateFormatter dateFormatter,
+        CircuitBreaker breaker,
+        int maxRecordBytes
+    ) {
         this.maxFields = maxFields;
+        this.fileTooWide = fileTooWide;
         this.maxRecordBytes = maxRecordBytes;
         this.dateFormatter = dateFormatter != null ? dateFormatter : STRICT_DATE_OPTIONAL_TIME;
         this.breaker = breaker;
@@ -202,7 +211,25 @@ public class NdJsonSchemaInferrer {
         List<Widening> widenings,
         int maxRecordBytes
     ) throws IOException {
-        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, datetimeFormatter, breaker, maxRecordBytes);
+        return inferSampledSchema(inputStream, maxLines, maxFields, false, datetimeFormatter, breaker, widenings, maxRecordBytes);
+    }
+
+    /**
+     * As above, where {@code fileTooWide} says whether a sample over the cap means the file itself is too wide to read,
+     * whatever schema is declared, as when it resolves the file's whole schema under a settled one, rather than only
+     * that inference hit the cap. That changes only the refusal's wording; see {@link #fieldCapMessage}.
+     */
+    public static SampledSchema inferSampledSchema(
+        InputStream inputStream,
+        int maxLines,
+        int maxFields,
+        boolean fileTooWide,
+        DateFormatter datetimeFormatter,
+        CircuitBreaker breaker,
+        List<Widening> widenings,
+        int maxRecordBytes
+    ) throws IOException {
+        NdJsonSchemaInferrer inferrer = new NdJsonSchemaInferrer(maxFields, fileTooWide, datetimeFormatter, breaker, maxRecordBytes);
         try {
             List<DatasetField> schema = inferrer.doInferSchema(inputStream, maxLines, widenings);
             return new SampledSchema(schema, inferrer.lineCount);
@@ -275,7 +302,7 @@ public class NdJsonSchemaInferrer {
                     if (restOfRecordParses(parser) && endsTheLine(parser)) {
                         // A deterministic limit, so a 400; typed rather than an IllegalArgumentException so that every
                         // rail keeps the message, and the same refusal CSV, TSV and Parquet give.
-                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields));
+                        throw ExternalClientException.schemaTooWide(fieldCapMessage(maxFields, fileTooWide));
                     }
                     logger.debug("Malformed or mis-framed NDJSON at line {} past the field cap", lineCount);
                     rollbackRecord(lineStart);
@@ -507,14 +534,20 @@ public class NdJsonSchemaInferrer {
     }
 
     /**
-     * The refusal for a schema over {@code maxFields}. Below the ceiling the user can raise the cap; at the ceiling
-     * raising it is rejected too, so say the file is wider than any schema inference supports instead.
+     * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
+     * it, and raising the cap is the remedy. At the ceiling raising it is rejected too. A sample resolving an unpinned
+     * schema hits a limit of inference, so that refusal states what inference found and offers no remedy. A sample
+     * resolving the file's whole schema under a settled one ({@code fileTooWide}) is bounded by
+     * {@code NdJsonFormatReader.MAX_SETTLED_SCHEMA_FIELDS}, which no setting raises, so that refusal states the file's
+     * width.
      */
-    static String fieldCapMessage(int maxFields) {
+    static String fieldCapMessage(int maxFields, boolean fileTooWide) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
+            if (fileTooWide) {
+                return LoggerMessageFormat.format("the file has more than [{}] fields, the most that can be read", maxFields);
+            }
             return LoggerMessageFormat.format(
-                "NDJSON schema inference found more than [{}] fields, the most [{}] allows; declare the dataset's "
-                    + "columns with [dynamic: false] to skip inference",
+                "NDJSON schema inference found more than [{}] fields, the most [{}] allows",
                 maxFields,
                 NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS
             );

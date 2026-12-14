@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
@@ -22,9 +25,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
@@ -80,6 +86,7 @@ import java.util.function.Consumer;
 public final class ParallelParsingCoordinator {
 
     private static final Logger logger = LogManager.getLogger(ParallelParsingCoordinator.class);
+    private static final String RETAINED_HEADER_BREAKER_LABEL = "parallel-parse-retained-header";
 
     /**
      * Fallback per-file cap on concurrently-open segment streams, used by overloads that don't resolve the
@@ -538,6 +545,67 @@ public final class ParallelParsingCoordinator {
         @Nullable BooleanSupplier stop,
         @Nullable List<String> fileHeaderColumns
     ) throws IOException {
+        return parallelRead(
+            reader,
+            storageObject,
+            projectedColumns,
+            batchSize,
+            parallelism,
+            executor,
+            errorPolicy,
+            splitStartsAtRecordBoundary,
+            splitIncludesFileLeader,
+            readSchema,
+            baseFileOffset,
+            maxConcurrentOpenSegments,
+            captureSink,
+            maxRecordBytes,
+            statsStripeSize,
+            statsColumnScope,
+            statsMaxExtremumBytes,
+            splitIsFileFinal,
+            metrics,
+            warningSink,
+            readCounters,
+            formatCounters,
+            stop,
+            fileHeaderColumns,
+            null
+        );
+    }
+
+    /**
+     * As the {@code fileHeaderColumns} overload, plus the breaker that header columns read here from the leader segment
+     * are charged to while the read keeps them; {@code null} charges nothing. Columns the caller hands in are the
+     * caller's to charge.
+     */
+    public static CloseableIterator<Page> parallelRead(
+        SegmentableFormatReader reader,
+        StorageObject storageObject,
+        List<String> projectedColumns,
+        int batchSize,
+        int parallelism,
+        Executor executor,
+        ErrorPolicy errorPolicy,
+        boolean splitStartsAtRecordBoundary,
+        boolean splitIncludesFileLeader,
+        List<DatasetField> readSchema,
+        long baseFileOffset,
+        int maxConcurrentOpenSegments,
+        @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
+        int maxRecordBytes,
+        long statsStripeSize,
+        StripeColumnScope statsColumnScope,
+        int statsMaxExtremumBytes,
+        boolean splitIsFileFinal,
+        ExternalSourceMetrics metrics,
+        @Nullable Consumer<String> warningSink,
+        ExternalReadCounters readCounters,
+        @Nullable FormatReadCounters formatCounters,
+        @Nullable BooleanSupplier stop,
+        @Nullable List<String> fileHeaderColumns,
+        @Nullable CircuitBreaker breaker
+    ) throws IOException {
         long fileLength = storageObject.length();
         long minSegment = reader.minimumSegmentSize();
 
@@ -551,7 +619,14 @@ public final class ParallelParsingCoordinator {
             if (readSchema != null && readSchema.isEmpty() == false) {
                 parallelReader = (SegmentableFormatReader) parallelReader.withSchema(readSchema);
             } else {
-                var meta = parallelReader.metadata(storageObject);
+                // Resolve without the query's projection; see FormatReader#withSchema.
+                FormatReader resolving = parallelReader.withSchema(null);
+                SourceMetadata meta;
+                try {
+                    meta = resolving.metadata(storageObject);
+                } finally {
+                    FormatReaders.closeDistinctFrom(resolving, parallelReader);
+                }
                 if (meta != null && meta.schema() != null && meta.schema().isEmpty() == false) {
                     parallelReader = (SegmentableFormatReader) parallelReader.withSchema(meta.schema());
                 }
@@ -559,6 +634,8 @@ public final class ParallelParsingCoordinator {
         }
 
         boolean transferred = false;
+        // The leader's header names, kept for every segment until the read closes; released on any failure to hand over.
+        Releasable retainedHeader = null;
         try {
             ErrorPolicy effectivePolicy = errorPolicy != null ? errorPolicy : ErrorPolicy.STRICT;
             // Empty list would read as "0-column schema"; pass null through.
@@ -633,6 +710,7 @@ public final class ParallelParsingCoordinator {
                 }
                 if (segmentHeaderColumns == null) {
                     segmentHeaderColumns = leaderColumns;
+                    retainedHeader = chargeRetainedHeaderColumns(breaker, leaderColumns);
                 }
             }
 
@@ -660,7 +738,8 @@ public final class ParallelParsingCoordinator {
                 readCounters,
                 formatCounters,
                 stop,
-                segmentHeaderColumns
+                segmentHeaderColumns,
+                retainedHeader
             );
             // Fully constructed and published before any worker is dispatched — see AsReadyParallelIterator#start.
             iterator.start();
@@ -669,9 +748,29 @@ public final class ParallelParsingCoordinator {
             return pages;
         } finally {
             if (transferred == false) {
+                Releasables.close(retainedHeader);
                 FormatReaders.closeDistinctFrom(parallelReader, reader);
             }
         }
+    }
+
+    /**
+     * Charges {@code columns} to {@code breaker} for as long as the read keeps them, as the streaming coordinator charges
+     * the header names it captures from chunk 0. Returns the release, or {@code null} when there is no breaker or no
+     * columns.
+     */
+    @Nullable
+    private static Releasable chargeRetainedHeaderColumns(@Nullable CircuitBreaker breaker, @Nullable List<String> columns) {
+        if (breaker == null || columns == null) {
+            return null;
+        }
+        long bytes = 0;
+        for (String name : columns) {
+            bytes += HeapEstimates.stringBytes(name);
+        }
+        breaker.addEstimateBytesAndMaybeBreak(bytes, RETAINED_HEADER_BREAKER_LABEL);
+        long charged = bytes;
+        return Releasables.releaseOnce(() -> breaker.addWithoutBreaking(-charged));
     }
 
     /**
@@ -851,6 +950,9 @@ public final class ParallelParsingCoordinator {
         /** The file's header columns, handed to every segment so none reads them from its own bytes. */
         @Nullable
         private final List<String> fileHeaderColumns;
+        /** Returns the breaker charge for {@link #fileHeaderColumns} when this read made it; released by {@link #close()}. */
+        @Nullable
+        private final Releasable retainedHeader;
         private final long baseFileOffset;
         /**
          * Consumer-owned per-file stats sink. Captured at construction so each segment worker can
@@ -968,10 +1070,12 @@ public final class ParallelParsingCoordinator {
             ExternalReadCounters readCounters,
             @Nullable FormatReadCounters formatCounters,
             @Nullable BooleanSupplier stop,
-            @Nullable List<String> fileHeaderColumns
+            @Nullable List<String> fileHeaderColumns,
+            @Nullable Releasable retainedHeader
         ) {
             this.reader = reader;
             this.fileHeaderColumns = fileHeaderColumns;
+            this.retainedHeader = retainedHeader;
             this.storageObject = storageObject;
             this.splitIsFileFinal = splitIsFileFinal;
             this.projectedColumns = projectedColumns;
@@ -1357,52 +1461,57 @@ public final class ParallelParsingCoordinator {
                 && sharedQueue.isEmpty()
                 && buffered == null;
             closed = true;
-            // Wake any consumer parked on waitForReady(); isReadyNow() now returns true on closed.
-            signalReady();
-            // Abort leftover GETs before waiting for workers. Skip on a clean drain — those streams
-            // already unregistered from close(). Otherwise LIMIT/cancel sits on allDone.await(60s).
-            if (cleanCompletion == false) {
-                try {
-                    storageObject.close();
-                } catch (IOException e) {
-                    logger.warn(
-                        "Failed to close storage object for [{}]",
-                        ExternalFailures.redactHttpUrl(storageObject.path().toString()),
-                        e
-                    );
-                }
-                abortLiveStreams();
-            }
-            // Release the page parked by a hasNext() with no following next(); drainQueue() only sees the shared
-            // queue, so without this its Blocks leak against the breaker on every early close.
-            if (buffered != null) {
-                buffered.releaseBlocks();
-                buffered = null;
-            }
-            drainQueue();
+            // The header charge is released however the steps below end, so a throw from one cannot leak it.
             try {
-                if (allDone.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS) == false) {
-                    logger.warn("Timed out waiting for parallel parsing threads to finish after [{}]s", CLOSE_TIMEOUT_SECONDS);
+                // Wake any consumer parked on waitForReady(); isReadyNow() now returns true on closed.
+                signalReady();
+                // Abort leftover GETs before waiting for workers. Skip on a clean drain — those streams
+                // already unregistered from close(). Otherwise LIMIT/cancel sits on allDone.await(60s).
+                if (cleanCompletion == false) {
+                    try {
+                        storageObject.close();
+                    } catch (IOException e) {
+                        logger.warn(
+                            "Failed to close storage object for [{}]",
+                            ExternalFailures.redactHttpUrl(storageObject.path().toString()),
+                            e
+                        );
+                    }
+                    abortLiveStreams();
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            drainQueue();
-            // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
-            // the only place that can tell whether another read completes them. The wait above USUALLY means
-            // every segment has finished, but it can time out and leave one running, so a piece may arrive after
-            // this and never be staged. That costs coverage, not correctness, and only on a path that has
-            // already failed cleanCompletion and poisons the file anyway.
-            if (stripeStaging != null) {
-                stripeStaging.flush();
-            }
-            // Coverage tiling at the reconciler establishes completeness for a clean scan; an early/error
-            // close can leave a segment with a partial count under a full range, so discard the file's
-            // contributions when the scan did not drain cleanly.
-            if (cleanCompletion == false && captureSink != null) {
-                Map<String, Object> poison = new HashMap<>();
-                poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
-                ExternalStatsCapture.record(storageObject.path().toString(), poison);
+                // Release the page parked by a hasNext() with no following next(); drainQueue() only sees the shared
+                // queue, so without this its Blocks leak against the breaker on every early close.
+                if (buffered != null) {
+                    buffered.releaseBlocks();
+                    buffered = null;
+                }
+                drainQueue();
+                try {
+                    if (allDone.await(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS) == false) {
+                        logger.warn("Timed out waiting for parallel parsing threads to finish after [{}]s", CLOSE_TIMEOUT_SECONDS);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                drainQueue();
+                // Stage whatever stripes this read left partly covered, for the coordinator's interval cover —
+                // the only place that can tell whether another read completes them. The wait above USUALLY means
+                // every segment has finished, but it can time out and leave one running, so a piece may arrive after
+                // this and never be staged. That costs coverage, not correctness, and only on a path that has
+                // already failed cleanCompletion and poisons the file anyway.
+                if (stripeStaging != null) {
+                    stripeStaging.flush();
+                }
+                // Coverage tiling at the reconciler establishes completeness for a clean scan; an early/error
+                // close can leave a segment with a partial count under a full range, so discard the file's
+                // contributions when the scan did not drain cleanly.
+                if (cleanCompletion == false && captureSink != null) {
+                    Map<String, Object> poison = new HashMap<>();
+                    poison.put(ExternalStats.CHUNK_HAD_ERRORS_KEY, Boolean.TRUE);
+                    ExternalStatsCapture.record(storageObject.path().toString(), poison);
+                }
+            } finally {
+                Releasables.close(retainedHeader);
             }
         }
 

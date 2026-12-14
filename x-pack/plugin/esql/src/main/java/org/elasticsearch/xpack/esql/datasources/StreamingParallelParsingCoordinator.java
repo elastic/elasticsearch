@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalStatsCapture;
 import org.elasticsearch.xpack.esql.datasources.cache.StripeStatsStaging;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -667,10 +668,9 @@ public final class StreamingParallelParsingCoordinator {
         private final Set<GrowBuffer> growBuffers = ConcurrentHashMap.newKeySet();
         /**
          * Heap charged to {@link #breaker} for what chunk 0 leaves held for the rest of the read: the schema
-         * {@link #bindInferredSchema} binds and the {@link #fileHeaderColumns}, when the planner bound a schema. Their
-         * builders release their own charge on return, and a declared read is not capped by the file's width, so without
-         * this the breaker would bound them only while they are built. {@link #RETAINED_SCHEMA_CLOSED_MARKER} once
-         * {@link #close()} has refunded it.
+         * {@link #bindInferredSchema} binds, and the {@link #fileHeaderColumns} when the planner bound a schema. Their
+         * builders release their own charge on return, so without this the breaker would bound them only while they
+         * are built. {@link #RETAINED_SCHEMA_CLOSED_MARKER} once {@link #close()} has refunded it.
          */
         private final AtomicLong retainedSchemaBytes = new AtomicLong();
         private final CircuitBreaker breaker;
@@ -1450,10 +1450,20 @@ public final class StreamingParallelParsingCoordinator {
          * Infers the schema from the first chunk and swaps {@link #reader} for the schema-bound variant
          * returned by {@link FormatReader#withSchema(List)}, so parser threads skip per-chunk inference.
          * Same approach as ClickHouse / DuckDB / Spark.
+         * <p>
+         * The resolve runs on a reader carrying {@link #readSchema} when the planner settled one, and on one carrying no
+         * schema otherwise; see {@link FormatReader#withSchema}.
          */
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);
-            SourceMetadata metadata = reader.metadata(firstChunkObj);
+            boolean settled = readSchema != null && readSchema.isEmpty() == false;
+            FormatReader resolving = reader.withSchema(settled ? readSchema : null);
+            SourceMetadata metadata;
+            try {
+                metadata = resolving.metadata(firstChunkObj);
+            } finally {
+                FormatReaders.closeDistinctFrom(resolving, reader);
+            }
             List<DatasetField> schema = metadata == null ? null : metadata.schema();
             if (schema == null) {
                 return;
@@ -1463,15 +1473,13 @@ public final class StreamingParallelParsingCoordinator {
                 return;
             }
             if (bound instanceof SegmentableFormatReader segBound) {
-                // Only a planner-bound read can be a declared one, whose inference the file's width does not cap.
-                // Per-file inference is held to schema_max_fields, so what it binds is already bounded.
-                if (readSchema != null) {
-                    long bytes = 0;
-                    for (DatasetField attribute : schema) {
-                        bytes += HeapEstimates.columnBytes(attribute.name().length());
-                    }
-                    chargeRetainedSchema(bytes);
+                // Kept for the rest of the read, so charged until close. Settled or not, it can be as wide as the
+                // ceiling: a settled schema is bounded by it, and schema_max_fields may be set as high as it.
+                long bytes = 0;
+                for (DatasetField attribute : schema) {
+                    bytes += HeapEstimates.columnBytes(attribute.name().length());
                 }
+                chargeRetainedSchema(bytes);
                 this.reader = segBound;
             } else {
                 throw new IllegalStateException(
@@ -1504,8 +1512,11 @@ public final class StreamingParallelParsingCoordinator {
          * header and ignores what is captured here.
          * <p>
          * Runs on the segmentator thread before any chunk is dispatched, so every parser sees a fully
-         * populated value. Failure is not fatal: chunks 1..N then find no names and fail loudly rather than
-         * binding by position, which would shift every column silently.
+         * populated value. A breaker trip and every client error (a 400 the user must fix, of which a header wider
+         * than can be read is one) fail the read here, deliberately for any client error and not only that one: each
+         * is the real answer, which later chunks would otherwise replace with "no header columns". Any other failure
+         * is not fatal here: chunks 1..N then find no names and fail loudly rather than binding by position, which
+         * would shift every column silently, and the cause is logged.
          */
         private void captureFileHeaderColumns(byte[] buffer, int length) {
             if (fileHeaderColumns != null) {
@@ -1524,9 +1535,10 @@ public final class StreamingParallelParsingCoordinator {
                     chargeRetainedSchema(bytes);
                     fileHeaderColumns = columns;
                 }
-            } catch (CircuitBreakingException e) {
-                // A breaker trip is the real answer (429); swallowing it would turn it into every later chunk
-                // failing with "no header columns".
+            } catch (CircuitBreakingException | ExternalClientException e) {
+                // A breaker trip (429) or any client error (400, a too-wide header being one) is the real answer;
+                // swallowing it would turn it into every later chunk failing with "no header columns", and logging it
+                // would warn the operator about something only the user can act on.
                 throw e;
             } catch (IOException | RuntimeException e) {
                 // Every later chunk will now fail with "no header columns", which says nothing about why they

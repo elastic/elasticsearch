@@ -753,16 +753,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         );
     }
 
-    /**
-     * A declared dataset names the columns it reads, so it is not capped by how many columns the file has, the same as
-     * the text formats. The attribute list built from a wide footer is bounded by the breaker instead (see
-     * {@link #convertParquetSchemaToAttributes}).
-     */
-    @Override
-    public ParquetFormatReader withDeclaredProvenanceBinding(boolean declaredProvenanceBinding) {
-        return declaredProvenanceBinding ? withSchemaMaxFields(Integer.MAX_VALUE) : this;
-    }
-
     ParquetFormatReader copySharingCachesForTests() {
         return new ParquetFormatReader(
             blockFactory,
@@ -3433,14 +3423,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             // The framework passes planning-time resolved attributes for this query (AsyncExternalSourceOperatorFactory).
             // Reuse them to avoid redundant schema conversion work per split. We still read Parquet metadata to drive row groups.
-            List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
-                ? resolvedAttributes
-                : convertParquetSchemaToAttributes(parquetSchema);
-            List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
+            // Without a planner schema the footer is flattened here only when footer pruning needs the attribute list;
+            // otherwise it waits until after the count-only path, so a read that materialises nothing is not held to the
+            // column cap by a footer it never decodes. A pinned read never flattens the footer at all.
+            List<DatasetField> attributes = null;
+            List<DatasetField> projectedAttributes = null;
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
             if (useOptimized && pruningExpressions != null) {
+                attributes = readAttributes(resolvedAttributes, parquetSchema);
+                projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
                 projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
                 columnInfos = buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
                 pruningPredicate = resolvePruningPredicate(
@@ -3474,6 +3467,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     }
                 }
                 return new ParquetCountOnlyIterator(reader, batchSize, rowLimit, pruningSurvivors);
+            }
+
+            if (attributes == null) {
+                attributes = readAttributes(resolvedAttributes, parquetSchema);
+                projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
             }
 
             if (projectedSchema == null) {
@@ -4562,6 +4560,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
+    /** The planner's schema when it pinned one, otherwise the file's own, flattened from its footer. */
+    private List<DatasetField> readAttributes(@Nullable List<DatasetField> resolvedAttributes, MessageType parquetSchema) {
+        return resolvedAttributes != null && resolvedAttributes.isEmpty() == false
+            ? resolvedAttributes
+            : convertParquetSchemaToAttributes(parquetSchema);
+    }
+
     private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
         if (projectedColumns == null || projectedColumns.isEmpty()) {
             return fileAttributes;
@@ -4886,8 +4891,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * drop legitimate null rows for {@code OPTIONAL} columns.
      */
     private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
-        // The attributes are charged as they are built and released on return, so a declared read, which the width cap
-        // does not bound, still trips the breaker part-way through a footer with millions of leaves.
+        // The attributes are charged to the breaker in batches as they are built, and released on return, so a footer
+        // too wide for the breaker trips it part-way through. Separately, collectAttributes refuses the schema with
+        // schemaTooWide when one more attribute would exceed schemaMaxFields.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
             List<DatasetField> attributes = new ArrayList<>();
             for (Type field : schema.getFields()) {

@@ -49,6 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -142,13 +143,47 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         assertEquals(3, overridden.metadata(new BytesObject(flatRecord(3))).schema().size());
     }
 
-    /** A declared schema names the columns it reads, so a file past the field cap is still inferred (breaker-bounded). */
-    public void testDeclaredProvenanceExemptsTheFieldCap() throws IOException {
+    /**
+     * {@code withDeclaredProvenanceBinding(true)} does not lift the field cap: an unpinned {@code metadata()} resolves
+     * the file's schema and is held to {@code schema_max_fields} whatever the provenance.
+     */
+    public void testTheFieldCapBoundsADeclaredReadToo() throws IOException {
         NdJsonFormatReader capped = new NdJsonFormatReader(Settings.EMPTY, blockFactory);
         FormatReader lowered = capped.withConfigTrackingConsumedKeys(Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, 3)).value();
         expectThrows(ExternalClientException.class, () -> lowered.metadata(new BytesObject(flatRecord(4))));
         FormatReader declared = lowered.withDeclaredProvenanceBinding(true);
-        assertEquals(4, declared.metadata(new BytesObject(flatRecord(4))).schema().size());
+        expectThrows(ExternalClientException.class, () -> declared.metadata(new BytesObject(flatRecord(4))));
+        FormatReader raised = capped.withConfigTrackingConsumedKeys(Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, 4)).value();
+        assertEquals(4, raised.metadata(new BytesObject(flatRecord(4))).schema().size());
+    }
+
+    /**
+     * What lifts the width bound is a pinned schema, never where that schema came from. The cap bounds the schema a
+     * read resolves; with a pin the sample still resolves the file's whole schema, which is not the read's, so
+     * {@link NdJsonFormatReader#MAX_SETTLED_SCHEMA_FIELDS} bounds the sample instead. This is the sample
+     * the streaming coordinator takes of a compressed file's first chunk once the planner has pinned a schema, so a
+     * file wider than the cap is read there as on the single-threaded path. An empty pin settles nothing and is
+     * bounded by the cap again.
+     */
+    public void testAPinnedSchemaSamplesPastTheFieldCap() throws IOException {
+        byte[] record = flatRecord(4);
+        FormatReader capped = new NdJsonFormatReader(Settings.EMPTY, blockFactory).withConfigTrackingConsumedKeys(
+            Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, 3)
+        ).value();
+        expectThrows(ExternalClientException.class, () -> capped.metadata(new BytesObject(record)));
+
+        List<DatasetField> pinned = List.of(DatasetField.value("c1", DataType.LONG, true));
+        assertEquals(4, capped.withSchema(pinned).metadata(new BytesObject(record)).schema().size());
+
+        FormatReader emptyPin = capped.withSchema(List.of());
+        expectThrows(ExternalClientException.class, () -> emptyPin.metadata(new BytesObject(record)));
+
+        // The pin lifts the bound only up to MAX_SETTLED_SCHEMA_FIELDS: a record one field wider is refused.
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> capped.withSchema(pinned).metadata(new BytesObject(flatRecord(ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + 1)))
+        );
+        assertThat(e.getMessage(), containsString("the most that can be read"));
     }
 
     /** A value that is not a number at all is refused with a message naming the key, not the JDK's bare one. */
@@ -163,17 +198,28 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         assertEquals(500, ExternalSourceSettings.parseDatasetSchemaMaxFields("500", NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, 1));
     }
 
-    /** At the ceiling, the refusal does not tell the user to raise a cap that cannot go higher. */
+    /**
+     * Below the ceiling the refusal points at raising the cap. At the ceiling raising it is refused too: a sample
+     * resolving an unpinned schema states what inference found, and a sample resolving the file's whole schema under a
+     * settled one, which no setting raises, states the file's width. Neither offers a remedy.
+     */
     public void testFieldCapAtCeilingDoesNotSuggestRaisingIt() throws IOException {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
         FormatReader atCeiling = new NdJsonFormatReader(null, blockFactory).withConfigTrackingConsumedKeys(
             Map.of(NdJsonFormatReader.CONFIG_SCHEMA_MAX_FIELDS, ceiling)
         ).value();
-        ExternalClientException e = expectThrows(
-            ExternalClientException.class,
-            () -> atCeiling.metadata(new BytesObject(flatRecord(ceiling + 1)))
+        byte[] wide = flatRecord(ceiling + 1);
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> atCeiling.metadata(new BytesObject(wide)));
+        assertThat(
+            e.getMessage(),
+            endsWith("NDJSON schema inference found more than [" + ceiling + "] fields, the most [schema_max_fields] allows")
         );
-        assertThat(e.getMessage(), containsString("the most [schema_max_fields] allows"));
+        assertThat(e.getMessage(), not(containsString("dynamic: false")));
+
+        List<DatasetField> pinned = List.of(DatasetField.value("c1", DataType.LONG, true));
+        e = expectThrows(ExternalClientException.class, () -> atCeiling.withSchema(pinned).metadata(new BytesObject(wide)));
+        assertThat(e.getMessage(), containsString("the most that can be read"));
+        assertThat(e.getMessage(), not(containsString("dynamic: false")));
         assertThat(e.getMessage(), not(containsString("raise")));
 
         FormatReader below = new NdJsonFormatReader(null, blockFactory).withConfigTrackingConsumedKeys(
@@ -181,6 +227,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         ).value();
         e = expectThrows(ExternalClientException.class, () -> below.metadata(new BytesObject(flatRecord(3))));
         assertThat(e.getMessage(), containsString("raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields]"));
+        assertThat(e.getMessage(), not(containsString("the most that can be read")));
     }
 
     /** The node setting is bounded like the dataset key, so neither can lift the cap past the ceiling. */

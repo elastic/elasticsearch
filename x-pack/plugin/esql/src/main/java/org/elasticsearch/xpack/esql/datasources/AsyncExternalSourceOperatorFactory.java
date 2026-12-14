@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.NullSpliceRowPositionStrategy;
@@ -89,6 +90,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -139,6 +141,9 @@ import static org.elasticsearch.xpack.esql.datasources.ExternalSourceDrainUtils.
 public class AsyncExternalSourceOperatorFactory implements SourceOperator.SourceOperatorFactory, DeferredExtractionCapable {
 
     private static final Logger logger = LogManager.getLogger(AsyncExternalSourceOperatorFactory.class);
+    private static final String RETAINED_HEADER_BREAKER_LABEL = "external-source-retained-header";
+    /** {@link ProducerState#headerColumnsBytes} once the producer completed and refunded it; a charge is never negative. */
+    private static final long HEADER_COLUMNS_RELEASED = -1;
 
     private final StorageProvider storageProvider;
     private final FormatReader formatReader;
@@ -359,8 +364,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private volatile String thresholdColumnName;
     /**
      * Pre-formatted dataset label set by the planner after factory construction, e.g.
-     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for inline
-     * {@code EXTERNAL} and tests that do not wire it. Passed to each operator in
+     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for reads that name
+     * neither a dataset nor a data source, and for tests that do not wire it. Passed to each operator in
      * {@link #get(DriverContext)} so classified failures carry the dataset context.
      */
     @Nullable
@@ -1042,7 +1047,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 Releasables.close(producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
-            // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
+            // Implements async STOP semantics for coordinator-only external-source plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
             // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
             // that also records the cut in the same transition, so the operator status reports it as partial
@@ -1899,15 +1904,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
-        ActionListener<Void> finishBuffer = ActionListener.assertOnce(ActionListener.wrap(v -> {
-            buffer.finish(false);
-            driverContext.removeAsyncAction();
-            releaseOperator();
-        }, e -> {
-            buffer.onFailure(e);
-            driverContext.removeAsyncAction();
-            releaseOperator();
-        }));
         buffer.setSplitsTotal(sliceQueue.totalSlices());
         ProducerState state = new ProducerState(
             sliceQueue,
@@ -1919,6 +1915,17 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             operatorReader,
             formatCounters
         );
+        ActionListener<Void> finishBuffer = ActionListener.assertOnce(ActionListener.wrap(v -> {
+            releaseHeaderColumns(state, true);
+            buffer.finish(false);
+            driverContext.removeAsyncAction();
+            releaseOperator();
+        }, e -> {
+            releaseHeaderColumns(state, true);
+            buffer.onFailure(e);
+            driverContext.removeAsyncAction();
+            releaseOperator();
+        }));
         try {
             submitSliceQueueProducer(state, finishBuffer);
         } catch (Exception e) {
@@ -2135,15 +2142,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         FormatReader operatorReader,
         @Nullable FormatReadCounters formatCounters
     ) {
-        ActionListener<Void> completionListener = ActionListener.assertOnce(ActionListener.wrap(v -> {
-            buffer.finish(false);
-            driverContext.removeAsyncAction();
-            releaseOperator();
-        }, e -> {
-            buffer.onFailure(e);
-            driverContext.removeAsyncAction();
-            releaseOperator();
-        }));
         buffer.setSplitsTotal(fileList.fileCount());
         ProducerState state = new ProducerState(
             null,
@@ -2155,6 +2153,17 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             operatorReader,
             formatCounters
         );
+        ActionListener<Void> completionListener = ActionListener.assertOnce(ActionListener.wrap(v -> {
+            releaseHeaderColumns(state, true);
+            buffer.finish(false);
+            driverContext.removeAsyncAction();
+            releaseOperator();
+        }, e -> {
+            releaseHeaderColumns(state, true);
+            buffer.onFailure(e);
+            driverContext.removeAsyncAction();
+            releaseOperator();
+        }));
         state.schemaInfo = schemaMap;
         try {
             // Initial submit is not force-execution. Park resumes are; T8 covers resume only.
@@ -2228,6 +2237,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         StoragePath lastHeaderPath;
         @Nullable
         List<String> lastHeaderColumns;
+        /**
+         * What {@link #lastHeaderColumns} is charged to the producer breaker, refunded when the next file's columns replace
+         * them and when the producer completes; {@code HEADER_COLUMNS_RELEASED} once completion has refunded it.
+         */
+        final AtomicLong headerColumnsBytes = new AtomicLong();
         // 1-based index of the split / file the producer is currently working on (0 = not started).
         int currentSplitIndex;
         /**
@@ -3159,7 +3173,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         if (cachedSchema == null) {
                             StorageObject schemaObj = FileSplitProvider.newObjectForFile(storageProvider, fileSplit);
                             attachStorageMetrics(schemaObj);
-                            SourceMetadata meta = fileReader.metadata(schemaObj);
+                            // Resolve without the query's projection; see FormatReader#withSchema.
+                            FormatReader resolving = fileReader.withSchema(null);
+                            SourceMetadata meta;
+                            try {
+                                meta = resolving.metadata(schemaObj);
+                            } finally {
+                                FormatReaders.closeDistinctFrom(resolving, fileReader);
+                            }
                             foldObjectMetrics(state.buffer, schemaObj);
                             if (meta != null && meta.schema() != null && meta.schema().isEmpty() == false) {
                                 cachedSchema = meta.schema();
@@ -3322,9 +3343,53 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         } finally {
             foldObjectMetrics(state.buffer, headerObject);
         }
+        // The previous file's names are dropped here; charge the ones kept in their place for the rest of this file.
+        state.lastHeaderPath = null;
+        state.lastHeaderColumns = null;
+        releaseHeaderColumns(state, false);
+        chargeHeaderColumns(state, headerColumns);
         state.lastHeaderPath = fileSplit.path();
         state.lastHeaderColumns = headerColumns;
         return headerColumns;
+    }
+
+    /**
+     * Charges {@code columns}, kept in {@link ProducerState#lastHeaderColumns}, to the producer breaker the way the
+     * streaming coordinator charges the header names it keeps. A charge that comes after the producer completed and
+     * refunded undoes itself instead of leaking.
+     */
+    private static void chargeHeaderColumns(ProducerState state, @Nullable List<String> columns) {
+        CircuitBreaker breaker = producerBreaker(state.producerBlockFactory);
+        if (breaker == null || columns == null) {
+            return;
+        }
+        long bytes = 0;
+        for (String name : columns) {
+            bytes += HeapEstimates.stringBytes(name);
+        }
+        breaker.addEstimateBytesAndMaybeBreak(bytes, RETAINED_HEADER_BREAKER_LABEL);
+        long current;
+        do {
+            current = state.headerColumnsBytes.get();
+            if (current == HEADER_COLUMNS_RELEASED) {
+                breaker.addWithoutBreaking(-bytes);
+                return;
+            }
+        } while (state.headerColumnsBytes.compareAndSet(current, current + bytes) == false);
+    }
+
+    /**
+     * Refunds what {@link #chargeHeaderColumns} charged. {@code completed} marks the producer done, so a charge racing
+     * it refunds itself.
+     */
+    private static void releaseHeaderColumns(ProducerState state, boolean completed) {
+        long held = completed
+            ? state.headerColumnsBytes.getAndSet(HEADER_COLUMNS_RELEASED)
+            : state.headerColumnsBytes.getAndUpdate(v -> v == HEADER_COLUMNS_RELEASED ? HEADER_COLUMNS_RELEASED : 0);
+        CircuitBreaker breaker = producerBreaker(state.producerBlockFactory);
+        if (held > 0 && breaker != null) {
+            breaker.addWithoutBreaking(-held);
+        }
     }
 
     /**
@@ -4132,7 +4197,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     readCounters,
                     formatCounters,
                     this::noFurtherCandidates,
-                    fileHeaderColumns
+                    fileHeaderColumns,
+                    producerBreaker(producerFactory)
                 );
             }
             case SEGMENTABLE_UNCOMPRESSED_SEQUENTIAL -> {
@@ -4172,7 +4238,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         readCounters,
                         formatCounters,
                         this::noFurtherCandidates,
-                        fileHeaderColumns
+                        fileHeaderColumns,
+                        producerBreaker(producerFactory)
                     );
                 }
                 // Bracket multi-value CSV cannot prove a record start at a mid-file offset (bracket depth is

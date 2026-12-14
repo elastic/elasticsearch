@@ -118,8 +118,13 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         return switch (randomInt(20)) {
             case 0, 1 -> createRandomDisjunction(depth, useScripts);
             case 2, 3 -> createRandomCombine(depth, useScripts);
+            case 4 -> createRandomFirst(depth, useScripts);
             default -> createRandomMatch(depth + 1, useScripts);
         };
+    }
+
+    static IntervalsSourceProvider.First createRandomFirst(int depth, boolean useScripts) {
+        return new IntervalsSourceProvider.First(createRandomSource(depth + 1, useScripts), randomIntBetween(1, 100));
     }
 
     static IntervalsSourceProvider.Disjunction createRandomDisjunction(int depth, boolean useScripts) {
@@ -524,6 +529,113 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             )
         );
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testFirstInterval() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "first": {
+                    "end": 3,
+                    "intervals": {
+                      "match": {
+                        "query": "Hello world",
+                        "ordered": true
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        Query expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            new IntervalsSourceProvider.FirstIntervalsSource(Intervals.ordered(Intervals.term("hello"), Intervals.term("world")), 3)
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // any rule can be anchored, and an anchored rule can be combined with others
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": true,
+                    "intervals": [
+                      { "first": { "end": 1, "intervals": { "prefix": { "prefix": "hel" } } } },
+                      { "match": { "query": "world" } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.ordered(
+                new IntervalsSourceProvider.FirstIntervalsSource(
+                    Intervals.prefix(new BytesRef("hel"), IndexSearcher.getMaxClauseCount()),
+                    1
+                ),
+                Intervals.term("world")
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // a rule with a filter can be anchored, and an anchored rule can be a filter
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "match": {
+                    "query": "world",
+                    "filter": {
+                      "contained_by": {
+                        "first": {
+                          "end": 5,
+                          "intervals": { "match": { "query": "hello world", "max_gaps": 2 } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.containedBy(
+                Intervals.term("world"),
+                new IntervalsSourceProvider.FirstIntervalsSource(
+                    Intervals.maxgaps(2, Intervals.unordered(Intervals.term("hello"), Intervals.term("world"))),
+                    5
+                )
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testFirstIntervalParsing() {
+        String noEnd = Strings.format("""
+            { "intervals": { "%s": { "first": { "intervals": { "match": { "query": "hello" } } } } } }""", TEXT_FIELD_NAME);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(noEnd));
+        assertThat(ExceptionsHelper.unwrapCause(e).getMessage() + " " + e.getMessage(), containsString("[end]"));
+
+        String noIntervals = Strings.format("""
+            { "intervals": { "%s": { "first": { "end": 2 } } } }""", TEXT_FIELD_NAME);
+        e = expectThrows(Exception.class, () -> parseQuery(noIntervals));
+        assertThat(ExceptionsHelper.unwrapCause(e).getMessage() + " " + e.getMessage(), containsString("[intervals]"));
+
+        int end = randomIntBetween(-10, 0);
+        String badEnd = Strings.format("""
+            { "intervals": { "%s": { "first": { "end": %d, "intervals": { "match": { "query": "hello" } } } } } }""", TEXT_FIELD_NAME, end);
+        e = expectThrows(Exception.class, () -> parseQuery(badEnd));
+        Throwable cause = e;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertThat(cause.getMessage(), equalTo("[end] of the [first] rule must be >= 1, got [" + end + "]"));
     }
 
     public void testNonIndexedFields() throws IOException {

@@ -208,12 +208,14 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return Regexp.fromXContent(parser);
             case "range":
                 return Range.fromXContent(parser);
+            case "first":
+                return First.fromXContent(parser);
         }
         throw new ParsingException(
             parser.getTokenLocation(),
             "Unknown interval type ["
                 + parser.currentName()
-                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range]"
+                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range, first]"
         );
     }
 
@@ -1552,6 +1554,135 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         String getUseField() {
             return useField;
+        }
+    }
+
+    /**
+     * Keeps the matches of a rule that end within the first {@code end} positions of the field, to find terms or phrases
+     * near the start of a field, such as the first words of a title.
+     * <p>
+     * Positions are counted from the start of the field: for a field with several values, they keep counting across values,
+     * so only matches at the start of the first value are at the start of the field.
+     */
+    public static class First extends IntervalsSourceProvider implements VersionedNamedWriteable {
+
+        public static final String NAME = "first";
+
+        static final TransportVersion INTERVALS_FIRST_RULE = TransportVersion.fromName("intervals_first_rule");
+
+        private static final ParseField END_FIELD = new ParseField("end");
+        private static final ParseField INTERVALS_FIELD = new ParseField("intervals");
+
+        private final IntervalsSourceProvider source;
+        private final int end;
+
+        public First(IntervalsSourceProvider source, int end) {
+            this.source = Objects.requireNonNull(source, "[" + NAME + "] requires [" + INTERVALS_FIELD.getPreferredName() + "]");
+            if (end < 1) {
+                throw new IllegalArgumentException(
+                    "[" + END_FIELD.getPreferredName() + "] of the [" + NAME + "] rule must be >= 1, got [" + end + "]"
+                );
+            }
+            this.end = end;
+        }
+
+        public First(StreamInput in) throws IOException {
+            this.source = in.readNamedWriteable(IntervalsSourceProvider.class);
+            this.end = in.readVInt();
+        }
+
+        @Override
+        public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            // the filter needs all intervals of its source, so it does not group alternatives, see getSizedSource
+            return new FirstIntervalsSource(source.getUngroupedSource(context, fieldType), end);
+        }
+
+        @Override
+        public void extractFields(Set<String> fields) {
+            source.extractFields(fields);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            First that = (First) o;
+            return end == that.end && Objects.equals(source, that.source);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(source, end);
+        }
+
+        @Override
+        public String getWriteableName() {
+            return NAME;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return INTERVALS_FIRST_RULE;
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            if (out.getTransportVersion().supports(INTERVALS_FIRST_RULE) == false) {
+                throw new IllegalArgumentException(
+                    "the [" + NAME + "] intervals rule is not supported by all nodes of the cluster, upgrade them to use it"
+                );
+            }
+            out.writeNamedWriteable(source);
+            out.writeVInt(end);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            builder.startObject(NAME);
+            builder.field(END_FIELD.getPreferredName(), end);
+            builder.startObject(INTERVALS_FIELD.getPreferredName());
+            source.toXContent(builder, params);
+            builder.endObject();
+            return builder.endObject();
+        }
+
+        private static final ConstructingObjectParser<First, Void> PARSER = new ConstructingObjectParser<>(
+            NAME,
+            args -> new First((IntervalsSourceProvider) args[0], (Integer) args[1])
+        );
+        static {
+            PARSER.declareObject(constructorArg(), (p, c) -> IntervalsSourceProvider.parseInnerIntervals(p), INTERVALS_FIELD);
+            PARSER.declareInt(constructorArg(), END_FIELD);
+        }
+
+        public static First fromXContent(XContentParser parser) throws IOException {
+            return PARSER.parse(parser, null);
+        }
+
+        IntervalsSourceProvider getIntervals() {
+            return source;
+        }
+
+        int getEnd() {
+            return end;
+        }
+    }
+
+    /**
+     * Keeps the intervals of a source that end before position {@code end}, see {@link First}.
+     */
+    static class FirstIntervalsSource extends FilteredIntervalsSource {
+
+        private final int end;
+
+        FirstIntervalsSource(IntervalsSource in, int end) {
+            super("FIRST/" + end, in);
+            this.end = end;
+        }
+
+        @Override
+        protected boolean accept(IntervalIterator it) {
+            return it.end() < end;
         }
     }
 

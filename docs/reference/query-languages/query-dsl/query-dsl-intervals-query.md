@@ -77,6 +77,7 @@ Valid rules include:
 * [`range`](#intervals-range)
 * [`all_of`](#intervals-all_of)
 * [`any_of`](#intervals-any_of)
+* [`first`](#intervals-first)
 
 
 
@@ -263,6 +264,23 @@ The `any_of` rule returns intervals produced by any of its sub-rules.
 :   (Optional, [interval filter](#interval_filter) rule object) Rule used to filter returned intervals.
 
 
+## `first` rule parameters [intervals-first]
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+The `first` rule returns the intervals of another rule that end within the first positions of the field. Use it to find terms or phrases near the start of a field, for example among the first words of a title. See [First example](#interval-first-rule-ex).
+
+`end`
+:   (Required, integer) Number of positions, counted from the start of the field, that a match must end within. A match ends within `end` positions if its last term is at a position lower than `end`; the first term of a field is at position `0`. Must be at least `1`.
+
+`intervals`
+:   (Required, rule object) Rule whose intervals to return.
+
+Positions are counted from the start of the field. If the field has several values, positions keep counting across values, with a gap of [`position_increment_gap`](/reference/elasticsearch/mapping-reference/position-increment-gap.md) positions between two values, so only matches at the start of the first value are at the start of the field. Positions of terms that the analyzer removes, such as stop words, still count.
+
+
 ## `filter` rule parameters [interval_filter]
 
 The `filter` rule returns intervals based on a query. See [Filter example](#interval-filter-rule-ex) for an example.
@@ -296,6 +314,67 @@ The `filter` rule returns intervals based on a query. See [Filter example](#inte
 
 
 ## Notes [intervals-query-note]
+
+### First example [interval-first-rule-ex]
+```{applies_to}
+stack: ga 9.7
+serverless: ga
+```
+
+The following search returns documents whose `my_text` field starts with the words `hot porridge` within its first three positions, for example `hot porridge` or `very hot porridge`, but not `the porridge is hot` or `it was very hot porridge`.
+
+```console
+POST _search
+{
+  "query": {
+    "intervals" : {
+      "my_text" : {
+        "first" : {
+          "end" : 3,
+          "intervals" : {
+            "match" : {
+              "query" : "hot porridge",
+              "max_gaps" : 0,
+              "ordered" : true
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+A `first` rule can be combined with other rules. The following search returns documents whose `my_text` field starts with a term beginning with `hot`, followed later by `porridge`.
+
+```console
+POST _search
+{
+  "query": {
+    "intervals" : {
+      "my_text" : {
+        "all_of" : {
+          "ordered" : true,
+          "intervals" : [
+            {
+              "first" : {
+                "end" : 1,
+                "intervals" : {
+                  "prefix" : { "prefix" : "hot" }
+                }
+              }
+            },
+            {
+              "match" : { "query" : "porridge" }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
 
 ### Filter example [interval-filter-rule-ex]
 

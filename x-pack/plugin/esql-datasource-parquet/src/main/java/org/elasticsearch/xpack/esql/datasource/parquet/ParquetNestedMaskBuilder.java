@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasable;
@@ -51,7 +52,8 @@ import java.util.Map;
  * only the leaves the predicates name, takes the elements of each row from the repetition and definition levels, evaluates the
  * body over all elements of the row group in one page and ORs the answers per row with the three-valued logic of {@code NESTED_ANY}:
  * a null element of a list is not a child, and a row whose children give no {@code true} but a {@code null} is neither kept nor
- * dropped by a negation. One instance serves one file, so {@link #bind} is called once.
+ * dropped by a negation. One instance serves one file, so {@link #bind} is called once. The caller owns the {@link DriverContext}
+ * and finishes it, so the warnings the predicates record are not lost.
  */
 final class ParquetNestedMaskBuilder implements Releasable {
     private record ListLayout(int elementDefinition, ColumnDescriptor structure, List<ColumnDescriptor> leaves) {
@@ -78,11 +80,11 @@ final class ParquetNestedMaskBuilder implements Releasable {
 
     private final List<String> columns;
 
-    ParquetNestedMaskBuilder(ParquetNestedFilter filter, BlockFactory blockFactory) {
+    ParquetNestedMaskBuilder(ParquetNestedFilter filter, DriverContext driverContext) {
         this.conjuncts = filter.conjuncts();
         this.columns = filter.columns();
-        this.blockFactory = blockFactory;
-        this.driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        this.blockFactory = driverContext.blockFactory();
+        this.driverContext = driverContext;
     }
 
     /** The names of the computed columns, in the order of {@link Masks#columns()}. */
@@ -413,7 +415,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
             scratch.offset = 0;
             scratch.length = copy.length;
         }
-        builder.appendBytesRef(scratch);
+        builder.appendBytesRef(Utf8Sanitizer.sanitize(scratch));
     }
 
     private static void discard(ColumnReader reader, PrimitiveTypeName physical) {

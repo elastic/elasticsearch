@@ -2220,7 +2220,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testPlannedPageSizeNarrowRows() {
         int estimatedRowSize = between(1, SourceOperator.TARGET_PAGE_SIZE / 256);
         assertThat(
-            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(between(1, 100)).getBytes()),
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, ByteSizeValue.ofMb(between(1, 100)).getBytes(), 256),
             equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
         );
     }
@@ -2228,14 +2228,14 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testPlannedPageSizeWideRowsUseFloor() {
         // 385 keyword fields at 50 bytes each
         int estimatedRowSize = 385 * 50;
-        assertThat(LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(8).getBytes()), equalTo(256));
+        assertThat(LocalExecutionPlanner.plannedPageSize(estimatedRowSize, ByteSizeValue.ofMb(8).getBytes(), 256), equalTo(256));
     }
 
     public void testPlannedPageSizeWideRowsCappedByJumbo() {
         int estimatedRowSize = 385 * 50;
         long jumboBytes = ByteSizeValue.ofMb(1).getBytes();
         assertThat(
-            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, jumboBytes),
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, jumboBytes, 256),
             equalTo((int) (jumboBytes / estimatedRowSize))
         );
     }
@@ -2243,7 +2243,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testPlannedPageSizeVeryWideRowsUseMinTarget() {
         int estimatedRowSize = between(ByteSizeValue.ofMb(1).bytesAsInt(), Integer.MAX_VALUE);
         assertThat(
-            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(1).getBytes()),
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, ByteSizeValue.ofMb(1).getBytes(), 256),
             equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
         );
     }
@@ -2251,7 +2251,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testPlannedPageSizeFloorDisabled() {
         int estimatedRowSize = between(SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE, Integer.MAX_VALUE);
         assertThat(
-            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, between(0, SourceOperator.MIN_TARGET_PAGE_SIZE), Long.MAX_VALUE),
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, Long.MAX_VALUE, between(0, SourceOperator.MIN_TARGET_PAGE_SIZE)),
             equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
         );
     }
@@ -2260,7 +2260,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         int estimatedRowSize = between(1, Integer.MAX_VALUE);
         int minPlannedPageSize = between(0, 10_000);
         long jumboBytes = randomLongBetween(0, ByteSizeValue.ofGb(1).getBytes());
-        int pageSize = LocalExecutionPlanner.plannedPageSize(estimatedRowSize, minPlannedPageSize, jumboBytes);
+        int pageSize = LocalExecutionPlanner.plannedPageSize(estimatedRowSize, jumboBytes, minPlannedPageSize);
         assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
         assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize));
         assertThat(

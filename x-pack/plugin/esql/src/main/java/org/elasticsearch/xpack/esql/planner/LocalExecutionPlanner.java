@@ -4157,27 +4157,26 @@ public class LocalExecutionPlanner {
             } else {
                 return plannedPageSize(
                     estimatedRowSize,
-                    plannerSettings.minPlannedPageSize(),
-                    plannerSettings.valuesLoadingJumboSize().getBytes()
+                    plannerSettings.valuesLoadingJumboSize().getBytes(),
+                    plannerSettings.minPlannedPageSize()
                 );
             }
         }
     }
 
     /**
-     * The rows in a page for rows of {@code estimatedRowSize} bytes. Usually this targets
-     * {@link SourceOperator#TARGET_PAGE_SIZE} bytes. Pages of wide rows, such as rows with
-     * hundreds of fields, would then get very few rows, but much of the work on a page, such
-     * as building a reader for each field, does not depend on its row count. So we use at
-     * least {@code minPlannedPageSize} rows if the page is expected to stay below
-     * {@code jumboBytes}, and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}.
-     * Like the rest of this rule, the cap uses the estimated row size, not the loaded bytes.
+     * Rows per page: enough for {@link SourceOperator#TARGET_PAGE_SIZE} bytes, but at least
+     * {@code minPlannedPageSize} rows while the page stays below {@code maxPageSizeInBytes},
+     * and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. Uses estimated sizes.
      */
-    static int plannedPageSize(int estimatedRowSize, int minPlannedPageSize, long jumboBytes) {
-        int byTarget = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
-        long byJumbo = jumboBytes / estimatedRowSize;
-        int floor = (int) Math.min(minPlannedPageSize, byJumbo);
-        return Math.max(byTarget, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor));
+    static int plannedPageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int minPlannedPageSize) {
+        int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
+        int floor = Math.clamp(
+            maxPageSizeInBytes / estimateRowSizeInBytes,
+            SourceOperator.MIN_TARGET_PAGE_SIZE,
+            Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minPlannedPageSize)
+        );
+        return Math.max(byTarget, floor);
     }
 
     record DriverSupplier(

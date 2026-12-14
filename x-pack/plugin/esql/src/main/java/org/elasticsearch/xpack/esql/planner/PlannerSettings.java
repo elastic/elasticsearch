@@ -208,11 +208,8 @@ public class PlannerSettings {
     );
 
     /**
-     * The fewest rows the planner puts in a page when the estimated row size is large, if the page
-     * stays below {@link #VALUES_LOADING_JUMBO_SIZE}. Much of the work on a page, such as building a
-     * reader for each field, does not depend on its row count. So pages of very wide rows, such as
-     * rows with hundreds of fields, are slow when they are small. Set to {@code 0} to use only the
-     * target page size in bytes.
+     * The fewest rows the planner puts in a page while the estimated page size stays below
+     * {@link #VALUES_LOADING_JUMBO_SIZE}. Set to {@code 0} to disable.
      */
     public static final Setting<Integer> MIN_PLANNED_PAGE_SIZE = Setting.intSetting(
         "esql.min_planned_page_size",

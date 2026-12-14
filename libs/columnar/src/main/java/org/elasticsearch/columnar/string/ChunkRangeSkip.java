@@ -20,9 +20,12 @@ import java.io.IOException;
  *
  * <p>With {@code s} the number of bytes the smallest and the largest value of an entry share, capped at
  * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + b} bytes, where {@code b} is
- * {@link AdaptivePlainSkip#boundBytes()}. A lower bound is a prefix,
- * so it is never above the smallest value. An upper bound that was cut is rounded up, so it is never below the largest
- * value. Cutting after the shared part keeps entries apart whose values start with the same long text.
+ * {@link AdaptivePlainSkip#boundBytes()}. A lower bound is a prefix, so it is never above the smallest value. An upper
+ * bound that was cut is rounded up, so it is never below the largest value. Cutting after the shared part keeps entries
+ * apart whose values start with the same long text.
+ *
+ * <p>Every value of an entry lies within its bounds, so a query that lies outside them matches none. The bounds may be
+ * wider than the values, so a query inside them can still match none, and they never show that a value matches.
  *
  * <p>The region is a directory of {@link #ENTRY_BYTES} per entry, followed by a payload. An entry records its first
  * slot, the document that holds it, its flags, the length of the prefix its two bounds share, the length of what

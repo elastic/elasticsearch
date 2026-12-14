@@ -24,6 +24,11 @@ record PlainWritePlan(PlainSkipKind skipKind, boolean streamsValues, boolean che
      * {@link #capturesBounds}, {@code streamsValues} and {@code checksOrder} is true. A column that asks for both kinds
      * of region gets the separators of an ordered one.
      *
+     * <p>Capturing needs the values to find the bounds of each chunk, so it does not stream. It tracks the order itself.
+     * Where the cursor reports repeats, a repeat of a value already seen cannot change a bound and is not read. A column
+     * that does not capture streams only if its inputs cannot be ascending, because an ascending column must be read to
+     * be found out.
+     *
      * @param separatorsRequested      whether the column's options ask for the separators of an ordered column
      * @param chunkRangesRequested     whether the column's options ask for the bounds of its chunks
      * @param skipIndexOutputAvailable whether the caller gave an output to write the region to

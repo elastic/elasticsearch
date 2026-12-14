@@ -47,13 +47,21 @@ public record SkipEligibility(
     /** The largest sample size that can be set. Every sampled value is compared with every scored entry. */
     public static final int MAX_SAMPLE_SIZE = 4096;
 
-    /** The most entries a sampled value is compared with, so that the cost of a score does not grow with the column. */
+    /**
+     * The most entries a sampled value is compared with, so that the cost of a score does not grow with the column. A
+     * score takes at most {@code sampleSize} times this many comparisons, 262,144 at the defaults.
+     */
     static final int MAX_SCORED_ENTRIES = 1024;
 
     /** Successive multiples of it, taken modulo one, spread evenly without repeating. */
     private static final double GOLDEN_RATIO_FRACTION = 0.6180339887498949;
 
-    /** The sample size and thresholds that a writer uses unless it is told otherwise. */
+    /**
+     * The sample size and thresholds that a writer uses unless it is told otherwise. They are heuristics and were not
+     * tuned. A column of 8 or more entries is kept when a stored value rules out at least a quarter of them, which is a
+     * score of at most 0.75, and rejected otherwise. A column of 4 to 7 entries gives a coarser score and is rejected
+     * only from 0.9. The constructor checks only the limits that any values must meet.
+     */
     public static final SkipEligibility DEFAULT = new SkipEligibility(256, 8, 0.75, 4, 0.9);
 
     enum Verdict {

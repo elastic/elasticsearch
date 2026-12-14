@@ -11,19 +11,18 @@ package org.elasticsearch.columnar.string;
 import java.io.IOException;
 
 /**
- * Decides at read time whether a query should use the chunk bounds of a column. {@link SkipEligibility} decides at write
- * time whether the column has them. A column is kept for the share of chunks that a typical stored value rules out, so
- * a particular query can still rule out none. Checking the bounds adds work for every document, and a query that rules
- * nothing out gets it back from no chunk. Each query kind asks, term, range, prefix and terms alike.
+ * Decides at read time whether a query uses the chunk bounds of a column. {@link SkipEligibility} decides at write time
+ * whether the column keeps them, from the chunks that a typical stored value rules out. A particular query can still
+ * rule out none, and then checking the bounds adds work for every document and avoids no read. Term, range, prefix and
+ * terms queries all ask.
  */
 final class SkipUsage {
 
     private SkipUsage() {}
 
     /**
-     * Returns whether skipping is worth its cost for {@code query}, which is when {@code bounds} rule out at least one
-     * entry. Skipping adds a check on every document, so a query that rules nothing out is faster without it. The
-     * answer takes one pass over the entries, which are few next to the values they cover.
+     * Returns whether {@code bounds} rule out at least one entry for {@code query}. The answer takes one pass over the
+     * entries, which are few next to the values they cover.
      */
     static boolean isWorthIt(PlainSkipKind.Reader bounds, PlainSkipQuery query) throws IOException {
         for (int entry = 0; entry < bounds.entryCount(); entry++) {

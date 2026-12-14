@@ -41,7 +41,7 @@ public record AdaptivePlainSkip(boolean enabled, int boundBytes, SkipEligibility
     /** The most bytes a chunk bound keeps beyond what the smallest and the largest value of its chunk share. */
     public static final int MAX_BOUND_BYTES = 256;
 
-    /** The bound length that a writer uses unless it is told otherwise. */
+    /** The bound length that a writer uses unless it is told otherwise. It is a heuristic and was not tuned. */
     public static final int DEFAULT_BOUND_BYTES = 64;
 
     /** Records the bounds with {@link #DEFAULT_BOUND_BYTES} and {@link SkipEligibility#DEFAULT}. */

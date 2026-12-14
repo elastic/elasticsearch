@@ -12,7 +12,8 @@ package org.elasticsearch.columnar.string;
  * Whether a merged column takes over from its inputs that bounds on its chunks are not worth having, so that the merge
  * does not work them out again. It does when no input holds a region of any kind, at least one records a rejection, and
  * the inputs that record nothing hold at most a quarter of the slots. Such inputs are mostly the small segments a flush
- * leaves behind, which have too few chunks to be judged, and one of them should not make a large merge start over.
+ * leaves behind, which have too few chunks to be judged, and one of them should not make a large merge start over. The
+ * quarter is a heuristic.
  *
  * <p>The merged column records the rejection again. Locality that appears only across inputs, for example segments that
  * each cover their own range of random values, is therefore not found. The rejection is also taken over when the merged

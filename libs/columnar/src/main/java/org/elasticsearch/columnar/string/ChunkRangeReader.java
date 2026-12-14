@@ -18,8 +18,8 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Reads the region of {@link ChunkRangeSkip}. The entries are not in order, so a search for the next candidate checks
- * them one at a time, and the entries a query can touch end only where the region does.
+ * Reads the region of {@link ChunkRangeSkip}. The entries are not in order, so {@link #nextCandidate} checks them one at
+ * a time, and a candidate run is never known to end before the last entry.
  */
 final class ChunkRangeReader implements PlainSkipKind.Reader {
 

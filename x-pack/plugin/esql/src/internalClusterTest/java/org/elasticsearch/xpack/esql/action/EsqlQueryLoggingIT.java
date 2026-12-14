@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.querylog.EsqlCaptureContext;
 import org.elasticsearch.xpack.esql.querylog.EsqlLogProducer;
@@ -607,36 +608,45 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
     /**
      * When the request succeeds with partial results (some shards fail), the activity log records
      * shards.successful and shards.failed from EsqlCaptureContext.shardInfo().
+     * <p>
+     * The index has no replicas, so the shards of the stopped node have no copy left. A coordinator that has not applied the removal
+     * of that node yet still sends those shards to it, and the routing wait would then hold them for its whole timeout, as long as
+     * the request timeout of {@link #run}, waiting for a copy that never comes. So the wait is turned off.
      */
     public void testLoggingPartialShardFailure() throws Exception {
         internalCluster().ensureAtLeastNumDataNodes(2);
         setupIndex("esql_partial_test", "1.1.1.1");
-        internalCluster().stopRandomDataNode();
-        clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForStatus(ClusterHealthStatus.RED).get();
-        assertBusy(() -> {
-            var state = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
-            assertFalse(
-                "expected some unassigned shards",
-                RoutingNodesHelper.shardsWithState(state.getRoutingNodes(), ShardRoutingState.UNASSIGNED).isEmpty()
-            );
-        });
+        updateClusterSettings(Settings.builder().put(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT.getKey(), TimeValue.ZERO));
+        try {
+            internalCluster().stopRandomDataNode();
+            clusterAdmin().prepareHealth(TEST_REQUEST_TIMEOUT).setWaitForStatus(ClusterHealthStatus.RED).get();
+            assertBusy(() -> {
+                var state = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
+                assertFalse(
+                    "expected some unassigned shards",
+                    RoutingNodesHelper.shardsWithState(state.getRoutingNodes(), ShardRoutingState.UNASSIGNED).isEmpty()
+                );
+            });
 
-        var query = SET_SETTINGS + "FROM esql_partial_test | LIMIT 100";
-        EsqlQueryRequest request = syncEsqlQueryRequest(query).allowPartialResults(true);
-        try (var resp = run(request)) {
-            EsqlExecutionInfo.Cluster local = resp.getExecutionInfo().getCluster(RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY);
-            assertThat(local.getFailedShards(), greaterThanOrEqualTo(1));
-            assertThat(local.getSuccessfulShards(), greaterThanOrEqualTo(1));
+            var query = SET_SETTINGS + "FROM esql_partial_test | LIMIT 100";
+            EsqlQueryRequest request = syncEsqlQueryRequest(query).allowPartialResults(true);
+            try (var resp = run(request)) {
+                EsqlExecutionInfo.Cluster local = resp.getExecutionInfo().getCluster(RemoteClusterService.LOCAL_CLUSTER_GROUP_KEY);
+                assertThat(local.getFailedShards(), greaterThanOrEqualTo(1));
+                assertThat(local.getSuccessfulShards(), greaterThanOrEqualTo(1));
+            }
+            var event = appender.getLastEventAndReset();
+            assertNotNull(event);
+            var message = getMessageData(event);
+            assertMessageSuccess(message, EsqlCaptureContext.TYPE, query);
+            assertSettingsLogged(message, query);
+            assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThanOrEqualTo(1));
+            assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), equalTo(0));
+            assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "failed")), greaterThanOrEqualTo(1));
+            assertThat(message.get(QUERY_FIELD_INDICES), equalTo("esql_partial_test"));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT.getKey()));
         }
-        var event = appender.getLastEventAndReset();
-        assertNotNull(event);
-        var message = getMessageData(event);
-        assertMessageSuccess(message, EsqlCaptureContext.TYPE, query);
-        assertSettingsLogged(message, query);
-        assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "successful")), greaterThanOrEqualTo(1));
-        assertThat(Integer.valueOf(message.getOrDefault(QUERY_FIELD_SHARDS + "skipped", "0")), equalTo(0));
-        assertThat(Integer.valueOf(message.get(QUERY_FIELD_SHARDS + "failed")), greaterThanOrEqualTo(1));
-        assertThat(message.get(QUERY_FIELD_INDICES), equalTo("esql_partial_test"));
     }
 
     @Override

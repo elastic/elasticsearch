@@ -191,7 +191,7 @@ public class SchemaInternerTests extends ESTestCase {
         DatasetField described = withChildren("items");
         long childBytes = 0;
         for (DatasetField child : described.children().values()) {
-            childBytes += HeapEstimates.fieldBytes(child);
+            childBytes += HeapEstimates.columnBytes(child);
         }
         assertThat(
             SchemaInterner.privateListBytes(List.of(described)) - SchemaInterner.privateListBytes(List.of(bare)),

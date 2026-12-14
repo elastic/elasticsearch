@@ -1487,7 +1487,7 @@ public class ExternalSourceResolver {
                 });
                 pendingMetadataWarnings.addAll(schemaEntry.warnings());
                 harvestedStatistics = computedStatistics[0];
-                List<DatasetField> schema = schemaEntry.toAttributes();
+                List<DatasetField> schema = schemaEntry.schema();
                 // The measurements are their own store, so a warm hit here has to ask for them: this is the
                 // path a single-file dataset takes, and the schema record carries no harvest. On a cold resolve
                 // the loader above ran and harvestedStatistics holds what it measured, so the lookup misses and
@@ -1848,7 +1848,7 @@ public class ExternalSourceResolver {
                                 false
                             );
                             Map<String, Object> boundStats = cachedStatistics(anchorSchemaKey, anchorEntry, boundReadConfig);
-                            gatherAnchor = buildMetadataFromCache(anchorEntry, anchorEntry.toAttributes(), config, boundStats, null);
+                            gatherAnchor = buildMetadataFromCache(anchorEntry, anchorEntry.schema(), config, boundStats, null);
                         }
                     }
                     readAndAggregateAllFileStatsWithCache(
@@ -2124,12 +2124,12 @@ public class ExternalSourceResolver {
     @Nullable
     private static Map<String, DataType> inferredTypesFromCache(@Nullable CachedFile cached) {
         SchemaCacheEntry entry = cached == null ? null : cached.record();
-        if (entry == null || entry.columnNames().length == 0) {
+        if (entry == null || entry.schema().isEmpty()) {
             return null;
         }
-        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(entry.columnNames().length);
-        for (int i = 0; i < entry.columnNames().length; i++) {
-            types.put(entry.columnNames()[i], entry.columnTypes()[i]);
+        Map<String, DataType> types = Maps.newHashMapWithExpectedSize(entry.schema().size());
+        for (DatasetField field : entry.schema()) {
+            types.put(field.name(), field.dataType());
         }
         return types;
     }
@@ -2584,7 +2584,7 @@ public class ExternalSourceResolver {
         if (FILE_TYPED_FORMATS.contains(entry.sourceType())) {
             return entry;
         }
-        String readConfig = ReadConfigFingerprint.of(entry.toAttributes(), DeclaredReadSpec.NONE);
+        String readConfig = ReadConfigFingerprint.of(entry.schema(), DeclaredReadSpec.NONE);
         if (ReadConfigFingerprint.UNKNOWN.equals(readConfig)) {
             return entry;
         }
@@ -2945,7 +2945,7 @@ public class ExternalSourceResolver {
         boolean implicitNulls = foldsAbsentColumnAsImplicitNull(formatForStats);
         RunningFileStatsFold fold = RunningFileStatsFold.reconciliation(implicitNulls);
         DatasetAggregatePrefetch datasetPrefetch = prefetchDatasetAggregate(fileList, storageIdentity, secretIdentity, config, cacheable);
-        // Each file's private toAttributes() list stays reachable until gatherPerFile's completion drops
+        // Each file's schema list stays reachable until gatherPerFile's completion drops
         // its list. That is after this listener returns, so overlay and the next path's listing still run
         // under the charge. queryHeld keeps the listing credit and the unique-schema overflow until query
         // close. Stats gathers, first-file-wins, and declared strict do not open a run.
@@ -3647,7 +3647,7 @@ public class ExternalSourceResolver {
             pendingMetadataWarnings.addAll(cached.warnings());
             // Served with no statistics when nothing has been harvested under that read yet: a correct schema
             // answer, and the aggregate above it re-scans rather than folding numbers nobody measured.
-            listener.onResponse(buildMetadataFromCache(cached, cached.toAttributes(), config, statistics, null));
+            listener.onResponse(buildMetadataFromCache(cached, cached.schema(), config, statistics, null));
             return;
         }
         resolveSingleSourceAsync(filePath.toString(), readHint, config, listener.map(meta -> {
@@ -3655,7 +3655,7 @@ public class ExternalSourceResolver {
             if (admission == null || admission.tryAdmit(entry)) {
                 cacheService.putSchema(schemaKey, entry);
             }
-            return buildMetadataFromCache(entry, entry.toAttributes(), config, meta.statistics().orElse(null));
+            return buildMetadataFromCache(entry, entry.schema(), config, meta.statistics().orElse(null));
         }));
     }
 
@@ -6258,13 +6258,7 @@ public class ExternalSourceResolver {
         // The measurements are a separate store now, so a single-file resolve has to ask for them: the schema
         // record carries none. Addressed by the read this record was resolved under, which for a single file
         // IS the read the query performs - there is no anchor to bind a different one.
-        return buildMetadataFromCache(
-            entry,
-            entry.toAttributes(),
-            config,
-            cachedStatistics(schemaKey, entry, readConfigStampOf(entry)),
-            null
-        );
+        return buildMetadataFromCache(entry, entry.schema(), config, cachedStatistics(schemaKey, entry, readConfigStampOf(entry)), null);
     }
 
     private ExternalSourceMetadata wrapAsExternalSourceMetadata(

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
@@ -119,18 +120,41 @@ public class DatasetFieldTests extends ESTestCase {
         expectThrows(UnsupportedOperationException.class, () -> items.children().remove("qty"));
     }
 
-    /** {@link HeapEstimates#fieldBytes} charges a field's name and, recursively, each of its children. */
-    public void testFieldBytesIncludesChildrenRecursively() {
+    /** {@link HeapEstimates#columnBytes(DatasetField)} charges a field's name and, recursively, each of its children. */
+    public void testColumnBytesIncludesChildrenRecursively() {
         DatasetField leaf = DatasetField.value("id", DataType.LONG, true);
-        assertThat(HeapEstimates.fieldBytes(leaf), equalTo(HeapEstimates.columnBytes(2)));
+        assertThat(HeapEstimates.columnBytes(leaf), equalTo(HeapEstimates.columnBytes(2)));
 
         DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
         DatasetField addr = new DatasetField("addr", DataType.OBJECT, true, Map.of("city", city));
         DatasetField items = new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("addr", addr, "id", leaf));
         assertThat(
-            HeapEstimates.fieldBytes(items),
+            HeapEstimates.columnBytes(items),
             equalTo(
                 HeapEstimates.columnBytes(5) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(4) + HeapEstimates.columnBytes(2)
+            )
+        );
+    }
+
+    /**
+     * {@link HeapEstimates#fieldBytes} is the record and its name, nothing for the shared empty children map, and for
+     * children their map's entries and, recursively, each child.
+     */
+    public void testFieldBytesIncludesChildrenRecursively() {
+        long shell = RamUsageEstimator.shallowSizeOfInstance(DatasetField.class);
+        DatasetField leaf = DatasetField.value("id", DataType.LONG, true);
+        assertThat(HeapEstimates.fieldBytes(leaf), equalTo(shell + HeapEstimates.stringBytes("id")));
+
+        DatasetField city = DatasetField.value("city", DataType.KEYWORD, true);
+        DatasetField addr = new DatasetField("addr", DataType.OBJECT, true, Map.of("city", city));
+        DatasetField items = new DatasetField("items", DataType.UNSUPPORTED, true, Map.of("addr", addr, "id", leaf));
+        long addrBytes = shell + HeapEstimates.stringBytes("addr") + HeapEstimates.mapShapeBytes(addr.children()) + HeapEstimates
+            .fieldBytes(city);
+        assertThat(
+            HeapEstimates.fieldBytes(items),
+            equalTo(
+                shell + HeapEstimates.stringBytes("items") + HeapEstimates.mapShapeBytes(items.children()) + addrBytes + HeapEstimates
+                    .fieldBytes(leaf)
             )
         );
     }

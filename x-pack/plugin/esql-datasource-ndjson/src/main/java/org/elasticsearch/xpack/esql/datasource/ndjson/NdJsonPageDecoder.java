@@ -1903,7 +1903,8 @@ public class NdJsonPageDecoder implements Closeable {
             // count like any others: a node with more names than a window allows misses can pause once more on them.
             // An object that starts paused is neither guessed nor learned from: its names are read exactly as they
             // would be with no guessing at all. So is the rest of an object once a pause is decided inside it, or
-            // once it holds a name without a slot, after which the order it would teach has a hole in it.
+            // once it holds a name without a slot or one that cannot be offered as a guess, after which the order it
+            // would teach has a hole in it.
             FieldNameSlot expected = predict ? firstSlot : null;
             FieldNameSlot previous = null;
             boolean learn = predict;
@@ -1942,7 +1943,8 @@ public class NdJsonPageDecoder implements Closeable {
                     slot = lookupSlot(fieldName);
                 }
                 rejectRepeat(parser, slot, fieldName, stamp);
-                if (slot == null) {
+                if (slot == null || slot.serialized == null) {
+                    // No slot, or a name that cannot be offered as a guess: the order has a hole here.
                     learn = false;
                 } else if (learn && slot != expected) {
                     if (previous == null) {
@@ -1952,6 +1954,7 @@ public class NdJsonPageDecoder implements Closeable {
                     }
                 }
                 previous = slot;
+                // learn is false whenever slot is null, by the branch above.
                 expected = learn ? slot.next : null;
                 var childDecoder = slot == null ? resolveChild(fieldName) : slot.target;
                 parser.nextToken();
@@ -2951,7 +2954,12 @@ public class NdJsonPageDecoder implements Closeable {
         final BlockDecoder target;
         /** The {@code objectStamp} of the object that last named this; equal to the current object's, it is a repeat. */
         long seenStamp;
-        /** The name in its quoted UTF-8 form, which {@link JsonParser#nextFieldName(SerializableString)} compares bytes against. */
+        /**
+         * The name in its quoted UTF-8 form, which {@link JsonParser#nextFieldName(SerializableString)} compares bytes
+         * against, or {@code null} for a name that form cannot be built for. Jackson reads a name out of bytes that
+         * do not encode a Unicode code point and then refuses to encode it, so such a name is never offered as a guess.
+         */
+        @Nullable
         final SerializedString serialized;
         /** The slot of the name that followed this one in the last object it appeared in. */
         @Nullable
@@ -2959,9 +2967,21 @@ public class NdJsonPageDecoder implements Closeable {
 
         FieldNameSlot(String name, BlockDecoder target) {
             this.name = name;
-            this.serialized = new SerializedString(name);
+            this.serialized = serializedOrNull(name);
             this.target = target;
         }
+    }
+
+    /** The quoted UTF-8 form of {@code name}, built now so that a name Jackson cannot encode is found out here. */
+    @Nullable
+    private static SerializedString serializedOrNull(String name) {
+        SerializedString serialized = new SerializedString(name);
+        try {
+            serialized.asQuotedUTF8();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        return serialized;
     }
 
     /** The exception, and message, Jackson's {@code STRICT_DUPLICATE_DETECTION} raises for a repeated name. */

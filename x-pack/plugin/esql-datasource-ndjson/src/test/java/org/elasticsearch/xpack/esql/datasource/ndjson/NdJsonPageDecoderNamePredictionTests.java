@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -335,6 +336,58 @@ public class NdJsonPageDecoderNamePredictionTests extends ESTestCase {
         }
         assertEquals("two guesses a record after the first", 2L * (records - 1), guesses[0]);
         assertEquals("one of them finds the name without a slot", records - 1, guesses[1]);
+    }
+
+    /**
+     * Names that are awkward to compare as bytes: one that needs escaping when quoted, one outside ASCII, and one
+     * Jackson reads out of bytes that encode no Unicode code point and then cannot encode again. The first two are
+     * guessed and found like any other name. The last is never offered as a guess, where offering it would fail the
+     * read of every later record.
+     */
+    public void testNamesThatAreAwkwardToCompareAsBytes() throws IOException {
+        int records = 50;
+        ByteArrayOutputStream file = new ByteArrayOutputStream();
+        byte[] notACodePoint = { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 };
+        for (int r = 0; r < records; r++) {
+            String head = "{\"a\\\"b\":" + value(r, 1) + ",\"caf\u00e9\":" + value(r, 2) + ",\"" + name(3) + "\":" + value(r, 3) + ",\"";
+            file.writeBytes(head.getBytes(StandardCharsets.UTF_8));
+            file.writeBytes(notACodePoint);
+            file.writeBytes(("\":" + r + "}\n").getBytes(StandardCharsets.UTF_8));
+        }
+
+        long[] guesses = new long[2];
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(file.toByteArray()),
+                List.of(
+                    NdJsonSchemaInferrer.attribute("a\"b", DataType.LONG, true),
+                    NdJsonSchemaInferrer.attribute("caf\u00e9", DataType.LONG, true),
+                    NdJsonSchemaInferrer.attribute(name(3), DataType.LONG, true)
+                ),
+                null,
+                64,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test://prediction",
+                guessCountingFactory(guesses)
+            )
+        ) {
+            Page page = decoder.decodePage();
+            try {
+                assertEquals(records, page.getPositionCount());
+                for (int c = 0; c < 3; c++) {
+                    LongBlock block = page.getBlock(c);
+                    for (int r = 0; r < records; r++) {
+                        assertEquals("record " + r + ", column " + c, value(r, c + 1), block.getLong(block.getFirstValueIndex(r)));
+                    }
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+            assertNull(decoder.decodePage());
+        }
+        assertEquals("three guesses a record after the first", 3L * (records - 1), guesses[0]);
+        assertEquals("all of them found", 0L, guesses[1]);
     }
 
     private static int roundUp(int value, int multiple) {

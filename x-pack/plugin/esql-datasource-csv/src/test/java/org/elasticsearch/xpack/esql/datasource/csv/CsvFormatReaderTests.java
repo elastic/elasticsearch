@@ -367,12 +367,12 @@ public class CsvFormatReaderTests extends ESTestCase {
     /**
      * Resolving a schema from a headerless file wider than the cap is refused whatever the reader was told about where
      * its types came from: which limit applies is decided by whether a schema is already pinned, and nothing is
-     * pinned on this reader - {@code schema()} is what settles the schema.
+     * pinned on this reader; {@code schema()} is what settles the schema.
      * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} instead, which
-     * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. A read that carries the declared columns binds them by
-     * position without resolving the file's width, so it reads the file at the same cap; raising the cap lets the
-     * schema resolve as well. The synthesized
-     * columns stay bounded by the breaker ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
+     * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. A read that carries the declared columns binds them
+     * by their {@code column<N>} names without resolving the file's width, so it reads the file at the same cap;
+     * raising the cap lets the schema resolve as well. The synthesized columns stay bounded by the breaker
+     * ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
      */
     public void testHeaderlessResolveIsCappedAndADeclaredReadIsNot() throws Exception {
         String csv = "1,2,3,4\n5,6,7,8\n";

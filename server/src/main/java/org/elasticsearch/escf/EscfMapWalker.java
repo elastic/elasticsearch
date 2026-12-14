@@ -221,7 +221,8 @@ final class EscfMapWalker {
     /** Reports an element that is the result of {@link #asParsed}. */
     private void parsedElement(Object parsed) {
         if (parsed instanceof SpelledDouble spelled) {
-            handler.arrayElemDouble(spelled.value, fitsFloat(spelled.value));
+            final byte[] text = ascii(spelled.spelling);
+            handler.arrayElemDouble(spelled.value, fitsFloat(spelled.value), text, 0, text.length);
         } else if (parsed instanceof BigInteger big) {
             final byte[] text = ascii(big.toString());
             handler.arrayElemBigInteger(big, text, 0, text.length);

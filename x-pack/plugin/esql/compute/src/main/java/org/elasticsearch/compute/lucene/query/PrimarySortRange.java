@@ -11,16 +11,12 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.BooleanClause;
-import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.BoostQuery;
-import org.apache.lucene.search.ConstantScoreQuery;
-import org.apache.lucene.search.NumericDocValuesRangeQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -51,15 +47,6 @@ final class PrimarySortRange {
         }
     }
 
-    /**
-     * The values a doc must have on the primary sort field, both ends inclusive.
-     */
-    private record Bounds(long lower, long upper) {
-        Bounds intersect(Bounds other) {
-            return new Bounds(Math.max(lower, other.lower), Math.min(upper, other.upper));
-        }
-    }
-
     private PrimarySortRange() {}
 
     /**
@@ -77,7 +64,7 @@ final class PrimarySortRange {
         if (primary == null) {
             return Map.of();
         }
-        Bounds bounds = requiredBounds(query, primary.getField());
+        SortFieldRange bounds = SortFieldRange.required(query, primary.getField());
         if (bounds == null) {
             return Map.of();
         }
@@ -115,44 +102,13 @@ final class PrimarySortRange {
     }
 
     /**
-     * The values on {@code field} that every matching doc must have, or {@code null} if the query does not require a range
-     * on it. Several required clauses are intersected as they are found. Only wrappers that keep the guarantee are looked
-     * through. For any other query the result is {@code null}, which gives a wider range and is always safe.
-     */
-    @Nullable
-    private static Bounds requiredBounds(Query query, String field) {
-        if (query instanceof NumericDocValuesRangeQuery range) {
-            return range.getField().equals(field) ? new Bounds(range.lowerValue(), range.upperValue()) : null;
-        }
-        if (query instanceof ConstantScoreQuery constantScore) {
-            return requiredBounds(constantScore.getQuery(), field);
-        }
-        if (query instanceof BoostQuery boost) {
-            return requiredBounds(boost.getQuery(), field);
-        }
-        if (query instanceof BooleanQuery bool) {
-            Bounds bounds = null;
-            for (BooleanClause clause : bool) {
-                if (clause.occur() == BooleanClause.Occur.MUST || clause.occur() == BooleanClause.Occur.FILTER) {
-                    Bounds clauseBounds = requiredBounds(clause.query(), field);
-                    if (clauseBounds != null) {
-                        bounds = bounds == null ? clauseBounds : bounds.intersect(clauseBounds);
-                    }
-                }
-            }
-            return bounds;
-        }
-        return null;
-    }
-
-    /**
      * Returns the doc range of {@code leaf} that can have values in {@code bounds} on the primary sort field, or
      * {@code null} if it cannot say. It returns {@code null} when the field is not a dense single-valued field with a
      * skipper in this leaf. These are the same conditions under which Lucene's
      * {@code IndexSortSortedNumericDocValuesRangeQuery} uses the index sort.
      */
     @Nullable
-    private static DocRange findInLeaf(LeafReaderContext leaf, SortField primary, Bounds bounds) throws IOException {
+    private static DocRange findInLeaf(LeafReaderContext leaf, SortField primary, SortFieldRange bounds) throws IOException {
         LeafReader reader = leaf.reader();
         DocValuesSkipper skipper = reader.getDocValuesSkipper(primary.getField());
         if (skipper == null || skipper.docCount() != reader.maxDoc()) {

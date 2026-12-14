@@ -462,15 +462,35 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         LongSupplier relativeTimeInNanosSupplier,
         EvictionPolicy<KeyType> evictionPolicy
     ) {
+        this(
+            environment,
+            settings,
+            threadPool,
+            ioExecutor,
+            blobCacheMetrics,
+            relativeTimeInNanosSupplier,
+            evictionPolicy,
+            SharedBytes.CACHE_FILE_NAME
+        );
+    }
+
+    /**
+     * @param cacheFileName the name of the cache file in the data path of the node. Another cache in the same node must not use the
+     *                      same name, because the file is not locked and the caches would overwrite each other's regions.
+     */
+    public SharedBlobCacheService(
+        NodeEnvironment environment,
+        Settings settings,
+        ThreadPool threadPool,
+        Executor ioExecutor,
+        BlobCacheMetrics blobCacheMetrics,
+        LongSupplier relativeTimeInNanosSupplier,
+        EvictionPolicy<KeyType> evictionPolicy,
+        String cacheFileName
+    ) {
         this.threadPool = threadPool;
         this.ioExecutor = ioExecutor;
-        long totalFsSize;
-        try {
-            totalFsSize = FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
-        } catch (IOException e) {
-            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
-        }
-        this.cacheSize = calculateCacheSize(settings, totalFsSize);
+        this.cacheSize = calculateCacheSize(settings, totalFsSize(environment));
         final int regionSize = Math.toIntExact(SHARED_CACHE_REGION_SIZE_SETTING.get(settings).getBytes());
         this.numRegions = Math.toIntExact(cacheSize / regionSize);
         if (Assertions.ENABLED) {
@@ -488,7 +508,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 environment,
                 writeBytes::add,
                 SHARED_CACHE_COUNT_READS.get(settings) ? readBytes::add : ignored -> {},
-                SHARED_CACHE_MMAP.get(settings)
+                SHARED_CACHE_MMAP.get(settings),
+                cacheFileName
             );
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -514,6 +535,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             ByteSizeValue.ofBytes(regionSize),
             numRegions
         );
+    }
+
+    /** The total size of the filesystem of the node's data path, which a cache size given as a share of the disk is a share of. */
+    public static long totalFsSize(NodeEnvironment environment) {
+        try {
+            return FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
+        } catch (IOException e) {
+            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
+        }
     }
 
     public static long calculateCacheSize(Settings settings, long totalFsSize) {
@@ -1848,6 +1878,58 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 // todo: should we add to readBytes? readBytes.add(end - offset);
             }
             return res;
+        }
+
+        /**
+         * Reads {@code buf.remaining()} bytes at {@code offset} if every one of them is present in the cache now, wherever they sit in
+         * their region. {@link #tryRead} needs its region present from the region's first byte, so it misses a range in the middle of a
+         * region whose start nobody read, as the start of a split of a file is; a reader that wants every byte that is there, and
+         * nothing that is not, uses this instead.
+         *
+         * <p>Like {@link #tryRead} it never claims a range, never allocates a region and never registers a listener: a range that is
+         * absent, or that another reader is filling, is reported as not there and left alone, so a later {@code populate} still finds
+         * the gap.
+         *
+         * <p>Unlike {@link #tryRead} it does not record the read in {@link BlobCacheMetrics}: its one caller's cache keeps no such
+         * metrics. A caller on a cache that does should record its hits itself, or add the call here.
+         *
+         * @return true with the bytes in {@code buf} when they were all present in one region; false, with {@code buf}'s position
+         *         unchanged, when the range spans regions, any byte of it is absent or pending, or the region was evicted under the read
+         */
+        public boolean tryReadIfPresent(ByteBuffer buf, long offset) throws IOException {
+            assert assertOffsetsWithinFileLength(offset, buf.remaining(), length);
+            final int startRegion = getRegion(offset);
+            final long end = offset + buf.remaining();
+            final int endRegion = getEndingRegion(end);
+            if (startRegion != endRegion) {
+                return false;
+            }
+            var fileRegion = lastAccessedRegion;
+            if (fileRegion != null && fileRegion.chunk.regionKey.region == startRegion) {
+                fileRegion.touch();
+            } else {
+                fileRegion = cache.getIfPresent(cacheKey, startRegion);
+                if (fileRegion == null) {
+                    return false;
+                }
+            }
+            final var region = fileRegion.chunk;
+            final long regionStart = getRegionStart(startRegion);
+            if (region.tracker.getAbsentBytesWithin(ByteRange.of(offset - regionStart, end - regionStart)) != 0) {
+                return false;
+            }
+            final int start = buf.position();
+            while (buf.hasRemaining()) {
+                final int before = buf.position();
+                // A read that returns no bytes is treated as a miss rather than retried, so a short cache file cannot spin this loop.
+                if (region.tryRead(buf, offset + (before - start)) == false || buf.position() == before) {
+                    buf.position(start);
+                    lastAccessedRegion = null;
+                    return false;
+                }
+            }
+            lastAccessedRegion = fileRegion;
+            return true;
         }
 
         /**

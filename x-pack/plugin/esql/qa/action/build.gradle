@@ -15,5 +15,6 @@ dependencies {
     testImplementation project(':x-pack:plugin:esql-core')
     testImplementation project(':x-pack:plugin:esql')
     internalClusterTestImplementation project(':x-pack:plugin:encryption')
+    internalClusterTestImplementation project(':x-pack:plugin:blob-cache')
     internalClusterTestImplementation project(':x-pack:plugin:encryption:spi')
 }

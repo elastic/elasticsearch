@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169537
+summary: "ESQL:DS: Node-local disk cache for dataset reads"
+type: enhancement

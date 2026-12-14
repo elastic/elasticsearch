@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
+import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
@@ -106,6 +107,75 @@ public class DatasetRewriterTests extends ESTestCase {
             paramValue(out, ExternalSourceResolver.CONFIG_SCHEMA_RESOLUTION),
             equalTo("union_by_name")
         );
+    }
+
+    /** The dataset's cache choice travels under its framework key, which the storage registry reads, and not as a query option. */
+    public void testDatasetCacheChoiceGoesToTheStorageConfiguration() {
+        for (Map<String, DataSourceSetting> parentSettings : List.of(
+            Map.of("region", new DataSourceSetting("us-east-1", false)),
+            Map.<String, DataSourceSetting>of()
+        )) {
+            DataSource parent = dataSource("s3_parent", parentSettings);
+            Dataset dataset = new Dataset(
+                "logs",
+                new DataSourceReference("s3_parent"),
+                "s3://logs/*.parquet",
+                null,
+                Map.of("format", "parquet", FileDataSourceValidator.CACHE_SETTING, true)
+            );
+            ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+            UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+            assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), nullValue());
+            assertThat(out.config().get(FileDataSourceValidator.CACHE_CONFIG_KEY), equalTo(true));
+            assertFalse(out.config().containsKey(FileDataSourceValidator.CACHE_SETTING));
+            assertTrue(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
+        }
+    }
+
+    /** A data source cannot turn the cache on for its datasets: only the dataset's own choice reaches the storage configuration. */
+    public void testDataSourceCacheSettingIsNotInherited() {
+        DataSource parent = dataSource(
+            "s3_parent",
+            Map.of(
+                "region",
+                new DataSourceSetting("us-east-1", false),
+                FileDataSourceValidator.CACHE_SETTING,
+                new DataSourceSetting(true, false)
+            )
+        );
+        Dataset dataset = new Dataset(
+            "logs",
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of("format", "parquet")
+        );
+        ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+        UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+        assertThat(datasourceParamValue(out, FileDataSourceValidator.CACHE_SETTING), nullValue());
+        assertFalse(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
+    }
+
+    /** A dataset that does not ask for the cache adds nothing to the storage configuration. */
+    public void testDatasetWithoutCacheChoiceLeavesTheStorageConfigurationAlone() {
+        DataSource parent = dataSource("s3_parent", Map.of());
+        Dataset dataset = new Dataset(
+            "logs",
+            new DataSourceReference("s3_parent"),
+            "s3://logs/*.parquet",
+            null,
+            Map.of("format", "parquet")
+        );
+        ProjectMetadata project = projectWith(Map.of("s3_parent", parent), Map.of("logs", dataset));
+
+        UnresolvedExternalRelation out = (UnresolvedExternalRelation) rewrite(relationOf("logs"), project);
+
+        assertFalse(out.config().containsKey(ExternalSourceResolver.DATASOURCE_CONFIG_KEY));
+        assertFalse(FileDataSourceValidator.cacheRequested(ExternalSourceResolver.storageConfig(out.config())));
     }
 
     public void testRemovedParquetDatasetSettingsAreStrippedOnRewrite() {

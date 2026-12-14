@@ -172,7 +172,7 @@ public class StorageProviderCache implements Closeable {
     }
 
     /** Inner provider when {@code provider} is a pool lease; otherwise {@code provider} itself. */
-    static StorageProvider unwrap(StorageProvider provider) {
+    public static StorageProvider unwrap(StorageProvider provider) {
         return provider instanceof PooledStorageProvider pooled ? pooled.delegate : provider;
     }
 

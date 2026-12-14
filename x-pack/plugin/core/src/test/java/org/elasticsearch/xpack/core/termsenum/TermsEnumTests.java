@@ -297,7 +297,10 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
     public void testSliceEnabledIndexIsRejected() {
         createSliceIndices();
         SearchSliceMissingException e = expectThrows(SearchSliceMissingException.class, () -> termsEnumOn("sliced"));
-        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true for terms enum request"));
+        assertThat(
+            e.getMessage(),
+            containsString("[_slice] is required when [index.slice.enabled] is true for _terms_enum, which does not support slices yet")
+        );
     }
 
     public void testWildcardMatchingSliceEnabledIndexIsRejected() {
@@ -339,7 +342,10 @@ public class TermsEnumTests extends ESSingleNodeTestCase {
                 }, EsExecutors.DIRECT_EXECUTOR_SERVICE)
             )
         );
-        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true for terms enum request"));
+        assertThat(
+            e.getMessage(),
+            containsString("[_slice] is required when [index.slice.enabled] is true for _terms_enum, which does not support slices yet")
+        );
     }
 
     private TermsEnumResponse termsEnumOn(String... indices) {

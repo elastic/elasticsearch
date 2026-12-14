@@ -585,7 +585,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 throw blockException;
             }
 
-            // this request cannot select a slice, so on a slice-enabled index it would return the terms of every slice
+            // slice-enabled indices require a slice, which _terms_enum does not support yet
             final boolean anySliceEnabled = Arrays.stream(concreteIndices)
                 .map(project.metadata()::index)
                 .anyMatch(indexMetadata -> indexMetadata != null && IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings()));
@@ -594,7 +594,7 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
                 false,
                 null,
                 null,
-                "terms enum request",
+                "_terms_enum, which does not support slices yet",
                 Strings.arrayToCommaDelimitedString(request.indices())
             );
 
@@ -823,10 +823,10 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
         final XPackLicenseState frozenLicenseState = licenseState.copyCurrentLicenseState();
         for (ShardId shardId : request.shardIds().toArray(new ShardId[0])) {
-            // the coordinator rejects these requests; this keeps the terms of every slice unreadable if one gets here anyway
+            // defensive: the coordinator already rejects slice-enabled indices, as _terms_enum does not take a slice yet
             final IndexService indexService = indicesService.indexService(shardId.getIndex());
             if (indexService != null && indexService.getIndexSettings().isSliceEnabled()) {
-                throw new SearchSliceMissingException("terms enum request");
+                throw new SearchSliceMissingException("_terms_enum, which does not support slices yet");
             }
             if (canAccess(shardId, request, frozenLicenseState, threadContext) == false || canMatchShard(shardId, request) == false) {
                 // Permission denied or can't match, remove shardID from request

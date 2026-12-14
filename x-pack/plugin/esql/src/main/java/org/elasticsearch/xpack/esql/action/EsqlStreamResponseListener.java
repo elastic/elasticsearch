@@ -327,7 +327,18 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
         LongSupplier took = tookMillis;
-        StreamFooter footer = new StreamFooter(RestStatus.OK.getStatus(), took != null ? took.getAsLong() : (nanoTime.getAsLong() - startNanos) / 1_000_000L, isPartial.getAsBoolean(), storedRead ? List.copyOf(completedWarnings.get()) : queryWarnings(), null, null, null, null, false, 0L);
+        StreamFooter footer = new StreamFooter(
+            RestStatus.OK.getStatus(),
+            took != null ? took.getAsLong() : (nanoTime.getAsLong() - startNanos) / 1_000_000L,
+            isPartial.getAsBoolean(),
+            storedRead ? List.copyOf(completedWarnings.get()) : queryWarnings(),
+            null,
+            null,
+            null,
+            null,
+            false,
+            0L
+        );
         return new NdjsonFooterBodyPart(footer, false);
     }
 
@@ -379,7 +390,18 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     private StreamFooter fallbackFailureFooter(Exception e) {
         long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
-        return new StreamFooter(ExceptionsHelper.status(e).getStatus(), elapsedMillis, isPartial.getAsBoolean(), queryWarnings(), null, null, e, null, false, 0L);
+        return new StreamFooter(
+            ExceptionsHelper.status(e).getStatus(),
+            elapsedMillis,
+            isPartial.getAsBoolean(),
+            queryWarnings(),
+            null,
+            null,
+            e,
+            null,
+            false,
+            0L
+        );
     }
 
     /**

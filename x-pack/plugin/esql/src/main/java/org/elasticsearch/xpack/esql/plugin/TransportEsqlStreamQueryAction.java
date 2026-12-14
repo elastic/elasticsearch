@@ -516,7 +516,18 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     : null;
                 computeDone.set(true);
                 publisher.completeWithFooter(
-                    new StreamFooter(200, tookMillis, executionInfo.isPartial(), warnings, result.completionInfo(), footerClusters(executionInfo), null, profile, true, 0L)
+                    new StreamFooter(
+                        200,
+                        tookMillis,
+                        executionInfo.isPartial(),
+                        warnings,
+                        result.completionInfo(),
+                        footerClusters(executionInfo),
+                        null,
+                        profile,
+                        true,
+                        0L
+                    )
                 );
                 planExecutor.metrics().recordTook(tookMillis);
                 transportEsqlQueryAction.collectMetricsOnce(

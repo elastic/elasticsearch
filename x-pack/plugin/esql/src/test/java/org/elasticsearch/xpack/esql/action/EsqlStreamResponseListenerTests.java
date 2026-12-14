@@ -538,7 +538,18 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Subscribed s = subscribe(simpleColumns(), null);
 
         // Build a minimal profile stub: a ChunkedToXContent that renders {"profile":{"k":"v"}}.
-        StreamFooter footer = new StreamFooter(200, 10L, false, List.of(), null, null, null, params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator(), true, 0L);
+        StreamFooter footer = new StreamFooter(
+            200,
+            10L,
+            false,
+            List.of(),
+            null,
+            null,
+            null,
+            params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator(),
+            true,
+            0L
+        );
 
         // The response is only sent once the footer arrives, so complete the publisher first and then drain.
         s.producer().finish();
@@ -569,22 +580,22 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         // Build a profile stub that produces many small chunks.
         final int chunkCount = 100;
         StreamFooter footer = new StreamFooter(200, 0L, false, List.of(), null, null, null, params -> new Iterator<ToXContent>() {
-                    private int remaining = chunkCount;
+            private int remaining = chunkCount;
 
-                    @Override
-                    public boolean hasNext() {
-                        return remaining > 0;
-                    }
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
 
-                    @Override
-                    public ToXContent next() {
-                        if (remaining-- <= 0) {
-                            throw new java.util.NoSuchElementException();
-                        }
-                        final int idx = chunkCount - remaining;
-                        return (b, p) -> b.field("f" + idx, idx);
-                    }
-                }, true, 0L);
+            @Override
+            public ToXContent next() {
+                if (remaining-- <= 0) {
+                    throw new java.util.NoSuchElementException();
+                }
+                final int idx = chunkCount - remaining;
+                return (b, p) -> b.field("f" + idx, idx);
+            }
+        }, true, 0L);
 
         Subscribed s = subscribe(simpleColumns(), null);
         // The response is only sent once the footer arrives, so complete the publisher first.

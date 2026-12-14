@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgOverTime;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.AvgSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Changes;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinctOverTime;
@@ -63,7 +62,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialCentroi
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SpatialExtent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.StddevOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.SumOverTime;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.SumSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.ToPartial;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
@@ -306,8 +304,6 @@ public class ApproximationSupportTests extends ESTestCase {
         UnaryAggregateFunction.class,
 
         // These aggs don't occur in a correct query.
-        SumSerializationTests.OldSum.class,
-        AvgSerializationTests.OldAvg.class,
         ToPartial.class,
         FromPartial.class,
 
@@ -363,6 +359,11 @@ public class ApproximationSupportTests extends ESTestCase {
                     scan(entry, pkg + "." + entry.getFileName().toString(), classes);
                 } else if (entry.getFileName().toString().endsWith(".class")) {
                     String className = pkg + "." + entry.getFileName().toString().replace(".class", "");
+                    int dollarIdx = className.indexOf('$');
+                    if (dollarIdx >= 0 && className.substring(0, dollarIdx).endsWith("Tests")) {
+                        // Test-only nested stubs (e.g. *Tests$FakePlan) are not production plans/aggs.
+                        continue;
+                    }
                     classes.add(Class.forName(className));
                 }
             }

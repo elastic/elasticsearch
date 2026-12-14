@@ -174,14 +174,12 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     private boolean leafSortedOnKey;
     /**
-     * The key the leaf is sorted on, as a function of the field's values that never decreases as they grow, when the leaf
-     * sorts on it in the same order and with documents without a key in the same place, or {@code null}.
+     * The key the leaf is sorted on first if a slice can stop on it, or {@code null}.
      */
     @Nullable
     private LongUnaryOperator leafKey;
     /**
-     * Whether the last document read has a key on {@link #leafKey} that sorts after the key of the bound, so the rest of the
-     * slice can't compete.
+     * Whether the rest of the slice sorts after the bound on {@link #leafKey}.
      */
     private boolean pastBound;
     /**
@@ -250,7 +248,7 @@ final class BatchedTopNCollector implements TopNCollector {
         this.shared = shared;
         this.resolution = shared != null && fieldType instanceof DateFieldMapper.DateFieldType date ? date.resolution() : null;
         this.hasPoints = fieldType.indexType().hasPoints();
-        // Compacting soon after the top N fills keeps the bound tight when few documents match
+        // Compacting soon after the top N fills keeps the bound tight
         this.compactAt = limit + Math.max(1, limit / 8);
         this.loader = shardContext.blockLoader(
             sort.getFieldName(),
@@ -381,8 +379,8 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * Whether a document with {@code valueCount} values, the first being {@code value}, and the documents after it in a leaf
-     * sorted on {@link #leafKey} can't beat the bound.
+     * Whether a document with {@code valueCount} values, the first being {@code value}, and the rest of its slice sort after
+     * the bound on {@link #leafKey}.
      */
     private boolean pastBound(int valueCount, long value) {
         long bound = effectiveBoundKey();
@@ -395,7 +393,7 @@ final class BatchedTopNCollector implements TopNCollector {
             return missingFirst == false;
         }
         if (valueCount > 1) {
-            // Documents with several values have no key, and come first
+            // Documents with several values have no key and sort first
             return false;
         }
         long key = leafKey.applyAsLong(value);
@@ -404,8 +402,8 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * The key the leaf is sorted on first as a function of the field's values, if it never decreases as they grow, sorts in
-     * the same order as the query, and places documents without a key where the query places documents without a value.
+     * The key the leaf is sorted on first if it never decreases as the field grows and sorts like the query, documents
+     * without a value included, or {@code null}.
      */
     @Nullable
     private LongUnaryOperator nonDecreasingKey(LeafReader reader) throws IOException {
@@ -418,7 +416,7 @@ final class BatchedTopNCollector implements TopNCollector {
             return null;
         }
         if (missingFirst == false && DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) == null) {
-            // Documents with several values have no key, so they sort last but may beat the bound
+            // Documents with several values have no key and sort last, but may beat the bound
             return null;
         }
         IndexSortParser parser = IndexSortParser.get();
@@ -552,8 +550,8 @@ final class BatchedTopNCollector implements TopNCollector {
     }
 
     /**
-     * Narrows the leaf to the documents that can beat the bound when the points cut them at least 8 times, like Lucene's
-     * numeric comparators.
+     * Narrows the leaf to the documents that can beat the bound when the points keep at most an eighth of them, like
+     * Lucene's numeric comparators.
      */
     private void updateCompetitiveDocs() throws IOException {
         if (hasBound() == false) {

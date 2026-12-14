@@ -22,6 +22,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.util.Maps;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.ConstantFieldType;
 import org.elasticsearch.index.mapper.DocCountFieldMapper.DocCountFieldType;
@@ -458,6 +459,30 @@ public class SearchContextStats implements SearchStats {
 
     private static boolean canUseKeywordTermsForDocValueCountEquality(KeywordFieldType fieldType) {
         return fieldType.usesMultivaluedBinaryDocValues() == false && fieldType.indexType().hasTerms();
+    }
+
+    @Override
+    public boolean holdsValuesAsTerms(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (holdsValuesAsTerms(context.getFieldType(field.string())) == false) {
+                return false;
+            }
+        }
+        return contexts.isEmpty() == false;
+    }
+
+    /**
+     * Whether seeking a value under the name of {@code fieldType} in the terms dictionary finds the documents a term query
+     * for it would: an indexed {@code keyword} with no normalizer. A runtime field or a {@code keyword} with
+     * {@code index: false} has no terms, and a normalizer changes the value before indexing it.
+     * <p>
+     * A normalized {@code keyword} without doc values counts too, although only values that are already normalized are
+     * found: the lookup can't run term queries on it, because it needs doc values to leave out multivalued keys.
+     */
+    public static boolean holdsValuesAsTerms(@Nullable MappedFieldType fieldType) {
+        return fieldType instanceof KeywordFieldType keyword
+            && keyword.indexType().hasTerms()
+            && (keyword.hasNormalizer() == false || keyword.hasDocValues() == false);
     }
 
     @Override

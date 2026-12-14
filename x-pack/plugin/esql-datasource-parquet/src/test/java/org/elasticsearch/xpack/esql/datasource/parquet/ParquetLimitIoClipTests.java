@@ -43,6 +43,8 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService.G1OverLimitStrategy;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -76,6 +78,9 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -509,7 +514,26 @@ public class ParquetLimitIoClipTests extends ESTestCase {
     }
 
     public void testFilteredLimitTwoPhaseClipsPhase2PayloadPages() throws Exception {
-        assertPayloadFilteredClip(createFilteredLimitFile(1, 500, 150, false), 200, 100);
+        // Non-prefix matches in [0, 30), [100, 160), [200, 250) on 300 rows, LIMIT 60:
+        // keeps [0, 30) and [100, 130), requiring page 1 (firstRow=100) while skipping page 2 (firstRow=200).
+        String pad = "x".repeat(15_000);
+        IntPredicate matches = r -> r < 30 || (r >= 100 && r < 160) || (r >= 200 && r < 250);
+        byte[] parquetData = createFilteredLimitFile(300, 100, matches, r -> pad, false);
+        List<String> expected = new ArrayList<>(60);
+        for (int r = 0; r < 30; r++) {
+            expected.add(r + "|" + r + "_" + pad);
+        }
+        for (int r = 100; r < 130; r++) {
+            expected.add(r + "|" + r + "_" + pad);
+        }
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, 300, 60, null, null, null);
+        assertEquals(expected, oracle);
+
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        List<String> actual = readFiltered(parquetData, true, cols, 300, 60, null, storage, null);
+        assertEquals(expected, actual);
+        assertPayloadPageFiltering(storage, parquetData, 0, new long[] { 0L, 100L }, 200L);
     }
 
     public void testFilteredLimitTwoPhaseClipsMultiBatchPhase1() throws Exception {
@@ -520,24 +544,109 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         assertPayloadFilteredClip(createFilteredLimitFile(1, 500, 150, false), 120, 100);
     }
 
-    public void testFilteredLimitTwoPhaseAbsentOffsetIndexAndAdmissionFallback() throws Exception {
+    public void testFilteredLimitTwoPhaseAbsentOffsetIndexFullPayloadGet() throws Exception {
         byte[] parquetData = stripOffsetIndex(createFilteredLimitFile(1, 500, 150, false));
         assertThat(indexLayout(parquetData).offsetIndex.length, equalTo(0));
-        // Tight watermark keeps one row-group budget alive while verifying full-chunk fallback without OffsetIndex.
-        ParquetIoWatermark tightWatermark = new ParquetIoWatermark(16L * 1024 * 1024);
-        List<String> oracle = readFiltered(parquetData, false, List.of("id", "k", "payload"), 200, 100, null, null);
-        List<String> actual = readFiltered(parquetData, true, List.of("id", "k", "payload"), 200, 100, tightWatermark, null);
+        ParquetIoWatermark watermark = new ParquetIoWatermark(16L * 1024 * 1024);
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, 200, 100, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        List<String> actual = readFiltered(parquetData, true, cols, 200, 100, watermark, storage, null);
         assertEquals(100, actual.size());
         assertEquals(oracle, actual);
-        assertEquals(0L, tightWatermark.used());
-        assertNull(OptimizedParquetColumnIterator.phase2FetchRanges(RowRanges.of(0, 100, 500), 101L, 100L));
+        assertEquals(0L, watermark.used());
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+    }
+
+    public void testFilteredLimitTwoPhaseIndexedAdmissionFallbackFullFetch() throws Exception {
+        long regionSize = detectG1RegionSize();
+        assumeTrue("indexed admission fallback test requires G1 region rounding", regionSize > 0);
+        long half = regionSize / 2;
+        long hBytes = Math.min(regionSize / 4, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP - 64 * 1024);
+        long aBytes = Math.max(hBytes + 16 * 1024, half - hBytes + 32 * 1024);
+        long bBytes = 32 * 1024;
+        long gBytes = Math.min(aBytes + bBytes - hBytes, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP) + 32 * 1024;
+        int groups = Math.max(8, (int) (regionSize / (aBytes + hBytes + bBytes + gBytes)) + 4);
+        int rowsPerPage = 10;
+        int totalRows = groups * 40 + 20;
+        int rowLimit = groups * 20;
+
+        byte[] parquetData = createFilteredLimitFile(totalRows, rowsPerPage, r -> {
+            if (r < groups * 40) {
+                int inGroup = r % 40;
+                return inGroup < 10 || (inGroup >= 20 && inGroup < 30);
+            }
+            return r < groups * 40 + 10;
+        }, r -> {
+            long bytes;
+            if (r < groups * 40) {
+                int inGroup = r % 40;
+                bytes = inGroup < 10 ? aBytes : (inGroup < 20 ? hBytes : (inGroup < 30 ? bBytes : gBytes));
+            } else {
+                bytes = 1024;
+            }
+            return "x".repeat((int) (bytes / rowsPerPage));
+        }, false);
+        assertThat(indexLayout(parquetData).offsetIndex.length, greaterThan(0));
+
+        ParquetIoWatermark watermark = new ParquetIoWatermark(Math.max(64L * 1024 * 1024, (long) groups * 2 * regionSize));
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, totalRows, rowLimit, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> actual = readFiltered(parquetData, true, cols, totalRows, rowLimit, watermark, storage, iterRef);
+        assertEquals(rowLimit, actual.size());
+        assertEquals(oracle, actual);
+        assertEquals(0L, watermark.used());
+        assertThat(pageCount(parquetData, 0, "payload"), greaterThan(2));
+        assertEquals(1L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(0L, iterRef.get().phase2TrimGrowths());
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+    }
+
+    private int pageCount(byte[] parquetData, int rgIdx, String colPath) throws IOException {
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(new RecordingStorageObject(parquetData), footerByteCache, blockFactory.breaker()),
+                options
+            )
+        ) {
+            OffsetIndex oi = reader.readOffsetIndex(columnChunk(parquetData, rgIdx, colPath));
+            return oi == null ? 0 : oi.getPageCount();
+        }
+    }
+
+    public void testFilteredLimitDenseToSparseWithoutOffsetIndexUsesBulkAndFullFetch() throws Exception {
+        // 500 rows in 1 batch, 10 isolated nonmatches in [0, 110) and 25 trailing nonmatches, LIMIT 350.
+        // Single page per projection column and no OffsetIndex: clipping must preserve dense bulk decode.
+        String pad = "x".repeat(9000);
+        IntPredicate matches = r -> r < 475 && (r >= 110 || r % 11 != 5);
+        byte[] indexedData = createFilteredLimitFile(500, 1000, matches, r -> pad, true);
+        assertEquals(1, pageCount(indexedData, 0, "id"));
+        assertEquals(1, pageCount(indexedData, 0, "payload"));
+        byte[] parquetData = stripOffsetIndex(indexedData);
+        assertThat(indexLayout(parquetData).offsetIndex.length, equalTo(0));
+
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, 500, 350, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> actual = readFiltered(parquetData, true, cols, 500, 350, null, storage, iterRef);
+        assertEquals(350, actual.size());
+        assertEquals(oracle, actual);
+        assertFullChunkGet(storage, parquetData, 0, "id");
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+        assertEquals(1L, iterRef.get().twoPhaseRowGroupsFullProjectionFetch());
+        assertEquals(0L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertThat(iterRef.get().bulkDecodedColumns(), greaterThan(0));
     }
 
     public void testFilteredLimitWithListProjectionMatchesOracle() throws Exception {
         byte[] parquetData = createFilteredLimitFile(1, 500, 150, true);
         List<String> cols = List.of("id", "k", "payload", "tags");
-        List<String> oracle = readFiltered(parquetData, false, cols, 200, 100, null, null);
-        List<String> actual = readFiltered(parquetData, true, cols, 200, 100, null, null);
+        List<String> oracle = readFiltered(parquetData, false, cols, 200, 100, null, null, null);
+        List<String> actual = readFiltered(parquetData, true, cols, 200, 100, null, null, null);
         assertEquals(100, actual.size());
         assertEquals(oracle, actual);
     }
@@ -545,24 +654,24 @@ public class ParquetLimitIoClipTests extends ESTestCase {
     public void testFilteredLimitMultiRowGroupShortfallAndClip() throws Exception {
         // RG0: 50 survivors; RG1: 0 survivors (min/max span "prefix"); RG2: 450 survivors clipped to 350.
         byte[] parquetData = createFilteredLimitFile(3, 600, -1, false);
-        List<String> oracle = readFiltered(parquetData, false, List.of("id", "k", "payload"), 500, 400, null, null);
+        List<String> oracle = readFiltered(parquetData, false, List.of("id", "k", "payload"), 500, 400, null, null, null);
         RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
-        List<String> actual = readFiltered(parquetData, true, List.of("id", "k", "payload"), 500, 400, null, storage);
+        List<String> actual = readFiltered(parquetData, true, List.of("id", "k", "payload"), 500, 400, null, storage, null);
         assertEquals(400, actual.size());
         assertEquals(oracle, actual);
         assertTrue(actual.get(49).startsWith("49|") && actual.get(50).startsWith("1200|"));
         assertTrue(actual.get(399).startsWith("1549|"));
-        assertPayloadPageFiltering(storage, parquetData, 2, 350L, false);
+        assertPayloadPageFiltering(storage, parquetData, 2, new long[0], 350L);
     }
 
     private void assertPayloadFilteredClip(byte[] parquetData, int batchSize, int rowLimit) throws Exception {
         List<String> cols = List.of("id", "k", "payload");
-        List<String> oracle = readFiltered(parquetData, false, cols, batchSize, rowLimit, null, null);
+        List<String> oracle = readFiltered(parquetData, false, cols, batchSize, rowLimit, null, null, null);
         RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
-        List<String> actual = readFiltered(parquetData, true, cols, batchSize, rowLimit, null, storage);
+        List<String> actual = readFiltered(parquetData, true, cols, batchSize, rowLimit, null, storage, null);
         assertEquals(rowLimit, actual.size());
         assertEquals(oracle, actual);
-        assertPayloadPageFiltering(storage, parquetData, 0, rowLimit, true);
+        assertPayloadPageFiltering(storage, parquetData, 0, new long[] { 0L }, rowLimit);
     }
 
     private List<String> readFiltered(
@@ -572,7 +681,8 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         int batchSize,
         int rowLimit,
         ParquetIoWatermark watermark,
-        RecordingStorageObject storageOut
+        RecordingStorageObject storageOut,
+        AtomicReference<OptimizedParquetColumnIterator> iterOut
     ) throws Exception {
         RecordingStorageObject storage = storageOut != null ? storageOut : new RecordingStorageObject(parquetData, nativeAsync);
         LimitedBreaker breaker = new LimitedBreaker("filtered-limit-clip", ByteSizeValue.ofMb(64));
@@ -588,6 +698,9 @@ public class ParquetLimitIoClipTests extends ESTestCase {
                 FormatReadContext.builder().projectedColumns(cols).batchSize(batchSize).rowLimit(rowLimit).build()
             )
         ) {
+            if (iterOut != null && iter instanceof OptimizedParquetColumnIterator opt) {
+                iterOut.set(opt);
+            }
             while (iter.hasNext()) {
                 Page page = iter.next();
                 LongBlock idBlock = page.getBlock(0);
@@ -619,12 +732,43 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         );
     }
 
+    private static long detectG1RegionSize() {
+        JvmInfo info = JvmInfo.jvmInfo();
+        if ("true".equals(info.useG1GC()) == false) {
+            return 0L;
+        }
+        long reported = info.getG1RegionSize();
+        return reported > 0 ? reported : G1OverLimitStrategy.fallbackRegionSize(info);
+    }
+
+    private void assertFullChunkGet(RecordingStorageObject storage, byte[] parquetData, int rgIdx, String colPath) throws IOException {
+        ColumnChunkMetaData col = columnChunk(parquetData, rgIdx, colPath);
+        long chunkStart = col.getStartingPos(), chunkEnd = chunkStart + col.getTotalSize();
+        boolean sawFull = false;
+        for (long[] get : storage.gets) {
+            if (isFooterGet(get[0], get[1], parquetData) == false && get[0] <= chunkStart && get[0] + get[1] >= chunkEnd) {
+                sawFull = true;
+                break;
+            }
+        }
+        assertTrue("expected full-chunk GET for column " + colPath, sawFull);
+    }
+
+    private ColumnChunkMetaData columnChunk(byte[] parquetData, int rgIdx, String colPath) throws IOException {
+        for (ColumnChunkMetaData c : rowGroupsOf(parquetData).get(rgIdx).getColumns()) {
+            if (colPath.equals(c.getPath().toDotString())) {
+                return c;
+            }
+        }
+        throw new AssertionError("missing column " + colPath);
+    }
+
     private void assertPayloadPageFiltering(
         RecordingStorageObject storage,
         byte[] parquetData,
         int rgIdx,
-        long firstExcludedRow,
-        boolean requirePage0
+        long[] requiredPageFirstRows,
+        long firstExcludedRow
     ) throws IOException {
         ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
         try (
@@ -633,43 +777,87 @@ public class ParquetLimitIoClipTests extends ESTestCase {
                 options
             )
         ) {
-            ColumnChunkMetaData col = null;
-            for (ColumnChunkMetaData c : reader.getRowGroups().get(rgIdx).getColumns()) {
-                if ("payload".equals(c.getPath().toDotString())) {
-                    col = c;
-                    break;
-                }
-            }
-            assertNotNull(col);
+            ColumnChunkMetaData col = columnChunk(parquetData, rgIdx, "payload");
             OffsetIndex oi = reader.readOffsetIndex(col);
             assertThat(oi.getPageCount(), greaterThan(2));
-            long page0Start = oi.getOffset(0), page0End = page0Start + oi.getCompressedPageSize(0);
             long chunkStart = col.getStartingPos(), chunkEnd = chunkStart + col.getTotalSize();
-            boolean sawFilteredPage0 = false;
+            boolean[] sawRequired = new boolean[requiredPageFirstRows.length];
             for (long[] get : storage.gets) {
                 if (isFooterGet(get[0], get[1], parquetData)) {
                     continue;
                 }
                 long getEnd = get[0] + get[1];
-                if (get[0] < page0End && getEnd > page0Start && (get[0] <= chunkStart && getEnd >= chunkEnd) == false) {
-                    sawFilteredPage0 = true;
-                }
                 for (int p = 0; p < oi.getPageCount(); p++) {
-                    if (oi.getFirstRowIndex(p) < firstExcludedRow) {
-                        continue;
-                    }
+                    long firstRow = oi.getFirstRowIndex(p);
                     long pStart = oi.getOffset(p), pEnd = pStart + oi.getCompressedPageSize(p);
-                    assertFalse("unexpected GET overlapping excluded payload page " + p, get[0] < pEnd && getEnd > pStart);
+                    for (int r = 0; r < requiredPageFirstRows.length; r++) {
+                        if (firstRow == requiredPageFirstRows[r]
+                            && get[0] < pEnd
+                            && getEnd > pStart
+                            && (get[0] <= chunkStart && getEnd >= chunkEnd) == false) {
+                            sawRequired[r] = true;
+                        }
+                    }
+                    if (firstRow >= firstExcludedRow) {
+                        assertFalse("unexpected GET overlapping excluded payload page " + p, get[0] < pEnd && getEnd > pStart);
+                    }
                 }
             }
-            if (requirePage0) {
-                assertTrue("expected page-filtered GET covering payload page 0 without full chunk", sawFilteredPage0);
+            for (int r = 0; r < requiredPageFirstRows.length; r++) {
+                assertTrue("expected page-filtered GET covering payload page with firstRow=" + requiredPageFirstRows[r], sawRequired[r]);
             }
             assertTrue(
                 "fixture must have payload page at or after row " + firstExcludedRow,
                 oi.getFirstRowIndex(oi.getPageCount() - 1) >= firstExcludedRow
             );
         }
+    }
+
+    private byte[] createFilteredLimitFile(
+        int rowCount,
+        int pageRowCountLimit,
+        IntPredicate matches,
+        IntFunction<String> padFn,
+        boolean singlePage
+    ) throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("k")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("filtered_limit_schema");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(128L * 1024 * 1024)
+                .withRowGroupRowCountLimit(rowCount + 1)
+                .withPageSize(singlePage ? 64 * 1024 * 1024 : 32 * 1024 * 1024)
+                .withPageRowCountLimit(pageRowCountLimit)
+                .withMinRowCountForPageSizeCheck(1)
+                .build()
+        ) {
+            for (int r = 0; r < rowCount; r++) {
+                String k = matches.test(r) ? "prefix_" + r : (r % 2 == 0 ? "other_" + r : "zzz_" + r);
+                Group g = groupFactory.newGroup();
+                g.add("id", (long) r);
+                g.add("k", k);
+                g.add("payload", r + "_" + padFn.apply(r));
+                writer.write(g);
+            }
+        }
+        byte[] data = outputStream.toByteArray();
+        assertThat(data.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        return data;
     }
 
     private byte[] createFilteredLimitFile(int rowGroups, int rowsPerGroup, int matchingPerGroup, boolean withList) throws IOException {

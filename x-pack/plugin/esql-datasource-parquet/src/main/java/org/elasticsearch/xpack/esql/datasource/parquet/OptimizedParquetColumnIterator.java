@@ -2468,6 +2468,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return twoPhaseRowGroupsAllFiltered;
     }
 
+    /** Row groups where two-phase fetched full projection chunks instead of page-filtering. */
+    long twoPhaseRowGroupsFullProjectionFetch() {
+        return twoPhaseRowGroupsFullProjectionFetch;
+    }
+
+    /** Row groups where two-phase enabled Phase-2 page filtering. */
+    long twoPhaseRowGroupsWithPageSkipping() {
+        return twoPhaseRowGroupsWithPageSkipping;
+    }
+
     private void logIteratorDiagnostics() {
         if (rowsEliminatedByLateMaterialization > 0) {
             logger.debug("Late materialization eliminated [{}] rows in [{}]", rowsEliminatedByLateMaterialization, fileLocation);
@@ -2722,7 +2732,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         rowsEliminatedByLateMaterialization += (rowsConsumed - totalSurvivors);
 
         // Clip excess survivor bits from the final Phase-1 batch before building Phase-2 ranges
-        // so payload pages covered only by post-LIMIT survivors are not fetched.
+        // so payload pages covered only by post-LIMIT survivors are not fetched. Skip clipping
+        // when no projection page would be excluded, preserving full-chunk bulk decode if dense.
         if (rowBudget != FormatReader.NO_LIMIT && totalSurvivors > rowBudget) {
             int lastIdx = survivorCountsPerBatch.size() - 1;
             int lastSourceRows = sourceRowsPerBatch.get(lastIdx);
@@ -2733,8 +2744,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             assert keep >= 1 && keep < lastSurvivorCount
                 : "expected 1 <= keep < lastSurvivorCount, got keep=" + keep + ", lastSurvivorCount=" + lastSurvivorCount;
             int cut = lastBatchStart + (lastPositions == null ? keep : lastPositions[keep - 1] + 1);
-            for (int pos = cut; pos < (int) rowsConsumed; pos++) {
-                globalSurvivors.clear(pos);
+            if (canClipExcludeAnyProjectionPage(globalSurvivors, cut, (int) rowsConsumed, rowGroupRowCount)) {
+                for (int pos = cut; pos < (int) rowsConsumed; pos++) {
+                    globalSurvivors.clear(pos);
+                }
             }
         }
 
@@ -2765,6 +2778,34 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return phase2Pending == null ? false : null;
         }
         return null;
+    }
+
+    private boolean canClipExcludeAnyProjectionPage(WordMask globalSurvivors, int cut, int rowsConsumed, long rowGroupRowCount) {
+        if (preloadedMetadata == null || projectionOnlyColumnPaths.isEmpty()) {
+            return false;
+        }
+        for (String path : projectionOnlyColumnPaths) {
+            OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
+            if (oi == null || oi.getPageCount() <= 1) {
+                continue;
+            }
+            int pageCount = oi.getPageCount();
+            for (int p = 0; p < pageCount; p++) {
+                long pageStart = oi.getFirstRowIndex(p);
+                if (pageStart >= rowsConsumed) {
+                    break;
+                }
+                long pageEnd = (p + 1 < pageCount) ? oi.getFirstRowIndex(p + 1) : rowGroupRowCount;
+                if (pageEnd <= cut) {
+                    continue;
+                }
+                if (globalSurvivors.hasAnySetBit((int) pageStart, (int) Math.min(pageEnd, cut)) == false
+                    && globalSurvivors.hasAnySetBit((int) Math.max(pageStart, cut), (int) Math.min(pageEnd, rowsConsumed))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

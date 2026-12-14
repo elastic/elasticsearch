@@ -63,14 +63,17 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperException;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.stats.IndexingPressureStats;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
@@ -81,6 +84,7 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.RandomObjects;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -95,6 +99,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -106,6 +111,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
@@ -282,6 +288,7 @@ public class BulkOperationTests extends ESTestCase {
     };
 
     private TestThreadPool threadPool;
+    private final IndexingPressure indexingPressure = new IndexingPressure(Settings.EMPTY);
     private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
     private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(meterRegistry);
 
@@ -473,6 +480,69 @@ public class BulkOperationTests extends ESTestCase {
         BatchResult result = runBatchBulk(scenario, clusterState);
         assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
         assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * The coordinating node keeps the elements of a mapped float vector in 4-byte FLOAT children only once every node reads them:
+     * while a node of an older transport version that does support batch indexing is in the cluster, the shard batch keeps them in
+     * 8-byte DOUBLE children.
+     */
+    public void testFloatVectorElementsNeedEveryNode() {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        IndexMetadata vectorIndex = IndexMetadata.builder("vector_index")
+            .settings(
+                settings(IndexVersion.current()).put(IndexSettings.BATCH_INDEXING.getKey(), true)
+                    .put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true)
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("""
+                {"_doc":{"properties":{"vec":{"type":"dense_vector","dims":3}}}}""")
+            .build();
+        BatchIndexingEnabled batchEnabled = new BatchIndexingEnabled(
+            ClusterSettings.createBuiltInClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build())
+        );
+        for (boolean everyNodeReadsFloats : new boolean[] { true, false }) {
+            TransportVersion otherNode = everyNodeReadsFloats
+                ? TransportVersion.current()
+                : TransportVersionUtils.getPreviousVersion(BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN);
+            assertTrue(otherNode.supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH));
+            ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+                .putCompatibilityVersions("node", TransportVersion.current(), Map.of())
+                .putCompatibilityVersions("other-node", otherNode, Map.of())
+                .putProjectMetadata(ProjectMetadata.builder(projectId).put(vectorIndex, false).build())
+                .build();
+            BulkRequest bulkRequest = new BulkRequest();
+            bulkRequest.add(new IndexRequest("vector_index").id("1").source("{\"vec\":[0.1,0.2,0.3]}", XContentType.JSON));
+            List<Byte> elementKinds = Collections.synchronizedList(new ArrayList<>());
+            NodeClient client = getNodeClient((request, listener) -> {
+                assertNotNull("the bulk is batch-indexed", request.getBulkShardBatch());
+                EscfBatch batch = (EscfBatch) request.getBulkShardBatch().getBatch();
+                for (int c = 0; c < batch.schema().leafCount(); c++) {
+                    if (batch.schema().getFullPath(c).equals("vec")) {
+                        elementKinds.add(batch.column(c).leafValueKind());
+                    }
+                }
+                acceptAllShardWrites().accept(request, listener);
+            });
+            BulkResponse response = safeAwait(
+                l -> newBulkOperation(
+                    state,
+                    client,
+                    bulkRequest,
+                    new AtomicArray<>(bulkRequest.numberOfActions()),
+                    mockObserver(state),
+                    l,
+                    new FailureStoreDocumentConverter(),
+                    DataStreamFailureStoreSettings.create(ClusterSettings.createBuiltInClusterSettings()),
+                    true,
+                    batchEnabled
+                ).run()
+            );
+            assertFalse(response.hasFailures());
+            byte expected = everyNodeReadsFloats ? EscfColumnKind.FLOAT : EscfColumnKind.DOUBLE;
+            assertEquals("every node reads floats: " + everyNodeReadsFloats, List.of(expected), elementKinds);
+        }
     }
 
     /** A pre-built batch is scattered into per-shard batches, and both it and the shard batches are released. */
@@ -1539,7 +1609,8 @@ public class BulkOperationTests extends ESTestCase {
 
     /**
      * Runs the scenario's bulk against shards that behave as its outcomes say, and checks that the listener completes once, the bulk
-     * took batch pages and released all of them, and every dispatched write shard received a batch.
+     * took batch pages and released all of them, and every dispatched write shard received a batch. Each sent batch counts once as
+     * coordinating bytes, short-circuited batches count too, and the count is back to 0 once the bulk completes.
      */
     private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state) throws IOException {
         BulkRequest bulkRequest = scenario.providedBatch() ? providedBatchRequest(scenario) : xContentBatchRequest(scenario);
@@ -1551,9 +1622,13 @@ public class BulkOperationTests extends ESTestCase {
         });
         bulkRequest.incrementalState(new BulkRequest.IncrementalState(shortCircuited, false));
         Set<ShardId> batchShards = ConcurrentCollections.newConcurrentSet();
+        long totalCoordinatingBytesBefore = indexingPressure.stats().getTotalCoordinatingBytes();
+        long totalCoordinatingRequestsBefore = indexingPressure.stats().getTotalCoordinatingRequests();
+        AtomicLong sentBatchBytes = new AtomicLong();
         NodeClient client = getNodeClient((request, listener) -> {
             if (request.getBulkShardBatch() != null) {
                 batchShards.add(request.shardId());
+                sentBatchBytes.addAndGet(request.getBulkShardBatch().getBatch().ramBytesUsed());
             }
             if (scenario.outcomes().get(request.shardId()) == ShardOutcome.FAIL) {
                 listener.onFailure(new MapperException("failed " + request.shardId()));
@@ -1578,6 +1653,19 @@ public class BulkOperationTests extends ESTestCase {
         assertThat(scenario.toString(), completions.get(), equalTo(1));
         assertThat(scenario + " took no batch pages", obtainedBatchPages.get(), greaterThan(0));
         assertThat(scenario + " still holds batch pages", recycler.activePageCount(), equalTo(0));
+        IndexingPressureStats pressure = indexingPressure.stats();
+        long chargedBytes = pressure.getTotalCoordinatingBytes() - totalCoordinatingBytesBefore;
+        if (shortCircuited.isEmpty()) {
+            assertThat(scenario + " counted other bytes than the sent batches", chargedBytes, equalTo(sentBatchBytes.get()));
+        } else {
+            assertThat(scenario + " did not count the short-circuited batches", chargedBytes, greaterThan(sentBatchBytes.get()));
+        }
+        assertThat(scenario + " still counts batch bytes", pressure.getCurrentCoordinatingBytes(), equalTo(0L));
+        assertThat(
+            scenario + " counted batches as coordinating requests",
+            pressure.getTotalCoordinatingRequests(),
+            equalTo(totalCoordinatingRequestsBefore)
+        );
         return new BatchResult(response.get(), failure.get(), batchShards);
     }
 
@@ -2013,7 +2101,8 @@ public class BulkOperationTests extends ESTestCase {
             dataStreamFailureStoreSettings,
             failureStoreNodeFeatureEnabled,
             batchIndexingEnabled,
-            recycler
+            recycler,
+            indexingPressure
         );
     }
 

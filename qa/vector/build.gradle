@@ -306,10 +306,15 @@ tasks.register("printClasspath") {
   group = "Help"
   description = "Prints the classpath needed to run KnnIndexTester directly with java"
 
+  def classpathFile = layout.buildDirectory.file("vector_classpath.txt")
+  def runtimeClasspath = sourceSets.main.runtimeClasspath
+  inputs.files(runtimeClasspath)
+  outputs.file(classpathFile)
+
   doLast {
-    def classpathFile = new File("${buildDir}/vector_classpath.txt")
-    classpathFile.parentFile.mkdirs()
-    classpathFile.text = sourceSets.main.runtimeClasspath.asPath
-    println "Classpath written to: ${classpathFile.absolutePath}"
+    def file = classpathFile.get().asFile
+    file.parentFile.mkdirs()
+    file.text = runtimeClasspath.asPath
+    println "Classpath written to: ${file.absolutePath}"
   }
 }

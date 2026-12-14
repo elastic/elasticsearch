@@ -24,8 +24,10 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -34,17 +36,18 @@ import org.elasticsearch.index.mapper.NumberFieldMapper;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.nullValue;
 
 public class FetchDocsSourceOperatorTests extends ComputeTestCase {
-    // the one reference its owner holds, like the shard contexts of a data node
-    private final AbstractRefCounted shard = AbstractRefCounted.of(() -> {});
+    private final CountingShardContext shard = new CountingShardContext(0);
 
     public void testRejectsUnsortedDocs() {
         IllegalArgumentException e = expectThrows(
@@ -82,7 +85,7 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
             new int[] { 1, 5, 9, 4, 0, 8 }
         );
         List<int[]> pages = new ArrayList<>();
-        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory, refCounteds(), slices(docs))) {
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory, shardContexts(), slices(docs))) {
             while (source.isFinished() == false) {
                 Page page = source.getOutput();
                 if (page == null) {
@@ -156,7 +159,7 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
                 try (
                     FetchDocsSourceOperator source = new FetchDocsSourceOperator(
                         driverContext.blockFactory(),
-                        refCounteds(),
+                        shardContexts(),
                         slices(shardDocs)
                     );
                     Operator values = ValuesSourceReaderOperatorTests.factory(reader, key, ElementType.LONG).get(driverContext)
@@ -205,7 +208,7 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
         }
         FetchSliceQueue slices = slices(new FetchDocsSourceOperator.ShardDocs(0, segments, docIds));
         int pages = 0;
-        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory, refCounteds(), slices)) {
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory, shardContexts(), slices)) {
             while (source.isFinished() == false) {
                 Page page = source.getOutput();
                 if (page != null) {
@@ -226,7 +229,7 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
     }
 
     public void testNoSlicesEmitNothing() {
-        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), refCounteds(), slices())) {
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), shardContexts(), slices())) {
             assertThat(source.getOutput(), nullValue());
             assertTrue(source.isFinished());
         }
@@ -237,9 +240,9 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
      * without documents adds no page.
      */
     public void testEmitsSeveralShardsOneAfterTheOther() {
-        AbstractRefCounted second = AbstractRefCounted.of(() -> {});
-        AbstractRefCounted third = AbstractRefCounted.of(() -> {});
-        IndexedByShardId<AbstractRefCounted> shards = new IndexedByShardIdFromList<>(List.of(shard, second, third));
+        CountingShardContext second = new CountingShardContext(1);
+        CountingShardContext third = new CountingShardContext(2);
+        IndexedByShardId<CountingShardContext> shards = new IndexedByShardIdFromList<>(List.of(shard, second, third));
         FetchSliceQueue slices = slices(
             new FetchDocsSourceOperator.ShardDocs(2, new int[] { 0, 1 }, new int[] { 3, 0 }),
             new FetchDocsSourceOperator.ShardDocs(1, new int[0], new int[0]),
@@ -284,7 +287,7 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
         FetchSliceQueue slices = slices(new FetchDocsSourceOperator.ShardDocs(0, segments, docIds));
         List<FetchDocsSourceOperator> sources = new ArrayList<>();
         for (int s = between(2, 4); s > 0; s--) {
-            sources.add(new FetchDocsSourceOperator(blockFactory(), refCounteds(), slices));
+            sources.add(new FetchDocsSourceOperator(blockFactory(), shardContexts(), slices));
         }
         List<Integer> positions = new ArrayList<>();
         long docsEmitted = 0;
@@ -305,12 +308,56 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
 
     public void testFinishStops() {
         FetchDocsSourceOperator.ShardDocs docs = new FetchDocsSourceOperator.ShardDocs(0, new int[] { 0, 1 }, new int[] { 0, 0 });
-        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), refCounteds(), slices(docs))) {
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), shardContexts(), slices(docs))) {
             source.getOutput().releaseBlocks();
             source.finish();
             assertTrue(source.isFinished());
             assertThat(source.getOutput(), nullValue());
         }
+    }
+
+    /**
+     * The source reports the rows it emitted from each shard since its last report, so its driver charges its time to the
+     * shards in proportion.
+     */
+    public void testReportsTheRowsOfEachShardSinceTheLastReport() {
+        CountingShardContext second = new CountingShardContext(1);
+        IndexedByShardId<CountingShardContext> shards = new IndexedByShardIdFromList<>(List.of(shard, second));
+        FetchSliceQueue slices = slices(
+            new FetchDocsSourceOperator.ShardDocs(0, new int[] { 0, 0, 0 }, new int[] { 1, 2, 3 }),
+            new FetchDocsSourceOperator.ShardDocs(1, new int[] { 0, 0 }, new int[] { 4, 5 })
+        );
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), shards, slices)) {
+            assertThat(source.shardLoadDelta(System.nanoTime()), empty());
+            source.getOutput().releaseBlocks();
+            assertThat(source.shardLoadDelta(System.nanoTime()), equalTo(List.of(new SourceOperator.ShardLoad(shard, 0, 3))));
+            assertThat("a report covers the rows since the one before", source.shardLoadDelta(System.nanoTime()), empty());
+            source.getOutput().releaseBlocks();
+            assertThat(source.shardLoadDelta(System.nanoTime()), equalTo(List.of(new SourceOperator.ShardLoad(second, 0, 2))));
+        }
+    }
+
+    /**
+     * A slice stays unfinished, so its shard has work for the query scheduler, until the source asks for the slice after it
+     * or closes. A source that stops early, like a cancelled driver, finishes its last slice when it closes, and leaves
+     * the slices it never took to the others.
+     */
+    public void testFinishesTheSlicesItLoaded() {
+        FetchSliceQueue slices = slices(new FetchDocsSourceOperator.ShardDocs(0, new int[] { 0, 1, 2 }, new int[] { 0, 0, 0 }));
+        BooleanSupplier hasWork = slices.hasUnfinishedSlices(0);
+        try (FetchDocsSourceOperator stopsEarly = new FetchDocsSourceOperator(blockFactory(), shardContexts(), slices)) {
+            stopsEarly.getOutput().releaseBlocks();
+            stopsEarly.finish();
+        }
+        assertTrue("two slices are left", hasWork.getAsBoolean());
+        try (FetchDocsSourceOperator source = new FetchDocsSourceOperator(blockFactory(), shardContexts(), slices)) {
+            source.getOutput().releaseBlocks();
+            source.getOutput().releaseBlocks();
+            assertTrue("the last page's slice is not finished", hasWork.getAsBoolean());
+            assertThat(source.getOutput(), nullValue());
+            assertFalse(hasWork.getAsBoolean());
+        }
+        assertFalse(hasWork.getAsBoolean());
     }
 
     private static FetchSliceQueue slices(FetchDocsSourceOperator.ShardDocs... shards) {
@@ -322,7 +369,43 @@ public class FetchDocsSourceOperatorTests extends ComputeTestCase {
         return new DriverContext(blockFactory.bigArrays(), blockFactory, null);
     }
 
-    private IndexedByShardId<AbstractRefCounted> refCounteds() {
+    private IndexedByShardId<CountingShardContext> shardContexts() {
         return new IndexedByShardIdFromList<>(List.of(shard));
+    }
+
+    /**
+     * A shard context that counts its references like the shard contexts of a data node, so the tests see the references
+     * the pages take and return. It holds one reference for its owner. The source reads no index through it.
+     */
+    private static final class CountingShardContext extends LuceneSourceOperatorTests.MockShardContext {
+        private final AbstractRefCounted references = AbstractRefCounted.of(() -> {});
+
+        CountingShardContext(int index) {
+            super((IndexReader) null, index);
+        }
+
+        @Override
+        public void incRef() {
+            references.incRef();
+        }
+
+        @Override
+        public boolean tryIncRef() {
+            return references.tryIncRef();
+        }
+
+        @Override
+        public boolean decRef() {
+            return references.decRef();
+        }
+
+        @Override
+        public boolean hasReferences() {
+            return references.hasReferences();
+        }
+
+        int refCount() {
+            return references.refCount();
+        }
     }
 }

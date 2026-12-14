@@ -50,6 +50,22 @@ if [[ "${ES_RUNTIME_JAVA:-}" ]]; then
   export RUNTIME_JAVA_HOME
 fi
 
+docker_login_with_retry() {
+  local registry="$1" username="$2" password="$3"
+  local attempt delays=(1 5 10)
+  for attempt in 0 1 2 3; do
+    if echo "$password" | docker login --username "$username" --password-stdin "$registry"; then
+      return 0
+    fi
+    if [[ $attempt -lt 3 ]]; then
+      echo "Docker login failed (attempt $((attempt + 1))/4), retrying in ${delays[$attempt]}s..." >&2
+      sleep "${delays[$attempt]}"
+    fi
+  done
+  echo "Docker login failed after 4 attempts" >&2
+  return 1
+}
+
 export GCP_PREEMPTION_EXIT_CODE=47
 
 vault_with_retry() {
@@ -190,7 +206,7 @@ if [[ "${USE_PROD_DOCKER_CREDENTIALS:-}" == "true" || "${VEC_NATIVE_BUILD:-}" ==
     DOCKER_REGISTRY_PASSWORD="$(vault_with_retry read -field=password secret/ci/elastic-elasticsearch/migrated/prod_docker_registry_credentials)"
     export DOCKER_REGISTRY_PASSWORD
 
-    docker login --username "$DOCKER_REGISTRY_USERNAME" --password "$DOCKER_REGISTRY_PASSWORD" docker.elastic.co
+    docker_login_with_retry docker.elastic.co "$DOCKER_REGISTRY_USERNAME" "$DOCKER_REGISTRY_PASSWORD"
   fi
 fi
 
@@ -210,7 +226,7 @@ if which docker > /dev/null 2>&1; then
   DOCKERHUB_REGISTRY_USERNAME="$(vault_with_retry read -field=username secret/ci/elastic-elasticsearch/docker_hub_public_ro_credentials)"
   DOCKERHUB_REGISTRY_PASSWORD="$(vault_with_retry read -field=password secret/ci/elastic-elasticsearch/docker_hub_public_ro_credentials)"
 
-  echo "$DOCKERHUB_REGISTRY_PASSWORD" | docker login --username "$DOCKERHUB_REGISTRY_USERNAME" --password-stdin docker.io
+  docker_login_with_retry docker.io "$DOCKERHUB_REGISTRY_USERNAME" "$DOCKERHUB_REGISTRY_PASSWORD"
 fi
 
 if [[ "${BUILDKITE_AGENT_META_DATA_PROVIDER:-}" != *"k8s"* ]]; then

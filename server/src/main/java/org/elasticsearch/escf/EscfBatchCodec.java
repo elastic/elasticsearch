@@ -42,10 +42,14 @@ import java.util.List;
  * {@code data_offset}.
  *
  * <p>The lexical forms section is {@code (n + 1)} i32 LE offsets followed by UTF-8 bytes, {@code n} being the
- * document count of a DOUBLE column. It holds the
+ * document count of a DOUBLE column or the element count of an ARRAY column with a DOUBLE child. It holds the
  * client's spelling of each floating-point value whose canonical rendering differs from it, zero-length where it
  * does not (see {@link EscfColumnData#lexicalForms()}). It needs no length field of its own, its size follows from
  * its offsets.
+ *
+ * <p>An ARRAY column's {@code child_kind} may be {@link EscfColumnKind#FLOAT}, whose values are 4-byte slots. Nodes that
+ * predate that kind cannot read it, so encoders write it only once every node in the cluster supports it (see
+ * {@link EscfEncoder}).
  */
 final class EscfBatchCodec {
 
@@ -150,17 +154,26 @@ final class EscfBatchCodec {
     }
 
     /**
-     * Parses the lexical forms section at {@code lexicalPos} and attaches it to a DOUBLE column.
+     * Parses the lexical forms section at {@code lexicalPos} and attaches it to a DOUBLE column, or to the DOUBLE
+     * child of an ARRAY column.
      */
     private static EscfColumnData withLexicalForms(EscfColumnData column, BytesReference data, int lexicalPos) {
-        if (column.kind() != EscfColumnKind.DOUBLE) {
+        final boolean array = column.kind() == EscfColumnKind.ARRAY;
+        final EscfColumnData target = array ? column.child() : column;
+        if (target.kind() != EscfColumnKind.DOUBLE) {
             throw new IllegalStateException("lexical forms on a column of kind " + EscfColumnKind.name(column.kind()));
         }
-        final int n = column.docCount();
+        final int n = target.docCount();
         final int[] offsets = bytesToOffsets(data, lexicalPos, n);
         final BytesReference text = data.slice(lexicalPos + (n + 1) * 4, offsets[n]);
         final EscfColumnData lexicalForms = EscfColumnData.ofVarWidth(EscfColumnKind.STRING, n, null, offsets, text);
-        return EscfColumnData.ofDouble(n, column.validity(), column.data(), lexicalForms);
+        final EscfColumnData withForms = EscfColumnData.ofDouble(n, target.validity(), target.data(), lexicalForms);
+        return array ? EscfColumnData.ofArray(column.docCount(), column.validity(), column.offsets(), withForms) : withForms;
+    }
+
+    /** The stored spellings of a DOUBLE column or of an ARRAY column's DOUBLE child; {@code null} when there are none. */
+    private static EscfColumnData lexicalFormsOf(EscfColumnData col) {
+        return col.kind() == EscfColumnKind.ARRAY ? col.child().lexicalForms() : col.lexicalForms();
     }
 
     static BytesReference serialize(SourceSchema schema, int docCount, EscfColumnData[] columns) {
@@ -180,7 +193,7 @@ final class EscfBatchCodec {
         BytesReference[] lexicalPart = new BytesReference[colCount];
         for (int c = 0; c < colCount; c++) {
             EscfColumnData col = columns[c];
-            EscfColumnData lexicalForms = col.lexicalForms();
+            EscfColumnData lexicalForms = lexicalFormsOf(col);
             lexicalPart[c] = lexicalForms == null
                 ? null
                 : CompositeBytesReference.of(intArrayToRef(lexicalForms.offsets()), lexicalForms.data());
@@ -430,7 +443,11 @@ final class EscfBatchCodec {
             return EscfColumnData.ofVarWidth(EscfColumnKind.STRING, totalElems, null, childOffsets, childData);
         }
         BytesReference childData = data.slice(childBase, pos + dataLen - childBase);
-        return EscfColumnData.ofFixed64(childKind, totalElems, null, childData);
+        return switch (childKind) {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> EscfColumnData.ofFixed64(childKind, totalElems, null, childData);
+            case EscfColumnKind.FLOAT -> EscfColumnData.ofFloat(totalElems, null, childData);
+            default -> throw new IllegalStateException("Unknown ESCF array child kind: " + EscfColumnKind.name(childKind));
+        };
     }
 
     static void writeShortLE(byte[] buf, int offset, int value) {

@@ -501,10 +501,10 @@ public abstract class ValidateBuildGradleScriptsTask extends DefaultTask {
     static final Pattern LEGACY_REST_INTEG_TEST_TASK_PATTERN = Pattern.compile("\\b(?:Standalone)?RestIntegTestTask\\b");
 
     /**
-     * Adds a ratchet against new usages of the legacy REST integ test task types. They are tied to the Gradle
-     * test-clusters framework, which is being replaced by JUnit rule based test clusters and plain {@code Test} tasks
-     * registered via {@code restTests.register(...)}. The rule applies to all scanned script files so that neither build
-     * scripts nor precompiled script plugins can add new usages; existing usages are baselined with counted ignore entries.
+     * Forbids usages of the legacy REST integ test task types. They are tied to the Gradle test-clusters framework,
+     * which is replaced by JUnit rule based test clusters and plain {@code Test} tasks registered via
+     * {@code restTests.register(...)}. The rule applies to all scanned script files, so neither build scripts nor
+     * precompiled script plugins can use them. All usages have been migrated, so the rule does not accept ignore entries.
      * Compiled build logic is covered by {@code LegacyRestIntegTestTaskArchUnitSpec}.
      */
     private void addLegacyRestIntegTestTaskRules(List<ScriptRule> rules) {
@@ -673,6 +673,17 @@ public abstract class ValidateBuildGradleScriptsTask extends DefaultTask {
                 String trimmedPath = path.trim();
                 if (trimmedPath.isEmpty()) {
                     throw new GradleException(String.format(Locale.ROOT, "Ignore path for rule [%s] must not be blank", trimmedRuleId));
+                }
+                if (LEGACY_REST_INTEG_TEST_TASK_RULE_ID.equals(trimmedRuleId)) {
+                    throw new GradleException(
+                        String.format(
+                            Locale.ROOT,
+                            "[%s] does not accept ignore entries (found [%s]); register a plain Test task via "
+                                + "restTests.register(...) instead",
+                            trimmedRuleId,
+                            trimmedPath
+                        )
+                    );
                 }
                 entries.add(parseIgnoreEntry(trimmedRuleId, trimmedPath));
             }

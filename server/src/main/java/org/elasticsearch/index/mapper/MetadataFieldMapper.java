@@ -13,6 +13,7 @@ import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
@@ -200,6 +201,17 @@ public abstract class MetadataFieldMapper extends FieldMapper {
                     }
                     throw new MapperParsingException("unknown parameter [" + propName + "] on metadata field [" + name + "]");
                 }
+                for (NodeFeature feature : parameter.requiredFeatures()) {
+                    if (parserContext.clusterHasFeature(feature) == false) {
+                        throw new MapperParsingException(
+                            "parameter ["
+                                + propName
+                                + "] on metadata field ["
+                                + name
+                                + "] is not supported until all nodes in the cluster support it"
+                        );
+                    }
+                }
                 parameter.parse(name, parserContext, propNode);
                 iterator.remove();
             }
@@ -282,6 +294,17 @@ public abstract class MetadataFieldMapper extends FieldMapper {
      * to a no-op.
      */
     public void postColumnarParse(BatchMappingContext context) throws IOException {
+        // do nothing
+    }
+
+    /**
+     * Called once for each nested path that has elements in the batch, after the field mappers have mapped the elements and before
+     * {@link #postColumnarParse} of the documents of the batch. Mirrors what {@link #postParse} does to the nested documents
+     * ({@code DocumentParserContext#nonRootDocuments}) on the row path: it adds the columns that the elements need to be indexed in the
+     * same block as their parent. {@code nestedChildren} is the child scope of the nested path ({@link
+     * BatchMappingContext#forNestedChildren}). Defaults to a no-op.
+     */
+    public void postColumnarParseNested(BatchMappingContext nestedChildren) throws IOException {
         // do nothing
     }
 

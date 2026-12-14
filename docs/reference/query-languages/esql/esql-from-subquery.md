@@ -75,8 +75,8 @@ Apply a `WHERE` clause inside the subquery to pre-filter data before combining:
 :::
 
 The `WHERE` inside the subquery filters `sample_data` to only rows where
-`client_ip` is `172.21.3.15` before combining with `employees`. The `_index`
-metadata field shows which index each row originated from.
+`client_ip` is `172.21.3.15` before combining with `employees`. The `index_name`
+column, computed from the `_index` metadata field, shows which index each row originated from.
 
 ### Aggregate data inside a subquery
 
@@ -98,8 +98,8 @@ Multiple subqueries can be combined in a single `FROM` clause:
 
 Two subqueries aggregate `sample_data` and `sample_data_str` separately, each
 counting rows by `client_ip`. The results are combined and then filtered to only
-show rows where `client_ip` is `172.21.3.15`. The `_index` field confirms each
-row's source.
+show rows where `client_ip` is `172.21.3.15`. The `index_name` column, computed from the
+`_index` metadata field, confirms each row's source.
 
 ### Use LOOKUP JOIN inside a subquery
 
@@ -209,6 +209,14 @@ per-`cluster` aggregates, and the `ROW` subquery provides the synthesized
 ### Subqueries with METADATA [subqueries-with-metadata]
 
 The [`METADATA` directive](/reference/query-languages/esql/esql-metadata-fields.md) is supported both inside and outside a subquery.
+
+Inside the subquery, the directive generates columns that you can use for filtering or return in the output.
+
+:::{include} _snippets/common/outer_metadata_rules.md
+:::
+
+#### Directive placement examples
+
 If the directive is used only outside the subquery, it will report `null` for the values within the subquery:
 
 :::{include} _snippets/generated/x-pack-esql/commands/examples/subquery.csv-spec/subquery_with_metadata_outer.md
@@ -222,6 +230,21 @@ To see the combined values from within the subquery include the directive inside
 If you only have the directive within the subquery, null values will be returned for the indices outside the subquery:
 
 :::{include} _snippets/generated/x-pack-esql/commands/examples/subquery.csv-spec/subquery_with_metadata_inner.md
+:::
+
+:::{warning}
+:applies_to: stack: preview =9.4
+`METADATA` on the outer `FROM` is not handled consistently.
+
+If the `FROM` contains only a subquery, the directive is ignored. For example, `FROM (FROM employees) METADATA _index` behaves like `FROM employees` and returns no `_index` column.
+
+:::{include} _snippets/common/outer_metadata_9_4_warning.md
+:::
+:::
+
+{applies_to}`stack: ga 9.6+` `_class` and `_name` are the only metadata fields that work on a subquery without the subquery body declaring them. The outer `FROM` answers them for each subquery on its own. `_class` is `subquery`. `_name` is `null`, because a subquery has no name. You do not need the directive inside the subquery. If the subquery body also declares `_class` or `_name`, the outer values replace them.
+
+:::{include} _snippets/generated/x-pack-esql/commands/examples/subquery.csv-spec/subquery_with_class_and_name.md
 :::
 
 ## Limitations [esql-from-subquery-limitations]

@@ -20,7 +20,9 @@ public class IndexFeatures implements FeatureSpecification {
 
     @Override
     public Set<NodeFeature> getFeatures() {
-        return Set.of();
+        // SLICE_INDEXING gates slice-routing support (e.g. reindex source/dest [_slice]) and must be advertised by real nodes, not only
+        // in the test framework.
+        return Set.of(SLICE_INDEXING);
     }
 
     public static final NodeFeature LOGSDB_NO_HOST_NAME_FIELD = new NodeFeature("index.logsdb_no_host_name_field");
@@ -83,9 +85,6 @@ public class IndexFeatures implements FeatureSpecification {
                 SEGMENTS_INCLUDE_AUTO_CALIBRATION
             )
         );
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
-            features.add(SLICE_INDEXING);
-        }
         return Set.copyOf(features);
     }
 }

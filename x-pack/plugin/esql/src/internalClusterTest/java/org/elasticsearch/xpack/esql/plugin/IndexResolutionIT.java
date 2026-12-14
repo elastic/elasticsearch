@@ -26,7 +26,10 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
+import org.elasticsearch.indices.SystemIndexDescriptor;
+import org.elasticsearch.indices.SystemIndexDescriptorUtils;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -52,7 +55,10 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return CollectionUtils.concatLists(List.of(MapperExtrasPlugin.class, DataStreamsPlugin.class), super.nodePlugins());
+        return CollectionUtils.concatLists(
+            List.of(MapperExtrasPlugin.class, DataStreamsPlugin.class, TestSystemIndexPlugin.class),
+            super.nodePlugins()
+        );
     }
 
     public void testResolvesConcreteIndex() {
@@ -170,6 +176,49 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * A concrete index excluded again by name resolves to nothing, which is an empty result like
+     * {@code FROM index-*,-*} rather than an "Unknown index" error.
+     */
+    public void testSelfExclusionOfConcreteIndexReturnsEmpty() {
+        assertAcked(client().admin().indices().prepareCreate("index-1"));
+        indexRandom(true, "index-1", 1);
+        assertAcked(client().admin().indices().prepareCreate("index-2"));
+        indexRandom(true, "index-2", 1);
+
+        try (var response = run(syncEsqlQueryRequest("FROM index-1,-index-1 METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response);// concrete include cancelled by the same concrete exclude
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM index-1,-index* METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response);// concrete include cancelled by a wildcard exclude
+        }
+        try (
+            var response = run(
+                syncEsqlQueryRequest(
+                    randomFrom(
+                        "FROM index-1,index-2,-index-2 METADATA _index",
+                        "FROM index-2,index-1,-index-2 METADATA _index",
+                        "FROM index-2,-index-2,index-1 METADATA _index"
+                    )
+                )
+            )
+        ) {
+            assertOk(response);
+            assertResultConcreteIndices(response, "index-1");// only one of the concrete includes is cancelled
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM index-1,-index-2,index-2 METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response, "index-1", "index-2");// exclusions only affect expressions before them
+        }
+        expectThrows(
+            VerificationException.class,
+            containsString("Unknown index [-no-such-index,no-such-index]"),
+            () -> run(syncEsqlQueryRequest("FROM -no-such-index,no-such-index"))
+        );// an exclusion only cancels includes that precede it
+    }
+
     public void testResolveEmptyPattern() {
         assertAcked(client().admin().indices().prepareCreate("data"));
         indexRandom(true, "data", 1);
@@ -253,6 +302,30 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testSystemIndices() {
+        assertAcked(client().admin().indices().prepareCreate(TestSystemIndexPlugin.INDEX_NAME));
+        indexRandom(true, TestSystemIndexPlugin.INDEX_NAME, 1);
+        assertAcked(client().admin().indices().prepareCreate("regular-index-1"));
+        indexRandom(true, "regular-index-1", 1);
+
+        try (var response = run(syncEsqlQueryRequest("FROM " + TestSystemIndexPlugin.INDEX_NAME + " METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response, TestSystemIndexPlugin.INDEX_NAME);
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM .system-* METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response, TestSystemIndexPlugin.INDEX_NAME); // system matched when prefixed starting with .
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM *-index-1 METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response, "regular-index-1"); // system indices excluded from wildcard
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM * METADATA _index"))) {
+            assertOk(response);
+            assertResultConcreteIndices(response, "regular-index-1"); // system indices excluded from wildcard
+        }
+    }
+
     public void testDotPrefixedIndices() {
         assertAcked(client().admin().indices().prepareCreate("regular-index-1"));
         indexRandom(true, "regular-index-1", 1);
@@ -326,6 +399,11 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
         );
         expectThrows(
             IndexNotFoundException.class,
+            equalTo("no such index [nonexisting-1]"), // fails with explicit allowPartialResults=false
+            () -> run(syncEsqlQueryRequest("FROM index-1,nonexisting-1").allowPartialResults(false))
+        );
+        expectThrows(
+            IndexNotFoundException.class,
             equalTo("no such index [nonexisting-1]"), // fails when present index is non-empty even if allow_partial=true
             () -> run(syncEsqlQueryRequest("FROM index-1,nonexisting-1").allowPartialResults(true))
         );
@@ -345,6 +423,14 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
         assertAcked(client().admin().indices().prepareCreate("index-3"));
         try (var response = run(syncEsqlQueryRequest("FROM index-3,nonexisting-1"))) {
             assertOk(response); // passes when the present index has no fields and no documents
+        }
+        expectThrows(
+            IndexNotFoundException.class,
+            equalTo("no such index [nonexisting-1]"), // still fails if there is at least one non-empty existing index
+            () -> run(syncEsqlQueryRequest("FROM index-1,index-3,nonexisting-1"))
+        );
+        try (var response = run(syncEsqlQueryRequest("FROM index-1,index-2,index-3,nonexisting-1 | LIMIT 0"))) {
+            assertOk(response); // passes when not reading from the index
         }
     }
 
@@ -378,5 +464,25 @@ public class IndexResolutionIT extends AbstractEsqlIntegTestCase {
 
     private static void assertResultConcreteIndices(EsqlQueryResponse response, Object... indices) {
         assertColumnContainsInAnyOrder(response, MetadataAttribute.INDEX, indices);
+    }
+
+    public static class TestSystemIndexPlugin extends Plugin implements SystemIndexPlugin {
+
+        static final String INDEX_NAME = ".system-index-1";
+
+        @Override
+        public Collection<SystemIndexDescriptor> getSystemIndexDescriptors(Settings settings) {
+            return List.of(SystemIndexDescriptorUtils.createUnmanaged(INDEX_NAME + "*", "System index for " + getTestClass().getName()));
+        }
+
+        @Override
+        public String getFeatureName() {
+            return IndexResolutionIT.class.getSimpleName();
+        }
+
+        @Override
+        public String getFeatureDescription() {
+            return "test plugin for system index resolution";
+        }
     }
 }

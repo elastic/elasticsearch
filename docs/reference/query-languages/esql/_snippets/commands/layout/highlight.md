@@ -1,6 +1,6 @@
 ```yaml {applies_to}
-stack: preview 9.6+
-serverless: preview
+stack: ga 9.6+
+serverless: ga
 ```
 
 The `HIGHLIGHT` [processing command](/reference/query-languages/esql/commands/processing-commands.md)
@@ -79,11 +79,12 @@ resolve to a literal are accepted; column references are not.
 `pre_tags`
 :   (Optional) Opening tag inserted before each highlighted term. Accepts a string
     or a single-element array of strings. Defaults to `<em>`. Multiple rotating
-    tags are not supported.
+    tags are not supported. At most 256 characters.
 
 `post_tags`
 :   (Optional) Closing tag inserted after each highlighted term. Accepts a string
-    or a single-element array of strings. Defaults to `</em>`.
+    or a single-element array of strings. Defaults to `</em>`. At most 256
+    characters.
 
 `encoder`
 :   (Optional) Text encoding applied before adding highlight tags. Accepts
@@ -131,11 +132,12 @@ resolve to a literal are accepted; column references are not.
     case-insensitively. Defaults to `none`.
 
 `max_analyzed_offset`
-:   (Optional) Maximum number of characters to analyze per field value. Accepts a
-    positive integer, or `-1` to leave the limit unset. Defaults to `-1`.
-    `HIGHLIGHT` analyzes at most 1 million characters per field value regardless of
-    this setting, and the index's `index.highlight.max_analyzed_offset` setting does
-    not apply. Text beyond the effective offset is not highlighted.
+:   (Optional) Maximum number of characters to analyze per field in each row. All
+    values of a multivalued field share this limit, starting from the first value.
+    Accepts a positive integer, or `-1` to leave the limit unset. Defaults to `-1`.
+    `HIGHLIGHT` analyzes at most 1 million characters per field in each row
+    regardless of this setting, and the index's `index.highlight.max_analyzed_offset`
+    setting does not apply. Text beyond the effective offset is not highlighted.
 
 ## Description
 
@@ -159,6 +161,7 @@ For multivalued fields, each value is highlighted independently:
 * Phrase queries and fragment boundaries do not cross values.
 * When a field produces multiple fragments, the output column contains a multivalued list of snippets.
 * Multivalued `keyword` fields loaded from doc values are sorted and deduplicated before highlighting, which can result in a different snippet order compared to the `_search` API.
+* The one exception is the analysis limit. All values share `max_analyzed_offset` (at most 1 million characters), and earlier values use it up first, so a match in a later value might not be highlighted.
 
 ### Reuse a query from WHERE [esql-highlight-implicit-query]
 
@@ -239,9 +242,37 @@ applies:
   the analyzer set in its `analyzer` option.
 * The `standard` analyzer for all other columns, including `keyword` fields.
 
-Renaming an index `text` field with `RENAME` or copying it with `EVAL` drops its
-mapping metadata, falling back to `standard`. To preserve the mapped analyzer,
-highlight the field before `RENAME`, or set the `analyzer` option in `WITH`.
+An index `text` field keeps its mapped analyzer when you rename it with
+`RENAME`, copy it with `EVAL` (such as `EVAL t = title`), group by it with
+`STATS` or `INLINE STATS` (such as `BY t = title`), or pass it unchanged
+through [`FORK`](/reference/query-languages/esql/commands/fork.md),
+[`FUSE`](/reference/query-languages/esql/commands/fuse.md), or
+[subqueries in `FROM`](/reference/query-languages/esql/esql-from-subquery.md).
+Columns computed from expressions do not inherit a mapped analyzer. They use
+the analyzer declared with `TO_TEXT`, or default to `standard`. To analyze a
+computed column like the original field, set the `analyzer` option in `WITH`.
+
+If the queried indices map a field with different analyzers, each row uses the
+analyzer of the index it comes from.
+
+`HIGHLIGHT` returns an error when:
+
+* Queried indices map the field with different analyzers and `HIGHLIGHT` cannot
+  determine which index supplied the value (for example, after `STATS`, `DEDUP`,
+  or a `FUSE` whose `KEY BY` includes neither `_index` nor a copy of it, or
+  across a `LOOKUP JOIN`).
+* Branches of `FORK`, or subqueries in `FROM`, define conflicting analyzers for
+  the same column (for example, when one branch reads the field from an index and
+  another computes the column with a different analyzer).
+
+To resolve this, set the `analyzer` option in the `WITH` clause. For a computed
+column, you can instead set the `analyzer` option of `TO_TEXT` to match the
+analyzer of the index field.
+
+Analyzers defined in index settings, and analyzers that are not reported, fall
+back to `standard` with a warning, as described later in this section. If
+another queried index uses an analyzer that does not fall back, the field still
+counts as having different analyzers.
 
 Query terms use the target field's analyzer. An `analyzer` specified on a
 full-text search function, such as
@@ -251,9 +282,6 @@ might not be highlighted.
 
 `HIGHLIGHT` falls back to `standard` and returns a warning when:
 
-* Queried indices map the field with different analyzers and `HIGHLIGHT` cannot
-  determine which index supplied the value (for example, after `STATS`, `DEDUP`,
-  or across a `LOOKUP JOIN`).
 * The analyzer is defined in index settings (such as a custom analyzer or
   index-level default) rather than globally on the node.
 * The analyzer is not registered on the coordinating node (for example, because
@@ -275,7 +303,7 @@ Learn more about using [ES|QL for search use cases](docs-content://solutions/sea
 * `HIGHLIGHT` ignores [`search_analyzer`](/reference/elasticsearch/mapping-reference/search-analyzer.md) and [`search_quote_analyzer`](/reference/elasticsearch/mapping-reference/analyzer.md#search-quote-analyzer) settings. Because query terms are analyzed with the field's index analyzer, fields configured with separate search analyzers might produce unexpected highlights. To analyze query terms with a different analyzer, specify the `analyzer` option on the full-text search function.
 * On `keyword` fields, `HIGHLIGHT` tokenizes text using the `standard` analyzer and breaks it into snippets like a `text` field, rather than treating the value as a single atomic term.
 * On `semantic_text` fields, `HIGHLIGHT` only performs lexical matching against the underlying text. Pure semantic vector matches that lack literal term overlap are not highlighted.
-* Fields are analyzed up to a maximum of 1 million characters. Text beyond this limit is not analyzed or highlighted.
+* `HIGHLIGHT` analyzes at most 1 million characters of each field per row, and all values of a multivalued field share that limit. Text beyond this limit is not analyzed or highlighted.
 * `HIGHLIGHT` cannot automatically reuse a `WHERE` query across commands that aggregate, summarize, or join rows, such as `STATS`, `LOOKUP JOIN`, or `FORK`. In those queries, specify the query directly on `HIGHLIGHT`.
 * If you drop a field targeted by the reused `WHERE` query before `HIGHLIGHT`, the implicit query can no longer highlight that field. If no other reusable fields remain, provide an explicit query and `ON` clause using columns that are still in scope.
 

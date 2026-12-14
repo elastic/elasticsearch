@@ -58,6 +58,18 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
         Setting.Property.NodeScope
     );
 
+    /**
+     * Rate-limits how often an {@link EstimatedHeapUsageMonitor} retries a reroute for nodes still above the high watermark.
+     * A node newly crossing the high watermark always reroutes immediately and is never subject to this interval.
+     */
+    public static final Setting<TimeValue> CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL = Setting.timeSetting(
+        "cluster.routing.allocation.estimated_heap.reroute_interval",
+        TimeValue.timeValueSeconds(15),
+        TimeValue.ZERO,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     private final Logger logger;
     private final String name;
     private final String deciderDescription;
@@ -68,6 +80,7 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
     private final Decision disabledDecision;
     private final Decision notApplicableToNodeDecision;
     private final Decision canRemainDisabledDecision;
+    private final Decision emptyLabelledNoDecision;
 
     private final Set<DiscoveryNodeRole> applicableRoles;
 
@@ -90,6 +103,7 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
         this.deciderDescription = deciderDescription;
         this.applicableRoles = applicableRoles;
         this.disabledDecision = Decision.single(Decision.Type.YES, name, deciderDescription + " allocation decider is disabled");
+        this.emptyLabelledNoDecision = Decision.single(Decision.Type.NO, name, null);
         final String roleNames = applicableRoles.stream()
             .map(DiscoveryNodeRole::roleName)
             .sorted(Comparator.naturalOrder())
@@ -170,26 +184,16 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
                 }
                 return allocation.decision(Decision.NO, name, message);
             } else {
-                return Decision.NO;
+                return emptyLabelledNoDecision;
             }
         }
 
-        final var shardAndIndexHeapUsage = allocation.clusterInfo().getEstimatedShardHeapUsages().get(shardRouting.shardId());
-        if (shardAndIndexHeapUsage == null) {
-            return allocation.decision(
-                Decision.YES,
-                name,
-                "sufficient %s available on node [%s]: usage percentage [%.2f] is below low watermark [%.2f]",
-                deciderDescription,
-                node.getShortNodeDescription(),
-                currentUsagePercent,
-                lowWatermarkPercent
-            );
-        }
+        final var shardAndIndexHeapUsage = allocation.clusterInfo().getEstimatedShardHeapUsage(shardRouting.shardId());
 
         // Include index overhead only when the node does not already host the index, to avoid double-counting.
-        final long additionalBytes = (node.hasIndex(shardRouting.index()) ? 0L : shardAndIndexHeapUsage.indexHeapUsageBytes())
-            + shardAndIndexHeapUsage.shardHeapUsageBytes();
+        final long additionalBytes = (node.hasIndex(shardRouting.index())
+            ? 0L
+            : allocation.clusterInfo().getEstimatedIndexHeapUsage(shardRouting.index())) + shardAndIndexHeapUsage.shardHeapUsageBytes();
         final double projectedUsagePercent = 100.0 * (currentUsageBytes + additionalBytes) / capacityBytes;
 
         if (projectedUsagePercent > lowWatermarkPercent) {
@@ -211,7 +215,7 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
                 }
                 return allocation.decision(Decision.NO, name, message);
             } else {
-                return Decision.NO;
+                return emptyLabelledNoDecision;
             }
         }
 
@@ -265,7 +269,7 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
                 }
                 return allocation.decision(Decision.NO, name, message);
             } else {
-                return Decision.NO;
+                return emptyLabelledNoDecision;
             }
         }
 

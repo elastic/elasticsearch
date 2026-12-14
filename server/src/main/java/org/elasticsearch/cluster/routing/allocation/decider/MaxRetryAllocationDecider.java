@@ -27,6 +27,12 @@ import org.elasticsearch.common.settings.Setting;
  */
 public class MaxRetryAllocationDecider extends AllocationDecider {
 
+    /// The maximum number of failed allocation attempts (or failed relocations) of a shard, after which the allocator stops trying to
+    /// allocate (or relocate) it until a manual retry (`POST /_cluster/reroute?retry_failed`) or the failure counts are otherwise reset.
+    ///
+    /// Despite the name, this counts *attempts*, not retries: the first attempt is never blocked, and the shard is blocked from further
+    /// allocation once it has failed this many times. So the default of 5 allows the initial attempt plus four retries, and the values
+    /// 0 and 1 both allow a single attempt and no retries.
     public static final Setting<Integer> SETTING_ALLOCATION_MAX_RETRY = Setting.intSetting(
         "index.allocation.max_retries",
         5,
@@ -55,34 +61,40 @@ public class MaxRetryAllocationDecider extends AllocationDecider {
         final int numFailedAllocations = unassignedInfo == null ? 0 : unassignedInfo.failedAllocations();
         if (numFailedAllocations > 0) {
             final var decision = numFailedAllocations >= maxRetries ? Decision.NO : Decision.YES;
-            return allocation.debugDecision() ? debugDecision(decision, unassignedInfo, numFailedAllocations, maxRetries) : decision;
+            return createDecisionForUnassigned(allocation, decision, unassignedInfo, numFailedAllocations, maxRetries);
         }
 
         final var relocationFailureInfo = shardRouting.relocationFailureInfo();
         final int numFailedRelocations = relocationFailureInfo == null ? 0 : relocationFailureInfo.failedRelocations();
         if (numFailedRelocations > 0) {
             final var decision = numFailedRelocations >= maxRetries ? Decision.NO : Decision.YES;
-            return allocation.debugDecision() ? debugDecision(decision, relocationFailureInfo, numFailedRelocations, maxRetries) : decision;
+            return createDecisionForRelocation(allocation, decision, relocationFailureInfo, numFailedRelocations, maxRetries);
         }
 
         return YES_NO_FAILURES;
     }
 
-    private static Decision debugDecision(Decision decision, UnassignedInfo info, int numFailedAllocations, int maxRetries) {
+    private static Decision createDecisionForUnassigned(
+        RoutingAllocation allocation,
+        Decision decision,
+        UnassignedInfo info,
+        int numFailedAllocations,
+        int maxRetries
+    ) {
         if (decision.type() == Decision.Type.NO) {
-            return Decision.single(
-                Decision.Type.NO,
+            return allocation.decision(
+                Decision.NO,
                 NAME,
                 "shard has exceeded the maximum number of retries [%d] on failed allocation attempts - "
                     + "manually call [%s] to retry, and for more information, see [%s] [%s]",
                 maxRetries,
                 RETRY_FAILED_API,
                 ReferenceDocs.ALLOCATION_EXPLAIN_MAX_RETRY,
-                info.toString()
+                info
             );
         } else {
-            return Decision.single(
-                Decision.Type.YES,
+            return allocation.decision(
+                Decision.YES,
                 NAME,
                 "shard has failed allocating [%d] times but [%d] retries are allowed",
                 numFailedAllocations,
@@ -91,19 +103,25 @@ public class MaxRetryAllocationDecider extends AllocationDecider {
         }
     }
 
-    private static Decision debugDecision(Decision decision, RelocationFailureInfo info, int numFailedRelocations, int maxRetries) {
+    private static Decision createDecisionForRelocation(
+        RoutingAllocation allocation,
+        Decision decision,
+        RelocationFailureInfo info,
+        int numFailedRelocations,
+        int maxRetries
+    ) {
         if (decision.type() == Decision.Type.NO) {
-            return Decision.single(
-                Decision.Type.NO,
+            return allocation.decision(
+                Decision.NO,
                 NAME,
                 "shard has exceeded the maximum number of retries [%d] on failed relocation attempts - manually call [%s] to retry, [%s]",
                 maxRetries,
                 RETRY_FAILED_API,
-                info.toString()
+                info
             );
         } else {
-            return Decision.single(
-                Decision.Type.YES,
+            return allocation.decision(
+                Decision.YES,
                 NAME,
                 "shard has failed relocating [%d] times but [%d] retries are allowed",
                 numFailedRelocations,

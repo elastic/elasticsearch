@@ -1,0 +1,5 @@
+area: Codec
+issues: []
+pr: 169323
+summary: Read dense numeric blocks
+type: enhancement

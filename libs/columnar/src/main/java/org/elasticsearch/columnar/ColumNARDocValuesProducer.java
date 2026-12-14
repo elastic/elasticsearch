@@ -25,6 +25,7 @@ import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.FileTypeHint;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
@@ -35,6 +36,7 @@ import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnIterator;
 import org.elasticsearch.columnar.substrate.ColumnarCodecUtil;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -43,9 +45,9 @@ import java.util.Map;
 /**
  * Reads the columns written by {@link ColumNARDocValuesConsumer}, served at the {@code BINARY} surface
  * ({@link #getBinary}). Fields are framed generically ({@code fieldNumber}, {@link ColumnarFieldType} id,
- * metadata), so a new column type slots in by extending the read dispatch here.
+ * string framing, metadata), so a new column type slots in by extending the read dispatch here.
  */
-final class ColumNARDocValuesProducer extends DocValuesProducer {
+final class ColumNARDocValuesProducer extends DocValuesProducer implements DocValuesDiskUsage {
 
     private final int maxDoc;
     private final IndexInput data;
@@ -57,8 +59,11 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
-    /** A read-side column: its declared type and the metadata needed to open it. */
-    private record Column(ColumnarFieldType type, ColumnMetadata metadata) {}
+    /**
+     * A read-side column: its declared type, how a string column's blobs are framed, the metadata needed to open it, and the bytes
+     * that metadata takes in the meta file.
+     */
+    private record Column(ColumnarFieldType type, boolean singleValued, ColumnMetadata metadata, long metadataLength) {}
 
     ColumNARDocValuesProducer(SegmentReadState state) throws IOException {
         this.maxDoc = state.segmentInfo.maxDoc();
@@ -79,7 +84,8 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
                     state.segmentSuffix
                 );
                 for (int fieldNumber = meta.readInt(); fieldNumber != -1; fieldNumber = meta.readInt()) {
-                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion));
+                    final long entryStart = meta.getFilePointer() - Integer.BYTES;
+                    columns.put(fieldNumber, readColumn(ColumnarFieldType.fromId(meta.readByte()), meta, metaVersion, entryStart));
                 }
             } catch (Throwable e) {
                 priorException = e;
@@ -153,10 +159,27 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         }
     }
 
-    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion) throws IOException {
+    private Column readColumn(ColumnarFieldType type, ChecksumIndexInput meta, final FormatVersion formatVersion, long entryStart)
+        throws IOException {
         return switch (type) {
-            case LONG, DOUBLE -> new Column(type, NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion));
-            case STRING -> new Column(type, StringColumnMetadata.readFrom(meta, maxDoc, formatVersion));
+            case LONG, DOUBLE -> {
+                final NumericColumnMetadata numeric = NumericColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, false, numeric, meta.getFilePointer() - entryStart);
+            }
+            case STRING -> {
+                final boolean singleValued = readSingleValued(meta);
+                final StringColumnMetadata string = StringColumnMetadata.readFrom(meta, maxDoc, formatVersion);
+                yield new Column(type, singleValued, string, meta.getFilePointer() - entryStart);
+            }
+        };
+    }
+
+    private static boolean readSingleValued(ChecksumIndexInput meta) throws IOException {
+        final byte framing = meta.readByte();
+        return switch (framing) {
+            case ColumNARDocValuesFormat.COLUMNAR_PAYLOAD -> false;
+            case ColumNARDocValuesFormat.PLAIN -> true;
+            default -> throw new CorruptIndexException("unknown string column framing [" + framing + "]", meta);
         };
     }
 
@@ -170,20 +193,26 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
         // interface is what lets a second column type arrive without another shape here.
         return switch (column.metadata()) {
             case NumericColumnMetadata numeric -> numericBinary(numeric);
-            case StringColumnMetadata string -> stringBinary(field, string);
+            case StringColumnMetadata string -> stringBinary(string, column.singleValued());
         };
     }
 
-    private BinaryDocValues stringBinary(FieldInfo field, StringColumnMetadata metadata) throws IOException {
-        final boolean singleValued = ColumNARDocValuesFormat.isSingleValued(field);
-        StringColumnReader reader = StringColumnReader.open(metadata, inputs);
-        return new ColumnarStringBinaryDocValues(reader, reader.iterator(), singleValued);
+    private BinaryDocValues stringBinary(StringColumnMetadata metadata, boolean singleValued) throws IOException {
+        StringColumnReader reader = StringColumnReader.open(metadata, inputs, skipIndex);
+        // A column with no value has nothing to prefetch.
+        IOSupplier<StringColumnReader> prefetchColumn = metadata.numDocsWithField() == 0
+            ? null
+            : () -> StringColumnReader.open(metadata, inputs.cloneInputs(), skipIndex);
+        return new ColumnarStringBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn);
     }
 
     private BinaryDocValues numericBinary(NumericColumnMetadata metadata) throws IOException {
         NumericColumnReader reader = new NumericColumnReader(metadata, inputs);
         ColumnIterator iterator = reader.iterator();
-        return new ColumnarNumericBinaryDocValues(reader, iterator, maxDoc, metadata.skipper(), skipIndex);
+        IOSupplier<NumericColumnReader> prefetchColumn = metadata.numDocsWithField() == 0
+            ? null
+            : () -> new NumericColumnReader(metadata, inputs.cloneInputs());
+        return new ColumnarNumericBinaryDocValues(reader, iterator, maxDoc, metadata.skipper(), skipIndex, prefetchColumn);
     }
 
     @Override
@@ -204,6 +233,16 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
     @Override
     public SortedSetDocValues getSortedSet(FieldInfo field) {
         throw typedNotSupported("sorted-set");
+    }
+
+    @Override
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
+        final Column column = columns.get(field.number);
+        if (column == null || column.metadata().visitDiskUsage(visitor) == false) {
+            return false;
+        }
+        visitor.docValuesMetadata(column.metadataLength());
+        return true;
     }
 
     @Override

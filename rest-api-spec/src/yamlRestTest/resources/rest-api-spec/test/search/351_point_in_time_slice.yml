@@ -2,6 +2,13 @@ setup:
   - requires:
       test_runner_features: [capabilities]
       capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
         - method: PUT
           path: /{index}
           capabilities: [slice_indexing]
@@ -23,14 +30,14 @@ setup:
       index:
         index: slice_pit_index
         id: "1"
-        slice: a
+        _slice: a
         body: { value: va }
 
   - do:
       index:
         index: slice_pit_index
         id: "1"
-        slice: b
+        _slice: b
         body: { value: vb }
 
   - do:
@@ -40,50 +47,22 @@ setup:
 ---
 "PIT search respects slice scoping":
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       open_point_in_time:
         index: slice_pit_index
-        slice: _all
         keep_alive: 5m
-  - set: { id: point_in_time_all_id }
-
-  - do:
-      search:
-        body:
-          size: 10
-          query:
-            match_all: {}
-          pit:
-            id: "$point_in_time_all_id"
-            keep_alive: 1m
-  - match: { hits.total.value: 2 }
-
-  - do:
-      search:
-        slice: _all
-        body:
-          size: 10
-          query:
-            match_all: {}
-          pit:
-            id: "$point_in_time_all_id"
-            keep_alive: 1m
-  - match: { hits.total.value: 2 }
-
-  - do:
-      close_point_in_time:
-        body:
-          id: "$point_in_time_all_id"
 
   - do:
       open_point_in_time:
         index: slice_pit_index
-        slice: a
+        _slice: a
         keep_alive: 5m
   - set: { id: point_in_time_a_id }
 
+  # a search over a point in time names the slice too
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:
-        slice: a
         body:
           size: 10
           query:
@@ -91,6 +70,17 @@ setup:
           pit:
             id: "$point_in_time_a_id"
             keep_alive: 1m
+
+  - do:
+      search:
+        body:
+          size: 10
+          query:
+            match_all: {}
+          pit:
+            id: "$point_in_time_a_id"
+            keep_alive: 1m
+            _slice: a
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "1" }
   - match: { hits.hits.0._source.value: va }
@@ -103,13 +93,12 @@ setup:
   - do:
       open_point_in_time:
         index: slice_pit_index
-        slice: b
+        _slice: b
         keep_alive: 5m
   - set: { id: point_in_time_b_id }
 
   - do:
       search:
-        slice: b
         body:
           size: 10
           query:
@@ -117,6 +106,7 @@ setup:
           pit:
             id: "$point_in_time_b_id"
             keep_alive: 1m
+            _slice: b
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "1" }
   - match: { hits.hits.0._source.value: vb }
@@ -144,14 +134,14 @@ setup:
       index:
         index: slice_pit_open_index
         id: "1"
-        slice: a
+        _slice: a
         body: { value: va }
 
   - do:
       index:
         index: slice_pit_open_index
         id: "2"
-        slice: b
+        _slice: b
         body: { value: vb }
 
   - do:
@@ -161,14 +151,13 @@ setup:
   - do:
       open_point_in_time:
         index: slice_pit_open_index
-        slice: a
+        _slice: a
         keep_alive: 5m
   - match: { _shards.total: 1 }
   - set: { id: slice_a_pit_id }
 
   - do:
       search:
-        slice: a
         body:
           size: 10
           query:
@@ -176,6 +165,7 @@ setup:
           pit:
             id: "$slice_a_pit_id"
             keep_alive: 1m
+            _slice: a
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "1" }
   - match: { hits.hits.0._source.value: va }
@@ -186,14 +176,40 @@ setup:
           id: "$slice_a_pit_id"
 
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       open_point_in_time:
         index: slice_pit_open_index
-        slice: _all
         keep_alive: 5m
-  - match: { _shards.total: 2 }
-  - set: { id: slice_all_pit_id }
+
+---
+"Multi search over a point in time honours the slice of its pit object":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [point_in_time_slice_in_every_search]
+      reason: the slice of a pit object was only applied by the search endpoint
+  - do:
+      open_point_in_time:
+        index: slice_pit_index
+        _slice: a,b
+        keep_alive: 5m
+  - set: { id: point_in_time_id }
+
+  - do:
+      msearch:
+        body:
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: a } }
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: b } }
+  - match: { responses.0.hits.total.value: 1 }
+  - match: { responses.0.hits.hits.0._source.value: va }
+  - match: { responses.1.hits.total.value: 1 }
+  - match: { responses.1.hits.hits.0._source.value: vb }
 
   - do:
       close_point_in_time:
         body:
-          id: "$slice_all_pit_id"
+          id: "$point_in_time_id"

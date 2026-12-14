@@ -83,7 +83,8 @@ public class CsvModeTests extends ESTestCase {
                 true,
                 true,
                 false,
-                -1
+                -1,
+                false
             )
         );
         assertTrue(ex.getMessage().contains("skipRows must be non-negative"));
@@ -223,6 +224,6 @@ public class CsvModeTests extends ESTestCase {
     }
 
     private static BlockFactory blockFactory() {
-        return BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("test")).build();
+        return BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 }

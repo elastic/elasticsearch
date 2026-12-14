@@ -646,6 +646,7 @@ FROM many_numbers
 | WHERE sv <= 10
 | STATS sum=SUM(sv), `_approximation_confidence_interval(sum)`=COUNT(sv)
 ;
+warningRegex:Column name \[_approximation_confidence_interval\(sum\)\] starts with \[_\], which is reserved for internal columns
 
 documents_found: 55..65
 approximation_applied: false
@@ -750,11 +751,14 @@ null
 
 Approximated column is null
 required_capability: approximation_v7
+required_capability: warn_null_misuse
 request_stored: skip
 
 SET approximation=true\;
-FROM many_numbers | STATS sum = sum(sv) | EVAL sum = sum + null
+FROM many_numbers
+| STATS sum = sum(sv) | EVAL sum = sum + null
 ;
+warning:Line 3:36: Expression [sum + null] always evaluates to NULL.
 
 documents_found: 0
 approximation_applied: false
@@ -766,17 +770,42 @@ null     | null                                         | null
 
 Approximated column and null
 required_capability: approximation_v7
+required_capability: warn_null_misuse
 request_stored: skip
 
 SET approximation={"rows":10000}\;
-FROM many_numbers | STATS sum = sum(sv) | EVAL sum_null = sum + null
+FROM many_numbers
+| STATS sum = sum(sv) | EVAL sum_null = sum + null
 ;
+warning:Line 3:41: Expression [sum + null] always evaluates to NULL.
 
 documents_found: 8000..12000
 approximation_applied: true
 
 sum:long            | sum_null:long | _approximation_confidence_interval(sum):long | _approximation_certified(sum):boolean | _approximation_confidence_interval(sum_null):long  | _approximation_certified(sum_null):boolean
 90000000..140000000 | null          | [90000000..140000000,90000000..140000000]    | {any}                                 | null                                               | null
+;
+
+
+Approximate sum of nulls with fork
+required_capability: approximation_v7
+required_capability: fix_fold_null
+required_capability: warn_null_misuse
+
+SET approximation=true\;
+FROM employees
+| STATS sum(1+null)
+| FORK (WHERE true) (WHERE true)
+| SORT _fork
+;
+warning:Line 3:13: Expression [1+null] always evaluates to NULL.
+
+documents_found: 0
+approximation_applied: false
+
+sum(1+null):long | _fork:keyword | _approximation_confidence_interval(sum(1+null)):long | _approximation_certified(sum(1+null)):boolean
+null             | fork1         | null                                                 | null
+null             | fork2         | null                                                 | null
 ;
 
 
@@ -1610,7 +1639,7 @@ null               | United States   | 129                | null                
 
 Include empty buckets
 required_capability: approximation_v7
-required_capability: bucket_include_empty_buckets
+required_capability_coordinator: bucket_include_empty_buckets
 
 SET approximation={"rows":10000}\;
 FROM many_numbers
@@ -1688,6 +1717,7 @@ FROM many_numbers | STATS sum=SUM(sv)
 // presence of randomness, and be able to specify an expected result for the docs.
 | EVAL sum=42284250::long, `_approximation_confidence_interval(sum)`=[41622402, 43016433]::long, `_approximation_certified(sum)`=true
 ;
+warningRegex:Column name \[_approximation_confidence_interval\(sum\)\] starts with \[_\], which is reserved for internal columns
 
 documents_found: 0
 approximation_applied: false
@@ -1711,6 +1741,7 @@ FROM many_numbers | STATS median=MEDIAN(sv)
 // presence of randomness, and be able to specify an expected result for the docs.
 | EVAL median=356.0, `_approximation_confidence_interval(median)`=[353.73, 358.79], `_approximation_certified(median)`=true
 ;
+warningRegex:Column name \[_approximation_confidence_interval\(median\)\] starts with \[_\], which is reserved for internal columns
 
 documents_found: 0
 approximation_applied: false

@@ -68,6 +68,15 @@ public class AzureStorageProviderTests extends ESTestCase {
         assertEquals(List.of("wasbs", "wasb"), provider.supportedSchemes());
     }
 
+    public void testNullConfigurationNamesTheMissingAuthSettingsOnFirstUse() {
+        AzureStorageProvider provider = new AzureStorageProvider((AzureConfiguration) null, null, null);
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> provider.newObject(StoragePath.of("wasbs://myaccount.blob.core.windows.net/container/data/sales.parquet"))
+        );
+        assertEquals(AzureConfiguration.UNRESOLVED_AUTH_MESSAGE, e.getMessage());
+    }
+
     public void testInvalidSchemeThrows() {
         AzureStorageProvider provider = new AzureStorageProvider(null, null, null);
         StoragePath s3Path = StoragePath.of("s3://my-bucket/path/to/file.parquet");
@@ -284,8 +293,8 @@ public class AzureStorageProviderTests extends ESTestCase {
     public void testBuildClientAssertionCredentialThrowsWhenWorkloadIdentityDisabled() {
         WorkloadIdentityRegistry.setIssuerClient(new RecordingIssuerClient(false, false));
         try {
-            IllegalStateException e = expectThrows(
-                IllegalStateException.class,
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
                 () -> AzureStorageProvider.buildClientAssertionCredential(federatedConfig(), EsExecutors.DIRECT_EXECUTOR_SERVICE)
             );
             assertThat(e.getMessage(), containsString("workload-identity feature to be enabled"));

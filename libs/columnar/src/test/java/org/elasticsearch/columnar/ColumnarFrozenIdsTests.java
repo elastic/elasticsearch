@@ -14,8 +14,8 @@ import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.test.ESTestCase;
 
 /**
- * Pins every allocated frozen byte id for the public extensibility axes: field types, block-byte
- * codecs, and skip-index codecs. Any renumber, reuse, or accidental removal of an id will fail
+ * Pins every allocated frozen byte id for the public extensibility axes: field types, string column
+ * framings, block-byte codecs, and skip-index codecs. Any renumber, reuse, or accidental removal of an id will fail
  * this suite. Ids may only be added; they can never be reused, renumbered, or removed once
  * shipped, because old segments record them and must decode.
  *
@@ -29,6 +29,11 @@ public class ColumnarFrozenIdsTests extends ESTestCase {
         assertEquals((byte) 0, ColumnarFieldType.LONG.id());
         assertEquals((byte) 1, ColumnarFieldType.DOUBLE.id());
         assertEquals((byte) 2, ColumnarFieldType.STRING.id());
+    }
+
+    public void testStringColumnFramingIds() {
+        assertEquals((byte) 0, ColumNARDocValuesFormat.COLUMNAR_PAYLOAD);
+        assertEquals((byte) 1, ColumNARDocValuesFormat.PLAIN);
     }
 
     public void testBlockBytesCodecIdentityIdIsStable() {

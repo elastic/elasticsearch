@@ -9,10 +9,9 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -23,7 +22,7 @@ import java.util.Set;
 
 /**
  * Bridges a {@link DatasetMapping} (the String-typed, server-side declaration) into the ES|QL currency the
- * external-source resolver speaks: {@link Attribute}s typed with {@link DataType}, plus the logical&rarr;physical
+ * external-source resolver speaks: {@link DatasetField}s typed with {@link DataType}, plus the logical&rarr;physical
  * rename map. This is the one place the declared {@code type} String becomes a {@code DataType}; everything
  * downstream (planner, reader, output) sees logical names only.
  *
@@ -57,18 +56,38 @@ public final class DeclaredSchemaResolver {
     }
 
     /**
-     * The declared columns as ES|QL attributes, keyed by <b>logical</b> name and in declaration order. Returns an empty
+     * Refuses a declared {@code mappings} block with more than {@code maxFields} columns. A declared schema is held to
+     * the same cap as an inferred one, so a runaway declaration cannot build an unbounded schema on the coordinating
+     * node; the user raises the cap if a wide declaration is intended. A dataset with no {@code mappings} block passes.
+     *
+     * @throws ExternalClientException (400) when the declaration has more than {@code maxFields} columns
+     */
+    public static void checkDeclaredWidth(DatasetMapping mapping, int maxFields) {
+        DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
+        if (mappings != null && mappings.properties() != null && mappings.properties().size() > maxFields) {
+            throw ExternalClientException.schemaTooWide(
+                "the dataset declares [" + mappings.properties().size() + "] columns, more than the [" + maxFields + "] allowed; "
+                // At the ceiling raising the cap is rejected too, so the only remedy is a narrower declaration.
+                    + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+                        ? "declare fewer columns"
+                        : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields]")
+            );
+        }
+    }
+
+    /**
+     * The declared columns as fields, keyed by <b>logical</b> name and in declaration order. Returns an empty
      * list when there is no {@code mappings} block, or when the block declares no {@code properties}.
      */
-    public static List<Attribute> declaredAttributes(DatasetMapping mapping) {
+    public static List<DatasetField> declaredAttributes(DatasetMapping mapping) {
         DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
         if (mappings == null) {
             return List.of();
         }
         LinkedHashMap<String, ColSpec> cols = declaredLogicalColumns(mappings);
-        List<Attribute> attributes = new ArrayList<>(cols.size());
+        List<DatasetField> attributes = new ArrayList<>(cols.size());
         for (Map.Entry<String, ColSpec> e : cols.entrySet()) {
-            attributes.add(new ReferenceAttribute(Source.EMPTY, null, e.getKey(), e.getValue().type()));
+            attributes.add(DatasetField.value(e.getKey(), e.getValue().type(), false));
         }
         return attributes;
     }
@@ -101,15 +120,16 @@ public final class DeclaredSchemaResolver {
      * {@link PhysicalNames} (physical names then reach by-name readers; text readers read positionally). The two lists
      * pair position-for-position.
      * <p>
-     * {@code sampledOut} holds declared columns that were absent from the inferred schema because the sample did not
-     * see them (sparse columns in sample-derived formats such as NDJSON). These columns are appended to {@code output}
-     * and {@code fileSchema} at their declared type; the caller must also include them in every per-file schema so the
-     * reader looks them up by name. Empty when the schema is complete (Parquet/ORC, headered CSV/TSV) or when no
-     * declared column was missed by the sample.
+     * {@code absent} holds the declared columns absent from the inferred schema: a column the sample did not reach
+     * (a sparse field in a sample-derived format such as NDJSON), or one the source does not carry at all (a complete
+     * schema: Parquet/ORC footer, CSV/TSV header). These columns are appended to {@code output} and {@code fileSchema}
+     * at their declared type; the caller must also include them in every per-file schema so the reader looks them up
+     * by name, null-fills them where the data does not carry them, and warns. Empty when every declared column was
+     * found.
      */
-    public record Overlaid(List<Attribute> output, List<Attribute> fileSchema, List<Attribute> sampledOut) {
-        /** Convenience form: no sampled-out columns (schema is complete or all declared columns were found). */
-        public Overlaid(List<Attribute> output, List<Attribute> fileSchema) {
+    public record Overlaid(List<DatasetField> output, List<DatasetField> fileSchema, List<DatasetField> absent) {
+        /** Convenience form: no absent columns (every declared column was found). */
+        public Overlaid(List<DatasetField> output, List<DatasetField> fileSchema) {
             this(output, fileSchema, List.of());
         }
     }
@@ -118,36 +138,22 @@ public final class DeclaredSchemaResolver {
      * Apply a non-strict ({@code dynamic: true}) mapping over an inferred schema: every declared column overrides the
      * inferred column of the same physical name — renamed to its logical name and pinned to its declared type — while
      * undeclared inferred columns pass through unchanged. A declared column whose physical name is absent from the
-     * inferred schema is an error when the schema is complete (every column in the source is listed, e.g. a CSV header
-     * or a Parquet footer); for sample-derived schemas (NDJSON, headerless CSV/TSV) the column is kept at its declared
-     * type instead.
+     * inferred schema is kept at its declared type and returned in {@link Overlaid#absent()}, whatever the format: a
+     * declared column the source does not carry reads null with a warning, exactly as under {@code dynamic: false}.
+     * It is not an error, since nothing failed to read (see {@link SchemaProvenance#DECLARED}).
      */
-    public static Overlaid overlayNonStrict(List<Attribute> inferred, DatasetMapping mapping) {
-        return overlayNonStrict(inferred, mapping, false, true);
+    public static Overlaid overlayNonStrict(List<DatasetField> inferred, DatasetMapping mapping) {
+        return overlayNonStrict(inferred, mapping, false);
     }
 
     /**
      * As {@link #overlayNonStrict(List, DatasetMapping)} but {@code lenient} controls the unmatched-declared-column
-     * policy: strict ({@code false}) errors when a declared column is absent from {@code inferred} (used against the
-     * unified schema, where every declared column must appear); lenient ({@code true}) skips it (used per-file, where
-     * a column may legitimately be absent from one file under union-by-name). {@code schemaIsComplete} is assumed true
-     * (schema came from a header or file footer, not a sample).
+     * policy: non-lenient ({@code false}) appends a declared column absent from {@code inferred} (used against the
+     * unified schema, which must carry every declared column); lenient ({@code true}) skips it (used per-file, where
+     * a column may legitimately be absent from one file under union-by-name; the caller decides what that file's
+     * read schema carries).
      */
-    public static Overlaid overlayNonStrict(List<Attribute> inferred, DatasetMapping mapping, boolean lenient) {
-        return overlayNonStrict(inferred, mapping, lenient, true);
-    }
-
-    /**
-     * Full form: {@code schemaIsComplete} controls whether a declared column absent from {@code inferred} is an error
-     * ({@code true} — schema is authoritative, e.g. CSV header or Parquet footer) or is kept at its declared type and
-     * returned in {@link Overlaid#sampledOut()} ({@code false} — schema was reconstructed from a bounded sample, e.g.
-     * NDJSON or headerless CSV/TSV). {@code lenient} is orthogonal: it governs per-file union-by-name skipping and is
-     * unaffected by {@code schemaIsComplete}.
-     * <p>
-     * Callers that know the completeness use this overload directly; the two-argument entry points default to
-     * {@code schemaIsComplete = true} (existing behavior, suitable for all callers that do not distinguish).
-     */
-    static Overlaid overlayNonStrict(List<Attribute> inferred, DatasetMapping mapping, boolean lenient, boolean schemaIsComplete) {
+    public static Overlaid overlayNonStrict(List<DatasetField> inferred, DatasetMapping mapping, boolean lenient) {
         DatasetMapping.Mappings mappings = mapping == null ? null : mapping.mappings();
         if (mappings == null || mappings.properties().isEmpty()) {
             return new Overlaid(inferred, inferred);
@@ -162,47 +168,41 @@ public final class DeclaredSchemaResolver {
             typeByPhysical.put(e.getValue().physical(), e.getValue().type());
         }
         Set<String> inferredNames = new HashSet<>(inferred.size());
-        for (Attribute a : inferred) {
+        for (DatasetField a : inferred) {
             inferredNames.add(a.name());
         }
         // Declared columns whose physical name is absent from the inferred schema.
         List<String> missing = lenient
             ? List.of()
             : logicalByPhysical.keySet().stream().filter(p -> inferredNames.contains(p) == false).sorted().toList();
-        List<Attribute> sampledOut;
-        if (missing.isEmpty()) {
-            sampledOut = List.of();
-        } else if (schemaIsComplete) {
-            // Schema is authoritative (e.g. CSV header, Parquet footer): missing declared column is a real error.
-            throw new IllegalArgumentException("declared columns not found in the source: " + missing);
-        } else {
-            // Sample-derived schema (NDJSON, headerless CSV/TSV): the column may be sparse and simply not seen.
-            // Append it at its declared type so the reader can resolve it by name and null-fill absent records.
-            // For NDJSON the reader uses JSON key lookup natively; for headerless CSV/TSV the caller upgrades
-            // the DeclaredReadSpec to DECLARED provenance so col<N> names bind to position N by index parse.
-            sampledOut = new ArrayList<>(missing.size());
-            for (String physical : missing) {
-                sampledOut.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(physical), typeByPhysical.get(physical)));
-            }
+        // Append each at its declared type so the reader resolves it by name and null-fills where the data lacks it:
+        // NDJSON looks JSON keys up natively, Parquet/ORC bind by column name, and for CSV/TSV the caller upgrades the
+        // DeclaredReadSpec to DECLARED provenance so the reader binds by header name (or col<N> to field N) rather
+        // than by schema position.
+        List<DatasetField> absent = new ArrayList<>(missing.size());
+        for (String physical : missing) {
+            String logical = logicalByPhysical.get(physical);
+            absent.add(DatasetField.value(logical, typeByPhysical.get(physical), false));
         }
         // Walk inferred: a declared column overrides the inferred column of its physical name (renamed to its logical
         // name, retyped) at that column's position; undeclared inferred columns pass through unchanged.
-        List<Attribute> output = new ArrayList<>(inferred.size() + sampledOut.size());
-        for (Attribute a : inferred) {
+        List<DatasetField> output = new ArrayList<>(inferred.size() + absent.size());
+        for (DatasetField a : inferred) {
             DataType declaredType = typeByPhysical.get(a.name());
             if (declaredType != null) {
-                output.add(new ReferenceAttribute(Source.EMPTY, null, logicalByPhysical.get(a.name()), declaredType));
+                String logical = logicalByPhysical.get(a.name());
+                output.add(DatasetField.value(logical, declaredType, false));
             } else {
                 output.add(a);
             }
         }
-        output.addAll(sampledOut);
+        output.addAll(absent);
         // A move whose logical name collides with a surviving (undeclared) inferred column would produce two output
         // columns with the same name (declare logical `y` with path `x` when the file also has an undeclared `y`).
         // Reject against the authoritative unified schema (lenient == false); PUT cannot catch this — it needs the file.
         if (lenient == false) {
             Set<String> seen = new HashSet<>(output.size());
-            for (Attribute a : output) {
+            for (DatasetField a : output) {
                 if (seen.add(a.name()) == false) {
                     throw new IllegalArgumentException(
                         "declared rename produces a duplicate column [" + a.name() + "]: it collides with an inferred column"
@@ -212,8 +212,7 @@ public final class DeclaredSchemaResolver {
         }
         // Both lists carry LOGICAL names; a `path` move is physicalized at the reader boundary via PhysicalNames, so
         // the operator and reconciliation never see physical names.
-        List<Attribute> sampledOutFinal = sampledOut.isEmpty() ? List.of() : List.copyOf(sampledOut);
-        return new Overlaid(List.copyOf(output), List.copyOf(output), sampledOutFinal);
+        return new Overlaid(List.copyOf(output), List.copyOf(output), List.copyOf(absent));
     }
 
     /**

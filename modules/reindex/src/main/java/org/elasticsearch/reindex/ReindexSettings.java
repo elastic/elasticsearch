@@ -26,7 +26,6 @@ public final class ReindexSettings {
      * Keep-alive for point-in-time search contexts used during reindexing.
      * When scroll-based search is used, the scroll timeout comes from the search request.
      * If the scroll timeout is set but pit is used, the scroll timeout is ignored in favor of this.
-     * Minimum {@code 1ms}; default {@code 5m}; no upper bound.
      */
     public static final Setting<TimeValue> REINDEX_PIT_KEEP_ALIVE_SETTING = Setting.timeSetting(
         "cluster.reindex.pit.keep_alive",
@@ -45,7 +44,7 @@ public final class ReindexSettings {
     public static final Setting<ByteSizeValue> REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING = Setting.byteSizeSetting(
         "cluster.reindex.memory_accounting_threshold",
         ByteSizeValue.of(1, ByteSizeUnit.MB),
-        ByteSizeValue.of(1, ByteSizeUnit.MB),
+        ByteSizeValue.of(1, ByteSizeUnit.KB),
         ByteSizeValue.ofBytes(Long.MAX_VALUE),
         Property.Dynamic,
         Property.NodeScope

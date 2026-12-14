@@ -18,8 +18,7 @@ import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.TestUtils;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
@@ -55,7 +54,6 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
         ThreadPool threadPool,
         TelemetryProvider telemetryProvider,
         ClusterSettings clusterSettings,
-        WarmingRatioProvider warmingRatioProvider,
         SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
     ) {
         return new DelayWarmCacheUntilShardStartedService(
@@ -63,13 +61,12 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             threadPool,
             telemetryProvider,
             clusterSettings,
-            warmingRatioProvider,
             searchRecoveryTimeoutCalculationService
         );
     }
 
     /**
-     * Defers {@link SharedBlobCacheWarmingService#warmCache} body until {@link IndexShardState#STARTED} for the internal
+     * Defers {@link SharedBlobCacheWarmingService#warmSearchCacheAndTimeIt} body until {@link IndexShardState#STARTED} for the internal
      * replicated-files search path ({@code endOffsetsToWarm} non-null). The search recovery warming timeout can still fire and resume
      * recovery on the {@code race} listener while this method waits, so the test can assert recovery completes without relying on filling
      * the prewarm pool.
@@ -78,7 +75,8 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
 
         /**
          * Snapshot for gating: only {@link SearchShardCacheWarmingIT#searchNodeCacheSettingsWithFastNonRelocationWarmingTimeout()} uses a
-         * sub-100ms non-relocation timeout; other ITs leave minutes-long defaults so we must not defer {@link #warmCache} there.
+         * sub-100ms non-relocation timeout; other ITs leave minutes-long defaults so we must not defer {@link #warmSearchCacheAndTimeIt}
+         * there.
          */
         private final ClusterSettings clusterSettings;
 
@@ -87,31 +85,23 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
             ThreadPool threadPool,
             TelemetryProvider telemetryProvider,
             ClusterSettings clusterSettings,
-            WarmingRatioProvider warmingRatioProvider,
             SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
         ) {
-            super(
-                cacheService,
-                threadPool,
-                telemetryProvider,
-                clusterSettings,
-                warmingRatioProvider,
-                searchRecoveryTimeoutCalculationService
-            );
+            super(cacheService, threadPool, telemetryProvider, clusterSettings, searchRecoveryTimeoutCalculationService);
             this.clusterSettings = clusterSettings;
         }
 
         @Override
-        protected void warmCacheAndTimeIt(
-            Type type,
+        protected void warmSearchCacheAndTimeIt(
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory directory,
-            @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
-            boolean preWarmForIdLookup,
-            ActionListener<Void> listener
+            WarmingRatioProvider warmingRatioProvider,
+            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            Runnable onShardOpenReady,
+            ActionListener<Void> fullWarmingListener
         ) {
-            if (type == Type.SEARCH && endTargetsToWarm != null && listener != ActionListener.<Void>noop()) {
+            if (endTargetsToWarm != null && fullWarmingListener != ActionListener.<Void>noop()) {
                 TimeValue nonRelocation = clusterSettings.get(
                     SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING
                 );
@@ -123,7 +113,15 @@ public final class SearchShardCacheWarmingITPlugin extends TestUtils.StatelessPl
                     }
                 }
             }
-            super.warmCacheAndTimeIt(type, indexShard, commit, directory, endTargetsToWarm, preWarmForIdLookup, listener);
+            super.warmSearchCacheAndTimeIt(
+                indexShard,
+                commit,
+                directory,
+                warmingRatioProvider,
+                endTargetsToWarm,
+                onShardOpenReady,
+                fullWarmingListener
+            );
         }
     }
 }

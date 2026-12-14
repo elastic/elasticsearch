@@ -9,8 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.junit.Before;
 
 import java.util.List;
 
@@ -29,11 +27,6 @@ public class LogicalPlanOptimizerInSubqueryTests extends AbstractLogicalPlanOpti
 
     public LogicalPlanOptimizerInSubqueryTests(VersionMode versionMode) {
         super(versionMode);
-    }
-
-    @Before
-    public void checkInSubquerySupport() {
-        assumeTrue("Requires IN_SUBQUERY support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
     }
 
     // -- SORT inside IN subquery tests --
@@ -66,7 +59,10 @@ public class LogicalPlanOptimizerInSubqueryTests extends AbstractLogicalPlanOpti
         );
         assertThat(
             e.getMessage(),
-            containsString("Knn function must be used with a LIMIT clause after it to set the number of nearest neighbors to find")
+            containsString(
+                "[KNN] function must specify a k option or be used with a LIMIT clause after it to set"
+                    + " the number of nearest neighbors to find"
+            )
         );
     }
 
@@ -77,7 +73,6 @@ public class LogicalPlanOptimizerInSubqueryTests extends AbstractLogicalPlanOpti
      * is rejected: after the view is expanded into the SemiJoin, its unbounded SORT is not supported.
      */
     public void testRejectsViewWithUnboundedSortInSubquery() {
-        assumeTrue("Requires IN subquery with view support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITH_VIEW.isEnabled());
         String operator = randomBoolean() ? "IN" : "NOT IN";
         var e = expectThrows(VerificationException.class, () -> {
             TestAnalyzer viewAnalyzer = analyzer().addEmployees("test").addView("sorted_emps", "FROM test | SORT emp_no | KEEP emp_no");

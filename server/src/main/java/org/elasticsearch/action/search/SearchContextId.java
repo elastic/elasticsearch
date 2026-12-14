@@ -26,6 +26,8 @@ import org.elasticsearch.transport.RemoteClusterAware;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -60,7 +62,7 @@ public final class SearchContextId {
         List<SearchPhaseResult> searchPhaseResults,
         Map<String, AliasFilter> aliasFilter,
         TransportVersion version,
-        ShardSearchFailure[] shardFailures
+        List<ShardSearchFailure> shardFailures
     ) {
         Map<ShardId, SearchContextIdForNode> shards = searchPhaseResults.stream()
             .collect(
@@ -80,12 +82,12 @@ public final class SearchContextId {
         Map<ShardId, SearchContextIdForNode> shards,
         Map<String, AliasFilter> aliasFilter,
         TransportVersion version,
-        ShardSearchFailure[] shardFailures
+        List<ShardSearchFailure> shardFailures
     ) {
         try (var out = new BytesStreamOutput()) {
             out.setTransportVersion(version);
             TransportVersion.writeVersion(version, out);
-            int shardSize = shards.size() + shardFailures.length;
+            int shardSize = shards.size() + shardFailures.size();
             out.writeVInt(shardSize);
             for (ShardId shardId : shards.keySet()) {
                 shardId.writeTo(out);
@@ -119,27 +121,65 @@ public final class SearchContextId {
                 throw new IllegalArgumentException("Not all bytes were read");
             }
             return new SearchContextId(shards, aliasFilters);
-        } catch (IOException e) {
-            throw new IllegalArgumentException(e);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("invalid search context id", e);
         }
     }
 
     public static String[] decodeIndices(BytesReference id) {
         try (var in = id.streamInput()) {
             final TransportVersion version = TransportVersion.readVersion(in);
+            if (version.isKnown() == false) {
+                throw new IllegalArgumentException("unknown transport version [" + version + "] reading search context id");
+            }
             in.setTransportVersion(version);
             final Map<ShardId, SearchContextIdForNode> shards = Collections.unmodifiableMap(
                 in.readCollection(Maps::newHashMapWithExpectedSize, SearchContextId::readShardsMapEntry)
             );
             return new SearchContextId(shards, Collections.emptyMap()).getActualIndices();
-        } catch (IOException e) {
-            assert false : e;
-            throw new IllegalArgumentException(e);
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("invalid search context id", e);
         }
     }
 
     private static void readShardsMapEntry(StreamInput in, Map<ShardId, SearchContextIdForNode> shards) throws IOException {
         shards.put(new ShardId(in), new SearchContextIdForNode(in));
+    }
+
+    public static Map<String, Set<String>> unavailableShardIds(BytesReference id) {
+        try (var in = id.streamInput()) {
+            final TransportVersion version = TransportVersion.readVersion(in);
+            if (version.isKnown() == false) {
+                throw new IllegalArgumentException("unknown transport version [" + version + "] reading search context id");
+            }
+            in.setTransportVersion(version);
+            final int size = in.readVInt();
+            Map<String, Set<String>> unavailable = new HashMap<>();
+            for (int i = 0; i < size; i++) {
+                ShardId shardId = new ShardId(in);
+                SearchContextIdForNode perNode = new SearchContextIdForNode(in);
+                if (perNode.getNode() == null) {
+                    String alias = perNode.getClusterAlias() == null
+                        ? RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY
+                        : perNode.getClusterAlias();
+                    unavailable.computeIfAbsent(alias, ignored -> new HashSet<>()).add(shardId.toString());
+                }
+            }
+            if (unavailable.isEmpty()) {
+                return Map.of();
+            }
+            Map<String, Set<String>> frozen = new HashMap<>();
+            for (Map.Entry<String, Set<String>> entry : unavailable.entrySet()) {
+                frozen.put(entry.getKey(), Set.copyOf(entry.getValue()));
+            }
+            return Map.copyOf(frozen);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("invalid search context id", e);
+        }
     }
 
     public String[] getActualIndices() {

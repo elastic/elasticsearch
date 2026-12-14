@@ -13,6 +13,7 @@ import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.FilterCodec;
 import org.apache.lucene.codecs.perfield.PerFieldDocValuesFormat;
+import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
@@ -34,11 +35,14 @@ import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.StringColumnSource;
 import org.elasticsearch.common.CheckedBiConsumer;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.CheckedConsumer;
@@ -47,7 +51,6 @@ import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
-import org.elasticsearch.index.mapper.SingleValuedColumnarBinaryDocValuesField;
 import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.blockloader.MockWarnings;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BlockDocValuesReader;
@@ -62,9 +65,11 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 
@@ -81,7 +86,6 @@ import static org.hamcrest.Matchers.instanceOf;
 public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
 
     private static final String FIELD = "kw";
-    private static final CircuitBreaker NOOP = new NoopCircuitBreaker("test");
 
     /** How a keyword's documents are written, and the readers the mapper picks for that framing. */
     private enum Framing {
@@ -107,7 +111,7 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         SINGLE_VALUED(BinaryDocValuesFormat.PLAIN) {
             @Override
             Field field(String value) {
-                return new SingleValuedColumnarBinaryDocValuesField(FIELD, new BytesRef(value));
+                return new BinaryDocValuesField(FIELD, new BytesRef(value));
             }
 
             @Override
@@ -259,11 +263,16 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         type.setDocValuesType(DocValuesType.BINARY);
         type.freeze();
         final int docs = between(50, 400);
+        final String[][] all = new String[docs][];
+        for (int d = 0; d < docs; d++) {
+            all[d] = slots.apply(d);
+        }
+        final boolean nullSlots = Arrays.stream(all).anyMatch(doc -> Arrays.stream(doc).anyMatch(Objects::isNull));
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec()))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(Framing.PAYLOAD, nullSlots)))) {
                 for (int d = 0; d < docs; d++) {
                     final List<BytesRef> refs = new ArrayList<>();
-                    for (String slot : slots.apply(d)) {
+                    for (String slot : all[d]) {
                         refs.add(slot == null ? null : new BytesRef(slot));
                     }
                     final Document doc = new Document();
@@ -290,18 +299,24 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
             shapes.put("prefix, case insensitive", queries.prefix(FIELD, "TERM-", true));
             shapes.put("fuzzy", queries.fuzzy(FIELD, "term-9", 1, 0, true));
             shapes.put("case insensitive term", queries.caseInsensitiveTerm(FIELD, "TERM-3"));
-            shapes.put("wildcard", queries.wildcard(FIELD, "*erm-3", false));
-            shapes.put("wildcard, contained", queries.wildcard(FIELD, "*rm-*", false));
-            shapes.put("wildcard, case insensitive", queries.wildcard(FIELD, "TERM-?", true));
+            shapes.put("wildcard", queries.wildcard(FIELD, "*erm-3", false, NoopCircuitBreaker.INSTANCE));
+            shapes.put("wildcard, contained", queries.wildcard(FIELD, "*rm-*", false, NoopCircuitBreaker.INSTANCE));
+            shapes.put("wildcard, case insensitive", queries.wildcard(FIELD, "TERM-?", true, NoopCircuitBreaker.INSTANCE));
             shapes.put("automaton", queries.automaton(FIELD, Automata.makeString("term-2"), "term-2"));
             shapes.put("regexp", queries.regexp(FIELD, "term-[0-3]", RegExp.ALL, 0, 10_000, null));
-            for (boolean repeating : new boolean[] { true, false }) {
-                final String[] values = values(repeating);
+            shapes.put("range, open above", queries.range(FIELD, new BytesRef("term-4"), null, true, false));
+            shapes.put("terms, one absent", queries.terms(FIELD, List.of(new BytesRef("term-1"), new BytesRef("absent"))));
+            final Map<String, String[]> fixtures = new LinkedHashMap<>();
+            fixtures.put("repeating", values(true));
+            fixtures.put("mixed", values(false));
+            fixtures.put("term ordered", orderedValues());
+            for (Map.Entry<String, String[]> fixture : fixtures.entrySet()) {
+                final String[] values = fixture.getValue();
                 withSegment(values, framing, leaf -> {
                     final IndexSearcher column = new IndexSearcher(leaf.reader());
                     final IndexSearcher guarded = new IndexSearcher(guarded(leaf, false).reader());
                     for (Map.Entry<String, Query> shape : shapes.entrySet()) {
-                        final String label = framing + " " + shape.getKey();
+                        final String label = framing + " " + fixture.getKey() + " " + shape.getKey();
                         final int expected = column.count(shape.getValue());
                         assertTrue(label + " matches some documents and not all of them", expected > 0 && expected < values.length);
                         assertEquals(label, expected, guarded.count(shape.getValue()));
@@ -319,7 +334,8 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         final String[] values = values(true);
         withSegment(values, Framing.PAYLOAD, leaf -> {
             final var loader = new BytesRefsFromBinaryBlockLoader(FIELD);
-            final TestBlock block = (TestBlock) loader.reader(NOOP, leaf).read(TestBlock.factory(), docs(0, values.length), 0, false);
+            final TestBlock block = (TestBlock) loader.reader(NoopCircuitBreaker.INSTANCE, leaf)
+                .read(TestBlock.factory(), docs(0, values.length), 0, false);
             for (int d = 0; d < values.length; d++) {
                 assertEquals("document " + d, values[d] == null ? null : payload(values[d]), block.get(d));
             }
@@ -395,7 +411,7 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         String[] values,
         Function<String, Object> expected
     ) throws IOException {
-        try (BlockLoader.ColumnAtATimeReader reader = loader.reader(NOOP, leaf)) {
+        try (BlockLoader.ColumnAtATimeReader reader = loader.reader(NoopCircuitBreaker.INSTANCE, leaf)) {
             assertRead(label, reader, wanted, values, expected);
         }
     }
@@ -445,7 +461,7 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
             // document at once, and a small page after the largest.
             final int[][] pages = { { 0, 5 }, { 5, 40 }, { 44, 30 }, { 20, 60 }, { 0, n }, { n - 3, 3 }, { between(0, n - 2), 2 } };
             withSegment(values, framing, leaf -> {
-                try (BlockLoader.ColumnAtATimeReader reader = loader.reader(NOOP, guarded(leaf, lengthsOnly))) {
+                try (BlockLoader.ColumnAtATimeReader reader = loader.reader(NoopCircuitBreaker.INSTANCE, guarded(leaf, lengthsOnly))) {
                     for (int[] page : pages) {
                         final int[] wanted = new int[page[1]];
                         for (int i = 0; i < wanted.length; i++) {
@@ -473,10 +489,18 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         return values;
     }
 
+    private static String[] orderedValues() {
+        final String[] values = new String[between(200, 1500)];
+        for (int d = 0; d < values.length; d++) {
+            values[d] = d % 6 == 3 ? null : "term-" + (int) ((long) d * 7 / values.length);
+        }
+        return values;
+    }
+
     /** Indexes {@code values} as one columnar segment in {@code framing} and hands over its leaf. */
     private void withSegment(String[] values, Framing framing, CheckedConsumer<LeafReaderContext, IOException> check) throws IOException {
         try (Directory dir = newDirectory()) {
-            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec()))) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(columnarCodec(framing, false)))) {
                 for (String value : values) {
                     final Document doc = new Document();
                     if (value != null) {
@@ -539,6 +563,24 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
             if (lengthsOnly) {
                 throw new AssertionError("read the value of document [" + values.docID() + "] rather than its length");
             }
+        }
+
+        @Override
+        public int denseTermOrdinal() throws IOException {
+            readsAValue();
+            return column.denseTermOrdinal();
+        }
+
+        @Override
+        public BytesRef termAt(int denseOrdinal, BytesRef dst) throws IOException {
+            readsAValue();
+            return column.termAt(denseOrdinal, dst);
+        }
+
+        @Override
+        public BytesRef escapedValue(BytesRef dst) throws IOException {
+            readsAValue();
+            return column.escapedValue(dst);
         }
 
         @Override
@@ -661,10 +703,19 @@ public class ColumnarKeywordPushdownGuardTests extends ESTestCase {
         }
     }
 
-    /** Every doc-values field through the columnar format, which is what makes the field a column. */
-    private static Codec columnarCodec() {
+    /**
+     * Every doc-values field through the columnar format, which is what makes the field a column. Written in the current
+     * version, or in {@link FormatVersion#VERSION_VALUES_LENGTH}, the last version with null slots, where they hold some.
+     */
+    private static Codec columnarCodec(Framing framing, boolean nullSlots) {
         final Codec base = TestUtil.getDefaultCodec();
-        final DocValuesFormat columnar = new ColumNARDocValuesFormat(field -> ColumnarFieldType.STRING);
+        final DocValuesFormat columnar = new ColumNARDocValuesFormat(
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withSingleValued(framing == Framing.SINGLE_VALUED)),
+            nullSlots ? FormatVersion.VERSION_VALUES_LENGTH : FormatVersion.CURRENT
+        );
         return new FilterCodec(base.getName(), base) {
             private final DocValuesFormat perField = new PerFieldDocValuesFormat() {
                 @Override

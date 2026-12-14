@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,12 +31,12 @@ import java.util.Optional;
 public interface SourceMetadata {
 
     /**
-     * Returns the resolved schema as ESQL attributes.
-     * The attributes represent the columns available for querying.
+     * Returns the resolved schema as dataset fields.
+     * The fields represent the columns available for querying.
      *
-     * @return list of attributes representing the schema, never null
+     * @return list of fields representing the schema, never null
      */
-    List<Attribute> schema();
+    List<DatasetField> schema();
 
     /**
      * Returns the source type identifier.
@@ -76,6 +74,21 @@ public interface SourceMetadata {
      * query gets these notices; within one run, identical texts are collapsed to a single line.
      */
     default List<String> warnings() {
+        return List.of();
+    }
+
+    /**
+     * Columns whose inferred type widened while reading this one file's schema sample, e.g. a column
+     * that committed to {@code integer} and then moved to {@code keyword} on a later non-numeric
+     * value. Reported separately from {@link #warnings()} (a structured record rather than text)
+     * because {@code schema_resolution: strict} needs to refuse these programmatically, including for
+     * a single-file dataset where {@code SchemaReconciliation.reconcileStrict} otherwise has nothing
+     * to compare the lone file's schema against.
+     *
+     * @return widened columns for this file, empty if inference found none (or the source type, such
+     *         as Parquet or Iceberg, doesn't sample-infer at all)
+     */
+    default List<WidenedColumn> widenedColumns() {
         return List.of();
     }
 

@@ -18,8 +18,10 @@ import org.elasticsearch.xpack.esql.datasources.FileSplitProvider;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
+import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 
 import java.util.HashMap;
@@ -106,8 +108,12 @@ public class FileDataSourceValidator implements DataSourceValidator {
      * {@code FileDataSourceValidatorSampleSizeBoundTests} pins it against the reader constant so the two cannot
      * drift apart again. Whether values ABOVE the default should be accepted is a separate question this does not
      * settle — it only makes the default reachable.
+     * <p>
+     * Raised from {@code 20_000} to {@code 40_000} alongside {@code CsvSchemaInferrer.DEFAULT_SAMPLE_SIZE}:
+     * CSV/TSV merged a second, separate {@code 20_000}-row "widening window" into this one setting, so a user
+     * who wants the row depth type inference already effectively sampled must be able to configure it directly.
      */
-    private static final int SCHEMA_SAMPLE_SIZE_MAX = 20_000;
+    private static final int SCHEMA_SAMPLE_SIZE_MAX = 40_000;
 
     /**
      * Upper bound accepted for {@code skip_rows} at registration. Preambles are a handful of lines;
@@ -133,6 +139,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
         fields.add(FormatNameResolver.CONFIG_FORMAT);
         fields.addAll(ErrorPolicy.CONFIG_KEYS);
         fields.addAll(PartitionConfig.CONFIG_KEYS);
+        fields.addAll(PartitionSpec.CONFIG_KEYS);
         fields.addAll(ExclusionConfig.CONFIG_KEYS);
         fields.addAll(FileOrderConfig.CONFIG_KEYS);
         fields.addAll(FileSplitProvider.CONFIG_KEYS);
@@ -492,6 +499,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             return null;
         } catch (Exception e) {
+            // The factory throws for stored settings that resolve no auth (for example a data source stored empty).
             return null;
         }
     }
@@ -517,10 +525,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
-        if (datasourceSettings == null || datasourceSettings.isEmpty()) {
-            return Map.of();
-        }
-        DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
+        Map<String, Object> settings = datasourceSettings == null ? Map.of() : datasourceSettings;
+        DataSourceConfiguration config = configFactory.apply(settings, existingSecretKeys);
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
@@ -532,7 +538,7 @@ public class FileDataSourceValidator implements DataSourceValidator {
             datasourceCheck.accept(config, errors);
             errors.throwIfValidationErrorsExist();
         }
-        warnDeprecatedDatasourceKeys(datasourceSettings);
+        warnDeprecatedDatasourceKeys(settings);
         return config != null ? config.toStoredSettings() : Map.of();
     }
 
@@ -553,6 +559,12 @@ public class FileDataSourceValidator implements DataSourceValidator {
         ValidationException errors = new ValidationException();
 
         boolean schemeCheckFailed = validateResource(resource, errors);
+
+        // The format filter is per listing, so a list that mixes a folder with other resources would either skip the
+        // filter on the folder or drop what the other segments name. Refuse it rather than pick one.
+        if (GlobExpander.isMixedFolderList(resource)) {
+            errors.addValidationError(GlobExpander.MIXED_FOLDER_LIST_MESSAGE + ", but was [" + resource + "]");
+        }
 
         if (datasetSettings == null) {
             datasetSettings = Map.of();
@@ -612,6 +624,9 @@ public class FileDataSourceValidator implements DataSourceValidator {
             errors
         );
         validate(() -> PartitionConfig.validate(settings), errors);
+        // partition_spec grammar plus none+spec / template-key contradictions.
+        // Reads partition_detection and partition_path itself.
+        validate(() -> PartitionSpec.validate(settings), errors);
         // hive_partitioning is accepted but ignored (deprecated no-op). Two warning sites:
         // (1) here, at CRUD time for stored datasets; (2) FileSourceFactory.validateConfig, at schema-resolution
         // time for inline FROM "..." WITH {...} queries that have no CRUD path (fires only on schema-cache misses,
@@ -746,7 +761,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private boolean isFederatedIdentityUsed(DataSourceConfiguration config) {
-        return (config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth();
+        return config != null
+            && ((config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth());
     }
 
     /**
@@ -834,6 +850,21 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             rejectUnknownFields(nonFormatSettings, effective, errors);
             return effective;
+        }
+        // A folder names no object, so nothing in the resource implies a format: say so rather than report the
+        // generic inference failure. Like that failure, it is a consequence of a broken resource when an earlier check
+        // already refused it (an S3 location with no bucket also ends in a slash), so it is not reported on top.
+        if (GlobExpander.isFoldersOnly(resource)) {
+            if (errors.validationErrors().isEmpty()) {
+                errors.addValidationError(
+                    "["
+                        + FormatNameResolver.CONFIG_FORMAT
+                        + "] is required when [resource] names a folder (ends in '/') but was ["
+                        + resource
+                        + "]"
+                );
+            }
+            return null;
         }
         try {
             String impliedFormat = impliedDatasetFormat(settings, resource);

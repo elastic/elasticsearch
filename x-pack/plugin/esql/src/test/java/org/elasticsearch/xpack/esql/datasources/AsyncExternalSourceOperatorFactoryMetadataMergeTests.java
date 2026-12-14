@@ -61,7 +61,7 @@ import static org.mockito.Mockito.when;
 public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTestCase {
 
     private static final BlockFactory TEST_BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
-        .breaker(new NoopCircuitBreaker("test"))
+        .breaker(NoopCircuitBreaker.INSTANCE)
         .build();
 
     /**
@@ -97,7 +97,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
             "value",
             new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        ExternalSchema fileSchema = new ExternalSchema(List.of(value));
+        ExternalSchema fileSchema = new ExternalSchema(ExternalSchema.fieldsOf(List.of(value)));
         for (boolean metadata : List.of(false, true)) {
             Attribute index = metadata
                 ? new ExternalMetadataAttribute(Source.EMPTY, "_index", DataType.KEYWORD)
@@ -131,7 +131,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
                 100,
                 10,
                 Runnable::run
-            ).fileList(fileList).schemaMap(schemas).producerBlockFactory(TEST_BLOCK_FACTORY).build();
+            ).fileList(fileList).schemaMap(schemas).build();
             Page page = drainSinglePage(factory, newDriverContext());
             try {
                 assertEquals(1, page.getPositionCount());
@@ -195,12 +195,7 @@ public class AsyncExternalSourceOperatorFactoryMetadataMergeTests extends ESTest
             100,
             10,
             sameThread
-        )
-            .fileList(fileList)
-            .partitionColumnNames(Set.of("_index"))
-            .partitionValues(Map.of("_index", hivePartitionValue))
-            .producerBlockFactory(TEST_BLOCK_FACTORY)
-            .build();
+        ).fileList(fileList).partitionColumnNames(Set.of("_index")).partitionValues(Map.of("_index", hivePartitionValue)).build();
 
         return drainSinglePage(factory, driverContext);
     }

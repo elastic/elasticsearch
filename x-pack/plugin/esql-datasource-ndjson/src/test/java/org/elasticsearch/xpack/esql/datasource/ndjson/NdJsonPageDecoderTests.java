@@ -16,18 +16,20 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorExcerpts;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -38,10 +40,12 @@ import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -57,7 +61,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     @Before
     public void initBlockFactory() {
-        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(new NoopCircuitBreaker("none")).build();
+        blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
     /**
@@ -219,7 +223,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
                 assertEquals(1, page.getPositionCount());
             }
         }
-        assertEquals(List.of(SkipWarnings.absentDeclaredColumnMessage("spin_id")), warnings);
+        assertEquals(List.of(SkipWarnings.absentColumnMessage("spin_id")), warnings);
     }
 
     /**
@@ -733,6 +737,27 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    /** A line that fails before Jackson reads its first token is charged once, so one bad line fits {@code max_errors: 1}. */
+    public void testStreamingSkipRowChargesAFirstTokenFailureOnce() throws IOException {
+        for (String bad : List.of("/", "@", "\\")) {
+            String ndjson = "{\"v\":1}\n" + bad + "\n{\"v\":3}\n";
+            try (
+                Page page = decodePage(
+                    ndjson,
+                    List.of(attribute("v", DataType.LONG)),
+                    new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 1, 0.0, false)
+                )
+            ) {
+                assertNotNull(bad, page);
+                assertEquals(bad, 2, page.getPositionCount());
+                LongBlock v = page.getBlock(0);
+                assertEquals(1L, v.getLong(v.getFirstValueIndex(0)));
+                assertEquals(3L, v.getLong(v.getFirstValueIndex(1)));
+            }
+            drainWarnings();
+        }
+    }
+
     /**
      * A heterogeneous array on a node that is both a leaf and a prefix fills both columns, from whichever
      * elements address them, and the element order does not change the answer. Both entries are opened, so
@@ -782,29 +807,41 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A coercion failure inside an array poisons the position, and {@code cancelAndNullPositionEntry} rolls every
-     * column under that array back to a null. A column whose reopen was refused (see
-     * {@link #testArrayOnPrefixCannotWidenAPolicyNulledCell}) has no entry to roll back and already holds that
-     * null, so it must be left alone: {@code cancelPositionEntry} asserts when no entry is open. Under
-     * {@code null_field} the record survives with both {@code a.*} cells null and {@code id} intact.
+     * Under {@code skip_row} a coercion failure inside an array poisons the position, and
+     * {@code cancelAndNullPositionEntry} rolls every column under that array back. A column whose reopen was refused
+     * (see {@link #testArrayOnPrefixCannotWidenAPolicyNulledCell}) has no entry to roll back and already holds its
+     * null, so it must be left alone: {@code cancelPositionEntry} asserts when no entry is open. The record is
+     * dropped and the clean one after it survives. Under {@code null_field} nothing is poisoned: the failing
+     * {@code a.c} value is dropped from its entry, which is left empty and gives up the cell, so the record survives
+     * with both {@code a.*} cells null and {@code id} intact.
      */
     public void testPoisonedArrayWithRefusedReopenRollsBackCleanly() throws IOException {
-        String ndjson = "{\"a.b\":\"notanumber\",\"a\":[{\"b\":1,\"c\":\"alsobad\"}],\"id\":10}\n";
+        String ndjson = "{\"a.b\":\"notanumber\",\"a\":[{\"b\":1,\"c\":\"alsobad\"}],\"id\":10}\n"
+            + "{\"a.b\":2,\"a\":[{\"c\":3}],\"id\":20}\n";
+        List<DatasetField> attributes = List.of(
+            attribute("a.b", DataType.LONG),
+            attribute("a.c", DataType.LONG),
+            attribute("id", DataType.LONG)
+        );
 
-        try (
-            Page page = decodePage(
-                ndjson,
-                List.of(attribute("a.b", DataType.LONG), attribute("a.c", DataType.LONG), attribute("id", DataType.LONG)),
-                // Ratio 0.0 disables the ratio check: this record carries more than one bad value and the test is
-                // about the rollback, not about the error budget.
-                new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 0.0, false)
-            )
-        ) {
+        try (Page page = decodePage(ndjson, attributes, new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 0.0, false))) {
             assertNotNull(page);
-            assertEquals(1, page.getPositionCount());
+            assertEquals("the poisoned record is dropped", 1, page.getPositionCount());
+            assertEquals(2L, ((LongBlock) page.getBlock(0)).getLong(0));
+            assertEquals(3L, ((LongBlock) page.getBlock(1)).getLong(0));
+            assertEquals(20L, ((LongBlock) page.getBlock(2)).getLong(0));
+        }
+
+        // Ratio 0.0 disables the ratio check: this record carries more than one bad value and the test is about the
+        // cell outcomes, not about the error budget.
+        try (Page page = decodePage(ndjson, attributes, new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 0.0, false))) {
+            assertNotNull(page);
+            assertEquals(2, page.getPositionCount());
             assertTrue(((LongBlock) page.getBlock(0)).isNull(0));
-            assertTrue("the poisoned array nulls the whole position for this column", ((LongBlock) page.getBlock(1)).isNull(0));
+            assertTrue("every value the array gave a.c failed, so the cell is null", ((LongBlock) page.getBlock(1)).isNull(0));
             assertEquals(10L, ((LongBlock) page.getBlock(2)).getLong(0));
+            LongBlock ac = page.getBlock(1);
+            assertEquals(3L, ac.getLong(ac.getFirstValueIndex(1)));
         }
     }
 
@@ -837,7 +874,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A coercion failure inside an object array nulls only the leaves that array opened or wrote. A sibling a
+     * A coercion failure inside an object array nulls only the leaf whose values all failed. A sibling a
      * flat spelling already committed, and that this array never mentioned, keeps its value: the array is not a
      * spelling of that sibling, so rolling it back would throw away a value ingest would keep.
      * {@code {"a.b":1,"a":[{"c":"notanumber"}]}} therefore leaves {@code a.b=1} and nulls {@code a.c}. A sibling
@@ -865,13 +902,13 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * When the same object array that poisons one leaf also wrote the claimed sibling, that sibling is part of
-     * the poisoned merge and both cells are null: {@code {"a.b":1,"a":[{"b":2,"c":"notanumber"}]}} nulls
-     * {@code a.b} and {@code a.c}. Distinct from
+     * Under {@code null_field} a failing leaf of an object array is dropped from its own column only, even when the
+     * same array also wrote a claimed sibling: {@code {"a.b":1,"a":[{"b":2,"c":"notanumber"}]}} merges {@code a.b}
+     * into {@code [1, 2]} and nulls {@code a.c}. Distinct from
      * {@link #testObjectArrayPoisonDoesNotNullAnUntouchedClaimedSibling}, where the array never mentioned
      * {@code a.b}.
      */
-    public void testObjectArrayPoisonNullsASiblingThisArrayWrote() throws IOException {
+    public void testObjectArrayFailureKeepsASiblingThisArrayWrote() throws IOException {
         String ndjson = "{\"a.b\":1,\"a\":[{\"b\":2,\"c\":\"notanumber\"}],\"id\":10}\n";
 
         try (
@@ -883,7 +920,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         ) {
             assertNotNull(page);
             assertEquals(1, page.getPositionCount());
-            assertTrue("a.b took a value from the poisoned array, so the merged cell is null", ((LongBlock) page.getBlock(0)).isNull(0));
+            LongBlock ab = page.getBlock(0);
+            assertEquals("a.b keeps the flat value and the one the array wrote", 2, ab.getValueCount(0));
+            assertEquals(1L, ab.getLong(ab.getFirstValueIndex(0)));
+            assertEquals(2L, ab.getLong(ab.getFirstValueIndex(0) + 1));
             assertTrue(((LongBlock) page.getBlock(1)).isNull(0));
             assertEquals(10L, ((LongBlock) page.getBlock(2)).getLong(0));
         }
@@ -1046,11 +1086,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A bad value in any occurrence nulls the whole merged cell under a lenient policy, in either order: a cell the
+     * A bad scalar in any occurrence nulls the whole merged cell under a lenient policy, in either order: a cell the
      * policy already nulled cannot be widened by a later good spelling, and a later bad spelling poisons the
-     * position the good one had opened. The all-or-nothing outcome matches the array contract, where one
-     * unrepresentable element nulls the entry rather than committing it in part. A sibling {@code id} column pins
-     * that neither direction skewed the row.
+     * position the good one had opened. Unlike a failing value of a genuine array, which is dropped and its
+     * siblings kept, a scalar spelling stays all-or-nothing, so the outcome does not depend on which spelling the
+     * record writes first. A sibling {@code id} column pins that neither direction skewed the row.
      */
     public void testSameRecordDuplicateCoercionFailureNullsWholeCell() throws IOException {
         String ndjson = "{\"a.b\":\"bad\",\"a\":{\"b\":2},\"id\":10}\n" + "{\"a\":{\"b\":3},\"a.b\":\"bad\",\"id\":20}\n";
@@ -1067,6 +1107,43 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertEquals(10L, id.getLong(id.getFirstValueIndex(0)));
             assertEquals(20L, id.getLong(id.getFirstValueIndex(1)));
         }
+    }
+
+    /**
+     * A failing value of an array spelling is dropped from the merged cell under {@code null_field} whichever
+     * spelling comes first, so the surviving values do not depend on the key order, only their order does. An array
+     * none of whose values can be read leaves the cell to the scalar spelling, in either order.
+     */
+    public void testSameRecordArraySpellingFailureDropsTheValueInEitherOrder() throws IOException {
+        String ndjson = "{\"a.b\":2,\"a\":{\"b\":[1,\"bad\"]},\"id\":10}\n"
+            + "{\"a\":{\"b\":[1,\"bad\"]},\"a.b\":2,\"id\":20}\n"
+            + "{\"a.b\":3,\"a\":{\"b\":[\"bad\"]},\"id\":30}\n"
+            + "{\"a\":{\"b\":[\"bad\"]},\"a.b\":3,\"id\":40}\n";
+
+        try (
+            Page page = decodePage(ndjson, List.of(attribute("a.b", DataType.LONG), attribute("id", DataType.LONG)), ErrorPolicy.PERMISSIVE)
+        ) {
+            assertNotNull(page);
+            assertEquals(4, page.getPositionCount());
+            LongBlock ab = page.getBlock(0);
+            LongBlock id = page.getBlock(1);
+            assertEquals(List.of(2L, 1L), longValues(ab, 0));
+            assertEquals(List.of(1L, 2L), longValues(ab, 1));
+            assertEquals(List.of(3L), longValues(ab, 2));
+            assertEquals(List.of(3L), longValues(ab, 3));
+            for (int p = 0; p < 4; p++) {
+                assertEquals(10L * (p + 1), id.getLong(id.getFirstValueIndex(p)));
+            }
+        }
+    }
+
+    private static List<Long> longValues(LongBlock block, int position) {
+        List<Long> values = new ArrayList<>();
+        int first = block.getFirstValueIndex(position);
+        for (int i = 0; i < block.getValueCount(position); i++) {
+            values.add(block.getLong(first + i));
+        }
+        return values;
     }
 
     /**
@@ -1115,7 +1192,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         assertRepeatedKeyRejectedUnderStrict("{\"a\":{\"b\":1,\"b\":2}}\n", "b", List.of(attribute("a.b", DataType.LONG)));
     }
 
-    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<Attribute> projection) {
+    private void assertRepeatedKeyRejectedUnderStrict(String ndjson, String repeatedName, List<DatasetField> projection) {
         ParsingException e = expectThrows(ParsingException.class, () -> {
             try (Page page = decodePage(ndjson, projection)) {
                 assertNull("unreachable: the repeat must fail before a page is returned", page);
@@ -1336,11 +1413,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes) throws IOException {
         return decodePage(ndjson, attributes, ErrorPolicy.STRICT);
     }
 
-    private Page decodePage(String ndjson, List<Attribute> attributes, ErrorPolicy errorPolicy) throws IOException {
+    private Page decodePage(String ndjson, List<DatasetField> attributes, ErrorPolicy errorPolicy) throws IOException {
         try (
             NdJsonPageDecoder decoder = new NdJsonPageDecoder(
                 new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
@@ -1437,22 +1514,67 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A numeric token in a declared date_nanos column with NO declared format is epoch NANOSECONDS — the
-     * declared type names the numeric unit (datetime = millis, date_nanos = nanos) — matching the CSV numeric
-     * rail and the columnar whole-number identity coercion. NOT the mapper-ingest millis reading.
+     * A numeric token in a declared date_nanos column with NO declared format is epoch MILLISECONDS widened to nanos,
+     * exactly as in a datetime column — matching the CSV numeric rail and the columnar whole-number coercion.
      */
-    public void testDeclaredDateNanosNumericTokenIsEpochNanos() throws IOException {
-        long nanos = 1_700_000_000_123_456_789L;
-        try (Page page = decodeOneColumn("{\"v\":" + nanos + "}\n", DataType.DATE_NANOS, ErrorPolicy.STRICT)) {
+    public void testDeclaredDateNanosNumericTokenIsEpochMillis() throws IOException {
+        try (Page page = decodeOneColumn("{\"v\":1719828000000}\n", DataType.DATE_NANOS, ErrorPolicy.STRICT)) {
             LongBlock block = page.getBlock(0);
-            assertEquals("identity epoch-nanos reinterpret, no scaling", nanos, block.getLong(0));
+            assertEquals(EsqlDataTypeConverter.dateNanosToLong("2024-07-01T10:00:00.000000000Z"), block.getLong(0));
         }
+    }
+
+    /** The seconds half of the unit pair: a declared {@code epoch_second} reads the same instant from seconds. */
+    public void testDeclaredDateNanosEpochSecondFormatReadsSeconds() throws IOException {
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream("{\"ts\":1719828000}\n".getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("ts", DataType.DATE_NANOS)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test://declared-date-nanos-epoch-second",
+                new NdJsonReaderCounters(),
+                Map.of("ts", "epoch_second")
+            )
+        ) {
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(
+                    EsqlDataTypeConverter.dateNanosToLong("2024-07-01T10:00:00.000000000Z"),
+                    ((LongBlock) page.getBlock(0)).getLong(0)
+                );
+            }
+        }
+    }
+
+    /**
+     * A bare nanosecond count is out of range read as epoch millis (far past 2262): the cell nulls under null_field
+     * and fails the read under fail_fast — it never reads as an instant.
+     */
+    public void testDeclaredDateNanosNanosecondCountIsOutOfRange() throws IOException {
+        String ndjson = "{\"v\":1719828000000000000}\n{\"v\":1719828000000}\n";
+        try (Page page = decodeOneColumn(ndjson, DataType.DATE_NANOS, ErrorPolicy.PERMISSIVE)) {
+            LongBlock block = page.getBlock(0);
+            assertTrue("a nanosecond count nulls the cell", block.isNull(0));
+            assertEquals(
+                EsqlDataTypeConverter.dateNanosToLong("2024-07-01T10:00:00.000000000Z"),
+                block.getLong(block.getFirstValueIndex(1))
+            );
+        }
+        drainWarnings();
+        expectThrows(
+            ParsingException.class,
+            () -> decodeOneColumn("{\"v\":1719828000000000000}\n", DataType.DATE_NANOS, ErrorPolicy.STRICT)
+        );
     }
 
     /**
      * A declared `format` is authoritative and OVERRIDES the numeric-epoch shortcut, exactly as the datetime
      * arm does: a column declared {date_nanos, format:"yyyyMMdd"} reads the token 20260101 as 2026-01-01, NOT
-     * as an epoch-nanos number. This is the unit rule — the format names the unit, else the type does.
+     * as an epoch-millis number. This is the unit rule — the format names the unit, else the number is epoch millis.
      */
     public void testDeclaredDateNanosFormatOverridesNumericShortcut() throws IOException {
         String ndjson = "{\"ts\":20260101}\n";
@@ -1485,7 +1607,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         try (Page page = decodeOneColumn("{\"v\":-1}\n{\"v\":5}\n", DataType.DATE_NANOS, ErrorPolicy.PERMISSIVE)) {
             LongBlock block = page.getBlock(0);
             assertTrue("negative epoch nulls the cell", block.isNull(0));
-            assertEquals("the good cell still decodes", 5L, block.getLong(block.getFirstValueIndex(1)));
+            assertEquals("the good cell still decodes", 5_000_000L, block.getLong(block.getFirstValueIndex(1)));
         }
         drainWarnings();
         expectThrows(ParsingException.class, () -> decodeOneColumn("{\"v\":-1}\n", DataType.DATE_NANOS, ErrorPolicy.STRICT));
@@ -1493,16 +1615,16 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * With NO declared format, a boolean or a fractional number in a date_nanos column is an unsupported cross-kind
-     * drift. The fractional case differs from the datetime arm on purpose: a fraction of a nanosecond has no meaning
-     * (nanos is this type's finest unit), whereas a fractional epoch-milli rounds. With a declared format a fractional
-     * token IS meaningful and parses — pinned by {@link #testDeclaredDateNanosFractionalTokenParsesThroughFormat}.
+     * drift. The fractional case differs from the datetime arm on purpose, matching CSV and the columnar rails, where
+     * a double source does not coerce into date_nanos. With a declared format a fractional token parses — pinned by
+     * {@link #testDeclaredDateNanosFractionalTokenParsesThroughFormat}.
      */
     public void testDeclaredDateNanosCrossKindDrift() throws IOException {
         try (Page page = decodeOneColumn("{\"v\":true}\n{\"v\":1.5}\n{\"v\":7}\n", DataType.DATE_NANOS, ErrorPolicy.PERMISSIVE)) {
             LongBlock block = page.getBlock(0);
             assertTrue("boolean in a date_nanos column nulls the cell", block.isNull(0));
             assertTrue("fractional number with no format nulls the cell", block.isNull(1));
-            assertEquals(7L, block.getLong(block.getFirstValueIndex(2)));
+            assertEquals(7_000_000L, block.getLong(block.getFirstValueIndex(2)));
         }
         drainWarnings();
     }
@@ -1510,7 +1632,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * A fractional token under a declared format parses through it: {@code epoch_second} on {@code 1704067200.5} is
      * sub-second precision that date_nanos can represent exactly. The unit rule again — the format names the unit, so
-     * the token is a fractional SECOND, not a fractional nanosecond.
+     * the token is a fractional SECOND.
      */
     public void testDeclaredDateNanosFractionalTokenParsesThroughFormat() throws IOException {
         try (
@@ -1545,7 +1667,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         return messages;
     }
 
-    private static Attribute attribute(String name, DataType type) {
+    private static DatasetField attribute(String name, DataType type) {
         return NdJsonSchemaInferrer.attribute(name, type, true);
     }
 
@@ -1688,16 +1810,16 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A coercion failure on any element of a declared-type array must null the whole position, not
-     * silently drop the bad element and keep the good ones as a partial multivalue. Matches the
-     * columnar reader contract (see {@code DeclaredTypeCoercionsTests.testMultiValuePositionNullsWholePositionOnFailure}).
+     * Under {@code null_field} a coercion failure on an element of an array removes that element and keeps the
+     * readable ones, matching the columnar reader contract (see
+     * {@code DeclaredTypeCoercionsTests.testMultiValuePositionKeepsReadableValuesOnFailure}); a position none of
+     * whose elements can be read is null.
      * <p>
-     * Input: three rows — a clean multivalue, a poisoned multivalue (one bad element), and a second
-     * clean multivalue. Under {@code null_field} the poisoned position is null; both clean positions
-     * carry all their elements; one warning is emitted.
+     * Input: four rows — a clean multivalue, a multivalue with one bad element, a second clean multivalue, and one
+     * whose every element is bad. One summary for values removed from multi-valued cells, one detail per bad element.
      */
-    public void testArrayCoercionFailureNullsWholePositionUnderNullField() throws IOException {
-        String ndjson = "{\"v\":[10,20]}\n{\"v\":[10,\"notanumber\",30]}\n{\"v\":[40,50]}\n";
+    public void testArrayCoercionFailureRemovesElementUnderNullField() throws IOException {
+        String ndjson = "{\"v\":[10,20]}\n{\"v\":[10,\"notanumber\",30]}\n{\"v\":[40,50]}\n{\"v\":[\"x\",\"y\"]}\n";
         List<String> warnings = new ArrayList<>();
         try (
             NdJsonPageDecoder decoder = new NdJsonPageDecoder(
@@ -1716,7 +1838,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         ) {
             assertNotNull(page);
             LongBlock block = page.getBlock(0);
-            assertEquals(3, block.getPositionCount());
+            assertEquals(4, block.getPositionCount());
 
             // first position: [10, 20]
             assertFalse("first row is not null", block.isNull(0));
@@ -1725,8 +1847,12 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             assertEquals(10L, block.getLong(i0));
             assertEquals(20L, block.getLong(i0 + 1));
 
-            // second position: poisoned by "notanumber" → whole position is null
-            assertTrue("poisoned array position is null", block.isNull(1));
+            // second position: "notanumber" removed, [10, 30] kept
+            assertFalse("the bad element is removed, not the position", block.isNull(1));
+            assertEquals(2, block.getValueCount(1));
+            int i1 = block.getFirstValueIndex(1);
+            assertEquals(10L, block.getLong(i1));
+            assertEquals(30L, block.getLong(i1 + 1));
 
             // third position: [40, 50]
             assertFalse("third row is not null", block.isNull(2));
@@ -1734,10 +1860,73 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             int i2 = block.getFirstValueIndex(2);
             assertEquals(40L, block.getLong(i2));
             assertEquals(50L, block.getLong(i2 + 1));
+
+            // fourth position: nothing readable survives
+            assertTrue("a position none of whose elements can be read is null", block.isNull(3));
         }
-        // SkipWarnings.add() emits a one-time summary header on the first call, then the detail — 2 messages total.
-        assertEquals("one summary + one detail warning for the poisoned element", 2, warnings.size());
-        assertThat(warnings.get(1), Matchers.containsString("notanumber"));
+        assertEquals(
+            List.of(
+                "Some values in [test://array-poison] cannot be read; " + SkipWarnings.REMOVED_FROM_MULTI_VALUE_OUTCOME,
+                "row [2], column [v]: cannot read [notanumber] as [long]",
+                "row [4], column [v]: cannot read [x] as [long]",
+                "row [4], column [v]: cannot read [y] as [long]"
+            ),
+            warnings
+        );
+    }
+
+    /**
+     * A cell costs the error budget once however many of its elements fail, as a nulled cell does: with
+     * {@code max_errors: 1} a record whose array has two bad elements stays within the budget.
+     */
+    public void testArrayCoercionFailuresChargeTheBudgetOncePerCell() throws IOException {
+        String ndjson = "{\"v\":[1,\"x\",\"y\",4]}\n{\"v\":[5]}\n";
+        try (
+            Page page = decodePage(
+                ndjson,
+                List.of(attribute("v", DataType.LONG)),
+                new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 1, 0.0, false)
+            )
+        ) {
+            assertNotNull(page);
+            LongBlock block = page.getBlock(0);
+            assertEquals(2, block.getPositionCount());
+            assertEquals(2, block.getValueCount(0));
+            assertEquals(1L, block.getLong(block.getFirstValueIndex(0)));
+            assertEquals(4L, block.getLong(block.getFirstValueIndex(0) + 1));
+        }
+    }
+
+    /**
+     * Inside an array of objects a failing sub-field value is dropped from its own column only: the sibling
+     * sub-field of the same element keeps its value. An element-free cell after the drop (here {@code a.c} in the
+     * second record) yields to a later spelling of the column in the same record, in either key order.
+     */
+    public void testArrayOfObjectsFailureDropsOnlyTheFailingSubField() throws IOException {
+        String ndjson = "{\"a\":[{\"b\":1,\"c\":\"bad\"},{\"b\":2,\"c\":3}],\"id\":10}\n"
+            + "{\"a\":[{\"b\":4,\"c\":\"bad\"}],\"a.c\":5,\"id\":20}\n"
+            + "{\"a.c\":6,\"a\":[{\"b\":7,\"c\":\"bad\"}],\"id\":30}\n";
+        List<DatasetField> attributes = List.of(
+            attribute("a.b", DataType.LONG),
+            attribute("a.c", DataType.LONG),
+            attribute("id", DataType.LONG)
+        );
+        try (Page page = decodePage(ndjson, attributes, new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 0.0, false))) {
+            assertNotNull(page);
+            assertEquals(3, page.getPositionCount());
+            LongBlock ab = page.getBlock(0);
+            LongBlock ac = page.getBlock(1);
+            assertEquals(2, ab.getValueCount(0));
+            assertEquals(1L, ab.getLong(ab.getFirstValueIndex(0)));
+            assertEquals(2L, ab.getLong(ab.getFirstValueIndex(0) + 1));
+            assertEquals("only the readable c survives", 1, ac.getValueCount(0));
+            assertEquals(3L, ac.getLong(ac.getFirstValueIndex(0)));
+            assertEquals(4L, ab.getLong(ab.getFirstValueIndex(1)));
+            assertEquals("the empty entry yields the cell to the later flat spelling", 5L, ac.getLong(ac.getFirstValueIndex(1)));
+            assertEquals(7L, ab.getLong(ab.getFirstValueIndex(2)));
+            assertEquals("the earlier flat spelling survives the dropped value", 6L, ac.getLong(ac.getFirstValueIndex(2)));
+            assertEquals(1, ac.getValueCount(2));
+        }
     }
 
     /**
@@ -1859,6 +2048,61 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         // SkipWarnings.add() emits a one-time summary header on the first call, then the detail — 2 messages total.
         assertEquals("one summary + one detail warning for the nulled cell", 2, warnings.size());
         assertThat(warnings.get(1), Matchers.containsString("not_a_number"));
+    }
+
+    /**
+     * A multi-megabyte value that does not coerce to its column's type must not reach the client whole: the same
+     * message is the {@code Warning} detail under the lenient modes and the error under {@code fail_fast}. The value
+     * is cut to {@link ErrorExcerpts#MAX_EXCERPT_CHARS}; the frame -- column and target type -- stays.
+     */
+    public void testLongUnparseableValueIsTruncatedInWarningAndException() throws IOException {
+        int length = 2_000_000;
+        String big = "Z".repeat(length);
+        // The frame around the value is well under 64 chars; the fail-fast hint and ParsingException's
+        // position prefix add under 96 more. A value embedded twice, or whole, overshoots either bound.
+        int warningBound = ErrorExcerpts.MAX_EXCERPT_CHARS + 64;
+        int exceptionBound = warningBound + 96;
+        for (String bad : List.of("\"" + big + "\"", "[1,\"" + big + "\"]")) {
+            String ndjson = "{\"id\":1,\"v\":\"a\"}\n{\"id\":" + bad + ",\"v\":\"b\"}\n";
+            for (ErrorPolicy lenient : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
+                List<String> warnings = new ArrayList<>();
+                try (Page page = decodeIdAndV(ndjson, lenient, warnings)) {
+                    assertNotNull(page);
+                }
+                String detail = warnings.stream().filter(w -> w.contains("cannot read [")).findFirst().orElseThrow();
+                assertThat("warning carried the whole value", detail.length(), Matchers.lessThan(warningBound));
+                assertThat(detail, Matchers.containsString("column [id]"));
+                assertThat(detail, Matchers.containsString("] as [long]"));
+                assertThat(detail, Matchers.containsString("(truncated, " + length + " chars total)"));
+            }
+
+            ParsingException e = expectThrows(ParsingException.class, () -> decodeIdAndV(ndjson, ErrorPolicy.STRICT, new ArrayList<>()));
+            String message = e.getMessage();
+            assertThat("exception carried the whole value", message.length(), Matchers.lessThan(exceptionBound));
+            assertThat(message, Matchers.containsString("column [id]: cannot read ["));
+            assertThat(message, Matchers.containsString("] as [long]"));
+            assertThat(message, Matchers.containsString("(truncated, " + length + " chars total)"));
+            assertThat(message, Matchers.containsString("set [error_mode] to [null_field]"));
+        }
+    }
+
+    private Page decodeIdAndV(String ndjson, ErrorPolicy policy, List<String> warnings) throws IOException {
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8)),
+                null,
+                List.of(attribute("id", DataType.LONG), attribute("v", DataType.KEYWORD)),
+                null,
+                10,
+                blockFactory,
+                policy,
+                "test://long-bad-value",
+                new NdJsonReaderCounters(),
+                warnings::add
+            )
+        ) {
+            return decoder.decodePage();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2071,9 +2315,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The streaming path recovers through {@code NdJsonUtils.moveToNextLine} rather than by re-anchoring in a
-     * byte array. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
-     * very next record.
+     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good
+     * lines follow the bad one so the assertion fails if recovery lands anywhere but the very next record.
      */
     public void testConstraintViolationRecoversOnStreamingPath() throws IOException {
         String ndjson = "{\"v\":1}\n" + oversizedNumberRecord() + "\n{\"v\":3}\n{\"v\":4}\n";
@@ -2175,7 +2418,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
      * {@code nextToken} that opens a record. A bare oversized scalar on its own line — no enclosing object — trips
      * the second one, which every other test here leaves unexercised.
      * <p>
-     * Asserted differentially against a bare scalar that is perfectly VALID (elastic/esql-planning#1731 fix):
+    * Asserted differentially against a bare scalar that is perfectly VALID ( fix):
      * both must drop only the bad line and keep the record that follows it. This is a paired assertion so that
      * fixing one arm while leaving the other behind fails this test immediately — the two must always agree.
      */
@@ -2203,7 +2446,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A bare JSON number on its own NDJSON line (elastic/esql-planning#1731) must drop only itself. The record
+    * A bare JSON number on its own NDJSON line must drop only itself. The record
      * that follows it must survive — before the fix, the recovery logic consumed the line terminator while
      * scanning the number, then scanned forward again and swallowed the following record.
      * <p>
@@ -2240,7 +2483,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testBareNumberDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} rather than {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, as the streaming path now does.
      */
     public void testBareNumberDropsSelfByteArray() throws IOException {
         String ndjson = "{\"v\":1}\n42\n{\"v\":2}\n{\"v\":3}\n";
@@ -2274,9 +2517,243 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
     }
 
+    private NdJsonPageDecoder framingDecoder(
+        String ndjson,
+        boolean byteArray,
+        ErrorPolicy policy,
+        NdJsonReaderCounters counters,
+        List<String> warnings,
+        int chunkSize
+    ) throws IOException {
+        byte[] bytes = ndjson.getBytes(StandardCharsets.UTF_8);
+        if (byteArray) {
+            return new NdJsonPageDecoder(
+                bytes,
+                0,
+                bytes.length,
+                null,
+                List.of(attribute("v", DataType.LONG)),
+                null,
+                10_000,
+                blockFactory,
+                policy,
+                "test://framing-bytes",
+                counters,
+                warnings::add
+            );
+        }
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            new ByteArrayInputStream(bytes),
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10_000,
+            blockFactory,
+            policy,
+            "test://framing-stream",
+            counters,
+            warnings::add
+        );
+        if (chunkSize > 0) {
+            decoder.setChunkSizeForTesting(chunkSize);
+        }
+        return decoder;
+    }
+
+    private void assertFramingDrops(String ndjson, List<Long> expected, boolean byteArray) throws IOException {
+        for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
+            NdJsonReaderCounters counters = new NdJsonReaderCounters();
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(ndjson, byteArray, policy, counters, warnings, 0);
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(policy.modeName() + ": page must not be null", page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals(policy.modeName(), expected, actual);
+            }
+            assertEquals(policy.modeName() + ": the line is charged exactly once", 1L, counters.snapshot().parseErrors());
+            assertThat(warnings.get(warnings.size() - 1), Matchers.containsString("row [2]: "));
+        }
+    }
+
+    private static final String VALUE_SPANS_LINES = "{\"v\":1}\n{\"a\":\n{\"v\":3}\n";
+    private static final String TRAILING_CONTENT = "{\"v\":1}\n{\"v\":2} x\n{\"v\":3}\n";
+    private static final String TWO_VALUES_ON_A_LINE = "{\"v\":1}\n{\"v\":8}{\"v\":9}\n{\"v\":3}\n";
+
+    /** The chunk buffer's breaker charge comes back even when closing the input fails. */
+    public void testChunkBufferChargeReturnedWhenInputCloseFails() throws IOException {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        InputStream failingClose = new ByteArrayInputStream("{\"v\":1}\n".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("close failed");
+            }
+        };
+        NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+            failingClose,
+            null,
+            List.of(attribute("v", DataType.LONG)),
+            null,
+            10,
+            trackingFactory,
+            ErrorPolicy.STRICT,
+            "test://close-fails",
+            new NdJsonReaderCounters()
+        );
+        try (Page page = decoder.decodePage()) {
+            assertNotNull(page);
+        }
+        expectThrows(IOException.class, decoder::close);
+        assertEquals("chunk buffer charge must be released", 0L, breaker.used());
+    }
+
+    /** The framing rules hold for every line terminator the splitter accepts, on both read paths. */
+    public void testFramingFaultsUnderEveryLineTerminator() throws IOException {
+        for (String terminator : List.of("\n", "\r", "\r\n")) {
+            for (boolean byteArray : new boolean[] { false, true }) {
+                assertFramingDrops(VALUE_SPANS_LINES.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TRAILING_CONTENT.replace("\n", terminator), List.of(1L, 3L), byteArray);
+                assertFramingDrops(TWO_VALUES_ON_A_LINE.replace("\n", terminator), List.of(1L, 3L), byteArray);
+            }
+        }
+    }
+
+    /** A value that runs onto the next line drops its own line, and the record on that next line is read. */
+    public void testValueSpanningALineTerminatorDropsSelf() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), false);
+    }
+
+    public void testValueSpanningALineTerminatorDropsSelfByteArray() throws IOException {
+        assertFramingDrops(VALUE_SPANS_LINES, List.of(1L, 3L), true);
+    }
+
+    /** Content after a complete record is that line's fault, not the next row's. */
+    public void testTrailingContentDropsItsLine() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), false);
+    }
+
+    public void testTrailingContentDropsItsLineByteArray() throws IOException {
+        assertFramingDrops(TRAILING_CONTENT, List.of(1L, 3L), true);
+    }
+
+    /** Two records on one line are one malformed record, not two rows. */
+    public void testTwoValuesOnOneLineDropsTheLine() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), false);
+    }
+
+    public void testTwoValuesOnOneLineDropsTheLineByteArray() throws IOException {
+        assertFramingDrops(TWO_VALUES_ON_A_LINE, List.of(1L, 3L), true);
+    }
+
+    public void testTrailingContentNamesItsOwnRow() throws IOException {
+        for (boolean byteArray : new boolean[] { false, true }) {
+            List<String> warnings = new ArrayList<>();
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    TRAILING_CONTENT,
+                    byteArray,
+                    ErrorPolicy.LENIENT,
+                    new NdJsonReaderCounters(),
+                    warnings,
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+            }
+            assertEquals("one summary + one detail warning", 2, warnings.size());
+            assertEquals("row [2]: mis-framed record", warnings.get(1));
+
+            ParsingException e = expectThrows(ParsingException.class, () -> {
+                try (
+                    NdJsonPageDecoder decoder = framingDecoder(
+                        TRAILING_CONTENT,
+                        byteArray,
+                        ErrorPolicy.STRICT,
+                        new NdJsonReaderCounters(),
+                        new ArrayList<>(),
+                        0
+                    );
+                    Page ignored = decoder.decodePage()
+                ) {
+                    fail("strict mode must not read past the mis-framed line");
+                }
+            });
+            assertThat(e.getMessage(), Matchers.containsString("row [2]: mis-framed record"));
+        }
+    }
+
+    /** A pretty-printed object is not one record per line, so it reads as nothing and the next real record survives. */
+    public void testPrettyPrintedObjectIsDroppedAndNextRecordSurvives() throws IOException {
+        String ndjson = "{\n  \"v\": 1\n}\n{\"v\":2}\n";
+        for (boolean byteArray : new boolean[] { false, true }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson,
+                    byteArray,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    0
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull(page);
+                LongBlock block = page.getBlock(0);
+                assertEquals(1, block.getPositionCount());
+                assertEquals(2L, block.getLong(0));
+            }
+        }
+    }
+
+    /** The chunk the streaming path feeds the parser must not change what is read, wherever the boundary falls. */
+    public void testChunkSizeDoesNotChangeWhatIsRead() throws IOException {
+        StringBuilder ndjson = new StringBuilder();
+        List<Long> expected = new ArrayList<>();
+        int records = between(50, 200);
+        for (int i = 0; i < records; i++) {
+            String terminator = randomFrom("\n", "\r\n", "\r");
+            if (i % 17 == 5) {
+                ndjson.append("{\"v\":").append(i).append("}{\"v\":0}").append(terminator);
+            } else if (i % 13 == 7) {
+                ndjson.append("{\"a\":").append(terminator);
+            } else {
+                ndjson.append("{\"v\":").append(i).append("}").append(randomFrom("", " ", "\t")).append(terminator);
+                expected.add((long) i);
+            }
+        }
+        for (int chunkSize : new int[] { 1, 3, 8, randomIntBetween(9, 64), randomIntBetween(65, 1024), 1 << 20 }) {
+            try (
+                NdJsonPageDecoder decoder = framingDecoder(
+                    ndjson.toString(),
+                    false,
+                    ErrorPolicy.PERMISSIVE,
+                    new NdJsonReaderCounters(),
+                    new ArrayList<>(),
+                    chunkSize
+                );
+                Page page = decoder.decodePage()
+            ) {
+                assertNotNull("chunkSize=" + chunkSize, page);
+                LongBlock block = page.getBlock(0);
+                List<Long> actual = new ArrayList<>();
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    actual.add(block.getLong(i));
+                }
+                assertEquals("chunkSize=" + chunkSize, expected, actual);
+            }
+        }
+    }
+
     /**
-     * The line-number comparison in {@link NdJsonUtils#moveToNextLine} detects that Jackson already crossed a line
-     * boundary while tokenizing a bare number. Jackson increments its line counter on {@code '\n'} and bare
+     * Jackson can already have crossed a line boundary while tokenizing a bare number, which is why recovery
+     * restarts from the failed record's own first byte. Jackson increments its line counter on {@code '\n'} and bare
      * {@code '\r'}, so the detection works for LF, CR, and CRLF line endings.
      * <p>
      * CR risk: a bare CR followed by {@code '\n'} (CRLF) could leave a dangling {@code '\n'} in the
@@ -2356,7 +2833,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Bare scalars other than numbers — quoted strings, booleans, null, arrays — already recovered correctly
-     * before elastic/esql-planning#1731, because their tokenizers do not consume the line terminator as a
+    * before , because their tokenizers do not consume the line terminator as a
      * lookahead byte. Verifies the fix did not regress them.
      */
     public void testOtherBareScalarsRecoverCorrectly() throws IOException {
@@ -2454,8 +2931,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * An invalid bare token (not a JSON object; one whose tokenizer advances past the line terminator without
      * bumping Jackson's line counter) must drop only itself, not the following record. Exercises the streaming
-     * path, which uses {@link NdJsonUtils#moveToNextLine} with the {@link NdJsonUtils.LineTerminatorTrackingStream}
-     * guard added for elastic/esql-planning#1704.
+     * path, whose chunk rescan restarts at the line after the failed record's first byte, wherever the tokenizer stopped.
      * <p>
      * Tokens covered: every identifier-like token whose rejection path in Jackson consumes the newline as the
      * first non-{@link Character#isJavaIdentifierPart} byte, plus the lone {@code -} case that goes through
@@ -2463,7 +2939,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
      * {@link #testBareNumberDropsSelf}.
      */
     public void testInvalidBareTokenDropsSelf() throws IOException {
-        // https://github.com/elastic/esql-planning/issues/1704
+        //
         for (String badToken : List.of("not_json", "nul", "tru", "falsey", "n", "nan", "Infinityx", "-")) {
             for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
                 String ndjson = "{\"v\":1}\n" + badToken + "\n{\"v\":2}\n{\"v\":3}\n";
@@ -2500,11 +2976,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testInvalidBareTokenDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} (already anchored to the token location) rather than
-     * {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, which the streaming path now shares.
      */
     public void testInvalidBareTokenDropsSelfByteArray() throws IOException {
-        // https://github.com/elastic/esql-planning/issues/1704
+        //
         for (String badToken : List.of("not_json", "nul", "tru", "falsey", "n", "nan", "Infinityx", "-")) {
             for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
                 String ndjson = "{\"v\":1}\n" + badToken + "\n{\"v\":2}\n{\"v\":3}\n";
@@ -2548,12 +3023,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Two consecutive invalid bare tokens between valid records. Each recovery creates a fresh
-     * {@link NdJsonUtils.LineTerminatorTrackingStream}, so the ring must not carry stale state
-     * from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
+     * parser, so no state may carry from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
      * in the spec.
      */
     public void testConsecutiveInvalidBareTokensDropThemselves() throws IOException {
-        // https://github.com/elastic/esql-planning/issues/1704
+        //
         String ndjson = "{\"v\":1}\nnot_json\nnul\n{\"v\":2}\n";
         for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
             NdJsonReaderCounters counters = new NdJsonReaderCounters();
@@ -2587,7 +3061,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
      * {@link #testBareNumberWithCrAndCrlfLineEndings}.
      */
     public void testInvalidBareTokenWithCrAndCrlfLineEndings() throws IOException {
-        // https://github.com/elastic/esql-planning/issues/1704
+        //
         for (String eol : List.of("\r", "\r\n")) {
             String tag = eol.equals("\r") ? "CR" : "CRLF";
             for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
@@ -2667,11 +3141,11 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * An invalid bare token at EOF (no trailing newline) must drop only itself and leave the last committed
-     * record intact. The forward scan in {@link NdJsonUtils#moveToNextLine} runs (the last consumed byte is
-     * not a terminator), hits EOF, and exits cleanly.
+     * record intact. The rescan finds no terminator after the record's start, reaches EOF
+     * and exits cleanly.
      */
     public void testInvalidBareTokenAtEofDropsSelf() throws IOException {
-        // https://github.com/elastic/esql-planning/issues/1704
+        //
         String ndjson = "{\"v\":1}\nnot_json"; // no trailing \n
         for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, ErrorPolicy.LENIENT)) {
             NdJsonReaderCounters counters = new NdJsonReaderCounters();
@@ -2739,12 +3213,13 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * A coercion failure inside a nested array (array of arrays flattened) must not let the poison
-     * escape past the inner END_ARRAY — otherwise the outer array's drain loop stops too early and
-     * sibling fields on the same record read the wrong tokens and come back null.
+     * A coercion failure inside a nested array (array of arrays flattened) must leave the parser past the inner
+     * END_ARRAY — otherwise the outer array stops too early and sibling fields on the same record read the wrong
+     * tokens and come back null. Under {@code null_field} the bad element is dropped from the flattened entry and
+     * the decode continues; under {@code skip_row} the poison drains both arrays and the record is dropped.
      *
-     * <p>Input: {@code {"v":[[10,"notanumber"],30],"w":1}} under {@code null_field}.
-     * Expected: {@code v} is null (whole position cancelled), {@code w} is 1.
+     * <p>Input: {@code {"v":[[10,"notanumber"],30],"w":1}}.
+     * Expected under {@code null_field}: {@code v} is {@code [10, 30]}, {@code w} is 1.
      */
     public void testNestedArrayPoisonDrainsToInnerEndArray() throws IOException {
         String ndjson = "{\"v\":[[10,\"notanumber\"],30],\"w\":1}\n";
@@ -2769,9 +3244,25 @@ public class NdJsonPageDecoderTests extends ESTestCase {
             LongBlock w = page.getBlock(1);
             assertEquals(1, v.getPositionCount());
             assertEquals(1, w.getPositionCount());
-            assertTrue("v is null because its nested array was poisoned", v.isNull(0));
-            assertFalse("w must not be null — sibling field after the poisoned array", w.isNull(0));
+            assertEquals("only the bad element is dropped from the flattened entry", 2, v.getValueCount(0));
+            assertEquals(10L, v.getLong(v.getFirstValueIndex(0)));
+            assertEquals(30L, v.getLong(v.getFirstValueIndex(0) + 1));
+            assertFalse("w must not be null — sibling field after the nested array", w.isNull(0));
             assertEquals(1L, w.getLong(w.getFirstValueIndex(0)));
+        }
+
+        String withCleanRecord = ndjson + "{\"v\":[5],\"w\":2}\n";
+        try (
+            Page page = decodePage(
+                withCleanRecord,
+                List.of(attribute("v", DataType.LONG), attribute("w", DataType.LONG)),
+                new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, 100, 0.0, false)
+            )
+        ) {
+            assertNotNull(page);
+            assertEquals("the poisoned record is dropped whole", 1, page.getPositionCount());
+            LongBlock w = page.getBlock(1);
+            assertEquals("w belongs to the clean record, so the poison drained both arrays", 2L, w.getLong(w.getFirstValueIndex(0)));
         }
     }
 
@@ -2863,9 +3354,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * Batch size for the scratch-sizing tests. Large enough that one page-sized builder reservation
      * ({@code batchSize * Long.BYTES}) is unmistakable next to the tens of bytes a record-sized scratch
-     * builder reserves.
+     * builder reserves, and larger than the streaming chunk buffer ({@link NdJsonPageDecoder#DEFAULT_CHUNK_SIZE}), which
+     * is charged to the same breaker.
      */
-    private static final int LENIENT_BATCH_SIZE = 32 * 1024;
+    private static final int LENIENT_BATCH_SIZE = 64 * 1024;
 
     /** What a LONG builder charges for a page-sized backing array. */
     private static final long PAGE_SIZED_BYTES = (long) LENIENT_BATCH_SIZE * Long.BYTES;
@@ -3076,6 +3568,103 @@ public class NdJsonPageDecoderTests extends ESTestCase {
         }
         assertFalse("expected skip_row warnings for the poisoned record", warnings.isEmpty());
         assertScratchIsRecordSized(breaker, 2);
+    }
+
+    public void testDeclaredDoubleRefusesJavaOnlySpellings() {
+        for (String text : List.of("10D", "14f", "0x1p3", "١٢٣")) {
+            expectThrows(ParsingException.class, () -> decodeOneColumn("{\"v\":\"" + text + "\"}\n", DataType.DOUBLE, ErrorPolicy.STRICT));
+        }
+    }
+
+    public void testDeclaredDoubleReadsOrdinarySpellingsFromStrings() throws IOException {
+        try (Page page = decodeOneColumn("{\"v\":\"1e5\"}\n{\"v\":\"+5\"}\n{\"v\":\"NaN\"}\n", DataType.DOUBLE, ErrorPolicy.STRICT)) {
+            DoubleBlock block = page.getBlock(0);
+            assertEquals(100000.0, block.getDouble(0), 0.0);
+            assertEquals(5.0, block.getDouble(1), 0.0);
+            assertTrue(Double.isNaN(block.getDouble(2)));
+        }
+    }
+
+    /**
+     * {@code tokenStartOffset} must subtract {@code initialSliceStart} so a non-zero sourceOffset
+     * (pooled chunk prefix) does not inflate stripe attribution. Without the subtract these offsets
+     * would be {@code statsBase + pad}.
+     */
+    public void testTokenStartOffsetIgnoresPooledBufferPrefix() throws IOException {
+        String ndjson = "{\"id\":1}\n{\"id\":22}\n";
+        byte[] payload = ndjson.getBytes(StandardCharsets.UTF_8);
+        int pad = 5;
+        byte[] padded = new byte[pad + payload.length];
+        Arrays.fill(padded, 0, pad, (byte) 'X');
+        System.arraycopy(payload, 0, padded, pad, payload.length);
+        long statsBase = 1000L;
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                padded,
+                pad,
+                payload.length,
+                null,
+                List.of(attribute("id", DataType.INTEGER)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test://padded-offset",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decoder.enableRecordOffsetTracking(statsBase);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(2, page.getPositionCount());
+                assertEquals(2, decoder.lastPageRecordCount());
+                long[] offsets = decoder.lastPageRecordOffsets();
+                assertEquals("first record starts at statsBase, not statsBase+pad", statsBase, offsets[0]);
+                assertEquals("second record is 9 bytes after the first (\"{\\\"id\\\":1}\\n\")", statsBase + 9, offsets[1]);
+            }
+        }
+    }
+
+    /**
+     * After lenient recovery {@code parserSliceStart} moves to an absolute index in the padded
+     * buffer. The recovered record's stripe offset must still be file-relative.
+     */
+    public void testTokenStartOffsetAfterRecoveryIgnoresPooledBufferPrefix() throws IOException {
+        String ndjson = "{\"id\":1}\nNOT-JSON\n{\"id\":3}\n";
+        byte[] payload = ndjson.getBytes(StandardCharsets.UTF_8);
+        int pad = 5;
+        byte[] padded = new byte[pad + payload.length];
+        Arrays.fill(padded, 0, pad, (byte) 'X');
+        System.arraycopy(payload, 0, padded, pad, payload.length);
+        long statsBase = 1000L;
+        int secondRecordStart = "{\"id\":1}\nNOT-JSON\n".getBytes(StandardCharsets.UTF_8).length;
+
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                padded,
+                pad,
+                payload.length,
+                null,
+                List.of(attribute("id", DataType.INTEGER)),
+                null,
+                10,
+                blockFactory,
+                ErrorPolicy.LENIENT,
+                "test://padded-recovery",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            decoder.enableRecordOffsetTracking(statsBase);
+            try (Page page = decoder.decodePage()) {
+                assertNotNull(page);
+                assertEquals(2, page.getPositionCount());
+                assertEquals(2, decoder.lastPageRecordCount());
+                long[] offsets = decoder.lastPageRecordOffsets();
+                assertEquals(statsBase, offsets[0]);
+                assertEquals(statsBase + secondRecordStart, offsets[1]);
+            }
+        }
     }
 
 }

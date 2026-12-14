@@ -14,14 +14,13 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -43,6 +42,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 /**
  * Real-thread regression for the gzip/text permit×pool deadlock: opening the stream on the I/O
  * open-thread acquired a storage permit, then queued the segmentator behind remaining opens on the
@@ -52,9 +53,9 @@ import java.util.zip.GZIPOutputStream;
 public class StreamingPermitCycleSmallTests extends ESTestCase {
 
     private static final BlockFactory BLOCK_FACTORY = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
-        .breaker(new NoopCircuitBreaker("permit-cycle-test"))
+        .breaker(NoopCircuitBreaker.INSTANCE)
         .build();
-    private static final List<Attribute> SCHEMA = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("a", DataType.INTEGER, false));
     private static final int POOL_SIZE = 2;
     private static final int PERMITS = 2;
     private static final int FILE_COUNT = 8;
@@ -104,6 +105,21 @@ public class StreamingPermitCycleSmallTests extends ESTestCase {
                 done.await(3, TimeUnit.SECONDS)
             );
             assertTrue("drain failures: " + failures, failures.isEmpty());
+            // Consumers can finish before the outer admission wrapper releases its slot in finally.
+            // Join the submitted work before checking ownership, within the original completion bound.
+            ioPool.shutdown();
+            drainPool.shutdown();
+            assertTrue(
+                "I/O tasks must finish within the 3s completion bound",
+                ioPool.awaitTermination(Math.max(0L, TimeUnit.SECONDS.toNanos(3) - (System.nanoTime() - startNanos)), TimeUnit.NANOSECONDS)
+            );
+            assertTrue(
+                "consumers must finish within the 3s completion bound",
+                drainPool.awaitTermination(
+                    Math.max(0L, TimeUnit.SECONDS.toNanos(3) - (System.nanoTime() - startNanos)),
+                    TimeUnit.NANOSECONDS
+                )
+            );
             assertEquals(FILE_COUNT * ROWS_PER_FILE, totalRows.get());
             assertEquals(PERMITS, limiter.availablePermits());
             assertEquals(0, budget.inFlight());
@@ -112,6 +128,8 @@ public class StreamingPermitCycleSmallTests extends ESTestCase {
         } finally {
             ioPool.shutdownNow();
             drainPool.shutdownNow();
+            ioPool.awaitTermination(3, TimeUnit.SECONDS);
+            drainPool.awaitTermination(3, TimeUnit.SECONDS);
         }
         assertTrue(
             "cycle-free completion must be well under the 3s bound",
@@ -236,9 +254,10 @@ public class StreamingPermitCycleSmallTests extends ESTestCase {
             null,
             -1L,
             StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
             StreamingParallelParsingCoordinator.WarningSinks.NONE,
             admission,
-            new NoopCircuitBreaker("permit-cycle-test"),
+            NoopCircuitBreaker.INSTANCE,
             ExternalReadCounters.NOOP,
             null
         );

@@ -9,16 +9,23 @@
 
 package org.elasticsearch.action.fieldcaps;
 
+import org.elasticsearch.cluster.metadata.DataStream;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.InferenceFieldMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.Numbers;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.hash.MessageDigests;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.ObjectMapper;
 import org.elasticsearch.index.mapper.RuntimeField;
@@ -39,6 +46,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,14 +62,16 @@ import java.util.function.Predicate;
 class FieldCapabilitiesFetcher {
     private final IndicesService indicesService;
     private final boolean includeEmptyFields;
+    private final boolean includeTimeSeriesStats;
     private final Map<String, Map<String, IndexFieldCapabilities>> indexMappingHashToResponses = new HashMap<>();
     private static final boolean enableFieldHasValue = Booleans.parseBoolean(
         System.getProperty("es.field_caps_empty_fields_filter", Boolean.TRUE.toString())
     );
 
-    FieldCapabilitiesFetcher(IndicesService indicesService, boolean includeEmptyFields) {
+    FieldCapabilitiesFetcher(IndicesService indicesService, boolean includeEmptyFields, boolean includeTimeSeriesStats) {
         this.indicesService = indicesService;
         this.includeEmptyFields = includeEmptyFields;
+        this.includeTimeSeriesStats = includeTimeSeriesStats;
     }
 
     FieldCapabilitiesIndexResponse fetch(
@@ -77,7 +87,7 @@ class FieldCapabilitiesFetcher {
         final IndexService indexService = indicesService.indexServiceSafe(shardId.getIndex());
         final IndexShard indexShard = indexService.getShard(shardId.getId());
         final Engine.Searcher searcher;
-        if (alwaysMatches(indexFilter)) {
+        if (alwaysMatches(indexFilter) && includeTimeSeriesStats == false) {
             // no need to open a searcher if we aren't filtering, but make sure we are reading from an up-to-dated shard
             indexShard.readAllowed();
             searcher = null;
@@ -112,6 +122,9 @@ class FieldCapabilitiesFetcher {
         IndexService indexService,
         @Nullable Engine.Searcher searcher
     ) throws IOException {
+        final IndexMetadata indexMetadata = indexService.getMetadata();
+        final long settingsVersion = indexMetadata.getSettingsVersion();
+        final long mappingVersion = Math.min(indexMetadata.getMappingVersion(), indexService.mapperService().mappingVersion());
         final SearchExecutionContext searchExecutionContext = indexService.newSearchExecutionContext(
             shardId.id(),
             0,
@@ -124,24 +137,28 @@ class FieldCapabilitiesFetcher {
         );
         var indexMode = searchExecutionContext.getIndexSettings().getMode();
         final int numberOfShards = searchExecutionContext.getIndexSettings().getNumberOfShards();
-        if (searcher != null && canMatchShard(shardId, indexFilter, nowInMillis, searchExecutionContext) == false) {
+        final int createdVersion = searchExecutionContext.getIndexSettings().getIndexVersionCreated().id();
+        if (searcher != null
+            && alwaysMatches(indexFilter) == false
+            && canMatchShard(shardId, indexFilter, nowInMillis, searchExecutionContext, requestBreaker()) == false) {
             return new FieldCapabilitiesIndexResponse(
                 shardId.getIndexName(),
                 null,
                 Collections.emptyMap(),
                 false,
                 indexMode,
-                numberOfShards
+                numberOfShards,
+                createdVersion,
+                settingsVersion,
+                mappingVersion,
+                null
             );
         }
 
-        final MappingMetadata mapping = indexService.getMetadata().mapping();
+        final MappingMetadata mapping = indexMetadata.mapping();
         String indexMappingHash;
         if (includeEmptyFields || enableFieldHasValue == false) {
-            // The mapping hash omits index.analysis, which decides whether an analyzer name is withheld as index-local.
-            indexMappingHash = mapping != null
-                ? mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(searchExecutionContext))
-                : null;
+            indexMappingHash = mapping != null ? mappingDedupHash(mapping, indexMode, searchExecutionContext) : null;
         } else {
             // even if the mapping is the same if we return only fields with values we need
             // to make sure that we consider all the shard-mappings pair, that is why we
@@ -160,7 +177,11 @@ class FieldCapabilitiesFetcher {
                     existing,
                     true,
                     indexMode,
-                    numberOfShards
+                    numberOfShards,
+                    createdVersion,
+                    settingsVersion,
+                    mappingVersion,
+                    timeSeriesStats(searcher, searchExecutionContext, indexFilter, nowInMillis, numberOfShards)
                 );
             }
         }
@@ -177,7 +198,35 @@ class FieldCapabilitiesFetcher {
         if (indexMappingHash != null) {
             indexMappingHashToResponses.put(indexMappingHash, responseMap);
         }
-        return new FieldCapabilitiesIndexResponse(shardId.getIndexName(), indexMappingHash, responseMap, true, indexMode, numberOfShards);
+        return new FieldCapabilitiesIndexResponse(
+            shardId.getIndexName(),
+            indexMappingHash,
+            responseMap,
+            true,
+            indexMode,
+            numberOfShards,
+            createdVersion,
+            settingsVersion,
+            mappingVersion,
+            timeSeriesStats(searcher, searchExecutionContext, indexFilter, nowInMillis, numberOfShards)
+        );
+    }
+
+    private TimeSeriesStats timeSeriesStats(
+        Engine.Searcher searcher,
+        SearchExecutionContext context,
+        QueryBuilder indexFilter,
+        long nowInMillis,
+        int numberOfShards
+    ) throws IOException {
+        if (searcher == null || includeTimeSeriesStats == false) {
+            return null;
+        }
+        if (context.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType timestamp) {
+            final long[] bounds = TimeSeriesStats.timestampBounds(indexFilter, timestamp, nowInMillis);
+            return TimeSeriesStats.ofShard(searcher.getIndexReader(), timestamp.resolution(), numberOfShards, bounds[0], bounds[1]);
+        }
+        return null;
     }
 
     static Map<String, IndexFieldCapabilities> retrieveFieldCaps(
@@ -190,6 +239,7 @@ class FieldCapabilitiesFetcher {
         boolean includeEmptyFields
     ) {
         boolean includeParentObjects = checkIncludeParents(filters);
+        boolean excludeNested = Arrays.asList(filters).contains("-nested");
         boolean includeDimensions = checkIncludeDimensions(filters);
 
         Predicate<MappedFieldType> filter = buildFilter(filters, types, context);
@@ -228,10 +278,15 @@ class FieldCapabilitiesFetcher {
                     inferenceFieldNames.contains(field),
                     isTimeSeriesIndex ? ft.isDimension() : false,
                     isTimeSeriesIndex ? ft.getMetricType() : null,
+                    // Look up by the field caps key rather than ft.name(): a passthrough alias (e.g. host.name) shares the
+                    // field type of its target and must not be flagged, and neither must an explicit alias field.
+                    context.getMappingLookup().isPassthrough(field),
                     ft.meta(),
                     reported == null ? null : reported.name(),
                     reported == null ? TextFieldMapper.Defaults.POSITION_INCREMENT_GAP : reported.getPositionIncrementGap(ft.name()),
-                    indexLocalAnalyzer
+                    indexLocalAnalyzer,
+                    ft.isStaticallySingleValued(),
+                    context.isRuntimeField(field, ft)
                 );
                 responseMap.put(field, fieldCap);
             } else {
@@ -250,9 +305,34 @@ class FieldCapabilitiesFetcher {
                         break;
                     }
                     // checks if the parent field contains sub-fields
-                    if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
+                    boolean nested = context.nestedLookup().getNestedMappers().get(parentField) != null;
+                    // A nested object and the objects inside it are nested fields, even above a runtime field that -nested keeps
+                    if (context.getFieldType(parentField) == null
+                        && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false
+                        && (excludeNested == false || (nested == false && context.nestedLookup().getNestedParent(parentField) == null))) {
                         // no field type and not under a subobjects:false context, it must be an object field
-                        String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
+                        String type = nested ? "nested" : "object";
+                        if (types.length > 0) {
+                            boolean typeMatches = false;
+                            for (String t : types) {
+                                if (t.equals(type)) {
+                                    typeMatches = true;
+                                    break;
+                                }
+                            }
+                            if (typeMatches == false) {
+                                dotIndex = parentField.lastIndexOf('.');
+                                continue;
+                            }
+                        }
+                        // A synthesized object may have no backing ObjectMapper, e.g. for a dotted leaf under a root-level
+                        // subobjects:false mapping. It is reported as a plain object nonetheless, so it must carry the
+                        // same passthrough status as one, unless prefix properties identify it as an auto-flattened
+                        // passthrough object in a strict columnar index.
+                        Boolean isPassthrough = context.getMappingLookup().isPassthrough(parentField);
+                        if (isPassthrough == null && "object".equals(type)) {
+                            isPassthrough = false;
+                        }
                         IndexFieldCapabilities fieldCap = new IndexFieldCapabilities(
                             parentField,
                             type,
@@ -262,9 +342,12 @@ class FieldCapabilitiesFetcher {
                             false,
                             false,
                             null,
+                            isPassthrough,
                             Map.of(),
                             null,
                             TextFieldMapper.Defaults.POSITION_INCREMENT_GAP,
+                            false,
+                            false,
                             false
                         );
                         responseMap.put(parentField, fieldCap);
@@ -280,6 +363,20 @@ class FieldCapabilitiesFetcher {
     private static Set<String> configuredAnalyzerNames(SearchExecutionContext context) {
         return context.getIndexSettings().getSettings().getGroups(AnalysisRegistry.INDEX_ANALYSIS_ANALYZER).keySet();
     }
+
+    /**
+     * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
+     * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}. It ends with
+     * {@link #RUNTIME_FIELD_HASH_MARKER}, so it never equals the key of a node before
+     * {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}, whose response for the same mapping does not flag runtime fields and
+     * leaves a runtime field named under a nested object out of {@code -nested}.
+     */
+    static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
+        return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_HASH_MARKER;
+    }
+
+    private static final String RUNTIME_FIELD_HASH_MARKER = "+runtime";
 
     /**
      * Fixed-size digest of the configured analyzer names for the dedup hash. Names are sorted and length-prefixed so
@@ -333,21 +430,36 @@ class FieldCapabilitiesFetcher {
         return false;
     }
 
+    private CircuitBreaker requestBreaker() {
+        return indicesService.getCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST);
+    }
+
     private static boolean canMatchShard(
         ShardId shardId,
         QueryBuilder indexFilter,
         long nowInMillis,
-        SearchExecutionContext searchExecutionContext
+        SearchExecutionContext searchExecutionContext,
+        CircuitBreaker breaker
     ) {
         assert alwaysMatches(indexFilter) == false : "should not be called for always matching [" + indexFilter + "]";
         assert nowInMillis != 0L;
-        ShardSearchRequest searchRequest = new ShardSearchRequest(shardId, nowInMillis, AliasFilter.EMPTY);
+        ShardSearchRequest searchRequest = new ShardSearchRequest(
+            shardId,
+            nowInMillis,
+            AliasFilter.EMPTY,
+            null,
+            SplitShardCountSummary.IRRELEVANT
+        );
         searchRequest.source(new SearchSourceBuilder().query(indexFilter));
+        // With a breaker, the source of a wrapper query in the filter is checked against it while the rewrite parses it.
+        SearchExecutionContext context = new SearchExecutionContext(searchExecutionContext, breaker);
         try {
-            return SearchService.queryStillMatchesAfterRewrite(searchRequest, searchExecutionContext);
+            return SearchService.queryStillMatchesAfterRewrite(searchRequest, context);
         } catch (Exception e) {
             // treat as if shard is still a potential match
             return true;
+        } finally {
+            context.releaseQueryConstructionMemory();
         }
     }
 
@@ -378,7 +490,8 @@ class FieldCapabilitiesFetcher {
             Predicate<MappedFieldType> next = switch (filter) {
                 case "+metadata" -> ft -> context.isMetadataField(ft.name());
                 case "-metadata" -> ft -> context.isMetadataField(ft.name()) == false;
-                case "-nested" -> ft -> context.nestedLookup().getNestedParent(ft.name()) == null;
+                // A runtime field is defined at the root of the mapping, so one named under a nested object is not a nested field
+                case "-nested" -> ft -> context.isRuntimeField(ft.name(), ft) || context.nestedLookup().getNestedParent(ft.name()) == null;
                 case "-multifield" -> ft -> context.isMultiField(ft.name()) == false;
                 default -> throw new IllegalArgumentException("Unknown field caps filter [" + filter + "]");
             };

@@ -424,11 +424,12 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
+        // Close before the caller listener. A multi-search starts its next item from that listener.
         queryInterceptor.wrapAndRun(
             ActionListener.releaseBefore(coordination, listener),
             () -> new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest),
             (l, captureContextBuilder) -> ActionListener.run(
-                l,
+                l.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
                 inner -> executeRequest(
                     (SearchTask) task,
                     searchRequest,

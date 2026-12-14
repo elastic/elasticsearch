@@ -26,6 +26,26 @@ import java.util.Arrays;
  * least {@code minEntriesToReject}, is rejected when its score reaches {@code minScoreToReject}. Otherwise nothing is
  * concluded.
  *
+ * <p>For example, take 8 chunks and one probe drawn from each. The row "matches" counts the chunks whose bounds contain
+ * the probe, the chunk it came from included. The bounds are shown uncut. When the bounds do not overlap, a probe
+ * matches only its own chunk:
+ * <pre>
+ * chunk    0         1         2         ...  7
+ * bounds   100..199  200..299  300..399  ...  800..899
+ * probe    150       250       350       ...  850
+ * matches  1         1         1         ...  1          score 8 / (8 * 8) = 0.125
+ * </pre>
+ * When they overlap, a probe matches every chunk:
+ * <pre>
+ * chunk    0         1         2         ...  7
+ * bounds   100..900  110..910  120..920  ...  170..970
+ * probe    500       501       502       ...  507
+ * matches  8         8         8         ...  8          score 64 / (8 * 8) = 1.0
+ * </pre>
+ * A lower score means that a stored value lies within fewer chunk ranges, so a query for it can skip more chunks. The
+ * score only measures that. The verdict compares it with the thresholds, and with the defaults the first column is
+ * kept and the second rejected.
+ *
  * @param sampleSize         the most values the score is averaged over. A column with no more entries than this is
  *                           scored by all of them
  * @param minEntriesToKeep   the fewest entries a region is kept for

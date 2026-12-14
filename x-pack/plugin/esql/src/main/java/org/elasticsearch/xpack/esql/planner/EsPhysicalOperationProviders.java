@@ -70,6 +70,7 @@ import org.elasticsearch.index.search.NestedHelper;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
@@ -1051,13 +1052,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
 
         @Override
-        public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
+        public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, @Nullable SortFieldRange queryRange) throws IOException {
             Optional<SortAndFormats> sort = buildSort(sorts);
-            if (matchesAllDocs && sort.isPresent()) {
+            if (queryRange != null && sort.isPresent()) {
                 LongValuesComparatorSource.maybeMarkAsMatchTail(
                     ctx.getIndexSettings().getIndexSortConfig(),
                     ctx.getMappingLookup(),
-                    sort.get().sort
+                    sort.get().sort,
+                    queryRange
                 );
             }
             return sort;

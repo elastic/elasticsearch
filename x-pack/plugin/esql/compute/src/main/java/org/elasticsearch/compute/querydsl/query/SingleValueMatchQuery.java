@@ -156,6 +156,10 @@ public final class SingleValueMatchQuery extends Query {
         return warningsTarget.source();
     }
 
+    public String fieldName() {
+        return fieldData.getFieldName();
+    }
+
     @Override
     public String toString(String field) {
         StringBuilder builder = new StringBuilder("single_value_match(");

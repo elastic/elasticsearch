@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.stream.LongStream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
@@ -133,6 +134,28 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
         assertThat(timestamps(INDEX + "," + otherIndex, "SORT @timestamp ASC | LIMIT " + limit), equalTo(expectedTimestamps(docs, limit)));
     }
 
+    /**
+     * A logsdb index, which has a doc values skipper on {@code @timestamp}, as it is part of the index sort. The match tail of a range
+     * needs the skipper to find the end of the range. A logsdb index has the data stream timestamp mapper, so it rejects a document
+     * without a timestamp or with several.
+     */
+    private void createLogsdbIndex() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(INDEX)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "logsdb")
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put("index.sort.field", "@timestamp")
+                        .put("index.sort.order", "desc")
+                )
+                .setMapping("@timestamp", "type=date", "id", "type=integer")
+        );
+    }
+
     private void createSingleShardIndex() {
         assertAcked(
             client().admin()
@@ -146,6 +169,80 @@ public class EsqlAscTimestampSortOnDescIndexSortIT extends AbstractEsqlIntegTest
                         .put("index.sort.order", "desc")
                 )
                 .setMapping("@timestamp", "type=date", "id", "type=integer")
+        );
+    }
+
+    /**
+     * A range on the timestamp, with a bound or two. The documents are in several segments that are bigger than a block of the
+     * skipper, and some are deleted, so the end of the range is found in the middle of a segment.
+     */
+    public void testAscSortWithRange() throws IOException {
+        createLogsdbIndex();
+        int segments = randomIntBetween(1, 3);
+        List<Long> timestamps = new ArrayList<>();
+        int id = 0;
+        for (int segment = 0; segment < segments; segment++) {
+            BulkRequestBuilder bulk = client().prepareBulk();
+            int docs = randomIntBetween(9_000, 14_000);
+            for (int i = 0; i < docs; i++, id++) {
+                long timestamp = 1_000_000L + randomIntBetween(0, 40_000) * 1000L;
+                bulk.add(client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id, "@timestamp", timestamp)));
+                timestamps.add(timestamp);
+            }
+            assertNoFailures(bulk.get());
+            client().admin().indices().prepareRefresh(INDEX).get();
+        }
+        BulkRequestBuilder deletes = client().prepareBulk();
+        for (int doc = 0; doc < id; doc++) {
+            if (randomInt(9) == 0) {
+                deletes.add(client().prepareDelete(INDEX, Integer.toString(doc)));
+                timestamps.set(doc, null);
+            }
+        }
+        assertNoFailures(deletes.get());
+        client().admin().indices().prepareRefresh(INDEX).get();
+
+        long lower = 1_000_000L + randomIntBetween(0, 40_000) * 1000L;
+        long upper = lower + randomIntBetween(0, 40_000) * 1000L;
+        int limit = randomIntBetween(1, 20);
+        String where = switch (randomIntBetween(0, 2)) {
+            case 0 -> "@timestamp >= TO_DATETIME(" + lower + ")";
+            case 1 -> "@timestamp < TO_DATETIME(" + upper + ")";
+            default -> "@timestamp >= TO_DATETIME(" + lower + ") AND @timestamp < TO_DATETIME(" + upper + ")";
+        };
+        List<Long> expected = timestamps.stream()
+            .filter(t -> t != null)
+            .filter(t -> where.contains(">=") == false || t >= lower)
+            .filter(t -> where.contains("<") == false || t < upper)
+            .sorted()
+            .limit(limit)
+            .toList();
+        assertThat(where, timestamps("WHERE " + where + " | SORT @timestamp ASC | LIMIT " + limit), equalTo(expected));
+    }
+
+    /**
+     * A filter on another field removes the oldest documents of the range, so the end of the range does not hold the top rows. The
+     * documents are 1000 ms apart and the newest have the largest ids.
+     */
+    public void testAscSortWithRangeAndAnotherFilter() throws IOException {
+        createLogsdbIndex();
+        int docs = 15_000;
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int id = 0; id < docs; id++) {
+            bulk.add(
+                client().prepareIndex(INDEX).setId(Integer.toString(id)).setSource(Map.of("id", id, "@timestamp", 1_000_000L + id * 1000L))
+            );
+        }
+        assertNoFailures(bulk.get());
+        client().admin().indices().prepareRefresh(INDEX).get();
+        assertNoFailures(client().admin().indices().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+
+        int limit = randomIntBetween(1, 20);
+        int firstId = 9_000;
+        assertThat(
+            // A bound that some documents fail, because ES|QL drops a bound that every document passes
+            timestamps("WHERE @timestamp >= TO_DATETIME(1100000) AND id >= " + firstId + " | SORT @timestamp ASC | LIMIT " + limit),
+            equalTo(LongStream.range(firstId, firstId + limit).map(id -> 1_000_000L + id * 1000L).boxed().toList())
         );
     }
 

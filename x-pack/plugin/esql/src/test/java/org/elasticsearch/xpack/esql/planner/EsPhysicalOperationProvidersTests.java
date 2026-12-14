@@ -41,6 +41,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -88,6 +89,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
+import org.elasticsearch.xpack.esql.core.querydsl.query.RangeQuery;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -97,9 +99,11 @@ import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -705,7 +709,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             Set<Integer> read = new HashSet<>();
             IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, read));
             assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
-            TopNResult result = runAscTimestampTopN(mapperService, searcher, partitioning, 1, limit);
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, partitioning, 1, limit, null);
             assertThat(result.rows(), equalTo(limit));
             docsRead[0] = read.size();
         });
@@ -745,7 +749,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             Set<Integer> docsRead = new HashSet<>();
             IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
             assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
-            TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.DOC, taskConcurrency, limit);
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.DOC, taskConcurrency, limit, null);
             assertThat("the segment is split", result.totalSlices(), greaterThan(1));
             // The index is sorted by descending timestamp, so the oldest documents are the last ones. One operator takes every
             // slice, with one collector. If an earlier range collected the tail too, the collector would hold the tail twice, so
@@ -757,6 +761,55 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         });
     }
 
+    /**
+     * The documents that match a range on the sort field are the first ones of the segment, and the oldest of them are at the end
+     * of that range, in the middle of the segment. Only the end of the range is read.
+     */
+    public void testAscTimestampSortWithRangeReadsOnlyEndOfRange() throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build(),
+            timestampMapping(true)
+        );
+        int numDocs = between(10 * SKIPPER_BLOCK, 20 * SKIPPER_BLOCK);
+        int matching = between(2 * SKIPPER_BLOCK, numDocs - SKIPPER_BLOCK);
+        int limit = between(1, 10);
+        // The documents are 1000 ms apart and the newest are first, so the first documents match
+        long lowestMatching = timestampOfDoc(matching - 1, numDocs);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < numDocs; i++) {
+                long timestamp = timestampOfDoc(i, numDocs);
+                Document doc = new Document();
+                doc.add(new LongPoint("@timestamp", timestamp));
+                doc.add(SortedNumericDocValuesField.indexedField("@timestamp", timestamp));
+                iw.addDocument(doc);
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            Set<Integer> docsRead = new HashSet<>();
+            IndexSearcher searcher = new IndexSearcher(new TimestampReadCountingReader(reader, docsRead));
+            assertThat(searcher.getIndexReader().leaves().size(), equalTo(1));
+            // The query that ES|QL pushes for WHERE @timestamp >= x: the range and a check that the value is single
+            QueryBuilder filter = new SingleValueQuery(
+                new RangeQuery(Source.EMPTY, "@timestamp", lowestMatching, true, null, false, ZoneOffset.UTC),
+                "@timestamp",
+                false
+            ).toQueryBuilder();
+            TopNResult result = runAscTimestampTopN(mapperService, searcher, DataPartitioning.SHARD, 1, limit, filter);
+            List<Integer> expected = IntStream.range(matching - limit, matching).boxed().toList();
+            assertThat(result.docs().stream().sorted().toList(), equalTo(expected));
+            assertThat(result.rows(), equalTo(limit));
+            // The block of the bound that only some documents match, and the documents before it
+            assertThat(docsRead.size(), lessThanOrEqualTo(limit + 1 + 2 * SKIPPER_BLOCK + 100));
+        });
+    }
+
+    /** The skipper of a numeric field has one block for this many documents. */
+    private static final int SKIPPER_BLOCK = 4096;
+
+    private static long timestampOfDoc(int doc, int numDocs) {
+        return 1_000_000_000_000L + (numDocs - 1 - doc) * 1000L;
+    }
+
     private record TopNResult(int rows, List<Integer> docs, int totalSlices) {}
 
     private TopNResult runAscTimestampTopN(
@@ -764,12 +817,13 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         IndexSearcher searcher,
         DataPartitioning partitioning,
         int taskConcurrency,
-        int limit
+        int limit,
+        @Nullable QueryBuilder filter
     ) throws IOException {
         var shardContext = new EsPhysicalOperationProviders.DefaultShardContext(
             0,
             new NoOpReleasable(),
-            createSearchExecutionContext(mapperService, searcher),
+            new EsqlSearchExecutionContext(createSearchExecutionContext(mapperService, searcher), QueryWarnings.EMIT),
             AliasFilter.EMPTY
         );
         var provider = new EsPhysicalOperationProviders(
@@ -783,8 +837,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
         var factory = new LuceneTopNSourceOperator.Factory(
             new IndexedByShardIdFromSingleton<>(shardContext),
-            // The query ES|QL builds when there is no filter
-            provider.querySupplier((QueryBuilder) null),
+            provider.querySupplier(filter),
             partitioning,
             LuceneSourceOperator.Factory::autoStrategy,
             taskConcurrency,

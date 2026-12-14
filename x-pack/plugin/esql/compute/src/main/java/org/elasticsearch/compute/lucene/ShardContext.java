@@ -10,12 +10,14 @@ package org.elasticsearch.compute.lucene;
 import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.search.stats.ShardSearchStats;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
 
@@ -44,10 +46,11 @@ public interface ShardContext extends RefCounted {
     Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) throws IOException;
 
     /**
-     * Like {@link #buildSort(List)}, but when {@code matchesAllDocs} is true the sort may use optimizations that are only
-     * correct for a query that matches every document.
+     * Like {@link #buildSort(List)}, but when {@code queryRange} is not {@code null} the sort may use optimizations that are only
+     * correct for a query that matches exactly the documents that have a value in that range on the sort field, see
+     * {@link SortFieldRange#exact}.
      */
-    default Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, boolean matchesAllDocs) throws IOException {
+    default Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts, @Nullable SortFieldRange queryRange) throws IOException {
         return buildSort(sorts);
     }
 

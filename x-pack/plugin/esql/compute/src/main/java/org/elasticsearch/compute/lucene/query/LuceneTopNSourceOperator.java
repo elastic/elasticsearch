@@ -21,7 +21,6 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.LeafCollector;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
@@ -32,6 +31,7 @@ import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.TopFieldCollectorManager;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.compute.data.DocBlock;
@@ -46,9 +46,11 @@ import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.compute.querydsl.query.SingleValueMatchQuery;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.lucene.queries.SortFieldRange;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
@@ -138,6 +140,20 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The values on the timestamp field of the documents that the query matches, if it matches exactly the documents with a value in
+     * that range. A check that the timestamp has one value is not a filter, because the sort reads only segments where every
+     * document has one.
+     */
+    @Nullable
+    static SortFieldRange timestampRange(Query query) {
+        return SortFieldRange.exact(
+            query,
+            DataStream.TIMESTAMP_FIELD_NAME,
+            q -> q instanceof SingleValueMatchQuery singleValue && singleValue.fieldName().equals(DataStream.TIMESTAMP_FIELD_NAME)
+        );
     }
 
     public static class Factory extends LuceneOperator.Factory {
@@ -423,7 +439,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                     perShardCollector = perShardCollectorProvider.newPerShardCollector(
                         scorer.shardContext(),
                         boundResolution != null,
-                        LuceneSourceOperator.Factory.unwrapQuery(scorer.weight().getQuery()) instanceof MatchAllDocsQuery
+                        timestampRange(scorer.weight().getQuery())
                     );
                     skipCurrentShard = cannotBeatBound(scorer.shardContext());
                 }
@@ -977,14 +993,16 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
          *                    collector remembers it when it can
          */
         PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom) throws IOException {
-            return newPerShardCollector(context, shareBottom, false);
+            return newPerShardCollector(context, shareBottom, null);
         }
 
         /**
-         * @param matchesAllDocs whether the query matches every document, which lets the sort read only the end of a segment
+         * @param queryRange the values on the timestamp field of the documents that the query matches, if it matches exactly the
+         *                   documents with a value in that range, which lets the sort read only the end of a segment
          */
-        PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom, boolean matchesAllDocs) throws IOException {
-            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts, matchesAllDocs);
+        PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom, @Nullable SortFieldRange queryRange)
+            throws IOException {
+            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts, queryRange);
             if (sortAndFormats.isEmpty()) {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }

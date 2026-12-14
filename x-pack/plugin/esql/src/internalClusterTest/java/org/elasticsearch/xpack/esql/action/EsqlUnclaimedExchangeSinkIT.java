@@ -10,14 +10,17 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.compute.operator.exchange.ExchangeService.DrainSummary;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -31,6 +34,7 @@ import org.junit.After;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -54,6 +58,8 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
     static final TimeValue INACTIVE_SINKS_INTERVAL = TimeValue.timeValueMinutes(10);
 
     private static final String QUERY = "FROM test | STATS SUM(pause_me)";
+    /** The action of the compute group task, see {@code ComputeService#createGroupTask}. */
+    private static final String GROUP_TASK_ACTION = "esql_compute_group";
 
     private String coordinator;
     private String dataNode;
@@ -123,8 +129,17 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
      * there to finish the sink.
      */
     enum CancelPoint {
-        /** The reply to the open is held until the cancellation is in place, with partial results, so the group task is next. */
+        /**
+         * The reply to the open is held until the cancellation is in place, with partial results, so the group task is next. Where
+         * the group task exists before the open, as on the external path, the reply is held until that task is cancelled too, so
+         * that the data node request cannot be sent.
+         */
         BEFORE_GROUP_TASK,
+        /**
+         * As {@link #BEFORE_GROUP_TASK}, with the ban held on the coordinator, so the group task is not cancelled with the query. The
+         * data node request is then sent, and the sink ends through the exchange.
+         */
+        BEFORE_GROUP_TASK_WITHOUT_BAN,
         /** The reply to the open is held until the cancellation is in place, without partial results, so the compute request is next. */
         BEFORE_DATA_REQUEST,
         /** The compute request is held on the coordinator, after it was registered as a child request, until the target has the ban. */
@@ -162,9 +177,9 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
 
     /**
      * As {@link #assertCancelledQueryRemovesSink(CancelPoint, Client, MockTransportService, Map, String, EsqlQueryRequest)}. With
-     * {@code drained}, the targets also close admission once the exchange is open there, and the assertion covers their drain: it
-     * waits for the exchange and completes once the sink is removed. Only for exchanges that a drain waits for, see
-     * {@link ExchangeService#closeAdmission}.
+     * {@code drained}, the targets also close admission once the exchange is open there, and the assertion covers their drain: that
+     * of a target that holds a sink waits for the exchange, and all complete once the sink is removed. Only for exchanges that a drain
+     * waits for, see {@link ExchangeService#closeAdmission}.
      */
     static void assertCancelledQueryRemovesSink(
         CancelPoint cancelPoint,
@@ -175,16 +190,33 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
         EsqlQueryRequest request,
         boolean drained
     ) throws Exception {
+        assertCancelledQueryRemovesSink(cancelPoint, client, coordinator, targets, computeAction, request, drained, 1);
+    }
+
+    /**
+     * As {@link #assertCancelledQueryRemovesSink(CancelPoint, Client, MockTransportService, Map, String, EsqlQueryRequest, boolean)},
+     * cancelling once {@code opens} exchanges are open on the targets.
+     */
+    static void assertCancelledQueryRemovesSink(
+        CancelPoint cancelPoint,
+        Client client,
+        MockTransportService coordinator,
+        Map<MockTransportService, ExchangeService> targets,
+        String computeAction,
+        EsqlQueryRequest request,
+        boolean drained,
+        int opens
+    ) throws Exception {
         boolean allowPartialResults = switch (cancelPoint) {
             // only a query with partial results creates a group task
-            case BEFORE_GROUP_TASK -> true;
+            case BEFORE_GROUP_TASK, BEFORE_GROUP_TASK_WITHOUT_BAN -> true;
             case BEFORE_DATA_REQUEST -> false;
             case DATA_REQUEST_BANNED -> randomBoolean();
         };
         AtomicInteger computeRequestsOnTargets = countRequests(targets.keySet(), computeAction);
 
         // the sink exists once the reply to the open is ready
-        CountDownLatch sinkOpened = new CountDownLatch(1);
+        CountDownLatch sinkOpened = new CountDownLatch(opens);
         SubscribableListener<Void> releaseOpenReply = new SubscribableListener<>();
         holdReplies(targets.keySet(), ExchangeService.OPEN_EXCHANGE_ACTION_NAME, sinkOpened, releaseOpenReply);
         if (cancelPoint == CancelPoint.DATA_REQUEST_BANNED) {
@@ -200,6 +232,23 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             holdReplies(List.of(coordinator), DriverTaskRunner.ACTION_NAME, new CountDownLatch(1), releaseDriverReplies);
         } else {
             releaseDriverReplies.onResponse(null);
+        }
+
+        // without it the ban reaches the coordinator while its driver runs, and cancels the group task too
+        SubscribableListener<Void> releaseBan = new SubscribableListener<>();
+        if (cancelPoint == CancelPoint.BEFORE_GROUP_TASK_WITHOUT_BAN) {
+            coordinator.addRequestHandlingBehavior(
+                TaskCancellationService.BAN_PARENT_ACTION_NAME,
+                (handler, banRequest, channel, task) -> releaseBan.addListener(ActionListener.running(() -> {
+                    try {
+                        handler.messageReceived(banRequest, channel, task);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }))
+            );
+        } else {
+            releaseBan.onResponse(null);
         }
 
         CountDownLatch computeRequestHeld = new CountDownLatch(1);
@@ -229,10 +278,17 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
                 assertBusy(() -> assertThat(driverRequests.get(), greaterThan(0)));
             }
             assertFalse("the sink is there before the query is cancelled", targets.values().stream().allMatch(ExchangeService::isEmpty));
-            List<SubscribableListener<Void>> drains = drained
-                ? targets.values().stream().map(ExchangeService::closeAdmission).toList()
-                : List.of();
-            assertFalse("the admitted exchange holds the drain back", drains.stream().anyMatch(SubscribableListener::isDone));
+            Map<ExchangeService, SubscribableListener<DrainSummary>> drains = new HashMap<>();
+            if (drained) {
+                targets.values().forEach(exchanges -> drains.put(exchanges, exchanges.closeAdmission()));
+            }
+            // a target that the open did not go to has nothing to wait for
+            drains.forEach(
+                (exchanges, drain) -> assertFalse(
+                    "the admitted exchange holds the drain back",
+                    exchanges.isEmpty() == false && drain.isDone()
+                )
+            );
 
             CancellableTask queryTask = coordinator.getTaskManager()
                 .getCancellableTasks()
@@ -242,11 +298,42 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
                 .findFirst()
                 .orElseThrow();
             TaskId queryTaskId = new TaskId(coordinator.getLocalNode().getId(), queryTask.getId());
-            client.admin().cluster().prepareCancelTasks().setTargetTaskId(queryTaskId).get();
+            // completes once the bans are in place, so later where the ban is held
+            ActionFuture<ListTasksResponse> cancelled = client.admin()
+                .cluster()
+                .prepareCancelTasks()
+                .setTargetTaskId(queryTaskId)
+                .execute();
+            if (cancelPoint != CancelPoint.BEFORE_GROUP_TASK_WITHOUT_BAN) {
+                cancelled.actionGet(30, TimeUnit.SECONDS);
+            }
             assertBusy(() -> assertTrue(queryTask.isCancelled()));
             switch (cancelPoint) {
                 case BEFORE_GROUP_TASK -> {
                     assertBusy(() -> assertTrue(coordinator.getTaskManager().getBannedTaskIds().contains(queryTaskId)));
+                    // vacuous where the group task comes after the open
+                    assertBusy(
+                        () -> assertTrue(
+                            coordinator.getTaskManager()
+                                .getCancellableTasks()
+                                .values()
+                                .stream()
+                                .filter(t -> GROUP_TASK_ACTION.equals(t.getAction()))
+                                .allMatch(CancellableTask::isCancelled)
+                        )
+                    );
+                    releaseOpenReply.onResponse(null);
+                }
+                case BEFORE_GROUP_TASK_WITHOUT_BAN -> {
+                    assertTrue(
+                        "the ban is held, so the group task is not cancelled",
+                        coordinator.getTaskManager()
+                            .getCancellableTasks()
+                            .values()
+                            .stream()
+                            .filter(t -> GROUP_TASK_ACTION.equals(t.getAction()))
+                            .noneMatch(CancellableTask::isCancelled)
+                    );
                     releaseOpenReply.onResponse(null);
                 }
                 case BEFORE_DATA_REQUEST -> releaseOpenReply.onResponse(null);
@@ -265,13 +352,20 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             // Within the assertBusy timeout, far less than the inactive-sink interval. The target answers the request that removes the
             // sink before it removes it, hence the wait.
             assertBusy(() -> targets.values().forEach(exchanges -> assertTrue(exchanges.toString(), exchanges.isEmpty())));
-            drains.forEach(ESTestCase::safeAwait);
-            assertThat("no compute request runs on a target", computeRequestsOnTargets.get(), equalTo(0));
+            drains.values().forEach(ESTestCase::safeAwait);
+            if (cancelPoint == CancelPoint.BEFORE_GROUP_TASK_WITHOUT_BAN) {
+                assertBusy(() -> assertThat("the data node request was sent", computeRequestsOnTargets.get(), equalTo(opens)));
+                releaseBan.onResponse(null);
+                cancelled.actionGet(30, TimeUnit.SECONDS);
+            } else {
+                assertThat("no compute request runs on a target", computeRequestsOnTargets.get(), equalTo(0));
+            }
         } finally {
             // A failed assertion must not leave anything held: the query could not end, and the teardown would hang or fail on top.
             releaseOpenReply.onResponse(null);
             releaseDriverReplies.onResponse(null);
             releaseComputeRequest.countDown();
+            releaseBan.onResponse(null);
         }
         Exception e = expectThrows(Exception.class, () -> query.actionGet(30, TimeUnit.SECONDS));
         assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));

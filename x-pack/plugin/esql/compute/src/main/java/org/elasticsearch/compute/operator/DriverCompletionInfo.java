@@ -63,6 +63,7 @@ import static org.elasticsearch.compute.operator.DriverStatus.ESQL_DRIVER_NANOS;
  * @param searchLoad The search load charged for this work, by the drivers and by other compute tasks such as parallel
  *                   workers, the part of it the threads spent on CPU, and the time the query waited on the nodes of this
  *                   work with tasks queued and none running.
+ * @param peakMemoryBytes The most memory the query held at once on one of the nodes of this work.
  * @param driverProfiles {@link DriverProfile}s from each driver. These are fairly cheap to build but
  *                          not free so this will be empty if the {@code profile} option was not set in
  *                          the request.
@@ -96,6 +97,7 @@ public record DriverCompletionInfo(
     long cpuNanos,
     long driverNanos,
     SearchLoadMetrics searchLoad,
+    long peakMemoryBytes,
     List<DriverProfile> driverProfiles,
     List<PlanProfile> planProfiles,
     Map<String, List<Map<String, Object>>> capturedSourceMetadata,
@@ -120,6 +122,7 @@ public record DriverCompletionInfo(
         0,
         0,
         SearchLoadMetrics.EMPTY,
+        0L,
         List.of(),
         List.of(),
         Map.of(),
@@ -148,11 +151,40 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             driverProfiles,
             planProfiles,
             capturedSourceMetadata,
             partial,
             false,
+            warnings
+        );
+    }
+
+    /**
+     * Returns a copy whose peak memory is at least {@code peakMemoryBytes}.
+     */
+    public DriverCompletionInfo withPeakMemory(long peakMemoryBytes) {
+        if (peakMemoryBytes <= this.peakMemoryBytes) {
+            return this;
+        }
+        return new DriverCompletionInfo(
+            documentsFound,
+            valuesLoaded,
+            rowsEmitted,
+            bytesRead,
+            externalBytesRead,
+            readNanos,
+            readCpuNanos,
+            cpuNanos,
+            driverNanos,
+            searchLoad,
+            peakMemoryBytes,
+            driverProfiles,
+            planProfiles,
+            capturedSourceMetadata,
+            partial,
+            approximationApplied,
             warnings
         );
     }
@@ -176,6 +208,7 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             driverProfiles.stream().map(p -> p.withPhase(phase, phaseKind)).toList(),
             planProfiles.stream().map(p -> p.withPhase(phase, phaseKind)).toList(),
             capturedSourceMetadata,
@@ -208,6 +241,7 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             driverProfiles,
             planProfiles,
             capturedSourceMetadata,
@@ -235,6 +269,7 @@ public record DriverCompletionInfo(
      *                          sort builders, etc.) before drivers were dispatched. Added to the
      *                          aggregate {@code bytesRead}.
      * @param queryLoad The load of the compute outside its drivers, and its waiting
+     * @param peakMemoryBytes The most memory the query held at once on this node
      */
     public static DriverCompletionInfo includingProfiles(
         List<Driver> drivers,
@@ -246,6 +281,7 @@ public record DriverCompletionInfo(
         PlanTimeProfile planTimeProfile,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximationApplied,
         @Nullable String planJson,
         @Nullable String logicalPlanJson
@@ -288,6 +324,7 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             collectedProfiles,
             List.of(
                 new PlanProfile(description, clusterName, nodeName, planTree, logicalPlanTree, planTimeProfile, planJson, logicalPlanJson)
@@ -307,11 +344,13 @@ public record DriverCompletionInfo(
      *                          sort builders, etc.) before drivers were dispatched. Added to the
      *                          aggregate {@code bytesRead}.
      * @param queryLoad The load of the compute outside its drivers, and its waiting
+     * @param peakMemoryBytes The most memory the query held at once on this node
      */
     public static DriverCompletionInfo excludingProfiles(
         List<Driver> drivers,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximationApplied
     ) {
         long documentsFound = 0;
@@ -351,6 +390,7 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             List.of(),
             List.of(),
             collectCapturedSourceMetadata(drivers),
@@ -434,6 +474,7 @@ public record DriverCompletionInfo(
     private static final TransportVersion SEARCH_LOAD_REPORT = TransportVersion.fromName("search_load_report");
     /** Gates {@link #externalBytesRead} here and the profile's {@code bytes_scanned} that is taken from it. */
     public static final TransportVersion ESQL_EXTERNAL_BYTES_SCANNED = TransportVersion.fromName("esql_external_bytes_scanned");
+    private static final TransportVersion SEARCH_PEAK_MEMORY = TransportVersion.fromName("search_peak_memory");
 
     public static DriverCompletionInfo readFrom(StreamInput in, ThreadContext threadContext) throws IOException {
         long documentsFound = in.readVLong();
@@ -494,6 +535,7 @@ public record DriverCompletionInfo(
         long externalBytesRead = in.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)
             ? in.readVLong()
             : externalBytesReadFromProfiles(driverProfiles);
+        long peakMemoryBytes = in.getTransportVersion().supports(SEARCH_PEAK_MEMORY) ? in.readVLong() : 0;
         return new DriverCompletionInfo(
             documentsFound,
             valuesLoaded,
@@ -505,6 +547,7 @@ public record DriverCompletionInfo(
             cpuNanos,
             driverNanos,
             searchLoad,
+            peakMemoryBytes,
             driverProfiles,
             planProfiles,
             captured,
@@ -562,6 +605,9 @@ public record DriverCompletionInfo(
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_BYTES_SCANNED)) {
             out.writeVLong(externalBytesRead);
         }
+        if (out.getTransportVersion().supports(SEARCH_PEAK_MEMORY)) {
+            out.writeVLong(peakMemoryBytes);
+        }
     }
 
     public static class Accumulator {
@@ -575,6 +621,7 @@ public record DriverCompletionInfo(
         private long cpuNanos;
         private long driverNanos;
         private SearchLoadMetrics searchLoad = SearchLoadMetrics.EMPTY;
+        private long peakMemoryBytes;
         private final List<DriverProfile> driverProfiles = new ArrayList<>();
         private final List<PlanProfile> planProfiles = new ArrayList<>();
         private final Map<String, List<Map<String, Object>>> capturedSourceMetadata = new HashMap<>();
@@ -593,6 +640,7 @@ public record DriverCompletionInfo(
             this.cpuNanos += info.cpuNanos;
             this.driverNanos += info.driverNanos;
             this.searchLoad = searchLoad.merge(info.searchLoad);
+            this.peakMemoryBytes = Math.max(peakMemoryBytes, info.peakMemoryBytes);
             this.driverProfiles.addAll(info.driverProfiles);
             this.planProfiles.addAll(info.planProfiles);
             mergeCapturedSourceMetadata(capturedSourceMetadata, info.capturedSourceMetadata);
@@ -613,6 +661,7 @@ public record DriverCompletionInfo(
                 cpuNanos,
                 driverNanos,
                 searchLoad,
+                peakMemoryBytes,
                 driverProfiles,
                 planProfiles,
                 capturedSourceMetadata.isEmpty() ? Map.of() : new HashMap<>(capturedSourceMetadata),
@@ -634,6 +683,7 @@ public record DriverCompletionInfo(
         private final AtomicLong cpuNanos = new AtomicLong();
         private final AtomicLong driverNanos = new AtomicLong();
         private final AtomicReference<SearchLoadMetrics> searchLoad = new AtomicReference<>(SearchLoadMetrics.EMPTY);
+        private final AtomicLong peakMemoryBytes = new AtomicLong();
         private final List<DriverProfile> collectedProfiles = Collections.synchronizedList(new ArrayList<>());
         private final List<PlanProfile> planProfiles = Collections.synchronizedList(new ArrayList<>());
         private final Map<String, List<Map<String, Object>>> capturedSourceMetadata = new HashMap<>();
@@ -652,6 +702,7 @@ public record DriverCompletionInfo(
             this.cpuNanos.addAndGet(info.cpuNanos);
             this.driverNanos.addAndGet(info.driverNanos);
             this.searchLoad.accumulateAndGet(info.searchLoad, SearchLoadMetrics::merge);
+            this.peakMemoryBytes.accumulateAndGet(info.peakMemoryBytes, Math::max);
             this.collectedProfiles.addAll(info.driverProfiles);
             this.planProfiles.addAll(info.planProfiles);
             synchronized (capturedSourceMetadata) {
@@ -701,6 +752,7 @@ public record DriverCompletionInfo(
                 cpuNanos.get(),
                 driverNanos.get(),
                 searchLoad.get(),
+                peakMemoryBytes.get(),
                 collectedProfiles,
                 planProfiles,
                 snapshot,

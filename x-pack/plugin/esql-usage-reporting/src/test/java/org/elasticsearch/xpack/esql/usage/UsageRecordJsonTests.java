@@ -115,4 +115,20 @@ public class UsageRecordJsonTests extends ESTestCase {
         assertThat(json.get("usage_timestamp"), equalTo("2026-11-23T10:00:00.000Z"));
         assertThat(json.get("creation_timestamp"), equalTo("2026-11-23T10:00:01.500Z"));
     }
+
+    /** The wire format needs the Cloud values, so a local identity (the store's) must never be serialized by mistake. */
+    public void testALocalIdentityIsNotSerialized() {
+        UsageRecord local = new UsageRecord(
+            "id",
+            DRAIN_TIME,
+            CREATION_TIME,
+            UsageTypes.EXTERNAL_SOURCES_CPU,
+            5,
+            300,
+            Map.of(),
+            null,
+            SourceIdentity.local("node-1")
+        );
+        expectThrows(AssertionError.class, () -> UsageRecordJson.toJson(List.of(local)));
+    }
 }

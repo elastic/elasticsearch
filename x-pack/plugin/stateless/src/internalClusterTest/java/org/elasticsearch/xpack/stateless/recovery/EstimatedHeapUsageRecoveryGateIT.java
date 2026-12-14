@@ -41,6 +41,7 @@ import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
+import org.elasticsearch.xpack.stateless.allocation.AbstractEstimatedHeapAllocationDecider;
 import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider;
 import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor;
 import org.elasticsearch.xpack.stateless.memory.ShardsMappingSizeCollector;
@@ -88,7 +89,11 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             // Publish memory metrics quickly so the master's view catches up fast.
             .put(ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING.getKey(), TimeValue.timeValueMillis(10))
             // Tests refresh ClusterInfo explicitly.
-            .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1));
+            .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1))
+            .put(
+                AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL.getKey(),
+                TimeValue.ZERO
+            );
     }
 
     public void testDefersRecoveriesUntilEstimateDropsBelowWatermark() throws Exception {
@@ -438,7 +443,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
                     "reroute for node A remaining above the high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * for nodes [" + nodeAId + "], triggering reroute"
+                    "estimated heap usages for nodes [" + nodeAId + "] remain above the high watermark *, retrying reroute"
                 )
             );
             blocked = refreshClusterInfo();

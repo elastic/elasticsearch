@@ -346,6 +346,81 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     }
 
     /**
+     * Sends one export whose data points partly fall outside the time range of every backing index: a day before the
+     * {@code look_back_time} or a day after the {@code look_ahead_time} of the single backing index of a freshly created stream.
+     * Past backing index creation is disabled by default, so no index is created for them either.
+     *
+     * <p>On the doc path each out-of-range data point is a bulk item of its own that fails with a timestamp error and is
+     * redirected to the failure store, while the rest of the export is indexed. The ESCF path must do the same, rather than
+     * failing the whole export because some rows of its pre-built batch could not be routed.
+     */
+    public void testTimestampsOutsideOfEveryBackingIndex() throws Exception {
+        MetricSpec spec = randomMetricSpec("metric.out_of_range", true);
+        List<AttributeShape> shapes = List.copyOf(EnumSet.allOf(AttributeShape.class));
+        List<KeyValue> resourceAttributes = randomAttributes(randomAttributeSchema("test.resource", shapes));
+        List<KeyValue> scopeAttributes = randomAttributes(randomAttributeSchema("test.scope", shapes));
+        List<KeyValue> dataPointAttributes = randomAttributes(randomAttributeSchema("test.datapoint", shapes));
+
+        long nowNanos = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis());
+        long inRangeEnd = nowNanos - TimeUnit.MINUTES.toNanos(2);
+        long tooOld = nowNanos - TimeUnit.DAYS.toNanos(1);
+        long tooNew = nowNanos + TimeUnit.DAYS.toNanos(1);
+        List<Long> timestampList = new ArrayList<>();
+        int numInRange = randomIntBetween(1, 10);
+        for (int t = 0; t < numInRange; t++) {
+            timestampList.add(inRangeEnd - TimeUnit.SECONDS.toNanos(5L * t));
+        }
+        int numOutOfRange = randomIntBetween(1, 3);
+        for (int t = 0; t < numOutOfRange; t++) {
+            long base = randomBoolean() ? tooOld : tooNew;
+            timestampList.add(base + TimeUnit.SECONDS.toNanos(5L * t));
+        }
+        Collections.shuffle(timestampList, random());
+        long[] timestamps = timestampList.stream().mapToLong(Long::longValue).toArray();
+        logger.info("metric {}, [{}] in-range and [{}] out-of-range timestamps", spec, numInRange, numOutOfRange);
+
+        createDataStreams(randomIntBetween(1, 3), false);
+        Map<String, ExportResult> results = new HashMap<>();
+        int escfBatchesBefore = countEscfBatches();
+        for (String dataset : List.of(DOCMODE_DATASET, ESCF_DATASET)) {
+            boolean escf = dataset.equals(ESCF_DATASET);
+            setMetricsBatchIndexing(escf);
+            if (escf) {
+                assertThat("no doc-mode export may be written as an ESCF batch", countEscfBatches(), equalTo(escfBatchesBefore));
+            }
+            Metric metric = buildMetric(spec, List.of(dataPointAttributes), timestamps, 0);
+            ResourceMetrics resourceMetrics = buildResourceMetrics(dataset, resourceAttributes, scopeAttributes, metric);
+            results.put(dataset, sendProto(ExportMetricsServiceRequest.newBuilder().addResourceMetrics(resourceMetrics).build()));
+        }
+        assertThat("the ESCF export must have been written as an ESCF batch", countEscfBatches() - escfBatchesBefore, equalTo(1));
+        ExportResult docmodeResult = results.get(DOCMODE_DATASET).withEscfNames();
+        ExportResult escfResult = results.get(ESCF_DATASET);
+        logger.info("export results: doc mode {}, ESCF {}", docmodeResult, escfResult);
+        assertThat("the doc-mode export must succeed partially: " + docmodeResult, docmodeResult.status(), equalTo(200));
+        assertThat(
+            "the doc-mode export must reject the out-of-range data points: " + docmodeResult,
+            docmodeResult.rejectedDataPoints(),
+            equalTo((long) numOutOfRange)
+        );
+        assertThat("OTLP responses must match", escfResult, equalTo(docmodeResult));
+
+        refreshAll();
+        assertStreamsMatch(DOCMODE_STREAM, ESCF_STREAM);
+        assertThat(
+            "the doc-mode failure store must hold the out-of-range data points",
+            failureStoreDocCount(DOCMODE_STREAM),
+            equalTo(numOutOfRange)
+        );
+        assertThat("failure store doc counts must match", failureStoreDocCount(ESCF_STREAM), equalTo(failureStoreDocCount(DOCMODE_STREAM)));
+    }
+
+    private static int failureStoreDocCount(String dataStream) throws IOException {
+        assertOK(client().performRequest(new Request("POST", dataStream + "::failures/_refresh")));
+        ObjectPath response = ObjectPath.createFromResponse(client().performRequest(new Request("GET", dataStream + "::failures/_count")));
+        return response.evaluate("count");
+    }
+
+    /**
      * Sends identical OTLP payloads (differentiated only by {@code data_stream.dataset} resource attribute)
      * through {@code sender} to a doc-mode stream and an ESCF-enabled stream, then verifies:
      * <ol>

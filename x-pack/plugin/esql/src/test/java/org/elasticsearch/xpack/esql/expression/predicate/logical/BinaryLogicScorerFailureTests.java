@@ -105,12 +105,12 @@ public class BinaryLogicScorerFailureTests extends AbstractRuntimeSearchEvaluato
      */
     public void testNullSideAddsNothing() {
         ReferenceAttribute vector = new ReferenceAttribute(Source.EMPTY, "vector", DataType.DENSE_VECTOR);
-        Knn knn = new Knn(Source.EMPTY, vector, new Literal(Source.EMPTY, List.of(1.0f, 0.0f), DataType.DENSE_VECTOR), null);
-        assertTrue("expected a runtime search, not a pushed-down query", knn.isRuntimeSearch());
-        boolean knnOnLeft = randomBoolean();
-        Expression other = new Knn(Source.EMPTY, vector, new Literal(Source.EMPTY, List.of(1.0f, 0.0f, 0.0f), DataType.DENSE_VECTOR), null);
-        Expression left = knnOnLeft ? knn : other;
-        Expression right = knnOnLeft ? other : knn;
+        Knn twoDimKnn = new Knn(Source.EMPTY, vector, new Literal(Source.EMPTY, List.of(1.0f, 0.0f), DataType.DENSE_VECTOR), null);
+        assertTrue("expected a runtime search, not a pushed-down query", twoDimKnn.isRuntimeSearch());
+        Knn threeDimKnn = new Knn(Source.EMPTY, vector, new Literal(Source.EMPTY, List.of(1.0f, 0.0f, 0.0f), DataType.DENSE_VECTOR), null);
+        boolean twoDimOnLeft = randomBoolean();
+        Expression left = twoDimOnLeft ? twoDimKnn : threeDimKnn;
+        Expression right = twoDimOnLeft ? threeDimKnn : twoDimKnn;
         BinaryLogic logic = randomBoolean() ? new And(Source.EMPTY, left, right) : new Or(Source.EMPTY, left, right);
 
         ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(logic, EmptyIndexedByShardId.instance(), toEvaluator());

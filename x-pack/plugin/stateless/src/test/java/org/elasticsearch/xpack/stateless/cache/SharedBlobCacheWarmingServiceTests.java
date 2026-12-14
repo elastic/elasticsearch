@@ -4079,6 +4079,19 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     public void testMergeWarmingSchedulesOneTaskPerRegion() throws IOException {
+        assertMergeWarmingSchedulesOneTaskPerRegion(
+            primaryTerm -> new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(primaryTerm, 1))
+        );
+    }
+
+    /**
+     * Files of a merged segment can be stored in a {@link MergeBlob}: warming them for a merge must not assume the blob is {@link BccBlob}
+     */
+    public void testMergeWarmingSchedulesOneTaskPerRegionForMergeBlob() throws IOException {
+        assertMergeWarmingSchedulesOneTaskPerRegion(primaryTerm -> new MergeBlob(MergeBlob.blobName(StringHelper.randomId()), primaryTerm));
+    }
+
+    private void assertMergeWarmingSchedulesOneTaskPerRegion(LongFunction<Blob> blobSupplier) throws IOException {
         var primaryTerm = 1;
         var warmingTasks = new ArrayList<AbstractWarmingTask>();
         try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
@@ -4125,9 +4138,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var segmentCommitInfo = new SegmentCommitInfo(segmentInfo, 0, 0, -1L, -1L, -1L, new byte[16]);
 
             int regionCount = randomIntBetween(2, 5);
-            var blobName = BccBlob.blobNameFromGeneration(1);
-            var blobFile = new BccBlob(blobName, new PrimaryTermAndGeneration(primaryTerm, 1));
-            var blobLocation = new BlobLocation(blobFile, 0, (long) regionCount * fakeNode.sharedCacheService.getRegionSize());
+            var blobLocation = new BlobLocation(
+                blobSupplier.apply(primaryTerm),
+                0,
+                (long) regionCount * fakeNode.sharedCacheService.getRegionSize()
+            );
             var mergeWarmFuture = new PlainActionFuture<Void>();
             fakeNode.warmingService.warmCacheMerge(
                 "test-merge",

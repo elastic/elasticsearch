@@ -68,7 +68,6 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
-import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.features.NodeFeature;
@@ -85,7 +84,6 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IntOrLongMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.test.XContentTestUtils;
-import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
 import org.elasticsearch.xcontent.DeprecationHandler;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -100,10 +98,8 @@ import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
-import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.internal.AssumptionViolatedException;
-import org.junit.rules.RuleChain;
 import org.junit.rules.TestRule;
 import org.junit.runners.model.Statement;
 
@@ -111,8 +107,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -295,15 +289,10 @@ public abstract class ESRestTestCase extends ESTestCase {
     static boolean clusterUnavailable;
 
     /**
-     * Whether {@code test-clusters} is on the classpath. It is missing in Gradle-based tests.
+     * Whether {@code test-clusters} is on the classpath. It is missing when the cluster is started outside the test JVM, such as by
+     * the Gradle {@code yaml-rest-test} and {@code java-rest-test} plugins, which pass its address in {@code tests.rest.cluster}.
      */
     private static final boolean TEST_CLUSTERS_AVAILABLE = isTestClustersAvailable();
-
-    /**
-     * The clusters this suite runs against, gathered from its {@code @ClassRule} fields before any test runs. Used by
-     * {@link #clusterDeadRule} to check whether a node has died after a test failure.
-     */
-    static List<?> testClusters = List.of();
 
     private static boolean isTestClustersAvailable() {
         try {
@@ -315,81 +304,24 @@ public abstract class ESRestTestCase extends ESTestCase {
     }
 
     /**
-     * Gathers the suite's {@link ElasticsearchCluster} instances so {@link #clusterDeadRule} can check them for dead nodes.
+     * Fails the suite if {@code test-clusters} is missing from the classpath without the cluster having been started elsewhere,
+     * rather than letting {@link #clusterDeadRule} silently skip its dead node check.
      */
-    @ClassRule
-    public static final TestRule gatherClustersRule = (base, description) -> new Statement() {
-        @Override
-        public void evaluate() throws Throwable {
-            testClusters = TEST_CLUSTERS_AVAILABLE ? gatherClusters(description.getTestClass()) : List.of();
-            try {
-                base.evaluate();
-            } finally {
-                testClusters = List.of();
-            }
-        }
-    };
-
-    /**
-     * Collects the clusters a suite runs against from its {@code @ClassRule} fields, looking inside any {@link RuleChain} those
-     * fields hold.
-     */
-    private static List<ElasticsearchCluster> gatherClusters(Class<?> testClass) {
-        List<ElasticsearchCluster> clusters = new ArrayList<>();
-        // stop at ESRestTestCase, since everything above it is test framework infrastructure that never declares clusters
-        for (Class<?> cls = testClass; ESRestTestCase.class.isAssignableFrom(cls); cls = cls.getSuperclass()) {
-            for (Object rule : classRules(cls)) {
-                collectClusters(rule, clusters);
-            }
-        }
-        return clusters;
-    }
-
-    private static void collectClusters(Object rule, List<ElasticsearchCluster> clusters) {
-        if (rule instanceof ElasticsearchCluster cluster) {
-            clusters.add(cluster);
-        } else if (rule instanceof RuleChain chain) {
-            for (Object chained : chainedRules(chain)) {
-                collectClusters(chained, clusters);
-            }
-        }
+    @BeforeClass
+    public static void checkTestClustersOrExternalCluster() {
+        checkTestClustersOrExternalCluster(TEST_CLUSTERS_AVAILABLE, System.getProperty("tests.rest.cluster"));
     }
 
     /**
-     * Returns the values of the {@code @ClassRule} fields {@code cls} declares. Those fields have to be opened up first: a rule
-     * field is usually public, but some suites declare one in a package private class, which puts it out of reach from this package.
-     * JUnit opens up rule fields the same way when it collects them. Tests do not run on the module path, so there is no module
-     * boundary to open here.
+     * Without {@code test-clusters} on the classpath, a suite cannot declare a cluster, so the cluster must have been started
+     * elsewhere and named in {@code tests.rest.cluster}. There is then no node process to check, and {@link #clusterDeadRule} falls
+     * back to pinging the cluster. If {@code tests.rest.cluster} is not set either, {@code test-clusters} is missing by mistake.
      */
-    @SuppressForbidden(reason = "a @ClassRule field can be declared in a package private class, hiding it from this package")
-    private static List<Object> classRules(Class<?> cls) {
-        List<Object> rules = new ArrayList<>();
-        for (Field field : cls.getDeclaredFields()) {
-            if (field.isAnnotationPresent(ClassRule.class) == false || Modifier.isStatic(field.getModifiers()) == false) {
-                continue;
-            }
-            field.setAccessible(true);
-            try {
-                rules.add(field.get(null));
-            } catch (IllegalAccessException e) {
-                throw new AssertionError("could not read @ClassRule [" + cls.getName() + "#" + field.getName() + "]", e);
-            }
-        }
-        return rules;
-    }
-
-    /**
-     * Returns the rules a {@link RuleChain} holds, which it keeps in a private field with no accessor. Without this, a cluster that
-     * a suite chains together with other rules would be left out of the dead node check.
-     */
-    @SuppressForbidden(reason = "RuleChain exposes no accessor for the rules it holds")
-    private static List<?> chainedRules(RuleChain chain) {
-        try {
-            Field rules = RuleChain.class.getDeclaredField("rulesStartingWithInnerMost");
-            rules.setAccessible(true);
-            return (List<?>) rules.get(chain);
-        } catch (NoSuchFieldException | IllegalAccessException e) {
-            throw new AssertionError("could not read the rules of a " + RuleChain.class.getName(), e);
+    static void checkTestClustersOrExternalCluster(boolean testClustersAvailable, @Nullable String restClusterProperty) {
+        if (testClustersAvailable == false && restClusterProperty == null) {
+            throw new IllegalStateException(
+                "test-clusters is not on the classpath and [tests.rest.cluster] is not set, so there is no cluster to run against"
+            );
         }
     }
 
@@ -522,9 +454,9 @@ public abstract class ESRestTestCase extends ESTestCase {
                 throw e;
             } catch (Throwable originalFailure) {
                 // check the node processes first, since a dead node gives a far more precise diagnosis than a failed request
-                for (Object cluster : testClusters) {
+                if (TEST_CLUSTERS_AVAILABLE) {
                     try {
-                        ((ElasticsearchCluster) cluster).checkHealth();
+                        ClusterHealthChecker.checkHealth(description.getTestClass());
                     } catch (IOException e) {
                         throw markClusterUnavailable(e, originalFailure);
                     }

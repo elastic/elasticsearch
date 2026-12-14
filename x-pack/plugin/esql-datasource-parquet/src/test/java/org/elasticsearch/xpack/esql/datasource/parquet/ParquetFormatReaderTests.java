@@ -747,18 +747,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
         for (int i = 0; i < 1_000; i++) {
             leaves.append("optional int64 leaf_with_a_long_enough_name_to_cross_a_charge_batch_").append(i).append(";\n");
         }
-        MessageType schema = MessageTypeParser.parseMessageType("""
-            message test_schema {
-              required int64 id;
-              optional group answers (LIST) {
-                repeated group list {
-                  optional group element {
-            %s
-                  }
-                }
-              }
-            }
-            """.formatted(leaves));
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message test_schema { required int64 id; optional group answers (LIST) { repeated group list { optional group element { "
+                + leaves
+                + " } } } }"
+        );
         byte[] data = createParquetFile(schema, factory -> {
             Group g = factory.newGroup();
             g.add("id", 1L);

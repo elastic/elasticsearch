@@ -11,9 +11,12 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.index.mapper.flattened.ExtractFlattenedSubfieldConfig;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.query.TermQuery;
@@ -24,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyRead;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -38,6 +42,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class LowerMapValueReadsTests extends ESTestCase {
@@ -61,10 +66,42 @@ public class LowerMapValueReadsTests extends ESTestCase {
     public void testLoweredFormIsWrittenAsTheRead() {
         FlattenedKeyRead lowered = as(FlattenedKeyRead.lower(read(field("attrs"), "host.name")), FlattenedKeyRead.class);
         assertThat(lowered.getWriteableName(), equalTo(MapValueRead.ENTRY.name));
+        Expression received = SerializationTestUtils.serializeDeserialize(
+            lowered,
+            PlanStreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(Expression.class)
+        );
+        MapValueRead read = as(received, MapValueRead.class);
+        assertThat(read.path(), equalTo("host.name"));
+        assertThat(as(read.map(), FieldAttribute.class).name(), equalTo("attrs"));
     }
 
     /**
-     * A value that is no field of an index, such as one that a {@code LOOKUP JOIN} or a {@code STATS} made, has no index to read
+     * Where the key is not loaded from the index, the lowered form is evaluated as the read it stands for: a key that the value
+     * lacks is {@code null} without a warning. A {@code FIELD_EXTRACT} of the same key warns.
+     */
+    public void testLoweredFormEvaluatesAsTheRead() {
+        Literal map = new Literal(Source.EMPTY, new BytesRef("{\"host\":\"a\"}"), DataType.FLATTENED);
+        assertThat(new FlattenedKeyRead(Source.EMPTY, map, key("host")).fold(FoldContext.small()), equalTo(new BytesRef("a")));
+        assertThat(new FlattenedKeyRead(Source.EMPTY, map, key("port")).fold(FoldContext.small()), nullValue());
+        // No warning up to here, or the test would have to expect it as it does for the next line
+        assertThat(new FieldExtract(Source.EMPTY, map, key("port")).fold(FoldContext.small()), nullValue());
+        assertWarnings(
+            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
+            "Line -1:-1: java.lang.IllegalArgumentException: path [port] does not exist"
+        );
+    }
+
+    /**
+     * A field that the index of a shard lacks is replaced by a {@code null} of its type, and the key of that is {@code null}.
+     */
+    public void testLoweredFormOverAMissingField() {
+        Literal missing = new Literal(Source.EMPTY, null, DataType.FLATTENED);
+        assertThat(new FlattenedKeyRead(Source.EMPTY, missing, key("host")).fold(FoldContext.small()), nullValue());
+    }
+
+    /**
+     * A value that is no field, such as a constant or the column of a {@code STATS} or a {@code RENAME}, has no index to read
      * the key from.
      */
     public void testKeepsAReadFromAnotherValue() {
@@ -104,7 +141,6 @@ public class LowerMapValueReadsTests extends ESTestCase {
      * What the lowering is for: the key is loaded without the rest of the field.
      */
     public void testLoweredReadIsLoadedAsAKey() {
-        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
         FieldAttribute attrs = field("attrs");
         FlattenedKeyRead lowered = as(FlattenedKeyRead.lower(read(attrs, "host.name")), FlattenedKeyRead.class);
         SearchStats stats = new EsqlTestUtils.TestSearchStats();
@@ -118,13 +154,18 @@ public class LowerMapValueReadsTests extends ESTestCase {
      * And a comparison with it is a query on the key.
      */
     public void testComparisonWithLoweredReadIsAQueryOnTheKey() {
-        assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
         Expression lowered = FlattenedKeyRead.lower(read(field("attrs"), "host.name"));
         Equals equals = new Equals(Source.EMPTY, lowered, Literal.keyword(Source.EMPTY, "a"));
         assertThat(
             equals.asQuery(PREDICATES, TranslatorHandler.TRANSLATOR_HANDLER),
             equalTo(new TermQuery(Source.EMPTY, "attrs.host.name", "a"))
         );
+        // The query finds candidates, and the comparison is checked again on the value of the key
+        assertThat(equals.translatable(PREDICATES), equalTo(TranslationAware.Translatable.RECHECK));
+    }
+
+    private static Literal key(String key) {
+        return Literal.keyword(Source.EMPTY, key);
     }
 
     private static MapValueRead read(Expression map, String path) {

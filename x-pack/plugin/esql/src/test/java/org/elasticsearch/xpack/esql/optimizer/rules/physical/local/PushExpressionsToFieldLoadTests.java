@@ -917,6 +917,9 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         assertNotNull("Should find an EsQueryExec", query);
         assertNotNull("the comparison should be a query on the key", query.query());
         assertThat(query.query().toString(), containsString("data.host.name"));
+        // The query finds candidates, and the comparison is checked again on the key that is loaded for them
+        assertNotNull("the comparison should be checked again", findFirst(plan, FilterExec.class));
+        assertThat(findPushedFields(plan, "data", BlockLoaderFunctionConfig.Function.EXTRACT_FLATTENED_SUBFIELD), hasSize(1));
     }
 
     /**

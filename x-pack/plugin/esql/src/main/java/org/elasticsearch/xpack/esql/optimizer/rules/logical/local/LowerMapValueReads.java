@@ -19,6 +19,9 @@ import org.elasticsearch.xpack.esql.rule.Rule;
  * <p>
  * This is done here and not on the coordinator because how a child is best read is a matter of how the map is stored, which only
  * the node that holds it knows. The plan on the wire says what is read, not how.
+ * <p>
+ * Only a read that is planned directly over the field is replaced. A read over a renamed column or over the column of a
+ * {@code LOOKUP JOIN}, and a read that the node of a lookup index gets, parse the child out of the value.
  */
 public class LowerMapValueReads extends Rule<LogicalPlan, LogicalPlan> {
 

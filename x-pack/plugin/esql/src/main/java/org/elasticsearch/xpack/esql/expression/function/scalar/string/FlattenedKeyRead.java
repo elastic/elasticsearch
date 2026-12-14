@@ -30,7 +30,7 @@ import java.util.List;
  * warning either way, unlike in a {@code FIELD_EXTRACT} that a query wrote.
  * <p>
  * Only a data node makes one, from a {@link MapValueRead} that it received, and it has no form of its own on the wire: it is
- * written as that {@link MapValueRead}.
+ * written as that {@link MapValueRead}. Its key is always a literal.
  */
 public final class FlattenedKeyRead extends FieldExtract {
 

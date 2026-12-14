@@ -36,18 +36,22 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.Param
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 
 /**
- * The read of a child from the value of a map-like column, see {@link MapLike}: what a name such as {@code attrs.host} means when
- * {@code attrs} is a map-like column and no column is named {@code attrs.host}. No query can write it, the analyzer puts it where
- * a query names a child.
+ * The read of a child from the value of a map-like column, see {@link MapLike}: the meaning of a name such as {@code attrs.host}
+ * when {@code attrs} is a map-like column and no column is named {@code attrs.host}. No query can write it.
  * <p>
  * Its result only depends on the value of the map, whatever produced that value: a field of an index, a {@code LOOKUP JOIN}, an
  * {@code ENRICH}, a {@code STATS}. A map that does not hold the child gives {@code null} without a warning, as a {@code null} map
- * does: a child that some rows lack is not an error.
+ * does: a child that some rows lack is not an error. This is what sets it apart from {@code FIELD_EXTRACT}, where a missing key
+ * is a warning.
+ * <p>
+ * A row that holds several maps, as after {@code STATS a = VALUES(attrs)}, gives {@code null} with the warning of a function
+ * that takes a single value.
  * <p>
  * How the child is read depends on the type of the map. For a {@code flattened} value it is parsed out of the value. Where the map
- * is a field of an index, a data node reads the child from the index instead, without the rest of the map, see
+ * is a field of an index and the data node that holds the index plans the read directly over that field, the child is read from the
+ * index instead, without the rest of the map, see
  * {@link org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyRead}. That is an optimization of this
- * expression and gives the same result.
+ * expression and has to give the same result.
  */
 public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -66,7 +70,7 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     public MapValueRead(Source source, Expression map, String path) {
         super(source, List.of(map));
         this.map = map;
-        this.path = path;
+        this.path = Objects.requireNonNull(path);
     }
 
     private MapValueRead(StreamInput in) throws IOException {
@@ -133,7 +137,9 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     }
 
     /**
-     * A {@code flattened} value is a JSON object with the keys of the field. The only failure is a value that is no JSON.
+     * A {@code flattened} value is a JSON object with the keys of the field: a key with dots is one key, and the value of a key is
+     * a string, or an array of strings for a key with several values. A value that is no object holds no key. The value is read up
+     * to the key, and JSON that cannot be parsed on the way there is a failure.
      */
     @Evaluator(extraName = "Flattened", warnExceptions = IllegalArgumentException.class)
     static void processFlattened(BytesRefBlock.Builder builder, BytesRef map, @Fixed String path) {

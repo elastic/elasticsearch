@@ -321,7 +321,7 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_ID_FIELD = def(9_146_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_NO_NULL_SLOTS = def(9_147_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion ID_FIELD_OWN_POSTINGS_FILES = def(9_148_0_00, Version.LUCENE_10_5_2);
-  
+
     /*
      * STOP! READ THIS FIRST! No, really,
      *        ____ _____ ___  ____  _        ____  _____    _    ____    _____ _   _ ___ ____    _____ ___ ____  ____ _____ _

@@ -776,6 +776,70 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
     }
 
     /**
+     * Across several segments, what the background filter's scorer charges on a segment is released once that segment's matches are in
+     * their bit set, before the next segment is scored. The segments are alike, so that the scorer charges as much on each, and what is
+     * in use when a segment's bit set is charged is the bit sets of the segments before it plus one scorer, however many came before.
+     */
+    public void testBackgroundFilterScorerChargeIsReleasedPerSegment() throws IOException {
+        KeywordFieldMapper.KeywordFieldType tagField = keywordField("tag");
+        // Points only, so that the background filter is a PointRangeQuery, whose scorer is charged.
+        NumberFieldType positionField = new NumberFieldType("position", NumberType.LONG, true, false);
+        // What is in use when each segment's bit set is charged, before the bit set itself is.
+        List<Long> usedWhenBitSetCharged = new ArrayList<>();
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(10)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (SignificanceLookup.BREAKER_LABEL.equals(label)) {
+                    usedWhenBitSetCharged.add(getUsed());
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        int segments = 3;
+        int docsPerSegment = 10_000;
+        IndexWriterConfig config = new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, config)) {
+            for (int s = 0; s < segments; s++) {
+                for (int i = 0; i < docsPerSegment; i++) {
+                    Document doc = new Document();
+                    doc.add(new StringField("tag", i % 2 == 0 ? "even" : "odd", Field.Store.NO));
+                    doc.add(new LongPoint("position", i));
+                    w.addDocument(doc);
+                }
+                w.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertThat(reader.leaves(), hasSize(segments));
+                long bitSetBytes = FixedBitSetCost.bytes(docsPerSegment);
+                try (AggregationContext context = newAggregationContext(reader, requestBreakerService(breaker), tagField, positionField)) {
+                    ((ContextIndexSearcher) context.searcher()).setCircuitBreaker(breaker);
+                    // Three quarters of each segment, so that the range's scorer keeps a doc id set and each bit set is dense.
+                    SignificanceLookup lookup = new SignificanceLookup(
+                        context,
+                        SamplingContext.NONE,
+                        tagField,
+                        DocValueFormat.RAW,
+                        QueryBuilders.rangeQuery("position").gte(docsPerSegment / 4)
+                    );
+                    long before = breaker.getUsed();
+                    try (BackgroundFrequencyForBytes frequencies = lookup.bytesLookup(context.bigArrays(), CardinalityUpperBound.ONE)) {
+                        assertThat(frequencies.freq(new BytesRef("even")), equalTo(segments * docsPerSegment * 3L / 8));
+                        assertThat("a bit set per segment", usedWhenBitSetCharged, hasSize(segments));
+                        long firstScorer = usedWhenBitSetCharged.get(0) - before;
+                        assertThat("the scorer is charged while the bit set is built", firstScorer, greaterThan(0L));
+                        for (int s = 1; s < segments; s++) {
+                            long scorer = usedWhenBitSetCharged.get(s) - before - s * bitSetBytes;
+                            assertThat("only one segment's scorer is charged when segment [" + s + "] is", scorer, equalTo(firstScorer));
+                        }
+                        assertThat("only the bit sets are left", breaker.getUsed() - before, equalTo(segments * bitSetBytes));
+                    }
+                    assertThat(breaker.getUsed(), equalTo(before));
+                }
+            }
+        }
+    }
+
+    /**
      * The aggregator releases the background filter's matches once it has looked up the frequencies of its buckets, so that their charge
      * is gone as soon as it is built, ahead of its release.
      */

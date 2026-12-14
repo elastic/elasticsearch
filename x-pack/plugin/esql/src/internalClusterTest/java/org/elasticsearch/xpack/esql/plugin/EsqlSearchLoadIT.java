@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.core.TimeValue;
@@ -19,6 +20,7 @@ import org.elasticsearch.index.search.stats.SearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -47,10 +49,13 @@ import java.util.function.Supplier;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -133,6 +138,42 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * The peak memory of a query is the highest peak of its nodes, not their sum.
+     */
+    public void testPeakMemoryIsTheHighestOfItsNodes() {
+        internalCluster().startMasterOnlyNode();
+        List<String> dataNodes = internalCluster().startDataOnlyNodes(2);
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        long bytes = ByteSizeValue.ofMb(1).getBytes();
+        for (int i = 0; i < dataNodes.size(); i++) {
+            assertAcked(
+                prepareCreate("peak-" + i).setSettings(indexSettings(1, 0).put("index.routing.allocation.require._name", dataNodes.get(i)))
+                    .setMapping("v", "type=long")
+            );
+            prepareIndex("peak-" + i).setSource("v", i).get();
+        }
+        ensureGreen("peak-*");
+        indicesAdmin().prepareRefresh("peak-*").get();
+        List<MockSearchService> searchServices = dataNodes.stream()
+            .map(node -> (MockSearchService) internalCluster().getInstance(SearchService.class, node))
+            .toList();
+        // each node's search context charges the query's breaker on that node
+        searchServices.forEach(service -> service.setOnCreateSearchContext(context -> {
+            if (context.indexShard().shardId().getIndexName().startsWith("peak-")) {
+                context.getSearchExecutionContext().addCircuitBreakerMemory(bytes, "test");
+            }
+        }));
+        try (
+            var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest("FROM peak-* | STATS c = COUNT(*)"))
+                .actionGet()
+        ) {
+            assertThat(response.peakMemoryBytes(), allOf(greaterThanOrEqualTo(bytes), lessThan(2 * bytes)));
+        } finally {
+            searchServices.forEach(service -> service.setOnCreateSearchContext(context -> {}));
+        }
+    }
+
+    /**
      * Like {@link #testDataNodeTasksChargeTheShardsTheyRead}, with the fetch phase: the drivers that load the fetched
      * columns on the data node, and the fetch request that opens the shards for them on the search pool, charge the
      * shards they read too.
@@ -185,6 +226,8 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
                 assertThat(response.searchLoad().loadNanos(), greaterThan(0L));
                 assertThat(response.searchLoad().cpuNanos(), lessThanOrEqualTo(response.searchLoad().loadNanos()));
                 reported += response.searchLoad().loadNanos();
+                // the drivers allocate their pages through the query's breaker
+                assertThat(response.peakMemoryBytes(), greaterThan(0L));
             }
         }
 

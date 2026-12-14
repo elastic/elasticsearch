@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -89,6 +90,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryTask;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -96,6 +98,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
@@ -395,6 +398,12 @@ public class ComputeService {
     private final ExternalWorkerReadiness externalWorkerReadiness;
     private final BatchIndexingEnabled batchIndexingEnabled;
     private final EscfBulkService escfBulkService;
+    /**
+     * {@link ExternalSourceSettings#MAX_QUERY_CPU_TIME} in nanoseconds, tracked live, or {@code -1} for no cap. A node reads it for
+     * itself: a data node enforces the cap on its own execution CPU with the value of its own cluster settings, which every node
+     * of a cluster agrees on once a settings update is applied.
+     */
+    private volatile long maxQueryCpuNanos = -1;
 
     @SuppressWarnings("this-escape")
     public ComputeService(
@@ -438,6 +447,13 @@ public class ComputeService {
             .initializeAndWatch(
                 GROK_WATCHDOG_MAX_EXECUTION_TIME,
                 timeValue -> grokMatcherWatchdog.set(MatcherWatchdog.newInstance(timeValue.millis()))
+            );
+        // Seeded from the node settings when federation is unregistered (the key is unknown to ClusterSettings then) and watched
+        // otherwise, like the other dynamic external-source settings.
+        this.clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(
+                ExternalSourceSettings.MAX_QUERY_CPU_TIME,
+                cap -> maxQueryCpuNanos = cap.nanos() > 0 ? cap.nanos() : -1
             );
         this.dataNodeComputeHandler = new DataNodeComputeHandler(
             this,
@@ -578,6 +594,7 @@ public class ComputeService {
         EsqlExecutionInfo execInfo,
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
+        TransportVersion plannedFor,
         ActionListener<PhysicalPlan> listener
     ) {
         ActionListener.run(listener, l -> {
@@ -601,7 +618,7 @@ public class ComputeService {
                     FormatReader.NO_LIMIT,
                     discoveryMemory(run),
                     configuration.pragmas().taskConcurrency(clusterService.getSettings()),
-                    minTransportVersion(),
+                    plannedFor,
                     false,
                     requestPagedListing(
                         plan,
@@ -610,6 +627,7 @@ public class ComputeService {
                         clusterService.localNode(),
                         formatReaderRegistry
                     ),
+                    ExternalDistributionStrategy.hasReducingOperator(plan),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
@@ -618,8 +636,10 @@ public class ComputeService {
                                 coalesceSplits(stampReducingContinuations(plan, result.plan()), () -> externalCoalesceFloor(configuration))
                             );
                         } catch (TaskCancelledException e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             l.onFailure(e);
                         } catch (Exception e) {
+                            SplitDiscoveryPhase.closeContinuations(result.plan());
                             LOGGER.warn("split discovery failed for external source", e);
                             l.onFailure(e);
                         }
@@ -716,6 +736,19 @@ public class ComputeService {
      */
     private DiscoveryNodes externalWorkers() {
         return externalWorkerReadiness.readyNodes(clusterService.state().nodes());
+    }
+
+    /** The eligible external workers of the current cluster state that may be given splits now, for a walk that ran out of them. */
+    List<DiscoveryNode> readyExternalWorkers() {
+        return NodeEligibilityStrategy.EXTERNAL_WORKER_NODES.eligibleNodes(externalWorkers());
+    }
+
+    /**
+     * Waits until {@code satisfied} holds, for a walk of external splits that ran out of workers; see
+     * {@link ExternalWorkerReadiness#awaitEligibleWorker}, whose handle it returns.
+     */
+    Runnable awaitExternalWorker(BooleanSupplier satisfied, CancellableTask task, String what, ActionListener<Void> listener) {
+        return externalWorkerReadiness.awaitEligibleWorker(satisfied, task, what, listener);
     }
 
     /**
@@ -1116,8 +1149,12 @@ public class ComputeService {
         return () -> warnIndexCoordinatorOnce(localNode, alreadyWarned);
     }
 
-    /** Bundles the (possibly rewritten) plan produced by split discovery with the splits collected from it. */
-    record CollectedSplits(PhysicalPlan plan, List<ExternalSplit> splits) {}
+    /**
+     * Bundles the (possibly rewritten) plan produced by split discovery with the splits collected from it.
+     *
+     * @param plannedFor the minimum transport version the splits were shaped for: a worker below it is not given them
+     */
+    record CollectedSplits(PhysicalPlan plan, List<ExternalSplit> splits, TransportVersion plannedFor) {}
 
     record ExternalDistributionResult(PhysicalPlan plan, ExternalDistributionPlan distributionPlan, List<ExternalSplit> coordinatorSplits) {
         boolean isDistributed() {
@@ -1135,17 +1172,18 @@ public class ComputeService {
         EsqlExecutionInfo execInfo,
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
+        TransportVersion plannedFor,
         ActionListener<CollectedSplits> listener
     ) {
         List<ExternalSplit> splits = new ArrayList<>();
         plan.forEachDown(ExternalSourceExec.class, exec -> splits.addAll(exec.splits()));
         if (splits.isEmpty() == false) {
-            listener.onResponse(new CollectedSplits(dropCopiedListingState(plan), splits));
+            listener.onResponse(new CollectedSplits(dropCopiedListingState(plan), splits, plannedFor));
             return;
         }
         if (canSkipSplitDiscovery(plan, formatReaderRegistry)) {
             recordExternalWarmAggregates(execInfo, plan);
-            listener.onResponse(new CollectedSplits(plan, splits));
+            listener.onResponse(new CollectedSplits(plan, splits, plannedFor));
             return;
         }
         discoverSplitsFromFragmentsAsync(
@@ -1164,13 +1202,14 @@ public class ComputeService {
                 formatReaderRegistry
             ),
             ExternalDistributionStrategy.hasReducingOperator(plan),
+            plannedFor,
             ActionListener.wrap(rewritten -> {
                 if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);
                 }
-                listener.onResponse(new CollectedSplits(rewritten, splits));
+                listener.onResponse(new CollectedSplits(rewritten, splits, plannedFor));
             }, listener::onFailure)
         );
     }
@@ -1375,6 +1414,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        TransportVersion plannedFor,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1409,6 +1449,7 @@ public class ComputeService {
             taskConcurrency,
             pagedListing,
             reducingScan,
+            plannedFor,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1426,6 +1467,7 @@ public class ComputeService {
         int taskConcurrency,
         boolean pagedListing,
         boolean reducingScan,
+        TransportVersion plannedFor,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1437,6 +1479,7 @@ public class ComputeService {
         try {
             chargeRelationFileCount(work.guarded().relation(), run);
         } catch (Exception e) {
+            closeSettledContinuations(settled);
             listener.onFailure(e);
             return;
         }
@@ -1450,9 +1493,10 @@ public class ComputeService {
                 work.guarded().rowLimit(),
                 discoveryMemory(run),
                 taskConcurrency,
-                minTransportVersion(),
+                plannedFor,
                 work.guarded().filteredLimit(),
                 pagedListing,
+                reducingScan,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
@@ -1464,6 +1508,8 @@ public class ComputeService {
                         }
                         recordExternalScanStats(execInfo, result);
                     } catch (Exception e) {
+                        SplitDiscoveryPhase.closeContinuations(result.plan());
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                         return;
                     }
@@ -1479,16 +1525,29 @@ public class ComputeService {
                         taskConcurrency,
                         pagedListing,
                         reducingScan,
+                        plannedFor,
                         ioExecutor,
                         listener
                     );
                     try {
                         ioExecutor.execute(next);
                     } catch (EsRejectedExecutionException e) {
+                        closeSettledContinuations(settled);
                         listener.onFailure(e);
                     }
-                }, listener::onFailure)
+                }, e -> {
+                    closeSettledContinuations(settled);
+                    listener.onFailure(e);
+                })
             );
+        }
+    }
+
+    private static void closeSettledContinuations(Map<FragmentExec, List<SettledListing>> settled) {
+        for (List<SettledListing> entries : settled.values()) {
+            for (SettledListing entry : entries) {
+                SplitDiscoveryPhase.closeContinuation(entry.listingContinuation());
+            }
         }
     }
 
@@ -1772,6 +1831,7 @@ public class ComputeService {
         // preserve the empty context into runCompute. Same pattern as ExternalSourceResolver.
         ActionListener<CollectedSplits> afterDiscovery = restoreContextOnCompletion(ActionListener.wrap(collected -> {
             if (completeIfStopped(execInfo, collected.plan(), configuration, exchangeSinkSupplier, releasing)) {
+                SplitDiscoveryPhase.closeContinuations(collected.plan());
                 return;
             }
             // The discovery clock stops here: a wait for a worker below is not object-store time.
@@ -1795,7 +1855,10 @@ public class ComputeService {
                     placement,
                     maxResultSize
                 ),
-                releasing
+                ActionListener.wrap(ignored -> {}, e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
@@ -1817,12 +1880,15 @@ public class ComputeService {
                 () -> allExternalWorkersJoining(clusterService.state().nodes(), ready) == false,
                 rootTask,
                 "distributing [" + collected.splits().size() + "] external splits, session [" + sessionId + "]",
-                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), releasing::onFailure)
+                ActionListener.wrap(ignored -> runAfterDiscovery.accept(System.nanoTime() - discoveryEnd), e -> {
+                    SplitDiscoveryPhase.closeContinuations(collected.plan());
+                    releasing.onFailure(e);
+                })
             );
         }, releasing::onFailure), threadPool.getThreadContext());
         // Skip-path: no footer/probe scheduling. SEARCH inbound stays inline (sync-fast).
         if (operatorFactoryRegistry == null) {
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), minTransportVersion()));
             return;
         }
         startPhase2OrSkip(physicalPlan, configuration, execInfo, rootTask::isCancelled, run, afterDiscovery);
@@ -1841,13 +1907,15 @@ public class ComputeService {
         ExternalPlanningReservation.Run run,
         ActionListener<CollectedSplits> afterDiscovery
     ) {
+        // read once, so that every split of the query is shaped for the version the dispatch then holds workers to
+        final TransportVersion plannedFor = minTransportVersion();
         if (execInfo != null && execInfo.isStopped()) {
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), plannedFor));
             return;
         }
         if (canSkipSplitDiscovery(physicalPlan, formatReaderRegistry)) {
             recordExternalWarmAggregates(execInfo, physicalPlan);
-            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of()));
+            afterDiscovery.onResponse(new CollectedSplits(physicalPlan, List.of(), plannedFor));
             return;
         }
         startSplitDiscovery(
@@ -1856,8 +1924,20 @@ public class ComputeService {
             execInfo,
             isCancelled,
             run,
+            plannedFor,
             afterDiscovery.delegateFailureAndWrap(
-                (l, splitPlan) -> collectExternalSplitsAsync(splitPlan, configuration, execInfo, isCancelled, run, l)
+                (l, splitPlan) -> collectExternalSplitsAsync(
+                    splitPlan,
+                    configuration,
+                    execInfo,
+                    isCancelled,
+                    run,
+                    plannedFor,
+                    ActionListener.wrap(l::onResponse, e -> {
+                        SplitDiscoveryPhase.closeContinuations(splitPlan);
+                        l.onFailure(e);
+                    })
+                )
             )
         );
     }
@@ -1938,6 +2018,7 @@ public class ComputeService {
                 execInfo.queryProfile().addSplitDiscoveryNanos(System.nanoTime() - splitDiscoveryStart);
             }
         } catch (Exception e) {
+            SplitDiscoveryPhase.closeContinuations(collected.plan());
             listener.onFailure(e);
             return;
         }
@@ -1996,13 +2077,17 @@ public class ComputeService {
                 new QueryLoad()
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
-            try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.map(completionInfo -> {
+            final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
+            try (var computeListener = new ComputeListener(cancelQueryOnFailure, ActionListener.runBefore(listener, () -> {
+                Releasables.close(trackedCpu.get());
+            }).map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
                 if (exchangeSinkSupplier == null) {
-                    failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                    failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 }
                 return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }), execInfo::addFailedWork)) {
+                trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
                 runCompute(
                     rootTask,
                     computeContext,
@@ -2028,6 +2113,7 @@ public class ComputeService {
                 coordinatorPlan,
                 resolvedPlan,
                 distributionResult.distributionPlan(),
+                collected.plannedFor(),
                 collectedPages,
                 execInfo,
                 profileQualifier,
@@ -2065,7 +2151,7 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
-                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 execInfo.markEndQuery();
             }
             l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
@@ -2233,6 +2319,7 @@ public class ComputeService {
         PhysicalPlan coordinatorPlan,
         PhysicalPlan resolvedPlan,
         ExternalDistributionPlan distributionPlan,
+        TransportVersion plannedFor,
         List<Page> collectedPages,
         EsqlExecutionInfo execInfo,
         String profileQualifier,
@@ -2243,7 +2330,13 @@ public class ComputeService {
     ) {
         List<Attribute> outputAttributes = resolvedPlan.output();
         var exchangeSource = new ExchangeSourceHandler(configuration.pragmas().exchangeBufferSize(), searchExecutor);
-        listener = ActionListener.runBefore(listener, () -> exchangeService.removeExchangeSourceHandler(sessionId));
+        // what every group and the drivers of this node report to is what the cap on the CPU of the query adds up while this runs
+        final AtomicReference<Releasable> trackedCpu = new AtomicReference<>();
+        listener = ActionListener.runBefore(listener, () -> {
+            exchangeService.removeExchangeSourceHandler(sessionId);
+            // closed once the phase is over: its CPU stays in the query, and the execution info stops holding the compute listener
+            Releasables.close(trackedCpu.get());
+        });
         exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
         try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.delegateFailureAndWrap((l, completionInfo) -> {
             if (exchangeSinkSupplier == null) {
@@ -2278,6 +2371,7 @@ public class ComputeService {
                 planTimeProfile,
                 computeListener.acquireCompute()
             );
+            trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
             // Dispatch to each data node with its assigned splits
             dataNodeComputeHandler.startExternalComputeOnDataNodes(
                 sessionId,
@@ -2286,6 +2380,7 @@ public class ComputeService {
                 configuration,
                 dataNodePlan,
                 distributionPlan,
+                plannedFor,
                 exchangeSource,
                 cancelQueryOnFailure,
                 computeListener
@@ -2489,14 +2584,21 @@ public class ComputeService {
     /**
      * Runs {@link #failIfAllShardsFailed} unless this query already streamed rows to the client. Streaming roots never fill
      * {@code collectedPages}; an empty list would otherwise look like "no results" and fail a query that already published rows.
+     * A query that fails here reports {@code completionInfo} as the work it did, see {@link EsqlExecutionInfo#addFailedWork}.
      */
     static void failIfAllShardsFailedUnlessStreamed(
         EsqlExecutionInfo execInfo,
         List<Page> collectedPages,
-        @Nullable PageStreamPublisher streamPublisher
+        @Nullable PageStreamPublisher streamPublisher,
+        DriverCompletionInfo completionInfo
     ) {
         if (streamPublisher == null || streamPublisher.rowsPublished() == 0) {
-            failIfAllShardsFailed(execInfo, collectedPages);
+            try {
+                failIfAllShardsFailed(execInfo, collectedPages);
+            } catch (Exception e) {
+                execInfo.addFailedWork(completionInfo);
+                throw e;
+            }
         }
     }
 
@@ -2624,6 +2726,10 @@ public class ComputeService {
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
+            // the cap reads the CPU from the status of the drivers, which a pragma must not be able to postpone
+            final Configuration driversConfiguration = cpuCapNanos(context, readsExternal) > 0
+                ? context.configuration().withStatusIntervalAtMostDefault()
+                : context.configuration();
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2631,7 +2737,7 @@ public class ComputeService {
                 queryBigArrays,
                 queryBlockFactory,
                 clusterService.getSettings(),
-                context.configuration(),
+                driversConfiguration,
                 context.exchangeSourceSupplier(),
                 context.exchangeSinkSupplier(),
                 enrichLookupService,
@@ -2777,10 +2883,9 @@ public class ComputeService {
                 hookExecInfo = asyncTask.executionInfo();
                 registeredStopHooks = new ArrayList<>(drivers.size());
                 for (Driver d : drivers) {
-                    BooleanSupplier hook = d::runStopHooks;
-                    hookExecInfo.addStopHook(hook);
-                    registeredStopHooks.add(hook);
+                    registeredStopHooks.add(d::runStopHooks);
                 }
+                hookExecInfo.addStopHooks(registeredStopHooks);
             } else {
                 hookExecInfo = null;
                 registeredStopHooks = null;
@@ -2796,6 +2901,7 @@ public class ComputeService {
                 logicalPlanJson,
                 planTimeProfile,
                 planningBytesRead,
+                computePart,
                 approximationApplied
             );
             QueryDriverExecutor driverExecutor = new QueryDriverExecutor(
@@ -2807,9 +2913,29 @@ public class ComputeService {
                 waitingLoad
             );
             // includes the task that prepared the compute, such as acquiring search contexts
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            if (running != null && running.load() == queryLoad) {
-                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
+            chargeRunningSoFar(queryLoad);
+            final AtomicReference<ElasticsearchStatusException> capFailure = new AtomicReference<>();
+            final QueryCpuCap.Watcher capWatcher = cpuCapWatcher(context, drivers, readsExternal, capFailure);
+            if (capWatcher != null) {
+                // Closed before the result is delivered, so that the drivers are not counted again once they are in the baseline of
+                // the query. A cancel that the cap caused fails the compute with the cap, not with the cancel.
+                final EsqlExecutionInfo capExecInfo = context.executionInfo();
+                driverListener = ActionListener.runBefore(driverListener.delegateResponse((l, e) -> {
+                    ElasticsearchStatusException exceeded = capFailure.get();
+                    if (exceeded == null) {
+                        l.onFailure(e);
+                        return;
+                    }
+                    // The cancel the cap caused is expected; any other failure of the compute is kept as the cause of the cap
+                    if (e != exceeded && ExceptionsHelper.unwrap(e, TaskCancelledException.class) == null) {
+                        exceeded.addSuppressed(e);
+                    }
+                    // Recorded only now that the compute fails with it: the drivers can have finished before the cancel
+                    if (capExecInfo != null) {
+                        capExecInfo.recordCpuCapExceeded(exceeded);
+                    }
+                    l.onFailure(exceeded);
+                }), capWatcher::close);
             }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
@@ -2821,13 +2947,19 @@ public class ComputeService {
                     Releasables.close(drivers);
                 }
             }));
+            if (capWatcher != null) {
+                capWatcher.start(threadPool, driversConfiguration.pragmas().statusInterval());
+            }
         } catch (Exception e) {
+            // no driver ran, but preparing them took time and may have charged the query's breaker
+            chargeRunningSoFar(context.queryLoad());
+            long peakMemoryBytes = computePart.peakMemoryBytes();
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
                 Releasables.close(context.searchContexts().iterable());
             }
             LOGGER.debug("Error in ComputeService.runCompute for : " + context.description());
-            listener.onFailure(e);
+            failWithUsage(listener, e, List.of(), 0L, context.queryLoad(), peakMemoryBytes, false);
         }
     }
 
@@ -2840,6 +2972,7 @@ public class ComputeService {
         String logicalPlanJson,
         PlanTimeProfile planTimeProfile,
         long planningBytesRead,
+        QueryScheduler.QueryPart computePart,
         boolean approximated
     ) {
         /*
@@ -2863,6 +2996,7 @@ public class ComputeService {
                     planTimeProfile,
                     planningBytesRead,
                     context.queryLoad(),
+                    computePart.peakMemoryBytes(),
                     approximated,
                     planJson,
                     logicalPlanJson
@@ -2878,12 +3012,28 @@ public class ComputeService {
                 }
             }
 
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, context.queryLoad(), approximated);
+            return DriverCompletionInfo.excludingProfiles(
+                drivers,
+                planningBytesRead,
+                context.queryLoad(),
+                computePart.peakMemoryBytes(),
+                approximated
+            );
         });
         return ActionListener.wrap(
             onDriversSucceeded::onResponse,
-            e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), approximated)
+            e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), computePart.peakMemoryBytes(), approximated)
         );
+    }
+
+    /**
+     * Charges the task running on this thread to {@code load} up to now, if it runs for that load.
+     */
+    static void chargeRunningSoFar(QueryLoad load) {
+        QueryLoad.Charging running = QueryLoad.Charging.running();
+        if (running != null && running.load() == load) {
+            TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
+        }
     }
 
     /**
@@ -2897,10 +3047,11 @@ public class ComputeService {
         List<Driver> drivers,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximated
     ) {
         if (listener instanceof ComputeCompletionListener completionListener) {
-            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, queryLoad, approximated));
+            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, queryLoad, peakMemoryBytes, approximated));
         } else {
             listener.onFailure(e);
         }
@@ -2916,10 +3067,11 @@ public class ComputeService {
         List<Driver> drivers,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximated
     ) {
         try {
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, queryLoad, approximated);
+            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, queryLoad, peakMemoryBytes, approximated);
         } catch (Exception e) {
             LOGGER.debug("failed to read the usage of the drivers of a failed compute", e);
             return DriverCompletionInfo.EMPTY;
@@ -3103,6 +3255,20 @@ public class ComputeService {
      */
     CancellableTask createGroupTask(Task parentTask, Supplier<String> description, Transport.Connection connection, String childSessionId)
         throws TaskCancelledException {
+        try {
+            return createGroupTask(parentTask, description);
+        } catch (TaskCancelledException e) {
+            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
+            throw e;
+        }
+    }
+
+    /**
+     * Registers the group task of a compute before any of its exchanges is opened, so there is no sink to finish if it cannot be.
+     *
+     * @throws TaskCancelledException if the task cannot be registered because the query was cancelled
+     */
+    CancellableTask createGroupTask(Task parentTask, Supplier<String> description) throws TaskCancelledException {
         final TaskManager taskManager = transportService.getTaskManager();
         try (var ignored = transportService.getThreadPool().getThreadContext().newTraceContext()) {
             return (CancellableTask) taskManager.register(
@@ -3110,10 +3276,58 @@ public class ComputeService {
                 "esql_compute_group",
                 new ComputeGroupTaskRequest(parentTask.taskInfo(transportService.getLocalNode().getId(), false).taskId(), description)
             );
-        } catch (TaskCancelledException e) {
-            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
-            throw e;
         }
+    }
+
+    /** The cap on the CPU time of a query that reads an external source, in nanoseconds, or {@code -1} for none. */
+    long maxQueryCpuNanos() {
+        return maxQueryCpuNanos;
+    }
+
+    /** The CPU cap of the query that {@code context} computes for: the one of its execution info, else the node's. 0 when none applies. */
+    private long cpuCapNanos(ComputeContext context, boolean hasExternalSource) {
+        if (context.cpuCap() != null) {
+            return context.cpuCap().nanos();
+        }
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        boolean external = hasExternalSource || (executionInfo != null && executionInfo.externalSource());
+        long cap = executionInfo != null ? executionInfo.cpuCapNanos() : maxQueryCpuNanos;
+        return external ? Math.max(cap, 0L) : 0L;
+    }
+
+    /**
+     * Watches the drivers of a compute for the cap on the CPU time of a query, or returns {@code null} if the compute is not
+     * watched: no cap is set, or the compute does not read an external source. A compute on the coordinator reads the cap the query
+     * started with, from its execution info, and counts what the query used outside these drivers (planning, split discovery and the
+     * computes that have finished); a compute on a data node has no execution info, reads the cap from its own settings and counts
+     * nothing outside its drivers, so it fires only when this node alone proves that the query exceeded the cap.
+     * <p>
+     * When the cap is exceeded the drivers are cancelled, the compute fails with the failure of the cap whatever the drivers
+     * reported, and the query fails with it: the failure of a compute cancels the query.
+     *
+     * @param failure set to the failure of the cap when it is exceeded
+     */
+    private QueryCpuCap.Watcher cpuCapWatcher(
+        ComputeContext context,
+        List<Driver> drivers,
+        boolean hasExternalSource,
+        AtomicReference<ElasticsearchStatusException> failure
+    ) {
+        EsqlExecutionInfo executionInfo = context.executionInfo();
+        long cap = cpuCapNanos(context, hasExternalSource);
+        if (cap <= 0) {
+            return null;
+        }
+        LongSupplier baseline = context.cpuCap() != null ? context.cpuCap().baselineNanos()
+            : executionInfo != null ? executionInfo::cpuBaselineNanos
+            : () -> 0L;
+        return new QueryCpuCap.Watcher(cap, baseline, drivers, exceeded -> {
+            failure.set(exceeded);
+            LOGGER.debug("cancelling the drivers of [{}]: {}", context.description(), exceeded.getMessage());
+            for (Driver driver : drivers) {
+                driver.cancel(exceeded.getMessage());
+            }
+        });
     }
 
     public EsqlFlags createFlags() {

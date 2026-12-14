@@ -195,7 +195,7 @@ public class CoordinatorSingleLoadTests extends ESTestCase {
 
             assertThat(dsATarget.nanos(), equalTo(producerTime + ioTime));
 
-            DriverCompletionInfo completionInfo = DriverCompletionInfo.excludingProfiles(List.of(driver), 0L, queryLoad, false);
+            DriverCompletionInfo completionInfo = DriverCompletionInfo.excludingProfiles(List.of(driver), 0L, queryLoad, 0L, false);
             long driverSearchLoad = driver.searchLoad().snapshot().loadNanos();
             long outsideDriversLoad = queryLoad.snapshot().loadNanos();
             assertThat(driverSearchLoad, greaterThan(0L));

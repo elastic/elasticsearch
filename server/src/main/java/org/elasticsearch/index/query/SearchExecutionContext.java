@@ -488,6 +488,18 @@ public class SearchExecutionContext extends QueryRewriteContext {
         return mapperService.isMetadataField(field);
     }
 
+    /**
+     * Whether {@code type} is a runtime field type of {@code field}, one the search request defines or the mapping defines in its
+     * {@code runtime} section. A runtime field is defined at the root, so it has no nested parent whatever its name suggests.
+     * The type is compared as well as the name because a request runtime field can share its name with a mapped field.
+     */
+    public boolean isRuntimeField(String field, @Nullable MappedFieldType type) {
+        if (type == null) {
+            return false;
+        }
+        return runtimeMappings.get(field) == type || (mappingLookup.isRuntimeField(field) && mappingLookup.getFieldType(field) == type);
+    }
+
     public boolean isMultiField(String field) {
         if (runtimeMappings.containsKey(field)) {
             return false;

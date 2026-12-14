@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ml.autoscaling;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -15,8 +16,10 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.persistent.PersistentTasks;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.xpack.core.ml.MachineLearningField;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
@@ -66,7 +69,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         long memory = randomLongBetween(100, 1_000_000);
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -90,7 +93,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         long smallNodeMemory = randomLongBetween(0, memory / 2);
         long largeNodeMemory = randomLongBetween(memory / 2 + 1, memory);
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", smallNodeMemory, "ml-2", largeNodeMemory),
@@ -113,7 +116,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // Simulate 1 node & 1 "dummy" task requiring 1 processor and the same memory as the other node
         // We don't expect any extra memory or processor usage in this situation.
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", smallNodeMemory, "ml-2", largeNodeMemory),
@@ -218,7 +221,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         int extraProcessors = expectedTotalProccessors - existantProccessors;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 scaleUpContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -285,7 +288,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         int extraProcessors = expectedTotalProccessors - existantProccessors;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 scaleUpContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -350,7 +353,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         MlMemoryTracker mockTracker = mock(MlMemoryTracker.class);
         when(mockTracker.getAnomalyDetectorJobMemoryRequirement(jobId)).thenReturn(memory / 4);
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -377,7 +380,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         // As above but allocate an equal amount of memory to a dummy task
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -404,7 +407,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         // As above but also allocate a processor to the dummy task
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -476,7 +479,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         MlMemoryTracker mockTracker = mock(MlMemoryTracker.class);
         when(mockTracker.getAnomalyDetectorJobMemoryRequirement(jobId)).thenReturn(memory / 4);
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory),
@@ -937,10 +940,9 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
     }
 
     public void testCheckIfOneNodeCouldBeRemovedMemoryOnly() {
-        // node_a is full. The least efficient placement fills node_c first and then cannot place the 300 job, so node_a stays.
         assertEquals(
-            false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            true,
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -964,7 +966,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -988,7 +990,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(
@@ -1008,7 +1010,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Collections.emptyMap(),
                 999L,
                 10,
@@ -1020,7 +1022,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // solvable case with optimal packing, but not possible if badly packed
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -1046,7 +1048,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // same with smaller jobs, that can be re-arranged
         assertEquals(
             true,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -1075,7 +1077,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         assertEquals(
             true,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -1104,7 +1106,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         assertEquals(
             true,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
@@ -1136,7 +1138,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // plenty of processors and memory
         assertEquals(
             true,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 1), MlJobRequirements.of(200L, 1), MlJobRequirements.of(300L, 1)),
@@ -1161,7 +1163,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // processors limit
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 1), MlJobRequirements.of(200L, 1), MlJobRequirements.of(300L, 1)),
@@ -1186,7 +1188,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // job limit
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(MlJobRequirements.of(100L, 1), MlJobRequirements.of(200L, 1), MlJobRequirements.of(300L, 1)),
@@ -1211,7 +1213,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         // 1 node with some jobs that require processors
         assertEquals(
             false,
-            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            checkIfOneNodeCouldBeRemoved(
                 Map.of(
                     "node_a",
                     List.of(
@@ -1239,7 +1241,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         // scale to zero
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory),
@@ -1262,7 +1264,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         // Dummy task should not affect results
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory),
@@ -1286,7 +1288,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
 
         // 3 nodes with no jobs
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-1", memory, "ml-2", memory, "ml-3", memory),
@@ -1381,7 +1383,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         long perNodeAvailableModelMemoryInBytes = 600000000;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory, "ml-node-2", memory, "ml-node-3", memory),
@@ -1484,7 +1486,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         MlMemoryTracker mockTracker = mock(MlMemoryTracker.class);
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory, "ml-node-2", memory, "ml-node-3", memory),
@@ -1580,7 +1582,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         long perNodeAvailableModelMemoryInBytes = 600000000;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory, "ml-node-2", memory, "ml-node-3", memory),
@@ -1684,7 +1686,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         long perNodeAvailableModelMemoryInBytes = 600000000;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory, "ml-node-2", memory, "ml-node-3", memory),
@@ -1782,7 +1784,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         long perNodeAvailableModelMemoryInBytes = 600000000;
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory, "ml-node-2", memory, "ml-node-3", memory),
@@ -1856,7 +1858,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         MlMemoryTracker mockTracker = mock(MlMemoryTracker.class);
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory),
@@ -1947,7 +1949,7 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         MlMemoryTracker mockTracker = mock(MlMemoryTracker.class);
 
         this.<MlAutoscalingStats>assertAsync(
-            listener -> MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            listener -> getMemoryAndProcessors(
                 mlAutoscalingContext,
                 mockTracker,
                 Map.of("ml-node-1", memory),
@@ -2090,7 +2092,8 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                     capacity,
                     0,
                     maxOpenJobs,
-                    MlDummyAutoscalingEntity.of(0L, 0)
+                    MlDummyAutoscalingEntity.of(0L, 0),
+                    true
                 ) == false) {
                 continue;
             }
@@ -2197,7 +2200,8 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                     capacity,
                     0,
                     maxOpenJobs,
-                    MlDummyAutoscalingEntity.of(0L, 0)
+                    MlDummyAutoscalingEntity.of(0L, 0),
+                    true
                 ) == false) {
                 continue;
             }
@@ -2253,7 +2257,9 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 2
             )
         );
-        assertFalse(MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(jobsByNode, 1000L, 0, 2, MlDummyAutoscalingEntity.of(0L, 0)));
+        assertFalse(
+            MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(jobsByNode, 1000L, 0, 2, MlDummyAutoscalingEntity.of(0L, 0), true)
+        );
     }
 
     public void testNodeWithSplittableAllocationsShouldNotBlockScaleDown() {
@@ -2272,7 +2278,8 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 1000L,
                 2,
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
-                MlDummyAutoscalingEntity.of(0L, 0)
+                MlDummyAutoscalingEntity.of(0L, 0),
+                true
             )
         );
     }
@@ -2293,8 +2300,117 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 1000L,
                 2,
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
-                MlDummyAutoscalingEntity.of(0L, 0)
+                MlDummyAutoscalingEntity.of(0L, 0),
+                true
             )
+        );
+    }
+
+    public void testCheckIfOneNodeCouldBeRemovedShouldCheckEveryNodeWhenRequested() {
+        // node_a is full. The least efficient placement fills node_c first and then cannot place the 300 job, so node_a stays.
+        Map<String, List<MlJobRequirements>> jobsByNode = Map.of(
+            "node_a",
+            List.of(MlJobRequirements.of(100L, 0), MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
+            "node_b",
+            List.of(MlJobRequirements.of(200L, 0), MlJobRequirements.of(300L, 0)),
+            "node_c",
+            List.of(
+                MlJobRequirements.of(10L, 0),
+                MlJobRequirements.of(10L, 0),
+                MlJobRequirements.of(10L, 0),
+                MlJobRequirements.of(10L, 0),
+                MlJobRequirements.of(10L, 0)
+            )
+        );
+        MlDummyAutoscalingEntity noDummy = MlDummyAutoscalingEntity.of(0L, 0);
+        int maxJobs = MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE;
+        assertTrue(MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(jobsByNode, 600L, 10, maxJobs, noDummy, false));
+        assertFalse(MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(jobsByNode, 600L, 10, maxJobs, noDummy, true));
+    }
+
+    public void testJobWithLostNodeAssignmentShouldNotFailStats() throws InterruptedException {
+        List<String> nodes = mlNodeIds(3);
+        List<String> assignments = List.of(nodes.get(0), nodes.get(1), nodes.get(2), LOST_NODE);
+        for (FragmentationAwareScaling scaling : List.of(enabled(), disabled())) {
+            try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation(
+                        "fallback",
+                        FragmentationAwareScaling.class.getCanonicalName(),
+                        Level.WARN,
+                        "Fragmentation-aware autoscaling failed"
+                    )
+                );
+                assertStats(adJobs(assignments), nodes, Set.of(), Collections.nCopies(assignments.size(), JOB_MEMORY), scaling, stats -> {
+                    assertEquals(1, stats.wantedMinNodes());
+                    assertEquals(NODE_SIZE, stats.unwantedNodeMemoryBytesToRemove());
+                });
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
+    public void testFailingFragmentationAwareDecisionShouldFallBackToLegacy() throws InterruptedException {
+        List<String> nodes = mlNodeIds(6);
+        List<String> assignments = new ArrayList<>();
+        for (String node : nodes) {
+            assignments.addAll(Collections.nCopies(4, node));
+        }
+        assignments.add(null);
+        @SuppressWarnings("unchecked")
+        Set<String> failingShutdownSet = mock(Set.class);
+        when(failingShutdownSet.contains(anyString())).thenThrow(new IllegalStateException("test"));
+
+        try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "fallback",
+                    FragmentationAwareScaling.class.getCanonicalName(),
+                    Level.WARN,
+                    "[ml_autoscaling_fragmentation] Fragmentation-aware autoscaling failed. Legacy autoscaling is used."
+                )
+            );
+            // The enabled mode would request seven nodes. The failure gives the legacy answer instead of no answer.
+            assertStats(
+                adJobs(assignments),
+                nodes,
+                failingShutdownSet,
+                Collections.nCopies(assignments.size(), JOB_MEMORY),
+                enabled(),
+                stats -> assertEquals(1, stats.wantedMinNodes())
+            );
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testFragmentedFreeMemoryShouldNotRaiseMinNodesWhenDisabled() throws InterruptedException {
+        List<String> nodes = mlNodeIds(6);
+        List<String> assignments = new ArrayList<>();
+        for (String node : nodes) {
+            assignments.addAll(Collections.nCopies(4, node));
+        }
+        assignments.add(null);
+        assertStats(adJobs(assignments), nodes, Set.of(), Collections.nCopies(assignments.size(), JOB_MEMORY), disabled(), stats -> {
+            assertEquals(1, stats.wantedMinNodes());
+            assertEquals(JOB_MEMORY, stats.wantedExtraModelMemoryBytes());
+        });
+    }
+
+    public void testNewestNodeWithUnmovableJobShouldBeScaledDownWhenDisabled() throws InterruptedException {
+        List<String> executors = new ArrayList<>();
+        List<Long> memory = new ArrayList<>();
+        addJobs(executors, memory, 4, "ml-1", ByteSizeValue.ofMb(820).getBytes());
+        addJobs(executors, memory, 9, "ml-2", ByteSizeValue.ofMb(130).getBytes());
+        addJobs(executors, memory, 1, "ml-3", ByteSizeValue.ofMb(3983).getBytes());
+
+        // Legacy autoscaling checks only the least loaded node ml-2, so it recommends the removal that strands the job of ml-3.
+        assertStats(
+            adJobs(executors),
+            List.of("ml-1", "ml-2", "ml-3"),
+            Set.of(),
+            memory,
+            disabled(),
+            stats -> assertEquals(NODE_SIZE, stats.unwantedNodeMemoryBytesToRemove())
         );
     }
 
@@ -2307,7 +2423,10 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         return IntStream.rangeClosed(1, count).mapToObj(i -> "ml-" + i).toList();
     }
 
-    /** AD job tasks, one per entry: the executor node id, or null for a job awaiting lazy assignment. */
+    /** Executor name of a job whose node left the cluster. It has no executor node and no lazy assignment. */
+    private static final String LOST_NODE = "<lost-node>";
+
+    /** AD job tasks, one per entry: the executor node id, {@link #LOST_NODE}, or null for a job awaiting lazy assignment. */
     private static MlAutoscalingContext adJobs(List<String> executorNodes) {
         List<PersistentTasksCustomMetadata.PersistentTask<?>> tasks = new ArrayList<>();
         for (int i = 0; i < executorNodes.size(); i++) {
@@ -2319,7 +2438,9 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                     MlTasks.JOB_TASK_NAME,
                     new OpenJobAction.JobParams(jobId),
                     i,
-                    node == null ? AWAITING_LAZY_ASSIGNMENT : new PersistentTasksCustomMetadata.Assignment(node, "")
+                    node == null ? AWAITING_LAZY_ASSIGNMENT
+                        : LOST_NODE.equals(node) ? PersistentTasks.LOST_NODE_ASSIGNMENT
+                        : new PersistentTasksCustomMetadata.Assignment(node, "")
                 )
             );
         }
@@ -2344,6 +2465,17 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         List<Long> jobMemory,
         Consumer<MlAutoscalingStats> furtherTests
     ) throws InterruptedException {
+        assertStats(context, nodes, shuttingDownNodes, jobMemory, enabled(), furtherTests);
+    }
+
+    private void assertStats(
+        MlAutoscalingContext context,
+        List<String> nodes,
+        Set<String> shuttingDownNodes,
+        List<Long> jobMemory,
+        FragmentationAwareScaling scaling,
+        Consumer<MlAutoscalingStats> furtherTests
+    ) throws InterruptedException {
         MlMemoryTracker memoryTracker = mock(MlMemoryTracker.class);
         when(memoryTracker.getAnomalyDetectorJobMemoryRequirement(anyString())).thenAnswer(
             invocation -> jobMemory.get(Integer.parseInt(invocation.<String>getArgument(0).substring("job-".length())))
@@ -2361,9 +2493,63 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
+                scaling,
                 listener
             ),
             furtherTests
+        );
+    }
+
+    private static FragmentationAwareScaling enabled() {
+        return new FragmentationAwareScaling(true, () -> 0L);
+    }
+
+    private static FragmentationAwareScaling disabled() {
+        return new FragmentationAwareScaling(false, () -> 0L);
+    }
+
+    /** The fragmentation-aware decision on all nodes, with no node shutting down. */
+    private static void getMemoryAndProcessors(
+        MlAutoscalingContext autoscalingContext,
+        MlMemoryTracker mlMemoryTracker,
+        Map<String, Long> nodeSizeByMlNode,
+        long perNodeAvailableModelMemoryBytes,
+        int perNodeAvailableProcessors,
+        int maxOpenJobsPerNode,
+        MlDummyAutoscalingEntity dummyAutoscalingEntity,
+        int allocatedProcessorsScale,
+        ActionListener<MlAutoscalingStats> listener
+    ) {
+        MlAutoscalingResourceTracker.getMemoryAndProcessors(
+            autoscalingContext,
+            mlMemoryTracker,
+            nodeSizeByMlNode,
+            Set.of(),
+            perNodeAvailableModelMemoryBytes,
+            perNodeAvailableProcessors,
+            maxOpenJobsPerNode,
+            dummyAutoscalingEntity,
+            allocatedProcessorsScale,
+            enabled(),
+            listener
+        );
+    }
+
+    /** The scale-down check of the least loaded node only, as before the fragmentation-aware mode. */
+    private static boolean checkIfOneNodeCouldBeRemoved(
+        Map<String, List<MlJobRequirements>> perNodeJobRequirements,
+        long perNodeMemoryInBytes,
+        int perNodeProcessors,
+        int maxOpenJobsPerNode,
+        MlDummyAutoscalingEntity dummyAutoscalingEntity
+    ) {
+        return MlAutoscalingResourceTracker.checkIfOneNodeCouldBeRemoved(
+            perNodeJobRequirements,
+            perNodeMemoryInBytes,
+            perNodeProcessors,
+            maxOpenJobsPerNode,
+            dummyAutoscalingEntity,
+            false
         );
     }
 

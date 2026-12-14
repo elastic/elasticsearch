@@ -18,7 +18,6 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.Tuple;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats;
@@ -26,6 +25,7 @@ import org.elasticsearch.xpack.core.ml.inference.assignment.Priority;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
 import org.elasticsearch.xpack.core.ml.utils.MemoryTrackedTaskState;
 import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.autoscaling.FragmentationAwareScaling.Decision;
 import org.elasticsearch.xpack.ml.job.NodeLoadDetector;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 import org.elasticsearch.xpack.ml.utils.MlProcessors;
@@ -37,13 +37,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.core.Strings.format;
-import static org.elasticsearch.core.Tuple.tuple;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_MEMORY;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_PROCESSORS;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
@@ -84,6 +84,7 @@ public final class MlAutoscalingResourceTracker {
         ClusterSettings clusterSettings,
         MlMemoryTracker mlMemoryTracker,
         Settings settings,
+        FragmentationAwareScaling fragmentationAwareScaling,
         ActionListener<MlAutoscalingStats> listener
     ) {
         Map<String, Long> nodeSizeByMlNode = clusterState.nodes()
@@ -121,31 +122,7 @@ public final class MlAutoscalingResourceTracker {
             maxOpenJobsPerNode,
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
-            listener
-        );
-    }
-
-    static void getMemoryAndProcessors(
-        MlAutoscalingContext autoscalingContext,
-        MlMemoryTracker mlMemoryTracker,
-        Map<String, Long> nodeSizeByMlNode,
-        long perNodeAvailableModelMemoryBytes,
-        int perNodeAvailableProcessors,
-        int maxOpenJobsPerNode,
-        MlDummyAutoscalingEntity dummyAutoscalingEntity,
-        int allocatedProcessorsScale,
-        ActionListener<MlAutoscalingStats> listener
-    ) {
-        getMemoryAndProcessors(
-            autoscalingContext,
-            mlMemoryTracker,
-            nodeSizeByMlNode,
-            Set.of(),
-            perNodeAvailableModelMemoryBytes,
-            perNodeAvailableProcessors,
-            maxOpenJobsPerNode,
-            dummyAutoscalingEntity,
-            allocatedProcessorsScale,
+            fragmentationAwareScaling,
             listener
         );
     }
@@ -160,6 +137,7 @@ public final class MlAutoscalingResourceTracker {
         int maxOpenJobsPerNode,
         MlDummyAutoscalingEntity dummyAutoscalingEntity,
         int allocatedProcessorsScale,
+        FragmentationAwareScaling fragmentationAwareScaling,
         ActionListener<MlAutoscalingStats> listener
     ) {
 
@@ -344,37 +322,6 @@ public final class MlAutoscalingResourceTracker {
             minNodes = Math.min(3, Math.max(minNodes, numberOfRequestedAllocations));
         }
 
-        // The job node selector needs the job plus the per-node native code overhead to fit into the ML memory of a node.
-        // The scale-down check below uses the same capacity, so a node it removes never leaves a job the scale-up check rejects.
-        long perNodeJobCapacityBytes = perNodeAvailableModelMemoryBytes - MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes();
-
-        // Jobs waiting for a node are counted as extra memory, which the autoscaler adds to the tier total. When free memory is
-        // fragmented, the total fits the current nodes although some waiting job fits on none of them, and no node is added.
-        // Report the node count that places all waiting jobs instead. Jobs that only wait for an opening slot are placeable.
-        if (perNodeMemoryInBytes > 0 && perNodeJobCapacityBytes > 0 && waitingJobsMemory.isEmpty() == false) {
-            List<String> activeMlNodes = nodeSizeByMlNode.keySet()
-                .stream()
-                .filter(id -> shuttingDownNodeIds.contains(id) == false)
-                .toList();
-            int additionalNodes = additionalNodesForWaitingJobs(
-                jobRequirementsByNode,
-                activeMlNodes,
-                waitingJobsMemory,
-                perNodeJobCapacityBytes,
-                perNodeAvailableProcessors,
-                maxOpenJobsPerNode
-            );
-            if (additionalNodes > 0) {
-                logger.debug(
-                    "[{}] ML jobs wait for assignment and do not fit on the [{}] current ML nodes, requesting [{}] nodes",
-                    waitingJobsMemory.size(),
-                    activeMlNodes.size(),
-                    activeMlNodes.size() + additionalNodes
-                );
-                minNodes = Math.max(minNodes, activeMlNodes.size() + additionalNodes);
-            }
-        }
-
         // dummy autoscaling entity
         if (dummyEntityFitsOnLeastLoadedNode(
             jobRequirementsByNode,
@@ -392,31 +339,65 @@ public final class MlAutoscalingResourceTracker {
             sumOfCurrentlyExistingAndUsedProcessors += dummyAutoscalingEntity.processors;
         }
 
-        // check for downscaling
-        long removeNodeMemoryInBytes = 0;
-
-        // only consider downscale if
-        // - no scaling event is in progress
-        // - modelMemory on nodes is available
-        // - no jobs wait for assignment
-        // - the total memory usage is less than memory usage after taking away 1 node
-        // - the current number of nodes is greater than the minimum number of nodes
-        if (perNodeMemoryInBytes > 0
-            && perNodeAvailableModelMemoryBytes > 0
-            && extraModelMemoryInBytes == 0
-            && extraProcessors == 0
-            && existingModelMemoryBytes <= perNodeMemoryInBytes * (numberMlNodes - 1)
-            && minNodes < numberMlNodes
-            && (jobRequirementsByNode.size() < numberMlNodes // a node has no assigned jobs
-                || checkIfOneNodeCouldBeRemoved(
+        // The decision is made twice. Only the one of the enabled mode is returned. The other one is logged when it differs.
+        boolean noJobWaitsAndNothingIsMissing = extraModelMemoryInBytes == 0 && extraProcessors == 0;
+        boolean totalMemoryFitsOnFewerNodes = existingModelMemoryBytes <= perNodeMemoryInBytes * (numberMlNodes - 1);
+        Decision legacy = new Decision(
+            minNodes,
+            canRemoveNode(
+                perNodeMemoryInBytes,
+                perNodeAvailableModelMemoryBytes,
+                noJobWaitsAndNothingIsMissing && totalMemoryFitsOnFewerNodes,
+                minNodes,
+                numberMlNodes,
+                jobRequirementsByNode,
+                perNodeAvailableModelMemoryBytes,
+                false,
+                perNodeAvailableProcessors,
+                maxOpenJobsPerNode,
+                dummyAutoscalingEntity
+            )
+        );
+        Decision aware;
+        try {
+            // The job node selector needs the job plus the per-node native code overhead to fit into the ML memory of a node.
+            // The scale-down check uses the same capacity, so a node it removes never leaves a job the scale-up check rejects.
+            long perNodeJobCapacityBytes = perNodeAvailableModelMemoryBytes - MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes();
+            int awareMinNodes = minNodesForWaitingJobs(
+                minNodes,
+                perNodeMemoryInBytes,
+                perNodeJobCapacityBytes,
+                nodeSizeByMlNode.keySet(),
+                shuttingDownNodeIds,
+                jobRequirementsByNode,
+                waitingJobsMemory,
+                perNodeAvailableProcessors,
+                maxOpenJobsPerNode
+            );
+            aware = new Decision(
+                awareMinNodes,
+                canRemoveNode(
+                    perNodeMemoryInBytes,
+                    perNodeAvailableModelMemoryBytes,
+                    noJobWaitsAndNothingIsMissing && totalMemoryFitsOnFewerNodes,
+                    awareMinNodes,
+                    numberMlNodes,
                     jobRequirementsByNode,
                     perNodeJobCapacityBytes,
+                    true,
                     perNodeAvailableProcessors,
                     maxOpenJobsPerNode,
                     dummyAutoscalingEntity
-                ))) {
-            removeNodeMemoryInBytes = perNodeMemoryInBytes;
+                )
+            );
+            fragmentationAwareScaling.report(legacy, aware, waitingJobsMemory.size(), nodeSizeByMlNode.size());
+        } catch (RuntimeException e) {
+            fragmentationAwareScaling.reportFailure(e);
+            aware = legacy;
         }
+        Decision decision = fragmentationAwareScaling.isEnabled() ? aware : legacy;
+        minNodes = decision.minNodes();
+        long removeNodeMemoryInBytes = decision.removeNode() ? perNodeMemoryInBytes : 0;
 
         // if we need extra processors, we need to tell the elasticsearch-autoscaler that we need at least 1 processor per node
         assert extraProcessors == 0 || extraPerNodeProcessors > 0;
@@ -436,6 +417,70 @@ public final class MlAutoscalingResourceTracker {
                 MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes()
             )
         );
+    }
+
+    /**
+     * Only consider a downscale if no scaling event is in progress, the model memory on the nodes is known, no job waits for
+     * assignment, the total memory usage fits on one node less and the current number of nodes is above the minimum.
+     */
+    private static boolean canRemoveNode(
+        long perNodeMemoryInBytes,
+        long perNodeAvailableModelMemoryBytes,
+        boolean nothingWaitsAndTotalFitsOnFewerNodes,
+        int minNodes,
+        int numberMlNodes,
+        Map<String, List<MlJobRequirements>> jobRequirementsByNode,
+        long perNodeJobCapacityBytes,
+        boolean anyNodeMayBeRemoved,
+        int perNodeAvailableProcessors,
+        int maxOpenJobsPerNode,
+        MlDummyAutoscalingEntity dummyAutoscalingEntity
+    ) {
+        return perNodeMemoryInBytes > 0
+            && perNodeAvailableModelMemoryBytes > 0
+            && nothingWaitsAndTotalFitsOnFewerNodes
+            && minNodes < numberMlNodes
+            && (jobRequirementsByNode.size() < numberMlNodes // a node has no assigned jobs
+                || checkIfOneNodeCouldBeRemoved(
+                    jobRequirementsByNode,
+                    perNodeJobCapacityBytes,
+                    perNodeAvailableProcessors,
+                    maxOpenJobsPerNode,
+                    dummyAutoscalingEntity,
+                    anyNodeMayBeRemoved
+                ));
+    }
+
+    /**
+     * Jobs waiting for a node are counted as extra memory, which the autoscaler adds to the tier total. When free memory is
+     * fragmented, the total fits the current nodes although some waiting job fits on none of them, and no node is added.
+     * Returns the node count that places all waiting jobs instead, or {@code minNodes} when they fit.
+     * Jobs that only wait for an opening slot are placeable.
+     */
+    private static int minNodesForWaitingJobs(
+        int minNodes,
+        long perNodeMemoryInBytes,
+        long perNodeJobCapacityBytes,
+        Collection<String> mlNodeIds,
+        Set<String> shuttingDownNodeIds,
+        Map<String, List<MlJobRequirements>> jobRequirementsByNode,
+        List<Long> waitingJobsMemory,
+        int perNodeAvailableProcessors,
+        int maxOpenJobsPerNode
+    ) {
+        if (perNodeMemoryInBytes <= 0 || perNodeJobCapacityBytes <= 0 || waitingJobsMemory.isEmpty()) {
+            return minNodes;
+        }
+        List<String> activeMlNodes = mlNodeIds.stream().filter(id -> shuttingDownNodeIds.contains(id) == false).toList();
+        int additionalNodes = additionalNodesForWaitingJobs(
+            jobRequirementsByNode,
+            activeMlNodes,
+            waitingJobsMemory,
+            perNodeJobCapacityBytes,
+            perNodeAvailableProcessors,
+            maxOpenJobsPerNode
+        );
+        return additionalNodes > 0 ? Math.max(minNodes, activeMlNodes.size() + additionalNodes) : minNodes;
     }
 
     /**
@@ -472,37 +517,52 @@ public final class MlAutoscalingResourceTracker {
         }
 
         // Best fit decreasing onto the current nodes, then first fit decreasing of the rest onto new empty nodes.
-        List<long[]> freeMemoryAndSlots = new ArrayList<>();
-        for (MlJobRequirements load : loadByNode.values()) {
-            freeMemoryAndSlots.add(new long[] { perNodeJobCapacityBytes - load.memory(), maxOpenJobsPerNode - load.jobs() });
+        List<NodeSpace> currentNodes = loadByNode.values()
+            .stream()
+            .map(load -> new NodeSpace(perNodeJobCapacityBytes - load.memory(), maxOpenJobsPerNode - load.jobs()))
+            .toList();
+        List<NodeSpace> newNodes = new ArrayList<>();
+        for (long jobMemory : waitingJobsMemory.stream().sorted(Comparator.reverseOrder()).toList()) {
+            NodeSpace node = tightestFit(currentNodes, jobMemory).or(() -> firstFit(newNodes, jobMemory)).orElseGet(() -> {
+                NodeSpace emptyNode = new NodeSpace(perNodeJobCapacityBytes, maxOpenJobsPerNode);
+                newNodes.add(emptyNode);
+                return emptyNode;
+            });
+            node.place(jobMemory);
         }
-        int existingNodes = freeMemoryAndSlots.size();
-        List<Long> sortedDescending = waitingJobsMemory.stream().sorted(Comparator.reverseOrder()).toList();
-        for (long memory : sortedDescending) {
-            long[] bestNode = null;
-            for (int i = 0; i < existingNodes; i++) {
-                long[] node = freeMemoryAndSlots.get(i);
-                if (node[1] > 0 && node[0] >= memory && (bestNode == null || node[0] < bestNode[0])) {
-                    bestNode = node;
-                }
-            }
-            if (bestNode == null) {
-                for (int i = existingNodes; i < freeMemoryAndSlots.size(); i++) {
-                    long[] node = freeMemoryAndSlots.get(i);
-                    if (node[1] > 0 && node[0] >= memory) {
-                        bestNode = node;
-                        break;
-                    }
-                }
-            }
-            if (bestNode == null) {
-                bestNode = new long[] { perNodeJobCapacityBytes, maxOpenJobsPerNode };
-                freeMemoryAndSlots.add(bestNode);
-            }
-            bestNode[0] -= memory;
-            bestNode[1]--;
+        return newNodes.size();
+    }
+
+    /** Memory and job slots left on a node while waiting jobs are placed. */
+    private static final class NodeSpace {
+        private long freeMemory;
+        private int freeSlots;
+
+        NodeSpace(long freeMemory, int freeSlots) {
+            this.freeMemory = freeMemory;
+            this.freeSlots = freeSlots;
         }
-        return freeMemoryAndSlots.size() - existingNodes;
+
+        boolean fits(long jobMemory) {
+            return freeSlots > 0 && freeMemory >= jobMemory;
+        }
+
+        void place(long jobMemory) {
+            assert fits(jobMemory);
+            freeMemory -= jobMemory;
+            freeSlots--;
+        }
+    }
+
+    /** The node that fits the job with the least free memory left, then the fewest free slots. Leaves large holes for large jobs. */
+    private static Optional<NodeSpace> tightestFit(List<NodeSpace> nodes, long jobMemory) {
+        return nodes.stream()
+            .filter(node -> node.fits(jobMemory))
+            .min(Comparator.<NodeSpace>comparingLong(node -> node.freeMemory).thenComparingInt(node -> node.freeSlots));
+    }
+
+    private static Optional<NodeSpace> firstFit(List<NodeSpace> nodes, long jobMemory) {
+        return nodes.stream().filter(node -> node.fits(jobMemory)).findFirst();
     }
 
     private static MlJobRequirements sum(List<MlJobRequirements> requirements) {
@@ -612,11 +672,13 @@ public final class MlAutoscalingResourceTracker {
     }
 
     /**
-     * Check if any one node can be removed, that is the jobs of every node fit on the other nodes.
+     * Check if a node can be removed by placing its jobs on the other nodes.
      *
-     * @param perNodeJobRequirements per Node lists of requirements
-     * @param perNodeMemoryInBytes   total model memory available on every node
+     * @param perNodeJobRequirements per Node lists of requirements. The key {@code null} holds jobs without an executor node.
+     * @param perNodeMemoryInBytes   memory for jobs available on every node
      * @param maxOpenJobsPerNode     the maximum number of jobs per node
+     * @param anyNodeMayBeRemoved    {@code false} checks only the least loaded node. {@code true} requires that the jobs of every node fit
+     *                               on the others, because the platform and not ML chooses the node that goes away.
      * @return true if a node can be removed, false if not
      */
     static boolean checkIfOneNodeCouldBeRemoved(
@@ -624,30 +686,15 @@ public final class MlAutoscalingResourceTracker {
         long perNodeMemoryInBytes,
         int perNodeProcessors,
         int maxOpenJobsPerNode,
-        MlDummyAutoscalingEntity dummyAutoscalingEntity
+        MlDummyAutoscalingEntity dummyAutoscalingEntity,
+        boolean anyNodeMayBeRemoved
     ) {
         if (perNodeJobRequirements.size() <= 1) {
             return false;
         }
 
-        Map<String, MlJobRequirements> perNodeMlJobRequirementSum = perNodeJobRequirements.entrySet()
-            .stream()
-            .map(
-                entry -> tuple(
-                    entry.getKey(),
-                    entry.getValue()
-                        .stream()
-                        .reduce(
-                            MlJobRequirements.of(0L, 0, 0),
-                            (subtotal, element) -> MlJobRequirements.of(
-                                subtotal.memory + element.memory,
-                                subtotal.processors + element.processors,
-                                subtotal.jobs + element.jobs
-                            )
-                        )
-                )
-            )
-            .collect(Collectors.toMap(Tuple::v1, Tuple::v2));
+        Map<String, MlJobRequirements> perNodeMlJobRequirementSum = new HashMap<>();
+        perNodeJobRequirements.forEach((node, requirements) -> perNodeMlJobRequirementSum.put(node, sum(requirements)));
 
         // we define least loaded exclusively on memory, not CPU load
         String leastLoadedNode = perNodeMlJobRequirementSum.entrySet()
@@ -656,12 +703,14 @@ public final class MlAutoscalingResourceTracker {
             .orElseThrow()
             .getKey();
 
-        // The autoscaler lowers the replica count and Kubernetes picks the pod to delete, so any node may go away.
-        // Removing a node whose jobs fit nowhere else strands them, and the scale-up check then adds a node again.
         for (Map.Entry<String, List<MlJobRequirements>> candidate : perNodeJobRequirements.entrySet()) {
+            boolean leastLoaded = Objects.equals(candidate.getKey(), leastLoadedNode);
+            if (anyNodeMayBeRemoved == false && leastLoaded == false) {
+                continue;
+            }
             // Allocations of a deployment are one requirement here, but the inference rebalancer can spread them over several nodes.
             // Of a node that is not the least loaded, only the requirements without processors (AD and DFA jobs) must move whole.
-            List<MlJobRequirements> candidateJobRequirements = candidate.getKey().equals(leastLoadedNode)
+            List<MlJobRequirements> candidateJobRequirements = leastLoaded
                 ? candidate.getValue()
                 : candidate.getValue().stream().filter(r -> r.processors() == 0).toList();
             if (dummyAutoscalingEntity.memory > 0L || dummyAutoscalingEntity.processors > 0) {
@@ -670,6 +719,10 @@ public final class MlAutoscalingResourceTracker {
             }
             Map<String, MlJobRequirements> otherNodes = new HashMap<>(perNodeMlJobRequirementSum);
             otherNodes.remove(candidate.getKey());
+            if (anyNodeMayBeRemoved) {
+                // jobs without an executor node are not on a node that could take more jobs
+                otherNodes.remove(null);
+            }
             if (checkIfJobsCanBeMovedInLeastEfficientWay(
                 candidateJobRequirements,
                 otherNodes,

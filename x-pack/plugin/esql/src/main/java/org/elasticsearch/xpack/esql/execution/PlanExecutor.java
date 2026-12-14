@@ -50,6 +50,8 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.plugin.EsqlQueryTimeout;
+import org.elasticsearch.xpack.esql.plugin.EsqlQueryTimeoutException;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlSession;
@@ -399,7 +401,8 @@ public class PlanExecutor {
                     request,
                     session.planSnapshot().settings(),
                     releasingListener,
-                    ex,
+                    // A query that its timeout cancelled fails as a timeout, which the metrics and the query log report as one.
+                    EsqlQueryTimeout.translate(queryTask, ex),
                     restOrigin,
                     planTelemetry,
                     executionInfo,
@@ -531,13 +534,18 @@ public class PlanExecutor {
     }
 
     /**
-     * How a query ended, from the exception it ended with, which is {@code null} for a query that succeeded: a
-     * {@link TaskCancelledException} anywhere in the cause chain means it was cancelled, whatever cancelled it (the user, the task
-     * management API, the expiry of an async query), and any other exception that it failed.
+     * How a query ended, from the exception it ended with, which is {@code null} for a query that succeeded: an
+     * {@link EsqlQueryTimeoutException} anywhere in the cause chain means it timed out; otherwise a {@link TaskCancelledException}
+     * anywhere in the cause chain means it was cancelled, whatever cancelled it (the user, the task management API, the expiry of an
+     * async query), and any other exception that it failed. A query that its timeout cancelled ended with a cancellation, so the failure
+     * has to be {@link EsqlQueryTimeout#translate translated} to be seen as a timeout.
      */
     public static QueryMetricsListener.Outcome outcomeOf(@Nullable Throwable failure) {
         if (failure == null) {
             return QueryMetricsListener.Outcome.SUCCESS;
+        }
+        if (ExceptionsHelper.unwrap(failure, EsqlQueryTimeoutException.class) != null) {
+            return QueryMetricsListener.Outcome.TIMED_OUT;
         }
         return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null
             ? QueryMetricsListener.Outcome.CANCELLED
@@ -578,6 +586,9 @@ public class PlanExecutor {
         String outcome = switch (outcomeOf(failure)) {
             case SUCCESS -> ExternalSourceMetrics.OUTCOME_SUCCESS;
             case CANCELLED -> ExternalSourceMetrics.OUTCOME_CANCELLED;
+            // The external-source metrics have a closed set of outcomes, which the usage counters are keyed by, so a timeout is not one
+            // of them: it is counted as it was before it was told apart from a cancellation.
+            case TIMED_OUT -> ExternalSourceMetrics.OUTCOME_CANCELLED;
             case FAILED -> ExternalSourceMetrics.OUTCOME_FAILURE;
         };
         if (ExternalSourceMetrics.OUTCOME_FAILURE.equals(outcome)) {

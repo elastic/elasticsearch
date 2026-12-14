@@ -38,6 +38,7 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
@@ -133,6 +134,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
     private final TransportActionServices services;
     private final QueryInterceptor<EsqlCaptureContext> queryInterceptor;
     private final QueryMetricsListener metricsCollector;
+    private final EsqlQueryTimeout queryTimeout;
     private volatile boolean defaultAllowPartialResults;
     private volatile int resultTruncationMaxSize;
     private volatile int resultTruncationDefaultSize;
@@ -174,6 +176,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.threadPool = threadPool;
+        this.queryTimeout = new EsqlQueryTimeout(clusterService, threadPool, taskManager);
         this.planExecutor = planExecutor;
         this.clusterService = clusterService;
         this.viewResolver = viewResolver;
@@ -360,17 +363,31 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
 
     @Override
     protected void doExecute(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
+        // The timeout starts here, before the request waits for a thread of the search pool, so that the time it waits is part of it.
+        final EsqlQueryTimeout.Timeout timeout;
+        try {
+            timeout = queryTimeout.start((CancellableTask) task, request);
+        } catch (IllegalArgumentException e) {
+            listener.onFailure(e);
+            return;
+        }
+        // The listener of a request that times out while it waits for that thread is failed when it does, not when the thread is free.
+        ActionListener<EsqlQueryResponse> timedListener = timeout.wrap(listener);
         // workaround for https://github.com/elastic/elasticsearch/issues/97916 - TODO remove this when we can
         requestExecutor.execute(
-            ActionRunnable.wrap(
-                listener.<EsqlQueryResponse>delegateFailureAndWrap(ActionListener::respondAndRelease),
-                l -> doExecuteForked(task, request, l)
-            )
+            ActionRunnable.wrap(timedListener.<EsqlQueryResponse>delegateFailureAndWrap(ActionListener::respondAndRelease), l -> {
+                timeout.markStarted();
+                doExecuteForked(task, request, l);
+            })
         );
     }
 
     private void doExecuteForked(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH);
+        // A request that was cancelled while it waited for this thread, by its timeout or otherwise, does not start.
+        if (task instanceof CancellableTask cancellableTask) {
+            cancellableTask.ensureNotCancelled();
+        }
         if (requestIsAsync(request)) {
             assert task instanceof CancellableTask : "EsqlQueryRequest.createTask always returns CancellableTask";
             asyncTaskManagementService.asyncExecute(
@@ -391,7 +408,11 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // set EsqlExecutionInfo on async-search task so that it is accessible to GET _query/async while the query is still running
         task.setExecutionInfo(createEsqlExecutionInfo(request));
         task.rescheduleCancellationOnExpiry();
-        ActionListener.run(listener, l -> innerExecuteWithLogging(task, request, l));
+        // The task that received the request is done when this one returns its id, so this one has to carry on the timeout. It is not
+        // moved with the keep_alive, which is how long the results are kept: the query has the time its request asked for, no more.
+        Releasable timeoutCancellation = queryTimeout.continueFor(task, request);
+        ActionListener<EsqlQueryResponse> timedListener = EsqlQueryTimeout.endingWith(task, timeoutCancellation, listener);
+        ActionListener.run(timedListener, l -> innerExecuteWithLogging(task, request, l));
     }
 
     @Override
@@ -493,16 +514,18 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                     failIfCancelled(task, result.inner());
                 } catch (TaskCancelledException cancelled) {
                     // The compute completed, and the query turns into a failure: its work is not lost with the result.
+                    // A query cancelled by its timeout is a timeout, not a cancellation.
+                    Exception failure = EsqlQueryTimeout.translate(task, cancelled);
                     if (request.analyzeOnly() == false) {
                         collectMetricsOnce(
                             metricsCollected,
                             executionInfo,
                             result.inner().completionInfo(),
-                            QueryMetricsListener.Outcome.CANCELLED
+                            PlanExecutor.outcomeOf(failure)
                         );
                     }
                     executionInfo.addFailedWork(result.inner().completionInfo());
-                    throw cancelled;
+                    throw failure;
                 }
                 if (request.analyzeOnly() == false) {
                     recordCCSTelemetry(task, executionInfo, request, null);
@@ -528,7 +551,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                 }
 
                 listener.onResponse(response);
-            }, ex -> {
+            }, failure -> {
+                Exception ex = EsqlQueryTimeout.translate(task, failure);
                 if (request.analyzeOnly() == false) {
                     recordCCSTelemetry(task, executionInfo, request, ex);
                     collectMetricsOnce(metricsCollected, executionInfo, executionInfo.failedWork(), PlanExecutor.outcomeOf(ex));
@@ -618,6 +642,9 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             case SUCCESS -> ExternalSourceMetrics.OUTCOME_SUCCESS;
             case FAILED -> ExternalSourceMetrics.OUTCOME_FAILURE;
             case CANCELLED -> ExternalSourceMetrics.OUTCOME_CANCELLED;
+            // The external-source metrics have a closed set of outcomes, which the usage counters are keyed by, so a timeout is not one
+            // of them: it is counted as it was before it was told apart from a cancellation.
+            case TIMED_OUT -> ExternalSourceMetrics.OUTCOME_CANCELLED;
         };
     }
 
@@ -825,6 +852,11 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
      */
     static String newSessionID() {
         return UUIDs.randomBase64UUID();
+    }
+
+    /** The timeout of queries, which the streaming query shares so that both read the same settings. */
+    EsqlQueryTimeout queryTimeout() {
+        return queryTimeout;
     }
 
     public ExchangeService exchangeService() {

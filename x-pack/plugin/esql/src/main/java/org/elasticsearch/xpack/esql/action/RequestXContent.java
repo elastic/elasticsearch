@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.parser.QueryParam;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
@@ -90,6 +91,7 @@ final class RequestXContent {
 
     static final ParseField WAIT_FOR_COMPLETION_TIMEOUT = new ParseField("wait_for_completion_timeout");
     static final ParseField KEEP_ALIVE = new ParseField("keep_alive");
+    static final ParseField TIMEOUT_FIELD = new ParseField("timeout");
     static final ParseField KEEP_ON_COMPLETION = new ParseField("keep_on_completion");
     static final ParseField SETTINGS_FIELD = new ParseField("settings");
     // Body fields of POST /_query/stream only. They are not part of EsqlQueryRequest.
@@ -147,6 +149,14 @@ final class RequestXContent {
         parser.declareField((p, r, c) -> new ParseTables(r, p).parseTables(), TABLES_FIELD, ObjectParser.ValueType.OBJECT);
         declareRegistryAliases(parser);
         parser.declareField((p, request, c) -> parseSettingsObject(p, request), SETTINGS_FIELD, ObjectParser.ValueType.OBJECT);
+        if (EsqlPlugin.QUERY_TIMEOUT_FEATURE_FLAG.isEnabled()) {
+            // How long the query may take, from when the request arrives. Not keep_alive, which is how long the results are kept.
+            parser.declareField(
+                (p, request, c) -> request.timeout(TimeValue.parseTimeValue(p.text(), TIMEOUT_FIELD.getPreferredName())),
+                TIMEOUT_FIELD,
+                ObjectParser.ValueType.VALUE
+            );
+        }
     }
 
     /** Declares one parser per registered body alias. Nested-path aliases throw at parser-build time. */

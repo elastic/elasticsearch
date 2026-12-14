@@ -51,6 +51,8 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     public static final TimeValue DEFAULT_KEEP_ALIVE = TimeValue.timeValueDays(5);
     public static TimeValue DEFAULT_WAIT_FOR_COMPLETION = TimeValue.timeValueSeconds(1);
+    /** The {@link #deadlineNanos()} of a query that has no timeout. */
+    public static final long NO_DEADLINE = Long.MIN_VALUE;
 
     private boolean async;
 
@@ -67,6 +69,17 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     @Nullable
     private TimeValue keepAlive = null;
     private boolean keepOnCompletion;
+    /**
+     * How long the query may take, from when the request arrives, as the request asked. {@code null} if it did not ask, which leaves
+     * it to the cluster default. Not the same as {@link #keepAlive}, which is how long the results are kept.
+     */
+    @Nullable
+    private TimeValue timeout = null;
+    /**
+     * When the query times out, in the relative time of the thread pool, or {@link #NO_DEADLINE} if it has no timeout.
+     * Runtime-only state of the node that runs the query: it is not serialized, and it is set when the request arrives.
+     */
+    private transient long deadlineNanos = NO_DEADLINE;
     private boolean onSnapshotBuild = Build.current().isSnapshot();
     private boolean acceptedPragmaRisks = false;
     private Boolean allowPartialResults = null;
@@ -133,6 +146,8 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         this.waitForCompletionTimeout = source.waitForCompletionTimeout;
         this.keepAlive = source.keepAlive;
         this.keepOnCompletion = source.keepOnCompletion;
+        this.timeout = source.timeout;
+        this.deadlineNanos = source.deadlineNanos;
         this.onSnapshotBuild = source.onSnapshotBuild;
         this.acceptedPragmaRisks = source.acceptedPragmaRisks;
         this.allowPartialResults = source.allowPartialResults;
@@ -325,6 +340,32 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     public EsqlQueryRequest keepAlive(@Nullable TimeValue keepAlive) {
         this.keepAlive = keepAlive;
         return this;
+    }
+
+    /**
+     * How long the query may take, from when the request arrives, or {@code null} if the request did not ask, which leaves it to the
+     * cluster default. A negative value asks for no limit.
+     */
+    @Nullable
+    public TimeValue timeout() {
+        return timeout;
+    }
+
+    public EsqlQueryRequest timeout(@Nullable TimeValue timeout) {
+        this.timeout = timeout;
+        return this;
+    }
+
+    /**
+     * When the query times out, in the relative time of the thread pool ({@code ThreadPool#relativeTimeInNanos}), or
+     * {@link #NO_DEADLINE}. It is set once, when the request arrives, so the time the query waits to start counts against it.
+     */
+    public long deadlineNanos() {
+        return deadlineNanos;
+    }
+
+    public void deadlineNanos(long deadlineNanos) {
+        this.deadlineNanos = deadlineNanos;
     }
 
     public boolean keepOnCompletion() {

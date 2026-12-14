@@ -180,6 +180,16 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
         assertThat(cancelled.id(), equalTo(billed.id() + "_cancelled"));
     }
 
+    public void testTimedOutUsageIsExemptWithItsOwnReason() {
+        List<UsageRecord> records = build(Map.of(Outcome.SUCCESS, execution(10_000_000), Outcome.TIMED_OUT, execution(40_000_000)));
+        assertThat(records, hasSize(2));
+
+        assertThat(records.get(0).exemption(), nullValue());
+        assertThat(records.get(0).quantityMillis(), equalTo(10L));
+        assertThat(records.get(1).exemption(), equalTo(new UsageRecord.Exemption("timed_out")));
+        assertThat(records.get(1).quantityMillis(), equalTo(40L));
+    }
+
     public void testOnlyExemptUsageBuildsOnlyExemptRecords() {
         List<UsageRecord> records = build(Map.of(Outcome.FAILED, execution(20_000_000)));
         assertThat(records, hasSize(1));

@@ -224,6 +224,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -334,6 +335,69 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * Whether a name under a {@code flattened} field is a field: the key of that name.
      */
     public static final FeatureFlag FLATTENED_KEYS_FEATURE_FLAG = new FeatureFlag("esql_flattened_subfields");
+
+    /**
+     * Gates the query timeout: the {@code timeout} request field, and the {@link #QUERY_DEFAULT_TIMEOUT} and {@link #QUERY_MAX_TIMEOUT}
+     * settings. While it is off none of them exists, so a request that sends {@code timeout} is rejected as having an unknown field.
+     */
+    public static final FeatureFlag QUERY_TIMEOUT_FEATURE_FLAG = new FeatureFlag("esql_query_timeout");
+
+    /**
+     * How long a query may take, from when its request arrives (so including the time it waits to start) until it ends, when the request
+     * sets no {@code timeout}. A negative value, the default, means no limit. It must not exceed {@link #QUERY_MAX_TIMEOUT}.
+     */
+    public static final Setting<TimeValue> QUERY_DEFAULT_TIMEOUT = Setting.timeSetting(
+        "esql.query.default_timeout",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
+        TimeValue.MAX_VALUE,
+        new QueryTimeoutValidator(),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * The longest a query may take. A request that asks for more, or for no timeout, is rejected, and a query that asks for nothing and has
+     * no {@link #QUERY_DEFAULT_TIMEOUT} gets this one. A negative value, the default, means no limit.
+     */
+    public static final Setting<TimeValue> QUERY_MAX_TIMEOUT = Setting.timeSetting(
+        "esql.query.max_timeout",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
+        TimeValue.MAX_VALUE,
+        new QueryTimeoutValidator(),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /** Checks that the default query timeout does not exceed the maximum one, when there is a maximum. */
+    private static class QueryTimeoutValidator implements Setting.Validator<TimeValue> {
+        @Override
+        public void validate(TimeValue value) {}
+
+        @Override
+        public void validate(TimeValue value, Map<Setting<?>, Object> settings) {
+            TimeValue defaultTimeout = (TimeValue) settings.get(QUERY_DEFAULT_TIMEOUT);
+            TimeValue maxTimeout = (TimeValue) settings.get(QUERY_MAX_TIMEOUT);
+            if (maxTimeout.nanos() >= 0 && defaultTimeout.nanos() > maxTimeout.nanos()) {
+                throw new IllegalArgumentException(
+                    QUERY_DEFAULT_TIMEOUT.getKey()
+                        + " ["
+                        + defaultTimeout
+                        + "] must not exceed "
+                        + QUERY_MAX_TIMEOUT.getKey()
+                        + " ["
+                        + maxTimeout
+                        + "]"
+                );
+            }
+        }
+
+        @Override
+        public Iterator<Setting<?>> settings() {
+            return List.<Setting<?>>of(QUERY_DEFAULT_TIMEOUT, QUERY_MAX_TIMEOUT).iterator();
+        }
+    }
 
     public static final Setting<TimeValue> ESQL_QUERYLOG_THRESHOLD_WARN_SETTING = Setting.timeSetting(
         "esql.querylog.threshold.warn",
@@ -836,6 +900,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // one per setting declared with withClusterDefault(). Never hand-maintained: opting a setting in is one
         // word at its declaration in QuerySettings, and this list follows.
         settings.addAll(QuerySettings.clusterSettings());
+
+        if (QUERY_TIMEOUT_FEATURE_FLAG.isEnabled()) {
+            settings.add(QUERY_DEFAULT_TIMEOUT);
+            settings.add(QUERY_MAX_TIMEOUT);
+        }
 
         // Inference command settings
         settings.addAll(InferenceSettings.getSettings());

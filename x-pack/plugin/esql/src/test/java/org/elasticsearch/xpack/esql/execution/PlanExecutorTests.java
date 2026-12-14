@@ -9,13 +9,16 @@ package org.elasticsearch.xpack.esql.execution;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
+import org.elasticsearch.xpack.esql.plugin.EsqlQueryTimeoutException;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction;
 
 import java.util.List;
@@ -109,5 +112,16 @@ public class PlanExecutorTests extends ESTestCase {
         assertEquals(11, resolver.maxGlobExpansion());
         assertEquals(12, resolver.maxListedObjects());
         assertEquals(13, resolver.maxDirectoryListings());
+    }
+
+    public void testOutcomeOfTellsATimeoutFromACancellationAndFromAFailure() {
+        assertEquals(Outcome.SUCCESS, PlanExecutor.outcomeOf(null));
+        assertEquals(Outcome.FAILED, PlanExecutor.outcomeOf(new IllegalStateException("failed")));
+        assertEquals(Outcome.CANCELLED, PlanExecutor.outcomeOf(new TaskCancelledException("cancelled")));
+
+        EsqlQueryTimeoutException timeout = new EsqlQueryTimeoutException("timed out", new TaskCancelledException("cancelled"));
+        assertEquals(Outcome.TIMED_OUT, PlanExecutor.outcomeOf(timeout));
+        // A timeout is found under another failure too, as a cancellation is.
+        assertEquals(Outcome.TIMED_OUT, PlanExecutor.outcomeOf(new RuntimeException("wrapped", timeout)));
     }
 }

@@ -118,6 +118,7 @@ public final class HostedUsageRecordBuilder implements UsageRecordBuilder {
             case SUCCESS -> null;
             case FAILED -> new UsageRecord.Exemption("failed");
             case CANCELLED -> new UsageRecord.Exemption("cancelled");
+            case TIMED_OUT -> new UsageRecord.Exemption("timed_out");
         };
     }
 

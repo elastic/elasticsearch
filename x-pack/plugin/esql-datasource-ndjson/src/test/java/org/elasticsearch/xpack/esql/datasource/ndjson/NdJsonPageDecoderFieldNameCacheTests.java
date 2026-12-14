@@ -24,6 +24,8 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -97,6 +99,44 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
                 COLUMNS,
                 decoder.hashMapFallbacks()
             );
+        }
+    }
+
+    /**
+     * A file that keeps one key order has most of its names matched against the name expected next, without a lookup
+     * at all, so the fixed-order tests here cannot tell whether the identity cache works. A different order on every
+     * record makes those guesses miss, and each miss must then be served from the cache: still one fallback per
+     * unique name.
+     */
+    public void testNamesInAChangingOrderAreServedFromTheIdentityCache() throws IOException {
+        List<String> members = new ArrayList<>(List.of("\"id\":%d", "\"name\":\"name-%d\"", "\"age\":%d", "\"active\":true"));
+        StringBuilder ndjson = new StringBuilder();
+        int rows = ROWS * 8;
+        for (int i = 0; i < rows; i++) {
+            Collections.shuffle(members, random());
+            ndjson.append(String.format(Locale.ROOT, "{" + String.join(",", members) + "}%n", i, i, i));
+        }
+        try (
+            NdJsonPageDecoder decoder = new NdJsonPageDecoder(
+                new ByteArrayInputStream(ndjson.toString().getBytes(StandardCharsets.UTF_8)),
+                null,
+                SCHEMA,
+                NARROW_PROJECTION,
+                rows + 1,
+                blockFactory,
+                ErrorPolicy.STRICT,
+                "test",
+                new NdJsonReaderCounters()
+            )
+        ) {
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals(rows, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertEquals(COLUMNS, decoder.hashMapFallbacks());
         }
     }
 

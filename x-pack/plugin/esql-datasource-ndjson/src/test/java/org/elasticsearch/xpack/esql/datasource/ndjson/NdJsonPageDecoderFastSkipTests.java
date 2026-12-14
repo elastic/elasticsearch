@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.ndjson;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.SerializableString;
 import com.fasterxml.jackson.core.util.JsonParserDelegate;
 
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -215,6 +216,12 @@ public class NdJsonPageDecoderFastSkipTests extends ESTestCase {
             @Override
             public String nextFieldName() throws IOException {
                 return delegate.nextFieldName();
+            }
+
+            /** Routed to the wrapped parser for the same reason: the decoder reads most names through this one. */
+            @Override
+            public boolean nextFieldName(SerializableString expected) throws IOException {
+                return delegate.nextFieldName(expected);
             }
         };
     }

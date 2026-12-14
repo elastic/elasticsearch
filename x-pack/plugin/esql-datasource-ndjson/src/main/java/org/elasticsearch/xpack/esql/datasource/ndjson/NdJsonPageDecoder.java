@@ -13,9 +13,11 @@ import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.SerializableString;
 import com.fasterxml.jackson.core.exc.InputCoercionException;
 import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.io.JsonEOFException;
+import com.fasterxml.jackson.core.io.SerializedString;
 
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
@@ -97,6 +99,13 @@ public class NdJsonPageDecoder implements Closeable {
      * this multiplier gives wider projections extra space without scaling with dynamic JSON keys.
      */
     static final int IDENTITY_CACHE_FANOUT_MULT = 4;
+
+    /** Guesses per evaluation of a node's next-name prediction, see {@code BlockDecoder#decodeObject}. */
+    static final int PREDICTION_WINDOW = 4096;
+    /** Prediction pauses when more than one guess in this many missed in the last window. */
+    static final int PREDICTION_MAX_MISS_ONE_IN = 8;
+    /** Objects a node decodes without guessing before it tries again. */
+    static final int PREDICTION_PAUSE_OBJECTS = 8192;
 
     private InputStream input;
     /**
@@ -1683,7 +1692,7 @@ public class NdJsonPageDecoder implements Closeable {
     /**
      * Total number of field names, across the decoder tree and this decoder's lifetime, that missed the
      * identity cache and were resolved by a hash lookup instead. Each {@link BlockDecoder#decodeObject} field
-     * probes the per-node identity cache first; the miss path runs the first time a given canonicalised
+     * whose name was not guessed right probes the per-node identity cache first; the miss path runs the first time a given canonicalised
      * {@code String} instance is seen by that node, and for every name the cache does not hold once it is full. Once a name is
      * cached, repeat occurrences across pages cost a single identity compare. Package-private for tests that
      * assert the cache is effective.
@@ -1770,6 +1779,17 @@ public class NdJsonPageDecoder implements Closeable {
          */
         @Nullable
         HashMap<String, FieldNameSlot> slotsByName;
+        /**
+         * Guesses made and missed in the current window of {@link #PREDICTION_WINDOW} guesses. A guess the end of an
+         * object refuted is in neither count.
+         */
+        int predictionTries;
+        int predictionMisses;
+        /** Objects left to decode here without guessing, after a window missed too often. */
+        int predictionPause;
+        /** The slot of the name that opened the last object decoded here: the first guess for the next one. */
+        @Nullable
+        FieldNameSlot firstSlot;
         /**
          * Incremented for every object this node decodes, so the slots' {@code seenStamp} needs no clearing. A
          * {@code long}, so it does not come round to a stamp a slot still carries.
@@ -1869,9 +1889,70 @@ public class NdJsonPageDecoder implements Closeable {
             String fieldName;
             boolean poisoned = false;
             long stamp = beginObjectScope();
-            while ((fieldName = parser.nextFieldName()) != null) {
-                FieldNameSlot slot = lookupSlot(fieldName);
+            // Records of one file usually spell their names in one order, so each slot remembers the name that
+            // followed it last time. Jackson's nextFieldName(SerializableString) then matches the raw bytes of that
+            // expected name in place, skipping the parse, hash and symbol-table probe a name otherwise costs, and the
+            // identity lookup after it. A miss falls back to the name Jackson parsed, at the cost of the failed compare.
+            // A guess that misses costs more than no guess, so a node whose names do not repeat in order (keys emitted in
+            // hash order, say) stops guessing for a while and then tries again.
+            boolean predict = predictionPause == 0;
+            if (predict == false) {
+                predictionPause--;
+            }
+            // The first object after a pause is guessed against the order remembered from before it, and its misses
+            // count like any others: a node with more names than a window allows misses can pause once more on them.
+            // An object that starts paused is neither guessed nor learned from: its names are read exactly as they
+            // would be with no guessing at all. So is the rest of an object once a pause is decided inside it, or
+            // once it holds a name without a slot, after which the order it would teach has a hole in it.
+            FieldNameSlot expected = predict ? firstSlot : null;
+            FieldNameSlot previous = null;
+            boolean learn = predict;
+            while (true) {
+                FieldNameSlot slot;
+                if (predict && expected != null) {
+                    if (parser.nextFieldName(expected.serialized)) {
+                        slot = expected;
+                        fieldName = expected.name;
+                    } else if (parser.currentToken() == JsonToken.FIELD_NAME) {
+                        fieldName = parser.currentName();
+                        slot = lookupSlot(fieldName);
+                        predictionMisses++;
+                    } else {
+                        if (learn && previous != null) {
+                            // The object ended where a name was expected: forget the guess, or every later object
+                            // of this shape pays for it again here.
+                            previous.next = null;
+                        }
+                        break;
+                    }
+                    if (++predictionTries == PREDICTION_WINDOW) {
+                        if (predictionMisses * PREDICTION_MAX_MISS_ONE_IN > PREDICTION_WINDOW) {
+                            predictionPause = PREDICTION_PAUSE_OBJECTS;
+                            predict = false;
+                            learn = false;
+                        }
+                        predictionTries = 0;
+                        predictionMisses = 0;
+                    }
+                } else {
+                    fieldName = parser.nextFieldName();
+                    if (fieldName == null) {
+                        break;
+                    }
+                    slot = lookupSlot(fieldName);
+                }
                 rejectRepeat(parser, slot, fieldName, stamp);
+                if (slot == null) {
+                    learn = false;
+                } else if (learn && slot != expected) {
+                    if (previous == null) {
+                        firstSlot = slot;
+                    } else {
+                        previous.next = slot;
+                    }
+                }
+                previous = slot;
+                expected = learn ? slot.next : null;
                 var childDecoder = slot == null ? resolveChild(fieldName) : slot.target;
                 parser.nextToken();
                 if (childDecoder == unprojected || poisoned) {
@@ -1928,7 +2009,7 @@ public class NdJsonPageDecoder implements Closeable {
                 if (slotsByName.size() >= maxEntries) {
                     return null;
                 }
-                slot = new FieldNameSlot(resolveChild(fieldName));
+                slot = new FieldNameSlot(fieldName, resolveChild(fieldName));
                 slotsByName.put(fieldName, slot);
             }
             if (identityCache.size() < maxEntries) {
@@ -2865,12 +2946,20 @@ public class NdJsonPageDecoder implements Closeable {
 
     /** One literal field name read directly inside objects decoded by one {@link BlockDecoder}. */
     private static final class FieldNameSlot {
+        final String name;
         /** The projected child the name resolves to, or {@link #unprojected}. */
         final BlockDecoder target;
         /** The {@code objectStamp} of the object that last named this; equal to the current object's, it is a repeat. */
         long seenStamp;
+        /** The name in its quoted UTF-8 form, which {@link JsonParser#nextFieldName(SerializableString)} compares bytes against. */
+        final SerializedString serialized;
+        /** The slot of the name that followed this one in the last object it appeared in. */
+        @Nullable
+        FieldNameSlot next;
 
-        FieldNameSlot(BlockDecoder target) {
+        FieldNameSlot(String name, BlockDecoder target) {
+            this.name = name;
+            this.serialized = new SerializedString(name);
             this.target = target;
         }
     }

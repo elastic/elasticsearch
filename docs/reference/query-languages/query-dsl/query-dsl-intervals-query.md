@@ -273,7 +273,7 @@ serverless: ga
 The `first` rule returns the intervals of another rule that end within the first positions of the field. Use it to find terms or phrases near the start of a field, for example among the first words of a title. See [First example](#interval-first-rule-ex).
 
 `end`
-:   (Required, integer) Number of positions, counted from the start of the field, that a match must end within. A match ends within `end` positions if its last term is at a position lower than `end`; the first term of a field is at position `0`. Must be at least `1`.
+:   (Required, integer) Number of positions, counted from the start of the field, that a match must end within. A match ends within `end` positions if its last term is at a position lower than `end`; the first term of a field is at position `0`. Must not be negative; an `end` of `0` matches nothing.
 
 `intervals`
 :   (Required, rule object) Rule whose intervals to return.

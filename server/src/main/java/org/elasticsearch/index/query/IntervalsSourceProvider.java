@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.query;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.queries.intervals.FilteredIntervalsSource;
 import org.apache.lucene.queries.intervals.IntervalIterator;
 import org.apache.lucene.queries.intervals.Intervals;
@@ -41,6 +42,7 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1578,9 +1580,9 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         public First(IntervalsSourceProvider source, int end) {
             this.source = Objects.requireNonNull(source, "[" + NAME + "] requires [" + INTERVALS_FIELD.getPreferredName() + "]");
-            if (end < 1) {
+            if (end < 0) {
                 throw new IllegalArgumentException(
-                    "[" + END_FIELD.getPreferredName() + "] of the [" + NAME + "] rule must be >= 1, got [" + end + "]"
+                    "[" + END_FIELD.getPreferredName() + "] of the [" + NAME + "] rule must be >= 0, got [" + end + "]"
                 );
             }
             this.end = end;
@@ -1683,6 +1685,105 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         @Override
         protected boolean accept(IntervalIterator it) {
             return it.end() < end;
+        }
+
+        @Override
+        public IntervalIterator intervals(String field, LeafReaderContext ctx) throws IOException {
+            IntervalIterator it = in.intervals(field, ctx);
+            return it == null ? null : new FirstIntervalIterator(it, end);
+        }
+
+        /**
+         * Pulls the alternatives of a disjunction in the source up through this source, so that an enclosing ordered,
+         * unordered or {@code max_gaps} source can combine each of them. Otherwise the disjunction only returns its
+         * minimal intervals, and an interval of one alternative can hide the longer interval of another that the
+         * enclosing source needs: in {@code a b c}, {@code a} hides {@code a b} that is next to {@code c}.
+         */
+        @Override
+        public Collection<IntervalsSource> pullUpDisjunctions() {
+            Collection<IntervalsSource> inner = in.pullUpDisjunctions();
+            if (inner.size() == 1) {
+                return List.of(this);
+            }
+            List<IntervalsSource> pulledUp = new ArrayList<>(inner.size());
+            for (IntervalsSource source : inner) {
+                pulledUp.add(new FirstIntervalsSource(source, end));
+            }
+            return pulledUp;
+        }
+    }
+
+    /**
+     * Returns the intervals of an iterator that end before {@code end}. Intervals come in order of their start, so it moves
+     * on to the next document as soon as an interval starts at or after {@code end}, rather than reading all the intervals of
+     * the document.
+     */
+    private static class FirstIntervalIterator extends IntervalIterator {
+
+        private final IntervalIterator in;
+        private final int end;
+        private boolean exhausted;
+
+        FirstIntervalIterator(IntervalIterator in, int end) {
+            this.in = in;
+            this.end = end;
+        }
+
+        @Override
+        public int start() {
+            return exhausted ? NO_MORE_INTERVALS : in.start();
+        }
+
+        @Override
+        public int end() {
+            return exhausted ? NO_MORE_INTERVALS : in.end();
+        }
+
+        @Override
+        public int gaps() {
+            return in.gaps();
+        }
+
+        @Override
+        public int nextInterval() throws IOException {
+            if (exhausted) {
+                return NO_MORE_INTERVALS;
+            }
+            int start;
+            while ((start = in.nextInterval()) != NO_MORE_INTERVALS && start < end) {
+                if (in.end() < end) {
+                    return start;
+                }
+            }
+            exhausted = true;
+            return NO_MORE_INTERVALS;
+        }
+
+        @Override
+        public float matchCost() {
+            return in.matchCost();
+        }
+
+        @Override
+        public int docID() {
+            return in.docID();
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            exhausted = false;
+            return in.nextDoc();
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            exhausted = false;
+            return in.advance(target);
+        }
+
+        @Override
+        public long cost() {
+            return in.cost();
         }
     }
 

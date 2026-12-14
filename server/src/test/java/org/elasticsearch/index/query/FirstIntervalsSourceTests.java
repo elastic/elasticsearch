@@ -16,6 +16,8 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.queries.intervals.FilteredIntervalsSource;
+import org.apache.lucene.queries.intervals.IntervalIterator;
 import org.apache.lucene.queries.intervals.IntervalQuery;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
@@ -60,6 +62,7 @@ public class FirstIntervalsSourceTests extends ESTestCase {
                 assertThat(docs(searcher, first(cd, 3)), equalTo(Set.of(1)));
                 assertThat(docs(searcher, first(cd, 2)), equalTo(Set.of(1)));
                 assertThat(docs(searcher, first(cd, 1)), equalTo(Set.of()));
+                assertThat(docs(searcher, first(Intervals.term("a"), 0)), equalTo(Set.of()));
                 assertThat(docs(searcher, first(Intervals.term("a"), 1)), equalTo(Set.of(0)));
                 assertThat(docs(searcher, first(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 4)), equalTo(Set.of(0, 1, 2)));
                 assertThat(docs(searcher, first(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 3)), equalTo(Set.of(1)));
@@ -80,6 +83,67 @@ public class FirstIntervalsSourceTests extends ESTestCase {
                 assertThat(docs(searcher, first(Intervals.term("quick"), 3)), equalTo(Set.of()));
                 assertThat(docs(searcher, first(Intervals.term("quick"), 4)), equalTo(Set.of(0)));
             }
+        }
+    }
+
+    /**
+     * The alternatives of a disjunction are pulled up through the rule, so that an enclosing source sees all of them: in
+     * {@code a b c}, the minimal interval {@code a} of {@code any_of(a, "a b")} must not hide {@code a b}, which is next to
+     * {@code c}.
+     */
+    public void testDisjunctionInOrderedSource() throws IOException {
+        try (Directory dir = newDirectory()) {
+            index(dir, List.of(List.of("a b c")), 0);
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = newSearcher(reader);
+                IntervalsSource aOrAB = Intervals.or(Intervals.term("a"), Intervals.phrase("a", "b"));
+                IntervalsSource source = Intervals.maxgaps(0, Intervals.ordered(new FirstIntervalsSource(aOrAB, 2), Intervals.term("c")));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, source)), equalTo(Set.of(0)));
+                source = Intervals.maxgaps(0, Intervals.ordered(new FirstIntervalsSource(aOrAB, 1), Intervals.term("c")));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, source)), equalTo(Set.of()));
+            }
+        }
+    }
+
+    /**
+     * Intervals come in order of their start, so the iterator stops reading the intervals of a document at the first one that
+     * starts at or after {@code end}.
+     */
+    public void testStopsAtEnd() throws IOException {
+        try (Directory dir = newDirectory()) {
+            index(dir, List.of(List.of("x a a a a a a a a a")), 0);
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                CountingSource counting = new CountingSource(Intervals.term("a"));
+                IntervalIterator it = new FirstIntervalsSource(counting, 1).intervals(FIELD, reader.leaves().get(0));
+                assertThat(it.nextDoc(), equalTo(0));
+                assertThat(it.nextInterval(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
+                assertThat(it.start(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
+                assertThat(it.end(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
+                assertThat(counting.count, equalTo(1));
+
+                it = new FirstIntervalsSource(Intervals.term("a"), 3).intervals(FIELD, reader.leaves().get(0));
+                assertThat(it.nextDoc(), equalTo(0));
+                assertThat(it.nextInterval(), equalTo(1));
+                assertThat(it.nextInterval(), equalTo(2));
+                assertThat(it.nextInterval(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
+            }
+        }
+    }
+
+    /**
+     * Counts the intervals read from a source.
+     */
+    private static class CountingSource extends FilteredIntervalsSource {
+        int count;
+
+        CountingSource(IntervalsSource in) {
+            super("COUNTING", in);
+        }
+
+        @Override
+        protected boolean accept(IntervalIterator it) {
+            count++;
+            return true;
         }
     }
 
@@ -105,7 +169,7 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = newSearcher(reader);
                 for (int iter = 0; iter < 50; iter++) {
-                    int end = randomIntBetween(1, 10);
+                    int end = randomIntBetween(0, 10);
                     String[] terms = randomArray(1, 3, String[]::new, () -> randomFrom(vocabulary));
                     IntervalsSource source;
                     SpanQuery expected;

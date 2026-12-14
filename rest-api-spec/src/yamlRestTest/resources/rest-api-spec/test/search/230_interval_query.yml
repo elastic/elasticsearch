@@ -692,7 +692,30 @@ setup:
   - match: { hits.total.value: 0 }
 
 ---
-"Test first with an invalid end":
+"Test first with an end of 0":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [ intervals_first_rule ]
+      test_runner_features: capabilities
+      reason: "Support for the first intervals rule required"
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                first:
+                  end: 0
+                  intervals:
+                    match:
+                      query: cold
+  - match: { hits.total.value: 0 }
+
+---
+"Test first with a negative end":
   - requires:
       capabilities:
         - method: POST
@@ -709,7 +732,7 @@ setup:
             intervals:
               text:
                 first:
-                  end: 0
+                  end: -1
                   intervals:
                     match:
                       query: cold

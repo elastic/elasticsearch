@@ -61,13 +61,13 @@ public class FirstIntervalsSourceProviderTests extends AbstractXContentSerializi
         return first;
     }
 
-    public void testEndMustBePositive() {
-        int end = randomIntBetween(Integer.MIN_VALUE, 0);
+    public void testEndMustNotBeNegative() {
+        int end = randomIntBetween(Integer.MIN_VALUE, -1);
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> new First(IntervalQueryBuilderTests.createRandomMatch(0, false), end)
         );
-        assertThat(e.getMessage(), equalTo("[end] of the [first] rule must be >= 1, got [" + end + "]"));
+        assertThat(e.getMessage(), equalTo("[end] of the [first] rule must be >= 0, got [" + end + "]"));
     }
 
     public void testSerializationToOlderNodes() throws IOException {

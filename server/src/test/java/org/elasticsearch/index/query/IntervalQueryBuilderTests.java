@@ -124,7 +124,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     }
 
     static IntervalsSourceProvider.First createRandomFirst(int depth, boolean useScripts) {
-        return new IntervalsSourceProvider.First(createRandomSource(depth + 1, useScripts), randomIntBetween(1, 100));
+        return new IntervalsSourceProvider.First(createRandomSource(depth + 1, useScripts), randomIntBetween(0, 100));
     }
 
     static IntervalsSourceProvider.Disjunction createRandomDisjunction(int depth, boolean useScripts) {
@@ -627,7 +627,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         e = expectThrows(Exception.class, () -> parseQuery(noIntervals));
         assertThat(ExceptionsHelper.unwrapCause(e).getMessage() + " " + e.getMessage(), containsString("[intervals]"));
 
-        int end = randomIntBetween(-10, 0);
+        int end = randomIntBetween(-10, -1);
         String badEnd = Strings.format("""
             { "intervals": { "%s": { "first": { "end": %d, "intervals": { "match": { "query": "hello" } } } } } }""", TEXT_FIELD_NAME, end);
         e = expectThrows(Exception.class, () -> parseQuery(badEnd));
@@ -635,7 +635,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         while (cause.getCause() != null) {
             cause = cause.getCause();
         }
-        assertThat(cause.getMessage(), equalTo("[end] of the [first] rule must be >= 1, got [" + end + "]"));
+        assertThat(cause.getMessage(), equalTo("[end] of the [first] rule must be >= 0, got [" + end + "]"));
     }
 
     public void testNonIndexedFields() throws IOException {

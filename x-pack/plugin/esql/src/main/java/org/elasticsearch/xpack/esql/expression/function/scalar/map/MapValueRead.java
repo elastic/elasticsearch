@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
+import org.elasticsearch.compute.ann.Position;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.expression.ConstantEvaluators;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -30,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtra
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -45,8 +47,9 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * does: a child that some rows lack is not an error. This is what sets it apart from {@code FIELD_EXTRACT}, whose evaluator warns
  * about a missing key.
  * <p>
- * A row that holds several maps, as after {@code STATS a = VALUES(attrs)}, gives {@code null} with the warning of a function
- * that takes a single value.
+ * A row that holds several maps, as after {@code STATS a = VALUES(attrs)}, gives the child of every one of them, as one
+ * multivalue in the order of the maps: a column with several maps is read like a single map that holds all their children. A
+ * value that several maps hold is in the result once for each of them.
  * <p>
  * How the child is read depends on the type of the map. For a {@code flattened} value it is parsed out of the value. Where the map
  * is a field of an index, the child can be read from the index instead, without the rest of the map. That is an optimization of
@@ -146,14 +149,21 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
 
     /**
      * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that is no
-     * object holds no key. The value is read up to the key, and JSON that cannot be parsed on the way there is a failure. See
-     * {@link FieldExtract#appendTopLevelKey} for what the value of a key is read as.
+     * object holds no key. Each value is read up to the key, and JSON that cannot be parsed on the way there is a failure for the
+     * row. See {@link FieldExtract#collectTopLevelKey} for what the value of a key is read as.
+     * <p>
+     * This takes the block and not a single value, because a row can hold several maps.
      */
     @Evaluator(extraName = "Flattened", warnExceptions = IllegalArgumentException.class)
-    static void processFlattened(BytesRefBlock.Builder builder, BytesRef map, @Fixed String path) {
-        if (FieldExtract.appendTopLevelKey(builder, map, path) == false) {
-            builder.appendNull();
+    static void processFlattened(BytesRefBlock.Builder builder, @Position int position, BytesRefBlock maps, @Fixed String path) {
+        int first = maps.getFirstValueIndex(position);
+        int end = first + maps.getValueCount(position);
+        List<BytesRef> values = new ArrayList<>();
+        BytesRef scratch = new BytesRef();
+        for (int i = first; i < end; i++) {
+            FieldExtract.collectTopLevelKey(maps.getBytesRef(i, scratch), path, values);
         }
+        FieldExtract.appendValues(builder, values);
     }
 
     @Override

@@ -742,6 +742,55 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertTrue(metadata.sourceMetadata().containsKey(SourceMetadata.NESTED_SCHEMAS_KEY));
     }
 
+    public void testNestedSchemasOfKeepsOnlyPlainLeavesOfAnElement() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary type (UTF8);
+                    optional group m (MAP) {
+                      repeated group key_value {
+                        required binary key (UTF8);
+                        optional int32 value;
+                      }
+                    }
+                    optional group inner (LIST) {
+                      repeated group list {
+                        optional int64 element;
+                      }
+                    }
+                    repeated int64 many;
+                  }
+                }
+              }
+            }
+            """);
+
+        assertEquals(Map.of("answers", Map.of("type", DataType.KEYWORD)), nestedSchemasOf(schema));
+    }
+
+    public void testNestedSchemasOfStopsAtTheFlatteningDepth() {
+        int tooDeep = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 6;
+        StringBuilder open = new StringBuilder();
+        StringBuilder close = new StringBuilder();
+        for (int i = 0; i < tooDeep; i++) {
+            open.append("optional group s").append(i).append(" { ");
+            close.append("} ");
+        }
+        String list = "optional group answers (LIST) { repeated group list { optional group element { optional binary type (UTF8); } } } ";
+        MessageType listTooDeep = MessageTypeParser.parseMessageType("message test_schema { " + open + list + close + "}");
+        assertThat(nestedSchemasOf(listTooDeep).keySet(), empty());
+
+        String element = "optional group answers (LIST) { repeated group list { optional group element { "
+            + open
+            + "optional binary deep (UTF8); "
+            + close
+            + "optional binary type (UTF8); } } } ";
+        MessageType leafTooDeep = MessageTypeParser.parseMessageType("message test_schema { " + element + "}");
+        assertEquals(Map.of("answers", Map.of("type", DataType.KEYWORD)), nestedSchemasOf(leafTooDeep));
+    }
+
     public void testNestedSchemaLeavesAreChargedAndReleased() throws Exception {
         StringBuilder leaves = new StringBuilder();
         for (int i = 0; i < 1_000; i++) {

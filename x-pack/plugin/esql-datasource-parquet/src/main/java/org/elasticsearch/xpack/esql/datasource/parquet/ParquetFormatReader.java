@@ -4751,13 +4751,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema, SchemaBudget budget) {
         Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
         for (Type field : schema.getFields()) {
-            collectNestedSchemas(field, field.getName(), collections, budget);
+            collectNestedSchemas(field, field.getName(), 1, collections, budget);
         }
         return collections;
     }
 
-    private static void collectNestedSchemas(Type field, String dottedPath, Map<String, Map<String, DataType>> out, SchemaBudget budget) {
-        if (field.isPrimitive()) {
+    private static void collectNestedSchemas(
+        Type field,
+        String dottedPath,
+        int depth,
+        Map<String, Map<String, DataType>> out,
+        SchemaBudget budget
+    ) {
+        if (field.isPrimitive() || depth > MAX_STRUCT_FLATTENING_DEPTH) {
             return;
         }
         budget.add(dottedPath);
@@ -4766,7 +4772,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
             GroupType element = listElementStruct(group);
             if (element != null) {
-                Map<String, DataType> leaves = elementLeaves(element, budget);
+                Map<String, DataType> leaves = elementLeaves(element, depth + 1, budget);
                 if (leaves.isEmpty() == false) {
                     out.put(dottedPath, leaves);
                 }
@@ -4778,17 +4784,26 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return;
         }
         for (Type child : group.getFields()) {
-            collectNestedSchemas(child, dottedPath + "." + child.getName(), out, budget);
+            collectNestedSchemas(child, dottedPath + "." + child.getName(), depth + 1, out, budget);
         }
     }
 
-    private static Map<String, DataType> elementLeaves(GroupType element, SchemaBudget budget) {
+    private static Map<String, DataType> elementLeaves(GroupType element, int depth, SchemaBudget budget) {
         Map<String, DataType> leaves = new LinkedHashMap<>();
-        collectElementLeaves(element, "", leaves, budget);
+        collectElementLeaves(element, "", depth, leaves, budget);
         return leaves;
     }
 
-    private static void collectElementLeaves(GroupType struct, String prefix, Map<String, DataType> leaves, SchemaBudget budget) {
+    private static void collectElementLeaves(
+        GroupType struct,
+        String prefix,
+        int depth,
+        Map<String, DataType> leaves,
+        SchemaBudget budget
+    ) {
+        if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
+            return;
+        }
         for (Type child : struct.getFields()) {
             if (child.isRepetition(Type.Repetition.REPEATED)) {
                 continue;
@@ -4801,7 +4816,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     leaves.put(name, type);
                 }
             } else if (child.getLogicalTypeAnnotation() == null) {
-                collectElementLeaves(child.asGroupType(), name + ".", leaves, budget);
+                collectElementLeaves(child.asGroupType(), name + ".", depth + 1, leaves, budget);
             }
         }
     }

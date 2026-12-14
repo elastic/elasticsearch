@@ -1428,17 +1428,13 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             return DocValues.emptySorted();
         }
 
-        final NumericDocValues ords = getNumeric(
-            entry.ordsEntry,
-            entry.termsDictEntry.termsDictSize,
-            null,
-            ordinalDecoder(entry.ordsEntry)
-        );
+        final OrdinalFieldReader.Decoder ordinalDecoder = ordinalDecoder(entry.ordsEntry);
+        final NumericDocValues ords = getNumeric(entry.ordsEntry, entry.termsDictEntry.termsDictSize, null, ordinalDecoder);
         return new BaseSortedDocValues(entry) {
 
             @Override
             PrefetchableDocValues newPrefetcher() throws IOException {
-                return sortedPrefetcher(entry);
+                return sortedPrefetcher(entry, ordinalDecoder);
             }
 
             @Override
@@ -2782,7 +2778,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
      * A single-valued sorted column: its ordinals as a numeric column, and the terms-dictionary addresses, then the blocks of
      * the terms of the batch's ordinals.
      */
-    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry) {
+    private PrefetchableDocValues sortedPrefetcher(SortedEntry entry, OrdinalFieldReader.Decoder ordinalDecoder) {
         if (entry.ordsEntry.sortedOrdinals != null) {
             return NO_PREFETCH;
         }
@@ -2790,7 +2786,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
         // A column of a single term stores no ordinal.
         final NumericPrefetch ords = entry.ordsEntry.indexMeta == null
             ? null
-            : new NumericPrefetch(entry.ordsEntry, terms.termsDictSize, ordinalDecoder(entry.ordsEntry));
+            : new NumericPrefetch(entry.ordsEntry, terms.termsDictSize, ordinalDecoder);
         final IndexInput in = data.clone();
         // Without ordinals there is still the presence of a sparse column, which reading it needs.
         final DocRanks presence = ords != null

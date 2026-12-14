@@ -101,10 +101,18 @@ groups:
       - setting: esql.query.settings.approximation
         id: esql-query-settings-approximation
         description: |
-          Sets the cluster default for [`SET approximation`](/reference/query-languages/esql/directives/set.md#esql-approximation) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. Enabling it cluster-wide requires an Enterprise license; without one the cluster default does not apply and queries run exactly. This is a dynamic cluster setting.
-        datatype: boolean
+          Sets the cluster default for [`SET approximation`](/reference/query-languages/esql/directives/set.md#esql-approximation) when the query does not specify a value. A value in the query or the `_query` request body overrides this default. The cluster setting value is a string. `true` enables approximation with default sampling settings, and `false` disables it. A JSON object string sets custom sampling. `rows` is an integer of at least `10000`, and `confidence_level` is a double from `0.5` to `0.95`. For example, `{"rows":10000,"confidence_level":0.95}`. Enabling it cluster-wide requires an Enterprise license; without one the cluster default does not apply and queries run exactly. This is a dynamic cluster setting.
         type: dynamic
         default: false
+        example: |
+          ```console
+          PUT _cluster/settings
+          {
+            "persistent": {
+              "esql.query.settings.approximation": "{\"rows\":10000,\"confidence_level\":0.95}"
+            }
+          }
+          ```
         applies_to:
           stack: ga 9.6
           ech: ga
@@ -166,7 +174,7 @@ groups:
         type: dynamic
         default: false
         applies_to:
-          stack: ga 9.6
+          stack: preview 9.6
           ech: ga
           ece: ga
           eck: ga

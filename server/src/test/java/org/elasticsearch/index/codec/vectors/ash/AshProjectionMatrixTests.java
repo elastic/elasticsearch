@@ -12,10 +12,12 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 
@@ -38,6 +40,23 @@ import static org.hamcrest.Matchers.sameInstance;
  * Tests for {@link AshProjectionMatrix}.
  */
 public class AshProjectionMatrixTests extends ESTestCase {
+
+    public void testQueryProjectionAccountingAcrossReaders() throws IOException {
+        try (Directory dir = ShardCodecStateDirectory.wrap(newDirectory())) {
+            var shared = AshProjectionMatrix.readQueryProjection(serialize(seeded(64, 32, randomLong())));
+            long before;
+            try (var first = new AshQueryProjection.Tracker(dir)) {
+                before = ShardCodecStateDirectory.ramBytesUsed(dir);
+                try (var second = new AshQueryProjection.Tracker(dir)) {
+                    // Multiple fields can load the same seeded projection concurrently in either reader.
+                    startInParallel(6, i -> (i % 2 == 0 ? first : second).track(shared));
+                    assertEquals(before + shared.ramBytesUsed(), ShardCodecStateDirectory.ramBytesUsed(dir));
+                }
+                assertEquals(before + shared.ramBytesUsed(), ShardCodecStateDirectory.ramBytesUsed(dir));
+            }
+            assertEquals(before, ShardCodecStateDirectory.ramBytesUsed(dir));
+        }
+    }
 
     public void testDimAccessors() {
         int originalDim = 768;

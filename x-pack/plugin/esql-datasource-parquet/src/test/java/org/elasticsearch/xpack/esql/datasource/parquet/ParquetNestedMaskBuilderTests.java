@@ -19,12 +19,14 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.LocalInputFile;
 import org.apache.parquet.io.LocalOutputFile;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -33,6 +35,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -49,7 +52,9 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Checks, on Parquet files written by the test, which rows {@link ParquetNestedMaskBuilder#mask} keeps for a pushed {@code NESTED_ANY}
@@ -88,6 +93,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
 
     private final LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
     private final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+    private final DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
 
     @After
     public void assertBreakerIsReleased() {
@@ -140,6 +146,47 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     public void testNegationOfAnUnknownAnswerDropsTheRow() throws IOException {
         Expression shortTtl = new LessThan(Source.EMPTY, ttl(), longLiteral(60), null);
         assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, anyOf(shortTtl))))), equalTo(rows("FTTFTTFF")));
+    }
+
+    public void testEvaluatorWarningsReachTheCallersDriverContext() throws IOException {
+        Expression body = new GreaterThan(Source.EMPTY, new ToLong(Source.EMPTY, type()), longLiteral(0), null);
+        assertThat(survivors(masks(rows(), 1024, List.of(anyOf(body)))), equalTo(rows("FFFFFFFF")));
+        driverContext.finish();
+        assertThat(driverContext.warnings(), not(empty()));
+    }
+
+    public void testKeywordLeafWithInvalidUtf8IsSanitized() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message raw {
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary tag;
+                  }
+                }
+              }
+            }
+            """);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        Group invalid = factory.newGroup();
+        invalid.addGroup("items")
+            .addGroup("list")
+            .addGroup("element")
+            .append("tag", Binary.fromConstantByteArray(new byte[] { 'a', (byte) 0xFF }));
+        Group valid = factory.newGroup();
+        valid.addGroup("items").addGroup("list").addGroup("element").append("tag", "a");
+        Path file = writeGroups(schema, List.of(invalid, valid));
+        Attribute tag = new ReferenceAttribute(Source.EMPTY, "items.tag", DataType.KEYWORD);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "items",
+            new Equals(Source.EMPTY, tag, keyword("a\uFFFD"), null),
+            List.of(tag),
+            List.of("tag"),
+            null,
+            TEST_CFG
+        );
+        assertThat(survivors(masks(file, List.of(predicate))), equalTo(rows("TF")));
     }
 
     public void testNullFieldDoesNotSatisfyAComparison() throws IOException {
@@ -235,7 +282,7 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     private List<ParquetNestedMaskBuilder.Masks> masks(Path file, List<Expression> filters) throws IOException {
         ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
         try (
-            ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(new ParquetNestedFilter(filters), blockFactory);
+            ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(new ParquetNestedFilter(filters), driverContext);
             ParquetFileReader reader = ParquetFileReader.open(new LocalInputFile(file), options)
         ) {
             builder.bind(reader.getFooter().getFileMetaData().getSchema());
@@ -248,6 +295,23 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
             }
             return masks;
         }
+    }
+
+    private Path writeGroups(MessageType schema, List<Group> groups) throws IOException {
+        Path file = createTempDir().resolve("data.parquet");
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (Group group : groups) {
+                writer.write(group);
+            }
+        }
+        return file;
     }
 
     private Path write(List<List<Answer>> rows, int rowGroupRows) throws IOException {

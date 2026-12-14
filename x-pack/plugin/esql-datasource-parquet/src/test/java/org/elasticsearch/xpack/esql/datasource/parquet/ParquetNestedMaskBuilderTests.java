@@ -49,6 +49,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -85,6 +86,21 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         rows.add(List.of(new Answer("A", 5L), new Answer("CNAME", 59L)));
         return rows;
     }
+
+    private static final String TYPED_SCHEMA = """
+        message typed {
+          optional group items (LIST) {
+            repeated group list {
+              optional group element {
+                optional int32 small;
+                optional int32 big (UINT_32);
+                optional float ratio;
+                optional boolean flag;
+              }
+            }
+          }
+        }
+        """;
 
     private final LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
     private final BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
@@ -140,6 +156,97 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
     public void testNegationOfAnUnknownAnswerDropsTheRow() throws IOException {
         Expression shortTtl = new LessThan(Source.EMPTY, ttl(), longLiteral(60), null);
         assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, anyOf(shortTtl))))), equalTo(rows("FTTFTTFF")));
+    }
+
+    public void testABuilderServesOneFile() throws IOException {
+        Path file = write(rows(), 1024);
+        ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
+        try (
+            ParquetNestedMaskBuilder builder = new ParquetNestedMaskBuilder(
+                new ParquetNestedFilter(List.of(anyOf(cnameShort()))),
+                blockFactory
+            );
+            ParquetFileReader reader = ParquetFileReader.open(new LocalInputFile(file), options)
+        ) {
+            MessageType schema = reader.getFooter().getFileMetaData().getSchema();
+            builder.bind(schema);
+            expectThrows(IllegalStateException.class, () -> builder.bind(schema));
+        }
+    }
+
+    public void testRequiredListAndRequiredElement() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message required_list {
+              required group items (LIST) {
+                repeated group list {
+                  required group element {
+                    optional int64 qty;
+                  }
+                }
+              }
+            }
+            """);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        Group five = factory.newGroup();
+        five.addGroup("items").addGroup("list").addGroup("element").append("qty", 5L);
+        Group empty = factory.newGroup();
+        empty.addGroup("items");
+        Group unknownQty = factory.newGroup();
+        unknownQty.addGroup("items").addGroup("list").addGroup("element");
+        Path file = write(schema, List.of(five, empty, unknownQty));
+        Attribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "items",
+            new GreaterThan(Source.EMPTY, qty, longLiteral(2), null),
+            List.of(qty),
+            List.of("qty"),
+            null,
+            TEST_CFG
+        );
+        assertThat(survivors(masks(file, List.of(predicate))), equalTo(rows("TFF")));
+        assertThat(survivors(masks(file, List.of(new Not(Source.EMPTY, predicate)))), equalTo(rows("FTF")));
+        assertThat(column(masks(file, List.of(new Alias(Source.EMPTY, "big", predicate))), 0), equalTo(rows("TFN")));
+    }
+
+    public void testLegacyTwoLevelListUnderAnOptionalStruct() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message legacy {
+              optional group outer {
+                optional group items (LIST) {
+                  repeated group array {
+                    optional int64 qty;
+                    optional binary tag (STRING);
+                  }
+                }
+              }
+            }
+            """);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        Group noOuter = factory.newGroup();
+        Group noItems = factory.newGroup();
+        noItems.addGroup("outer");
+        Group emptyItems = factory.newGroup();
+        emptyItems.addGroup("outer").addGroup("items");
+        Group big = factory.newGroup();
+        Group items = big.addGroup("outer").addGroup("items");
+        items.addGroup("array").append("qty", 1L);
+        items.addGroup("array").append("qty", 5L).append("tag", "a");
+        Group small = factory.newGroup();
+        small.addGroup("outer").addGroup("items").addGroup("array").append("qty", 1L);
+        Path file = write(schema, List.of(noOuter, noItems, emptyItems, big, small));
+        Attribute qty = new ReferenceAttribute(Source.EMPTY, "outer.items.qty", DataType.LONG);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "outer.items",
+            new GreaterThan(Source.EMPTY, qty, longLiteral(2), null),
+            List.of(qty),
+            List.of("qty"),
+            null,
+            TEST_CFG
+        );
+        assertThat(survivors(masks(file, List.of(predicate))), equalTo(rows("FFFTF")));
+        assertThat(survivors(masks(file, List.of(new Not(Source.EMPTY, predicate)))), equalTo(rows("TTTFT")));
     }
 
     public void testNullFieldDoesNotSatisfyAComparison() throws IOException {
@@ -227,6 +334,140 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
         assertThat(survivors(masks(rows, 3, List.of(new Not(Source.EMPTY, anyOf(cnameShort()))))), equalTo(rows("TTTF")));
     }
 
+    public void testListAbsentFromTheFileMatchesNothing() throws IOException {
+        Attribute ref = new ReferenceAttribute(Source.EMPTY, "other.type", DataType.KEYWORD);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "other",
+            new Equals(Source.EMPTY, ref, keyword("A"), null),
+            List.of(ref),
+            List.of("type"),
+            null,
+            TEST_CFG
+        );
+        assertThat(survivors(masks(rows(), 1024, List.of(predicate))), equalTo(rows("FFFFFFFF")));
+        assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, predicate)))), equalTo(rows("TTTTTTTT")));
+    }
+
+    public void testChildAbsentFromTheFileReadsAsNull() throws IOException {
+        Attribute missing = new ReferenceAttribute(Source.EMPTY, "answers.class", DataType.KEYWORD);
+        NestedPredicate onlyMissing = new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, missing, keyword("IN"), null),
+            List.of(missing),
+            List.of("class"),
+            null,
+            TEST_CFG
+        );
+        assertThat(survivors(masks(rows(), 1024, List.of(onlyMissing))), equalTo(rows("FFFFFFFF")));
+        assertThat(survivors(masks(rows(), 1024, List.of(new Not(Source.EMPTY, onlyMissing)))), equalTo(rows("FFTFTFFF")));
+    }
+
+    public void testNestedAliasesKeepTheNegation() throws IOException {
+        Alias inner = new Alias(Source.EMPTY, "inner", new Not(Source.EMPTY, anyOf(cnameShort())));
+        List<ParquetNestedMaskBuilder.Masks> masks = masks(rows(), 1024, List.of(new Alias(Source.EMPTY, "outer", inner)));
+        assertThat(column(masks, 0), equalTo(rows("FTTTTTNF")));
+    }
+
+    public void testOneLeafReadAsTwoTypesIsRefused() throws IOException {
+        Attribute ttlAsInteger = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.INTEGER);
+        Expression asInteger = new GreaterThan(Source.EMPTY, ttlAsInteger, new Literal(Source.EMPTY, 1, DataType.INTEGER), null);
+        Expression asLong = new GreaterThan(Source.EMPTY, ttl(), longLiteral(1), null);
+        List<Expression> filters = List.of(new Alias(Source.EMPTY, "a", anyOf(asLong)), new Alias(Source.EMPTY, "b", anyOf(asInteger)));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> masks(rows(), 1024, filters));
+        assertThat(e.getMessage(), containsString("reads Parquet leaf [answers.list.element.ttl] as both [LONG] and [INTEGER]"));
+    }
+
+    public void testLeafTypesOtherThanKeywordAndLong() throws IOException {
+        Path file = createTempDir().resolve("typed.parquet");
+        MessageType schema = MessageTypeParser.parseMessageType(TYPED_SCHEMA);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            Group first = factory.newGroup();
+            Group element = first.addGroup("items").addGroup("list").addGroup("element");
+            element.append("small", 1);
+            element.append("big", (int) 3_000_000_000L);
+            element.append("ratio", 0.5f);
+            element.append("flag", true);
+            writer.write(first);
+            Group second = factory.newGroup();
+            element = second.addGroup("items").addGroup("list").addGroup("element");
+            element.append("small", 2);
+            element.append("big", 5);
+            element.append("ratio", 1.5f);
+            element.append("flag", false);
+            writer.write(second);
+            writer.write(factory.newGroup());
+        }
+        Attribute small = new ReferenceAttribute(Source.EMPTY, "items.small", DataType.INTEGER);
+        Attribute big = new ReferenceAttribute(Source.EMPTY, "items.big", DataType.LONG);
+        Attribute ratio = new ReferenceAttribute(Source.EMPTY, "items.ratio", DataType.DOUBLE);
+        Attribute flag = new ReferenceAttribute(Source.EMPTY, "items.flag", DataType.BOOLEAN);
+        assertThat(
+            survivors(
+                masks(file, List.of(items(new Equals(Source.EMPTY, small, new Literal(Source.EMPTY, 1, DataType.INTEGER), null), small)))
+            ),
+            equalTo(rows("TFF"))
+        );
+        assertThat(
+            survivors(masks(file, List.of(items(new GreaterThan(Source.EMPTY, big, longLiteral(100), null), big)))),
+            equalTo(rows("TFF"))
+        );
+        assertThat(
+            survivors(
+                masks(
+                    file,
+                    List.of(items(new GreaterThan(Source.EMPTY, ratio, new Literal(Source.EMPTY, 1.0, DataType.DOUBLE), null), ratio))
+                )
+            ),
+            equalTo(rows("FTF"))
+        );
+        assertThat(
+            survivors(
+                masks(file, List.of(items(new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, true, DataType.BOOLEAN), null), flag)))
+            ),
+            equalTo(rows("TFF"))
+        );
+    }
+
+    public void testPredicateOverAScalarIsRefused() throws IOException {
+        Attribute question = new ReferenceAttribute(Source.EMPTY, "question.type", DataType.KEYWORD);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "question",
+            new Equals(Source.EMPTY, question, keyword("A"), null),
+            List.of(question),
+            List.of("type"),
+            null,
+            TEST_CFG
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> masks(rows(), 1024, List.of(predicate)));
+        assertThat(e.getMessage(), containsString("NESTED_ANY cannot read [question] from this Parquet file"));
+    }
+
+    public void testLeafOfAnotherTypeIsRefused() throws IOException {
+        Attribute ttlAsKeyword = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.KEYWORD);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttlAsKeyword, keyword("30"), null),
+            List.of(ttlAsKeyword),
+            List.of("ttl"),
+            null,
+            TEST_CFG
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> masks(rows(), 1024, List.of(predicate)));
+        assertThat(e.getMessage(), containsString("cannot read Parquet leaf [answers.list.element.ttl] of type [INT64] as [KEYWORD]"));
+    }
+
     private List<ParquetNestedMaskBuilder.Masks> masks(List<List<Answer>> rows, int rowGroupRows, List<Expression> filters)
         throws IOException {
         return masks(write(rows, rowGroupRows), filters);
@@ -248,6 +489,23 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
             }
             return masks;
         }
+    }
+
+    private Path write(MessageType schema, List<Group> groups) throws IOException {
+        Path file = createTempDir().resolve("data.parquet");
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (Group group : groups) {
+                writer.write(group);
+            }
+        }
+        return file;
     }
 
     private Path write(List<List<Answer>> rows, int rowGroupRows) throws IOException {
@@ -338,6 +596,18 @@ public class ParquetNestedMaskBuilderTests extends ESTestCase {
             Source.EMPTY,
             new Equals(Source.EMPTY, type(), keyword("CNAME"), null),
             new LessThan(Source.EMPTY, ttl(), longLiteral(60), null)
+        );
+    }
+
+    private static NestedPredicate items(Expression body, Attribute input) {
+        return new NestedPredicate(
+            Source.EMPTY,
+            "items",
+            body,
+            List.of(input),
+            List.of(input.name().substring("items.".length())),
+            null,
+            TEST_CFG
         );
     }
 

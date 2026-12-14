@@ -301,7 +301,9 @@ abstract class MlNativeIntegTestCase extends ESIntegTestCase {
                 "ai-index-ds-managed",
                 "ai-index@mappings",
                 "ai-index-managed@mappings",
-                "ai-index@ds-settings"
+                "ai-index@ds-settings",
+                "context-engine-session-events",
+                "context-engine-session-memory"
             )
         );
     }

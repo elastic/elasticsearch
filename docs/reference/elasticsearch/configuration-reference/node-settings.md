@@ -73,7 +73,7 @@ As the cluster grows and in particular if you have large {{ml}} jobs or {{ctrans
 
 To learn more about the available node roles, see [Node roles](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md).
 
-### Data directory location (`path.data`) [data-path]
+### Data directory location [data-path]
 
 Nodes with the `master` role store cluster metadata in a data directory, and nodes with any `data` role also store the shards they hold there. You set this directory with `path.data`. It defaults to `$ES_HOME/data`, so in production set it to a location outside `$ES_HOME`. For supported values on each operating system, how to protect the contents of the data directory, and the filesystem requirements for nodes that use a shared cache, refer to [Path settings](/reference/elasticsearch/configuration-reference/path.md).
 

@@ -44,7 +44,7 @@ Like all node settings, you can also specify `path.data` on the command line:
 ./bin/elasticsearch -Epath.data=/var/elasticsearch/data
 ```
 
-The contents of the `path.data` directory must persist across restarts, because this is where your data is stored. {{es}} requires the filesystem to act as if it were backed by a local disk, but this means that it works correctly on properly-configured remote block devices (for example, a SAN) and remote filesystems (for example, NFS) as long as the remote storage behaves no differently from local storage. Refer to [Local vs. remote storage](docs-content://deploy-manage/production-guidance/optimize-performance/indexing-speed.md#_local_vs_remote_storage) for more information. You can run multiple {{es}} nodes on the same filesystem, but each {{es}} node must have its own data path.
+The contents of the `path.data` directory must persist across restarts, because this is where your data is stored. {{es}} requires the filesystem to act as if it were backed by a local disk, but this means that it works correctly on properly configured remote block devices (for example, a SAN) and remote filesystems (for example, NFS) as long as the remote storage behaves no differently from local storage. Refer to [Local vs. remote storage](docs-content://deploy-manage/production-guidance/optimize-performance/indexing-speed.md#_local_vs_remote_storage) for more information. You can run multiple {{es}} nodes on the same filesystem, but each {{es}} node must have its own data path.
 
 ::::{warning}
 Follow these precautions to protect the contents of the {{es}} data directory:
@@ -73,7 +73,7 @@ Not enough free space [4818024595456] for cache file of size [4966425034752] in 
 
 Many Linux filesystems reserve a share of their blocks for the `root` user. For example, `ext4` reserves 5% by default. This reservation is intended for system partitions, where it helps keep the system usable when the disk is full. It serves no purpose on a filesystem that holds only the {{es}} data path, and it can be a significant amount of wasted space: 5% of a 4 TiB filesystem is over 200 GiB. Because the default headroom of a frozen node is 100 GiB, a 5% reservation makes the node fail to start on any filesystem larger than about 2 TiB, even when the filesystem is brand new and empty.
 
-To avoid this problem, use a dedicated filesystem for the data path of a node with a shared cache, and make sure that it has no root reservation, or only a small one. Before you start the node, compare the `Size` and `Avail` columns that `df -h` reports for the data path. On a new, empty filesystem, `Avail` should be close to `Size`. If `Avail` is noticeably smaller, the filesystem might have reserved blocks.
+To avoid this problem, use a dedicated filesystem for the data path of a node with a shared cache, and make sure that it has no root reservation, or only a small one. Before you start the node, compare the `Size` and `Avail` columns that `df -h` reports for the data path. On a new, empty filesystem, `Avail` is close to `Size` when little or no space is reserved. If `Avail` is noticeably smaller, the filesystem might have reserved blocks.
 
 How you check for and change reserved space depends on your filesystem and operating system. Refer to the documentation for your filesystem. For example, for `ext4` refer to the [`mke2fs`](https://man7.org/linux/man-pages/man8/mke2fs.8.html) and [`tune2fs`](https://man7.org/linux/man-pages/man8/tune2fs.8.html) manual pages, which describe the reserved blocks percentage.
 

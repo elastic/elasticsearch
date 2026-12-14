@@ -160,7 +160,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     /** The failure of the query if it exceeded the cap: the first one that is recorded stays. Coordinator-only, not serialized. */
     private final transient AtomicReference<Exception> cpuCapFailure = new AtomicReference<>();
     private final transient Object computeCpuLock = new Object();
-    /** The CPU of the phases of the query that are over, which {@link #cpuBaselineNanos} adds to what planning used. Guarded. */
+    /** The CPU of the phases of the query that are over and of the computes added with {@link #addFinishedComputeCpuNanos}. Guarded. */
     private transient long overPhasesCpuNanos;
     /** What the phases of the query that are running report so far, which {@link #cpuBaselineNanos} adds too. Guarded. */
     private final transient List<LongSupplier> runningPhasesCpuNanos = new ArrayList<>();
@@ -414,6 +414,17 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
                 }
             }
         };
+    }
+
+    /**
+     * Adds to the query the CPU of a compute that has finished and was not tracked as a phase with {@link #trackPhaseCpu}, such as
+     * the step that merges the results of sub-plans. The CPU added must not be in any tracked phase, nor in the drivers of a watcher
+     * that is still open, or it would be counted twice and a query under the cap could be cut.
+     */
+    public void addFinishedComputeCpuNanos(long cpuNanos) {
+        synchronized (computeCpuLock) {
+            overPhasesCpuNanos += cpuNanos;
+        }
     }
 
     /**

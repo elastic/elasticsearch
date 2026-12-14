@@ -22,6 +22,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
@@ -318,7 +319,20 @@ final class SubPlansExecutor {
         private void start() {
             started = true;
             try (computeListener) {
-                final ActionListener<DriverCompletionInfo> listener = computeListener.acquireCompute();
+                final ComputeCompletionListener completion = computeListener.acquireCompute();
+                // the watcher of this compute is closed before the result is delivered, so its CPU is not counted twice
+                final ComputeCompletionListener listener = new ComputeCompletionListener() {
+                    @Override
+                    public void onResponse(DriverCompletionInfo info) {
+                        execInfo.addFinishedComputeCpuNanos(QueryCpuCap.executionCpuNanos(info));
+                        completion.onResponse(info);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e, DriverCompletionInfo usage) {
+                        completion.onFailure(e, usage);
+                    }
+                };
                 if (rootTask.isCancelled()) {
                     listener.onFailure(rootTask.getTaskCancelledException());
                     return;

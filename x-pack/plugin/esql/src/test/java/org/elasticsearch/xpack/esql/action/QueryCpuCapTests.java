@@ -149,6 +149,20 @@ public class QueryCpuCapTests extends ESTestCase {
         assertThat(info.cpuBaselineNanos(), equalTo(16L));
     }
 
+    public void testTheCpuOfAFinishedComputeThatIsNotAPhaseStaysInTheBaseline() {
+        EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicLong phase = new AtomicLong(5);
+        Releasable tracked = info.trackPhaseCpu(phase::get);
+
+        info.addFinishedComputeCpuNanos(40);
+        assertThat(info.cpuBaselineNanos(), equalTo(45L));
+
+        tracked.close();
+        assertThat(info.cpuBaselineNanos(), equalTo(45L));
+        info.addFinishedComputeCpuNanos(2);
+        assertThat(info.cpuBaselineNanos(), equalTo(47L));
+    }
+
     public void testResolveKeepsTheFailureThatCameBeforeTheCap() {
         EsqlExecutionInfo info = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         ElasticsearchStatusException cap = QueryCpuCap.exceeded(1, 2);

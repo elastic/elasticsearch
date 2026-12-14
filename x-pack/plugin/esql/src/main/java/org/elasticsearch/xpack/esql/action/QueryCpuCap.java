@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.compute.operator.Driver;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverStatus;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.core.Nullable;
@@ -101,6 +102,11 @@ public final class QueryCpuCap {
             recorded.addSuppressed(failure);
         }
         return recorded;
+    }
+
+    /** The CPU time that {@code info} bills for the drivers of a compute that has finished: the two terms of {@link #executionCpuNanos}. */
+    public static long executionCpuNanos(DriverCompletionInfo info) {
+        return info.cpuNanos() + info.readCpuNanos();
     }
 
     /**

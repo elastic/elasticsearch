@@ -130,6 +130,7 @@ public class QueryCpuCapBilledCpuTests extends ComputeTestCase {
         assertThat(excluding.readCpuNanos(), equalTo(expectedReadCpu));
         assertThat(QueryCpuCap.executionCpuNanos(drivers), equalTo(billed(excluding)));
         assertThat(QueryCpuCap.executionCpuNanos(drivers), equalTo(billed(including)));
+        assertThat(QueryCpuCap.executionCpuNanos(including), equalTo(QueryCpuCap.executionCpuNanos(drivers)));
     }
 
     public void testTheAccumulatorTheCoordinatorReadsAddsUpWhatIsBilled() {

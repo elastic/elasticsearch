@@ -30,6 +30,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.io.IOException;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasItemInArray;
 
 public class IdPostingsFormatTests extends ESTestCase {
@@ -66,6 +67,9 @@ public class IdPostingsFormatTests extends ESTestCase {
                 final var otherFilesSuffix = otherPostingsFormat.getName() + "_0";
                 assertThat(dir.listAll(), hasItemInArray("_0_" + idFilesSuffix + ".tim"));
                 assertThat(dir.listAll(), hasItemInArray("_0_" + otherFilesSuffix + ".tim"));
+                assertTrue(IdPostingsFormat.isIdPostingsFile("_0_" + idFilesSuffix + ".tim"));
+                assertTrue(IdPostingsFormat.isIdPostingsFile("_" + idFilesSuffix + ".tim")); // as in a compound file
+                assertFalse(IdPostingsFormat.isIdPostingsFile("_0_" + otherFilesSuffix + ".tim"));
 
                 // opens each set of files on its own and lists the fields they hold
                 final var segmentReader = Lucene.segmentReader(getOnlyLeafReader(reader));
@@ -83,5 +87,16 @@ public class IdPostingsFormatTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testIdPostingsFormatsAreRegistered() {
+        assertThat(
+            // available postings formats registered with SPI
+            PostingsFormat.availablePostingsFormats()
+                .stream()
+                .filter(name -> PostingsFormat.forName(name) instanceof IdPostingsFormat)
+                .toList(),
+            containsInAnyOrder(IdLucene104PostingsFormat.NAME, IdES812PostingsFormat.NAME)
+        );
     }
 }

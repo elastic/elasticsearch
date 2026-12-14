@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.postings;
 import org.apache.lucene.codecs.FieldsConsumer;
 import org.apache.lucene.codecs.FieldsProducer;
 import org.apache.lucene.codecs.PostingsFormat;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
 
@@ -44,5 +45,15 @@ public abstract class IdPostingsFormat extends PostingsFormat {
     @Override
     public String toString() {
         return getName() + "(delegate=" + delegate + ")";
+    }
+
+    public static boolean isIdPostingsFile(String fileName) {
+        final var parts = IndexFileNames.stripExtension(fileName).split("_");
+        if (parts.length < 3) {
+            return false;
+        }
+        final var formatName = parts[parts.length - 2];
+        return PostingsFormat.availablePostingsFormats().contains(formatName)
+            && PostingsFormat.forName(formatName) instanceof IdPostingsFormat;
     }
 }

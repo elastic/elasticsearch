@@ -131,6 +131,10 @@ final class BatchRouterSet implements Releasable {
         boolean success = false;
         try {
             for (DocWriteRequest<?> request : bulkRequest.requests()) {
+                if (request == null) {
+                    // an item that already failed, when the index it needed could not be created or rolled over
+                    continue;
+                }
                 if (request instanceof IndexRequest indexRequest) {
                     if (indexRequest.indexSource().hasSourceRow() == false) {
                         throw new IllegalArgumentException(
@@ -227,7 +231,12 @@ final class BatchRouterSet implements Releasable {
     private static void validateItemRows(List<DocWriteRequest<?>> requests, BatchRouterSet set) {
         Map<BatchModeRouter, BitSet> rowsTaken = new HashMap<>();
         Set<BatchModeRouter> routersWithRowOutOfRange = null;
+        int itemsThatAlreadyFailed = 0;
         for (DocWriteRequest<?> request : requests) {
+            if (request == null) {
+                itemsThatAlreadyFailed++;
+                continue;
+            }
             final var indexSource = ((IndexRequest) request).indexSource();
             final var router = set.routersByBatch.get(indexSource.sourceBatch());
             if (router == null) {
@@ -251,7 +260,7 @@ final class BatchRouterSet implements Releasable {
                 routersWithRowOutOfRange.add(router);
             }
         }
-        checkEveryRowIsHeld(rowsTaken, routersWithRowOutOfRange, set);
+        checkEveryRowIsHeld(rowsTaken, routersWithRowOutOfRange, itemsThatAlreadyFailed, set);
     }
 
     /**
@@ -259,13 +268,19 @@ final class BatchRouterSet implements Releasable {
      * A batch in {@code routersWithRowOutOfRange}, which an item holds an out of range row of, is left out: a row of that item
      * is not a row without an item, but a mistake that is reported when the item is routed.
      *
+     * <p>An item that failed before the bulk got here, because the index it needed could not be created or rolled over, has
+     * been taken out of the bulk, and the row it held is one without an item on purpose. Which row that was is no longer
+     * known, so {@code itemsThatAlreadyFailed} of the rows may be without an item.
+     *
      * @throws IllegalArgumentException if a row of a batch is held by no item
      */
     private static void checkEveryRowIsHeld(
         Map<BatchModeRouter, BitSet> rowsTaken,
         @Nullable Set<BatchModeRouter> routersWithRowOutOfRange,
+        int itemsThatAlreadyFailed,
         BatchRouterSet set
     ) {
+        int rowsWithoutAnItem = 0;
         for (BatchModeRouter router : set.routersByBatch.values()) {
             if (routersWithRowOutOfRange != null && routersWithRowOutOfRange.contains(router)) {
                 continue;
@@ -273,7 +288,8 @@ final class BatchRouterSet implements Releasable {
             BitSet taken = rowsTaken.get(router);
             int held = taken == null ? 0 : taken.cardinality();
             int rows = router.source().docCount();
-            if (held != rows) {
+            rowsWithoutAnItem += rows - held;
+            if (rowsWithoutAnItem > itemsThatAlreadyFailed) {
                 throw new IllegalArgumentException(
                     "the pre-built batch for ["
                         + router.indexAbstractionName

@@ -890,6 +890,37 @@ public class BatchModeRouterTests extends ESTestCase {
     }
 
     /**
+     * An item whose index could not be created or rolled over has failed and been taken out of the bulk by the time it is
+     * routed, which leaves its slot empty and its row without an item. Such a bulk is routed for the items that are left.
+     */
+    public void testAcceptsRowsOfItemsThatAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(2, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 0; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("myindex", batch, row));
+        }
+        int failed = randomIntBetween(0, numDocs - 1);
+        bulkRequest.requests().set(failed, null);
+        bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
+        BatchRouterSet.create(bulkRequest, true, recycler).close();
+    }
+
+    /** One item that already failed accounts for one row without an item, and not for a second that the producer left out. */
+    public void testRejectsMoreRowsWithNoItemThanItemsThatAlreadyFailed() throws IOException {
+        int numDocs = randomIntBetween(3, 20);
+        EscfBatch batch = buildBatch(numDocs);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int row = 1; row < numDocs; row++) {
+            bulkRequest.add(rowRequest("myindex", batch, row));
+        }
+        bulkRequest.requests().set(0, null);
+        bulkRequest.setPreBuiltBatches(Map.of("myindex", batch));
+        var e = expectThrows(IllegalArgumentException.class, () -> BatchRouterSet.create(bulkRequest, true, recycler));
+        assertThat(e.getMessage(), containsString("items hold only " + (numDocs - 2) + " of them"));
+    }
+
+    /**
      * An item that holds a row out of the range of its batch is rejected when it is routed, and its batch is not also checked
      * for rows without an item. That must not hold for the other batches of the bulk.
      */

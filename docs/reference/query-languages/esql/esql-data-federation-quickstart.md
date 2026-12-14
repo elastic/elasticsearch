@@ -288,7 +288,7 @@ FROM speedtest_fixed
 | LIMIT 0
 ```
 
-`LIMIT 0` keeps working in later versions, but `DESCRIBE` is the recommended way to get a dataset's schema once it's available.
+`LIMIT 0` keeps working in later versions, but [`DESCRIBE`](commands/describe.md) is the recommended way to get a dataset's schema once it's available.
 :::::
 
 ::::::

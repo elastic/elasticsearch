@@ -593,7 +593,7 @@ final class CountDistinctStates {
                     if (reference < 0) {
                         hashes = inlineCount(inlinePage, slot);
                     } else if (registers[reference] == null) {
-                        hashes = tableSizes[reference];
+                        hashes = inlinePage[slot + 2];
                     }
                 }
                 count += Math.max(hashes, 1);

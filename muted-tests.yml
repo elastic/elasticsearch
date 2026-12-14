@@ -117,11 +117,26 @@ tests:
   - :x-pack:plugin:searchable-snapshots:qa:s3:javaRestTest
   method: testReloadCredentialsFromMetadata
   issue: https://github.com/elastic/elasticsearch/issues/168940
-- class: org.elasticsearch.xpack.security.audit.AuditIT
+- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
   tasks:
-  - :x-pack:plugin:security:qa:audit:javaRestTest
-  method: testAuditAuthenticationSuccessForStreamingRequest
-  issue: https://github.com/elastic/elasticsearch/issues/168958
+  - :test:test-clusters:test
+  method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
+  issue: https://github.com/elastic/elasticsearch/issues/169917
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityTransformMigrationIT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testTransformMigrationFromRcs1ToRcs2AndBack
+  issue: https://github.com/elastic/elasticsearch/issues/169988
+- class: org.elasticsearch.xpack.sql.qa.mixed_node.SqlCompatIT
+  tasks:
+  - :x-pack:plugin:sql:qa:mixed-node:v8.14.3#javaRestTest
+  method: testNullsOrderWithMissingOrderSupportQueryingNewNode
+  issue: https://github.com/elastic/elasticsearch/issues/170038
+- class: org.elasticsearch.xpack.esql.action.CrossClusterQueryWithFiltersIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testFilterWithUnavailableRemote
+  issue: https://github.com/elastic/elasticsearch/issues/170048
 
 # Examples:
 #

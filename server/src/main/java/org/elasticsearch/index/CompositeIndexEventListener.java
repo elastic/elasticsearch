@@ -347,7 +347,7 @@ public final class CompositeIndexEventListener implements IndexEventListener {
                 listener.onRecoveryCancellationRequested(indexShard);
             } catch (Exception e) {
                 logger.warn(
-                    () -> "[" + indexShard.shardId() + "] on recovery cancellation requested listener [" + listener + "] failed",
+                    () -> format("[%s] on recovery cancellation requested listener [%s] failed", indexShard.shardId(), listener),
                     e
                 );
             }

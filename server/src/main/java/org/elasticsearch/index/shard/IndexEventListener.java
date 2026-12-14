@@ -196,9 +196,10 @@ public interface IndexEventListener {
     /**
      * Called every time {@link IndexShard#requestRecoveryCancellation()} accepts a request, so that anything waiting on behalf of the
      * recovery can stop early. It is only a hint, as the recovery still notices the cancellation itself. Implementations must be
-     * idempotent and must not block. Exceptions are logged and ignored.
+     * idempotent and must not block. When called through {@code CompositeIndexEventListener}, exceptions are logged and ignored.
      * <p>
-     * Runs on the requesting thread, without the shard mutex.
+     * Runs on the requesting thread, without the shard mutex, so the shard may have moved on already (the recovery may even have
+     * finished and cleared the cancellation).
      *
      * @param indexShard the shard whose recovery cancellation was requested
      */

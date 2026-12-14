@@ -4226,12 +4226,14 @@ public class IndexShardTests extends IndexShardTestCase {
     /// before and after that point.
     public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestBeforeRecoveryStarts() throws Exception {
         final var notifications = new AtomicInteger();
-        final var cancellationVisible = new AtomicBoolean();
+        final var notificationsSeeingCancellation = new AtomicInteger();
         final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
             @Override
             public void onRecoveryCancellationRequested(IndexShard indexShard) {
                 notifications.incrementAndGet();
-                cancellationVisible.set(indexShard.isRecoveryCancellationRequested());
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
             }
         });
         assertThat(shard.state(), equalTo(IndexShardState.CREATED));
@@ -4242,19 +4244,21 @@ public class IndexShardTests extends IndexShardTestCase {
         shard.requestRecoveryCancellation();
 
         assertThat(notifications.get(), equalTo(3));
-        assertThat(cancellationVisible.get(), is(true));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(3));
         closeShards(shard);
     }
 
     /// The cancellation arrives while the shard is recovering. The listener is notified of every request.
     public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestWhileRecovering() throws Exception {
         final var notifications = new AtomicInteger();
-        final var cancellationVisible = new AtomicBoolean();
+        final var notificationsSeeingCancellation = new AtomicInteger();
         final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
             @Override
             public void onRecoveryCancellationRequested(IndexShard indexShard) {
                 notifications.incrementAndGet();
-                cancellationVisible.set(indexShard.isRecoveryCancellationRequested());
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
             }
         });
         shard.markAsRecovering("store");
@@ -4264,7 +4268,7 @@ public class IndexShardTests extends IndexShardTestCase {
         shard.requestRecoveryCancellation();
 
         assertThat(notifications.get(), equalTo(2));
-        assertThat(cancellationVisible.get(), is(true));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(2));
         closeShards(shard);
     }
 

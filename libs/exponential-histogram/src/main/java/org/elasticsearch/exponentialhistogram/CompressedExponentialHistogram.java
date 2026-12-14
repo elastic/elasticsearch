@@ -102,6 +102,18 @@ public class CompressedExponentialHistogram extends AbstractExponentialHistogram
         return negativeBuckets;
     }
 
+    double rawZeroThreshold() {
+        return zeroThreshold;
+    }
+
+    CompressedHistogramData encodedData() {
+        return encodedData;
+    }
+
+    CopyableBucketIterator wrapDecoder(CompressedHistogramData.BucketsDecoder decoder) {
+        return positiveBuckets.wrap(decoder);
+    }
+
     /**
      * Resets this instance to decode the provided histogram data.
      *
@@ -211,6 +223,10 @@ public class CompressedExponentialHistogram extends AbstractExponentialHistogram
             } else {
                 return new CompressedBucketsIterator(encodedData.negativeBucketsDecoder());
             }
+        }
+
+        CopyableBucketIterator wrap(CompressedHistogramData.BucketsDecoder decoder) {
+            return new CompressedBucketsIterator(decoder);
         }
 
         @Override

@@ -30,6 +30,7 @@ final class MergingBucketIterator implements BucketIterator {
 
     private final BucketIterator itA;
     private final BucketIterator itB;
+    private final int targetScale;
 
     private boolean endReached;
     private long currentIndex;
@@ -58,8 +59,10 @@ final class MergingBucketIterator implements BucketIterator {
      * @param targetScale the histogram scale to which both iterators should be aligned
      */
     MergingBucketIterator(BucketIterator itA, BucketIterator itB, int targetScale, LongBinaryOperator countMergeOperator) {
-        this.itA = new ScaleReducingBucketIterator(itA, targetScale);
-        this.itB = new ScaleReducingBucketIterator(itB, targetScale);
+        assert itA.scale() >= targetScale && itB.scale() >= targetScale;
+        this.targetScale = targetScale;
+        this.itA = (itA.hasNext() == false || itA.scale() == targetScale) ? itA : new ScaleReducingBucketIterator(itA, targetScale);
+        this.itB = (itB.hasNext() == false || itB.scale() == targetScale) ? itB : new ScaleReducingBucketIterator(itB, targetScale);
         this.countMergeOperator = countMergeOperator;
         endReached = false;
         advance();
@@ -118,7 +121,7 @@ final class MergingBucketIterator implements BucketIterator {
 
     @Override
     public int scale() {
-        return itA.scale();
+        return targetScale;
     }
 
     private void assertEndNotReached() {

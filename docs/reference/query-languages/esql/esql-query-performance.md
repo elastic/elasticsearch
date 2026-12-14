@@ -466,7 +466,14 @@ stack: preview 9.7+
 serverless: preview
 ```
 
-When a query reads an external source, the `profile` object has a `cost` object. It reports the CPU time that the query used, in federated query seconds (`fqs`), next to the four counted components: `planning_cpu_nanos`, `split_discovery_cpu_nanos`, `cpu_nanos`, and `read_cpu_nanos`. The time a query waits for I/O isn't counted.
+When a query reads an external source, the `profile` object has a `cost` object. It reports the CPU time that the query used, in federated query seconds (`fqs`), next to the four counted components, in nanoseconds:
+
+- `planning_cpu_nanos`: CPU time spent planning the query, such as parsing, analyzing, resolving the source, and optimizing the plan.
+- `split_discovery_cpu_nanos`: CPU time spent discovering the splits of the source, such as listing files and pruning the ones the query doesn't need.
+- `cpu_nanos`: CPU time spent by the compute drivers that run the query.
+- `read_cpu_nanos`: CPU time spent reading the data of the source, including decompressing and decoding it.
+
+The time a query waits for I/O isn't counted.
 
 Use the sum, not `cpu_nanos` alone, as the cost. Reading, decompressing, and decoding external files run on I/O threads that are counted in `read_cpu_nanos`, so for a Parquet query `cpu_nanos` can be a small fraction of the total.
 

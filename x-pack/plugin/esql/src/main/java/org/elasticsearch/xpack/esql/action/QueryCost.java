@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.ProfileSchema;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
@@ -25,8 +27,7 @@ import java.io.IOException;
 public record QueryCost(long planningCpuNanos, long splitDiscoveryCpuNanos, long executionCpuNanos, long readCpuNanos) {
 
     /**
-     * Name of the unit of {@link #fqs()}, federated query seconds, in the response. Still to be settled
-     * (elastic/esql-planning#2557): a rename is this constant.
+     * Name of the unit of {@link #fqs()}, federated query seconds, in the response. A rename is this constant.
      */
     public static final String UNIT_NAME = "fqs";
 
@@ -49,6 +50,31 @@ public record QueryCost(long planningCpuNanos, long splitDiscoveryCpuNanos, long
      */
     public static QueryCost of(EsqlQueryProfile queryProfile, long executionCpuNanos, long readCpuNanos) {
         return new QueryCost(queryProfile.planningCpuNanos(), queryProfile.splitDiscoveryCpuNanos(), executionCpuNanos, readCpuNanos);
+    }
+
+    /** As {@link #of(EsqlQueryProfile, long, long)}, with the driver CPU taken from the completion info so that it cannot be swapped. */
+    public static QueryCost of(EsqlQueryProfile queryProfile, DriverCompletionInfo completionInfo) {
+        return of(queryProfile, completionInfo.cpuNanos(), completionInfo.readCpuNanos());
+    }
+
+    /**
+     * The cost of a query for its response profile: {@code null} if the query read no external source, which has no cost.
+     * {@code executionInfo} is null when there is none.
+     */
+    @Nullable
+    public static QueryCost ifExternalSource(@Nullable EsqlExecutionInfo executionInfo, DriverCompletionInfo completionInfo) {
+        return executionInfo != null && executionInfo.externalSource() ? of(executionInfo.queryProfile(), completionInfo) : null;
+    }
+
+    /**
+     * As {@link #ifExternalSource(EsqlExecutionInfo, DriverCompletionInfo)}, for a response that holds the driver CPU of the query as
+     * the {@code executionCpuNanos} and {@code readCpuNanos} it reports at its root.
+     */
+    @Nullable
+    public static QueryCost ifExternalSource(@Nullable EsqlExecutionInfo executionInfo, long executionCpuNanos, long readCpuNanos) {
+        return executionInfo != null && executionInfo.externalSource()
+            ? of(executionInfo.queryProfile(), executionCpuNanos, readCpuNanos)
+            : null;
     }
 
     /** The counted quantity, in nanoseconds. */

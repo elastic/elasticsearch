@@ -889,6 +889,26 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * A query that fails with {@code profile: true} still fails with its error, and its work is still metered with the outcome that
+     * tells a consumer not to bill it. The response of a failed query is an error, which carries no profile and so no cost.
+     */
+    public void testFailedQueryWithProfileIsMetered() throws Exception {
+        assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
+        Path file = writeCsvWithBadRow(20_000, 40_000);
+        String dataset = registerDataset("metrics_failing_profile_ds", file.toUri().toString(), Map.of("format", "csv"));
+
+        expectThrows(Exception.class, () -> {
+            try (var ignored = run(syncEsqlQueryRequest("FROM " + dataset + " | STATS s = SUM(emp_no)").profile(true), TIMEOUT)) {
+                // the scan must fail on the malformed row
+            }
+        });
+
+        assertThat("collector must fire exactly once", collectorCalls.get(), equalTo(1));
+        assertThat(lastOutcome, equalTo(QueryMetricsListener.Outcome.FAILED));
+        assertThat(lastMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS), greaterThan(0L));
+    }
+
+    /**
      * The CPU of a query that failed is in an APM counter of its own, with its outcome, equal to what the listener was given, and
      * not in the one that matches what is billed.
      */

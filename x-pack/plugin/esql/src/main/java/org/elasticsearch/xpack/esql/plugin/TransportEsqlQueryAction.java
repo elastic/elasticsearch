@@ -571,7 +571,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         var qp = executionInfo.queryProfile();
         // Read once and shared by the APM/phone-home and billing paths so the two cannot report different CPU values.
         // QueryCost is also what the response profile shows as the cost, so that the two cannot differ.
-        QueryCost cost = QueryCost.of(qp, ci.cpuNanos(), ci.readCpuNanos());
+        QueryCost cost = QueryCost.of(qp, ci);
         long executionCpu = cost.executionCpuNanos();
         long readCpu = cost.readCpuNanos();
         long planningCpu = cost.planningCpuNanos();

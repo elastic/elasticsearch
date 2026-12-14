@@ -41,6 +41,14 @@ public class QueryCostTests extends ESTestCase {
         assertThat(cost.fqs(), closeTo(59.76, 1e-9));
     }
 
+    /** A negative component is an anomaly: it counts as 0 and never reduces what another component counted. */
+    public void testNegativeComponentCountsAsZero() {
+        assertThat(new QueryCost(-5, 7, 11, 13).totalNanos(), equalTo(31L));
+        assertThat(new QueryCost(5, -7, 11, -13).totalNanos(), equalTo(16L));
+        assertThat(new QueryCost(-1, -1, -1, -1).totalNanos(), equalTo(0L));
+        assertThat(new QueryCost(-1, -1, -1, -1).fqs(), equalTo(0.0));
+    }
+
     public void testFqsIsNotRounded() {
         assertThat(new QueryCost(0, 0, 1, 0).fqs(), equalTo(1e-9));
         assertThat(new QueryCost(0, 0, 0, 0).fqs(), equalTo(0.0));
@@ -104,8 +112,11 @@ public class QueryCostTests extends ESTestCase {
         var profile = new EsqlQueryResponse.Profile(List.of(), List.of(), null);
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             builder.startObject();
-            var chunks = EsqlQueryResponse.profileXContent(profile, executionInfo, 2_000_000_000L, 3_000_000_000L)
-                .toXContentChunked(ToXContent.EMPTY_PARAMS);
+            var chunks = EsqlQueryResponse.profileXContent(
+                profile,
+                executionInfo,
+                QueryCost.ifExternalSource(executionInfo, 2_000_000_000L, 3_000_000_000L)
+            ).toXContentChunked(ToXContent.EMPTY_PARAMS);
             while (chunks.hasNext()) {
                 chunks.next().toXContent(builder, ToXContent.EMPTY_PARAMS);
             }

@@ -602,7 +602,10 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             content.add(ChunkedToXContentHelper.field("_clusters", executionInfo, params));
         }
         if (profile != null) {
-            content.add(profileXContent(profile, executionInfo, cpuNanos, readCpuNanos).toXContentChunked(params));
+            content.add(
+                profileXContent(profile, executionInfo, QueryCost.ifExternalSource(executionInfo, cpuNanos, readCpuNanos))
+                    .toXContentChunked(params)
+            );
         }
         content.add(ChunkedToXContentHelper.endObject());
 
@@ -733,19 +736,10 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
     }
 
     /**
-     * The profile of a query. {@code cpuNanos} and {@code readCpuNanos} are the driver CPU of the query, as in the response root: with
-     * the planning and split discovery CPU they make the {@code cost} of a query that read an external source.
+     * The profile of a query. {@code cost} is the cost of a query that read an external source, and {@code null} for any other.
      */
-    public static ChunkedToXContent profileXContent(
-        Profile profile,
-        @Nullable EsqlExecutionInfo executionInfo,
-        long cpuNanos,
-        long readCpuNanos
-    ) {
+    public static ChunkedToXContent profileXContent(Profile profile, @Nullable EsqlExecutionInfo executionInfo, @Nullable QueryCost cost) {
         EsqlQueryProfile queryProfile = executionInfo == null ? null : executionInfo.queryProfile();
-        QueryCost cost = executionInfo != null && executionInfo.externalSource()
-            ? QueryCost.of(queryProfile, cpuNanos, readCpuNanos)
-            : null;
         return params -> Iterators.concat(
             ChunkedToXContentHelper.chunk((builder, chunkParams) -> builder.field("profile")),
             PROFILE_SCHEMA.toXContentChunked(new ProfileValue(profile, queryProfile, cost), params)

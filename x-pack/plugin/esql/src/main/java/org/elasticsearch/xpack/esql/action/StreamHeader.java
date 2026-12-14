@@ -18,6 +18,21 @@ import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+/**
+ * The data that an {@link EsqlStreamListener} needs before the first page.
+ * <p>
+ * {@code streamId} is the id of the stream. If the stream is stored, it is stored under this id.
+ * For a read of a stored stream, it is the id of the stream that is read.
+ * <p>
+ * {@code tookMillis}, {@code isPartial} and {@code completedWarnings} are live views of the query.
+ * The listener reads them only when it builds the last line itself, for example at {@code max_rows}.
+ * They must not throw an exception, because no other code writes that line.
+ * {@code tookMillis} is null for a running query. For a read of a stored stream, it gives the stored took.
+ * <p>
+ * {@code originHeaders} are the security headers of the user who started the query. It is safe to store them in an index.
+ * The stream is stored with these headers. Thus a later request for the stream can be checked against the user who started it.
+ * They are empty when security is off, and for a read of a stored stream.
+ */
 public record StreamHeader(
     List<ColumnInfoImpl> columns,
     @Nullable boolean[] nullColumns,

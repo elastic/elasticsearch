@@ -13,16 +13,39 @@ import org.elasticsearch.core.Nullable;
 
 import java.util.concurrent.Flow;
 
+/**
+ * Receives the result of an ES|QL stream query without the REST layer.
+ * The stream ends with one call to {@link #onComplete} or one call to {@link #onError}.
+ * If the listener cancels the subscription, the stream makes no more calls to the listener.
+ */
 public interface EsqlStreamListener {
 
+    /**
+     * The stream calls this method one time, before the first page.
+     * The stream sends pages and calls {@link #onComplete} only after the listener calls {@code subscription.request(n)}.
+     * If this method throws an exception, the stream fails and calls {@link #onError}.
+     */
     void onStart(StreamHeader header, Flow.Subscription subscription);
 
     /**
+     * The stream calls this method one time for each page that the listener requests with {@code subscription.request(n)}.
+     * The stream does not send more pages than the listener requests.
      * The listener owns the page and must release it with {@link Page#releaseBlocks()}.
      */
     void onNext(Page page);
 
+    /**
+     * The stream calls this method one time, after the last page.
+     * This call also needs demand. Thus the listener must continue to request pages until this call occurs.
+     * {@code footer.complete()} is false when the response has only a part of the result.
+     * An example is a read of a stored stream that is still running.
+     * For a read of a stored stream that failed, the footer contains the stored failure.
+     */
     void onComplete(StreamFooter footer);
 
+    /**
+     * If the query fails before the stream starts, the stream calls this method without a call to {@link #onStart}.
+     * The footer is null if the failure has no footer.
+     */
     void onError(@Nullable StreamFooter footer, Throwable throwable);
 }

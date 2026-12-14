@@ -4343,7 +4343,10 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             drainParallelRead(new LineFormatReader(requested), stream, decompressing, breaker, executor, parallelism);
             assertEquals(compressed.length, StreamingParallelParsingCoordinator.streamingFillHint(decompressing));
             assertThat(breaker.peakUsed(), Matchers.greaterThan(0L));
-            assertThat(breaker.peakUsed(), Matchers.lessThanOrEqualTo(HeapFootprint.byteArrayBytes(compressed.length) * (parallelism + 1)));
+            assertThat(
+                breaker.peakUsed(),
+                Matchers.lessThanOrEqualTo(HeapFootprint.byteArrayBytes(compressed.length) * (parallelism + 1) + LINE_SCHEMA_BYTES)
+            );
             assertThat(breaker.peakUsed(), Matchers.lessThan((long) requested));
         } finally {
             executor.shutdownNow();
@@ -4993,6 +4996,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /** What a read keeps charged for the one-column schema {@link LineFormatReader} resolves from chunk 0. */
+    private static final long LINE_SCHEMA_BYTES = HeapEstimates.columnBytes("line".length());
+
     public void testGrowBufferChargeIsReleasedOnceParsed() throws Exception {
         int chunkSize = 64;
         int parallelism = 2;
@@ -5020,9 +5026,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     page.releaseBlocks();
                 }
                 assertThat(
-                    "only pool buffers may remain charged once every chunk is parsed",
+                    "only pool buffers and the schema chunk 0 bound may remain charged once every chunk is parsed",
                     breaker.getUsed(),
-                    Matchers.lessThanOrEqualTo((long) (parallelism + 1) * chunkSize)
+                    Matchers.lessThanOrEqualTo((long) (parallelism + 1) * chunkSize + LINE_SCHEMA_BYTES)
                 );
             }
             assertEquals(List.of(big, "tail"), lines);
@@ -5058,6 +5064,41 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     lines += page.getPositionCount();
                     page.releaseBlocks();
                     assertThat(breaker.getUsed(), Matchers.greaterThanOrEqualTo(retained));
+                }
+            }
+            assertEquals(120, lines);
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * A read with no settled schema keeps the schema chunk 0 infers for the rest of the read too, and
+     * {@code schema_max_fields} may be set as high as the ceiling a settled schema is bounded by, so it stays charged
+     * to the breaker until the read closes as well.
+     */
+    public void testUnboundReadChargesTheSchemaChunkZeroInfersUntilClose() throws Exception {
+        int columns = 2_000;
+        long bound = WideHeaderLineFormatReader.retainedBytes(columns) - WideHeaderLineFormatReader.headerNameBytes(columns);
+        byte[] bytes = "a\nb\nc\nd\ne\nf\n".repeat(20).getBytes(StandardCharsets.UTF_8);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            CloseableIterator<Page> it = parallelReadBoundWithBreaker(
+                new WideHeaderLineFormatReader(64, columns),
+                bytes,
+                null,
+                breaker,
+                executor
+            );
+            int lines = 0;
+            try (it) {
+                while (it.hasNext()) {
+                    Page page = it.next();
+                    lines += page.getPositionCount();
+                    page.releaseBlocks();
+                    assertThat(breaker.getUsed(), Matchers.greaterThanOrEqualTo(bound));
                 }
             }
             assertEquals(120, lines);

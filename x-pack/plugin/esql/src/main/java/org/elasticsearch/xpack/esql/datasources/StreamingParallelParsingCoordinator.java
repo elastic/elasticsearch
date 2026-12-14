@@ -1473,15 +1473,13 @@ public final class StreamingParallelParsingCoordinator {
                 return;
             }
             if (bound instanceof SegmentableFormatReader segBound) {
-                // A settled schema lifts the width to the ceiling, so charge what was bound; without one the cap
-                // already bounds it.
-                if (settled) {
-                    long bytes = 0;
-                    for (DatasetField attribute : schema) {
-                        bytes += HeapEstimates.columnBytes(attribute.name().length());
-                    }
-                    chargeRetainedSchema(bytes);
+                // Kept for the rest of the read, so charged until close. Settled or not, it can be as wide as the
+                // ceiling: a settled schema is bounded by it, and schema_max_fields may be set as high as it.
+                long bytes = 0;
+                for (DatasetField attribute : schema) {
+                    bytes += HeapEstimates.columnBytes(attribute.name().length());
                 }
+                chargeRetainedSchema(bytes);
                 this.reader = segBound;
             } else {
                 throw new IllegalStateException(

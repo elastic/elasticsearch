@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.AbstractStringPattern;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -6408,14 +6409,20 @@ public class FileSplitProvider implements SplitProvider {
         Set<String> metadataNames,
         Set<String> renamedCols
     ) {
-        if (ref.getClass() != FieldAttribute.class) {
+        final String fieldName;
+        if (ref.getClass() == ReferenceAttribute.class) {
+            fieldName = ref.name();
+        } else if (ref.getClass() == FieldAttribute.class) {
+            FieldAttribute fa = (FieldAttribute) ref;
+            if (fa.parentName() != null) {
+                return false;
+            }
+            fieldName = fa.fieldName().string();
+        } else {
             return false;
         }
-        FieldAttribute fa = (FieldAttribute) ref;
-        String fieldName = fa.fieldName().string();
-        return fa.synthetic() == false
-            && fa.parentName() == null
-            && partitionCols.get(fieldName) == fa.dataType()
+        return ref.synthetic() == false
+            && partitionCols.get(fieldName) == ref.dataType()
             && metadataNames.contains(fieldName) == false
             && renamedCols.contains(fieldName) == false;
     }

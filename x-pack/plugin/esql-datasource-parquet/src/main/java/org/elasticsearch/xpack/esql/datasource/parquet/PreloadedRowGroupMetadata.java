@@ -384,17 +384,6 @@ final class PreloadedRowGroupMetadata implements Releasable {
         );
     }
 
-    /**
-     * Same as the no-mask preload, with per-row-group flags for dictionary and bloom pre-warm.
-     * A {@code null} mask means every row group (today's behaviour). A {@code false} bit skips
-     * dictionary / bloom ranges for that group; ColumnIndex and OffsetIndex ranges are unchanged
-     * (skipping page-index GETs for STATISTICS-MISS groups is a follow-up).
-     *
-     * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
-     * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
-     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
-     *                          {@code null} for every predicate column. An empty set fetches none.
-     */
     static PreloadedRowGroupMetadata preload(
         ParquetFileReader reader,
         StorageObject storageObject,
@@ -431,12 +420,18 @@ final class PreloadedRowGroupMetadata implements Releasable {
     }
 
     /**
-     * Same as the no-mask preload, with an optional row-group admission mask (e.g. footer
-     * pruning) and per-row-group flags for dictionary and bloom pre-warm. When {@code rowGroupMask}
-     * is non-null, any row group with {@code rowGroupMask[i] == false} is excluded from all
-     * group-specific preloads (column/offset indexes, dictionary pages, and bloom filters).
+     * Same as the no-mask preload, with per-row-group flags for dictionary and bloom pre-warm
+     * and for the page indexes. A {@code null} mask means every row group (today's behaviour).
+     * A {@code false} bit in {@code dictUseful} / {@code bloomUseful} skips dictionary / bloom
+     * ranges for that group. A {@code false} bit in {@code rowGroupSurvives} skips every range for
+     * that group, ColumnIndex and OffsetIndex included: the group was already dropped by
+     * STATISTICS or footer pruning, so nothing reads its page indexes.
      *
-     * @param rowGroupMask per-row-group admission mask, or {@code null} for every group
+     * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
+     * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
+     * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
+     *                          {@code null} for every predicate column. An empty set fetches none.
+     * @param rowGroupSurvives per-row-group survivor mask (STATISTICS / footer pruning), or {@code null} for every group
      */
     static PreloadedRowGroupMetadata preload(
         ParquetFileReader reader,
@@ -453,12 +448,14 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable boolean[] dictUseful,
         @Nullable boolean[] bloomUseful,
         @Nullable List<Set<String>> dictionaryColumns,
-        @Nullable boolean[] rowGroupMask
+        @Nullable boolean[] rowGroupSurvives
     ) {
         List<BlockMetaData> rowGroups = reader.getRowGroups();
         if (rowGroups.isEmpty()) {
             return empty();
         }
+        assert rowGroupSurvives == null || rowGroupSurvives.length == rowGroups.size()
+            : "survivor mask length [" + rowGroupSurvives.length + "] != row groups [" + rowGroups.size() + "]";
 
         if (storageObject != null) {
             try {
@@ -478,7 +475,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     dictUseful,
                     bloomUseful,
                     dictionaryColumns,
-                    rowGroupMask
+                    rowGroupSurvives
                 );
             } catch (ElasticsearchTimeoutException e) {
                 throw e;
@@ -486,7 +483,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                 logger.debug("Coalesced metadata preload failed, falling back to sequential: {}", e.getMessage());
             }
         }
-        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit, rowGroupMask);
+        return preloadSequential(reader, rowGroups, columnIndexPaths, offsetIndexPaths, offsetIndexRowGroupLimit, rowGroupSurvives);
     }
 
     /**
@@ -534,14 +531,14 @@ final class PreloadedRowGroupMetadata implements Releasable {
         @Nullable boolean[] dictUseful,
         @Nullable boolean[] bloomUseful,
         @Nullable List<Set<String>> dictionaryColumns,
-        @Nullable boolean[] rowGroupMask
+        @Nullable boolean[] rowGroupSurvives
     ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         List<RangeMeta> rangeMetas = new ArrayList<>();
 
         boolean fetchPreWarm = predicateColumnPaths != null && predicateColumnPaths.isEmpty() == false;
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
-            if (maskAllows(rowGroupMask, rgIdx) == false) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
                 continue;
             }
             BlockMetaData block = rowGroups.get(rgIdx);
@@ -582,9 +579,10 @@ final class PreloadedRowGroupMetadata implements Releasable {
             }
         }
 
-        // No byte ranges to fetch. For a full scan this is the expected, optimized outcome (no
-        // plan consumes the page indexes), so return empty metadata directly rather than falling
-        // back to the sequential reader — that fallback would re-fetch every column's indexes
+        // No byte ranges to fetch. This is the expected, optimized outcome for a full scan (no
+        // plan consumes the page indexes) and when statistics dropped every row group (the
+        // survivor mask skips them all), so return empty metadata directly rather than falling
+        // back to the sequential reader — that fallback would re-fetch the indexes
         // synchronously, defeating the gating.
         if (ranges.isEmpty()) {
             return new PreloadedRowGroupMetadata(Map.of(), Map.of(), reader.getFileMetaData().getSchema());
@@ -824,8 +822,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     /**
      * {@code true} when {@code mask} is {@code null} (today: preload every row group) or
-     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips dictionary / bloom ranges
-     * for that group; index ranges are decided separately.
+     * {@code mask[rgIdx]} is {@code true}. A {@code false} bit skips that group's ranges: dictionary
+     * or bloom ranges for {@code dictUseful} / {@code bloomUseful}, every range for
+     * {@code rowGroupSurvives}.
      */
     private static boolean maskAllows(@Nullable boolean[] mask, int rgIdx) {
         return mask == null || mask[rgIdx];
@@ -1017,7 +1016,8 @@ final class PreloadedRowGroupMetadata implements Releasable {
      *
      * <p>Does not fetch dictionary pages or bloom filters. {@code computeSurvivingRowGroups} then
      * drops those levels because {@code preWarmedChunks} is empty, so the unhappy path cannot
-     * reintroduce dict/bloom GETs. Masks are unused here for that reason.
+     * reintroduce dict/bloom GETs. Only {@code rowGroupSurvives} is honoured here, so a group
+     * STATISTICS already dropped does not get its page indexes read either.
      */
     private static PreloadedRowGroupMetadata preloadSequential(
         ParquetFileReader reader,
@@ -1025,13 +1025,13 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Set<String> columnIndexPaths,
         Set<String> offsetIndexPaths,
         int offsetIndexRowGroupLimit,
-        @Nullable boolean[] rowGroupMask
+        @Nullable boolean[] rowGroupSurvives
     ) {
         Map<String, ColumnIndex> columnIndexes = new HashMap<>();
         Map<String, OffsetIndex> offsetIndexes = new HashMap<>();
 
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
-            if (maskAllows(rowGroupMask, rgIdx) == false) {
+            if (maskAllows(rowGroupSurvives, rgIdx) == false) {
                 continue;
             }
             BlockMetaData block = rowGroups.get(rgIdx);

@@ -105,7 +105,7 @@ public class PerFieldFormatSupplier {
     private final ThreadPool threadPool;
 
     private final PostingsFormat defaultPostingsFormat;
-    private final IdPostingsFormat idPostingsFormat;
+    private final PostingsFormat idPostingsFormat;
     private final TSDBSyntheticIdPostingsFormat syntheticIdPostingsFormat;
     private final ES94BloomFilterDocValuesFormat idBloomFilterDocValuesFormat;
     private final DocValuesFormat tsdbDocValuesFormat;
@@ -124,9 +124,10 @@ public class PerFieldFormatSupplier {
         this.idPostingsFormat = switch (defaultPostingsFormat) {
             case ES812PostingsFormat ignored -> ID_ES812_POSTINGS_FORMAT;
             case Lucene104PostingsFormat ignored -> ID_LUCENE104_POSTINGS_FORMAT;
-            default -> throw new IllegalStateException(
-                "no id postings format provided for the default postings format [" + defaultPostingsFormat.getName() + "]"
-            );
+            default -> {
+                assert false : "no id postings format for the default postings format [" + defaultPostingsFormat.getName() + "]";
+                yield defaultPostingsFormat;
+            }
         };
         this.knnVectorsFormat = getDefaultKnnVectorsFormat(mapperService, threadPool);
         this.syntheticIdPostingsFormat = new TSDBSyntheticIdPostingsFormat();

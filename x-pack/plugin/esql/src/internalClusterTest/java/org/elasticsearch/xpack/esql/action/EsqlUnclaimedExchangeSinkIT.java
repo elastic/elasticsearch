@@ -16,6 +16,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.compute.operator.exchange.ExchangeService.DrainSummary;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
@@ -33,6 +34,7 @@ import org.junit.After;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -175,9 +177,9 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
 
     /**
      * As {@link #assertCancelledQueryRemovesSink(CancelPoint, Client, MockTransportService, Map, String, EsqlQueryRequest)}. With
-     * {@code drained}, the targets also close admission once the exchange is open there, and the assertion covers their drain: it
-     * waits for the exchange and completes once the sink is removed. Only for exchanges that a drain waits for, see
-     * {@link ExchangeService#closeAdmission}.
+     * {@code drained}, the targets also close admission once the exchange is open there, and the assertion covers their drain: that
+     * of a target that holds a sink waits for the exchange, and all complete once the sink is removed. Only for exchanges that a drain
+     * waits for, see {@link ExchangeService#closeAdmission}.
      */
     static void assertCancelledQueryRemovesSink(
         CancelPoint cancelPoint,
@@ -276,10 +278,17 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
                 assertBusy(() -> assertThat(driverRequests.get(), greaterThan(0)));
             }
             assertFalse("the sink is there before the query is cancelled", targets.values().stream().allMatch(ExchangeService::isEmpty));
-            List<SubscribableListener<Void>> drains = drained
-                ? targets.values().stream().map(ExchangeService::closeAdmission).toList()
-                : List.of();
-            assertFalse("the admitted exchange holds the drain back", drains.stream().anyMatch(SubscribableListener::isDone));
+            Map<ExchangeService, SubscribableListener<DrainSummary>> drains = new HashMap<>();
+            if (drained) {
+                targets.values().forEach(exchanges -> drains.put(exchanges, exchanges.closeAdmission()));
+            }
+            // a target that the open did not go to has nothing to wait for
+            drains.forEach(
+                (exchanges, drain) -> assertFalse(
+                    "the admitted exchange holds the drain back",
+                    exchanges.isEmpty() == false && drain.isDone()
+                )
+            );
 
             CancellableTask queryTask = coordinator.getTaskManager()
                 .getCancellableTasks()
@@ -343,7 +352,7 @@ public class EsqlUnclaimedExchangeSinkIT extends AbstractPausableIntegTestCase {
             // Within the assertBusy timeout, far less than the inactive-sink interval. The target answers the request that removes the
             // sink before it removes it, hence the wait.
             assertBusy(() -> targets.values().forEach(exchanges -> assertTrue(exchanges.toString(), exchanges.isEmpty())));
-            drains.forEach(ESTestCase::safeAwait);
+            drains.values().forEach(ESTestCase::safeAwait);
             if (cancelPoint == CancelPoint.BEFORE_GROUP_TASK_WITHOUT_BAN) {
                 assertBusy(() -> assertThat("the data node request was sent", computeRequestsOnTargets.get(), equalTo(opens)));
                 releaseBan.onResponse(null);

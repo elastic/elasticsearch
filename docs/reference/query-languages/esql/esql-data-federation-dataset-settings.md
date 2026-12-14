@@ -240,7 +240,7 @@ $$$error-limits-without-error-mode$$$
 
 :::{dropdown} Error limits without an explicit error mode
 :applies_to: { "stack": "preview 9.6+", "serverless": "preview" }
-Creating or updating a dataset with `max_errors` or `max_error_ratio` but no `error_mode` is rejected. A dataset stored with an error limit and no `error_mode` before this requirement took effect continues to read as `skip_row`. So does a `FROM EXTERNAL` query that sets an error limit without `error_mode`. In both cases, the response includes a `Warning` header that identifies the inferred mode.
+Creating or updating a dataset with `max_errors` or `max_error_ratio` but no `error_mode` is rejected. A dataset stored with an error limit and no `error_mode` before this requirement took effect continues to read as `skip_row`, and the response includes a `Warning` header that identifies the inferred mode.
 :::
 
 ### Splitting and parallelism

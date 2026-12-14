@@ -4171,8 +4171,9 @@ public class LocalExecutionPlanner {
      */
     static int plannedPageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes, int minPlannedPageSize) {
         int byTarget = Math.toIntExact(SourceOperator.TARGET_PAGE_SIZE / estimateRowSizeInBytes);
+        long byMaxPageSize = maxPageSizeInBytes / estimateRowSizeInBytes;
         int floor = Math.clamp(
-            maxPageSizeInBytes / estimateRowSizeInBytes,
+            byMaxPageSize,
             SourceOperator.MIN_TARGET_PAGE_SIZE,
             Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minPlannedPageSize)
         );

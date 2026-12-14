@@ -65,10 +65,14 @@ final class ParquetNestedFilter {
     }
 
     private static Conjunct conjunct(Expression expression) {
-        if (expression instanceof Alias alias) {
-            return new Conjunct(unwrap(alias.child()), isNegated(alias.child()), alias.name());
+        NestedPredicate predicate = unwrap(expression);
+        if (predicate == null) {
+            throw new IllegalArgumentException("expected a NESTED_ANY, a NOT of one, or an alias of either, got [" + expression + "]");
         }
-        return new Conjunct(unwrap(expression), expression instanceof Not, null);
+        if (expression instanceof Alias alias) {
+            return new Conjunct(predicate, isNegated(alias.child()), alias.name());
+        }
+        return new Conjunct(predicate, expression instanceof Not, null);
     }
 
     private static boolean isNegated(Expression expression) {

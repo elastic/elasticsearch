@@ -19,7 +19,6 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -50,10 +49,12 @@ import java.util.Map;
 /**
  * Decides, for one row group, which rows hold a list element that satisfies each nested predicate. It reads
  * only the leaves the predicates name, takes the elements of each row from the repetition and definition levels, evaluates the
- * body over all elements of the row group in one page and ORs the answers per row.
+ * body over all elements of the row group in one page and ORs the answers per row with the three-valued logic of {@code NESTED_ANY}:
+ * a null element of a list is not a child, and a row whose children give no {@code true} but a {@code null} is neither kept nor
+ * dropped by a negation. One instance serves one file, so {@link #bind} is called once.
  */
 final class ParquetNestedMaskBuilder implements Releasable {
-    private record ListLayout(int slotDefinition, ColumnDescriptor structure, List<ColumnDescriptor> leaves) {
+    private record ListLayout(int elementDefinition, ColumnDescriptor structure, List<ColumnDescriptor> leaves) {
         /**
          * The leaf to take the list's structure from. Every leaf that repeats only with the list holds the same repetition levels, and
          * tells whether a slot exists by the same definition level, so a leaf the body reads anyway saves reading another one.
@@ -81,7 +82,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
         this.conjuncts = filter.conjuncts();
         this.columns = filter.columns();
         this.blockFactory = blockFactory;
-        this.driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
+        this.driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
     }
 
     /** The names of the computed columns, in the order of {@link Masks#columns()}. */
@@ -95,6 +96,9 @@ final class ParquetNestedMaskBuilder implements Releasable {
     }
 
     MessageType bind(MessageType fileSchema) {
+        if (requestedSchema != null) {
+            throw new IllegalStateException("a nested mask builder serves one file and is already bound");
+        }
         List<String[]> needed = new ArrayList<>();
         for (ParquetNestedFilter.Conjunct conjunct : conjuncts) {
             NestedPredicate predicate = conjunct.predicate();
@@ -115,7 +119,9 @@ final class ParquetNestedMaskBuilder implements Releasable {
         return requestedSchema;
     }
 
-    record Masks(boolean[] survivors, List<boolean[]> columns) {}
+    record Column(boolean[] values, boolean[] nulls) {}
+
+    record Masks(boolean[] survivors, List<Column> columns) {}
 
     Masks mask(PageReadStore rowGroup, String createdBy) {
         int rows = Math.toIntExact(rowGroup.getRowCount());
@@ -126,7 +132,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
             createdBy != null ? createdBy : ""
         );
         Map<String, DataType> types = new LinkedHashMap<>();
-        Map<String, ColumnDescriptor> columns = new LinkedHashMap<>();
+        Map<String, ColumnDescriptor> descriptors = new LinkedHashMap<>();
         Map<String, Integer> slots = new LinkedHashMap<>();
         for (int c = 0; c < conjuncts.size(); c++) {
             ListLayout layout = layouts.get(c);
@@ -137,8 +143,8 @@ final class ParquetNestedMaskBuilder implements Releasable {
             ColumnDescriptor source = layout.structureSource();
             String structureKey = String.join(".", source.getPath());
             types.putIfAbsent(structureKey, null);
-            columns.put(structureKey, source);
-            slots.put(structureKey, layout.slotDefinition());
+            descriptors.put(structureKey, source);
+            slots.put(structureKey, layout.elementDefinition());
             for (int i = 0; i < layout.leaves().size(); i++) {
                 ColumnDescriptor leaf = layout.leaves().get(i);
                 if (leaf != null) {
@@ -150,33 +156,35 @@ final class ParquetNestedMaskBuilder implements Releasable {
                             "NESTED_ANY reads Parquet leaf [" + key + "] as both [" + previous + "] and [" + type + "]"
                         );
                     }
-                    columns.put(key, leaf);
-                    slots.put(key, layout.slotDefinition());
+                    descriptors.put(key, leaf);
+                    slots.put(key, layout.elementDefinition());
                 }
             }
         }
         Map<String, LeafRead> reads = new LinkedHashMap<>();
         boolean[] survivors = new boolean[rows];
         Arrays.fill(survivors, true);
-        List<boolean[]> columnValues = new ArrayList<>();
+        List<Column> columnValues = new ArrayList<>();
         try {
-            for (Map.Entry<String, ColumnDescriptor> column : columns.entrySet()) {
+            for (Map.Entry<String, ColumnDescriptor> column : descriptors.entrySet()) {
                 String key = column.getKey();
                 reads.put(key, read(store, column.getValue(), slots.get(key), rows, types.get(key), key));
             }
             for (int c = 0; c < conjuncts.size(); c++) {
-                boolean[] matched = matched(rows, conjuncts.get(c).predicate(), layouts.get(c), evaluators.get(c), reads);
+                Answers answers = answers(rows, conjuncts.get(c).predicate(), layouts.get(c), evaluators.get(c), reads);
                 boolean negated = conjuncts.get(c).negated();
                 if (conjuncts.get(c).column() != null) {
                     boolean[] values = new boolean[rows];
+                    boolean[] nulls = new boolean[rows];
                     for (int r = 0; r < rows; r++) {
-                        values[r] = matched[r] != negated;
+                        nulls[r] = answers.isNull(r);
+                        values[r] = negated ? answers.isFalse(r) : answers.isTrue(r);
                     }
-                    columnValues.add(values);
+                    columnValues.add(new Column(values, nulls));
                     continue;
                 }
                 for (int r = 0; r < rows; r++) {
-                    survivors[r] &= matched[r] != negated;
+                    survivors[r] &= negated ? answers.isFalse(r) : answers.isTrue(r);
                 }
             }
         } finally {
@@ -187,7 +195,21 @@ final class ParquetNestedMaskBuilder implements Releasable {
         return new Masks(survivors, columnValues);
     }
 
-    private boolean[] matched(
+    private record Answers(boolean[] matched, boolean[] unknown) {
+        boolean isTrue(int row) {
+            return matched[row];
+        }
+
+        boolean isFalse(int row) {
+            return matched[row] == false && unknown[row] == false;
+        }
+
+        boolean isNull(int row) {
+            return matched[row] == false && unknown[row];
+        }
+    }
+
+    private Answers answers(
         int rows,
         NestedPredicate predicate,
         ListLayout layout,
@@ -195,26 +217,32 @@ final class ParquetNestedMaskBuilder implements Releasable {
         Map<String, LeafRead> reads
     ) {
         boolean[] matched = new boolean[rows];
+        boolean[] unknown = new boolean[rows];
+        Answers answers = new Answers(matched, unknown);
         if (layout == null) {
-            return matched;
+            return answers;
         }
         LeafRead structure = reads.get(String.join(".", layout.structureSource().getPath()));
         int elements = structure.first()[rows];
         if (elements == 0) {
-            return matched;
+            return answers;
         }
         List<Attribute> inputs = predicate.inputs();
         if (inputs.isEmpty()) {
             Block constant = evaluator.eval(new Page(1));
             try {
-                boolean childMatched = Boolean.TRUE.equals(BlockUtils.toJavaObject(constant, 0));
+                boolean childUnknown = constant.getValueCount(0) != 1;
+                boolean childMatched = childUnknown == false && Boolean.TRUE.equals(BlockUtils.toJavaObject(constant, 0));
                 for (int r = 0; r < rows; r++) {
-                    matched[r] = childMatched && structure.first()[r + 1] > structure.first()[r];
+                    if (structure.first()[r + 1] > structure.first()[r]) {
+                        matched[r] = childMatched;
+                        unknown[r] = childUnknown;
+                    }
                 }
             } finally {
                 constant.close();
             }
-            return matched;
+            return answers;
         }
         Block[] blocks = new Block[inputs.size()];
         Page page = null;
@@ -235,16 +263,20 @@ final class ParquetNestedMaskBuilder implements Releasable {
             BooleanBlock booleans = result instanceof BooleanBlock b ? b : null;
             for (int r = 0; r < rows; r++) {
                 for (int e = first[r]; e < first[r + 1]; e++) {
+                    if (result.getValueCount(e) != 1) {
+                        unknown[r] = true;
+                        continue;
+                    }
                     boolean satisfied = booleans != null
-                        ? booleans.getValueCount(e) == 1 && booleans.getBoolean(booleans.getFirstValueIndex(e))
-                        : result.getValueCount(e) == 1 && Boolean.TRUE.equals(BlockUtils.toJavaObject(result, e));
+                        ? booleans.getBoolean(booleans.getFirstValueIndex(e))
+                        : Boolean.TRUE.equals(BlockUtils.toJavaObject(result, e));
                     if (satisfied) {
                         matched[r] = true;
                         break;
                     }
                 }
             }
-            return matched;
+            return answers;
         } finally {
             Releasables.close(result);
             if (page != null) {
@@ -259,7 +291,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
 
     private record LeafRead(int[] first, Block block) {}
 
-    private LeafRead read(ColumnReadStoreImpl store, ColumnDescriptor leaf, int slotDefinition, int rows, DataType type, String path) {
+    private LeafRead read(ColumnReadStoreImpl store, ColumnDescriptor leaf, int elementDefinition, int rows, DataType type, String path) {
         PrimitiveTypeName physical = leaf.getPrimitiveType().getPrimitiveTypeName();
         ColumnReader reader = store.getColumnReader(leaf);
         long total = reader.getTotalValueCount();
@@ -276,9 +308,12 @@ final class ParquetNestedMaskBuilder implements Releasable {
                 int definition = reader.getCurrentDefinitionLevel();
                 if (repetition == 0) {
                     row++;
+                    if (row >= rows) {
+                        throw new IllegalStateException("NESTED_ANY over [" + path + "] read more than [" + rows + "] rows");
+                    }
                     first[row] = elements;
                 }
-                if (definition >= slotDefinition) {
+                if (definition >= elementDefinition) {
                     elements++;
                     if (builder != null) {
                         if (definition == leaf.getMaxDefinitionLevel()) {
@@ -416,12 +451,12 @@ final class ParquetNestedMaskBuilder implements Releasable {
         }
         Type repeated = current.getType(0);
         level++;
-        int slotDefinition = level;
         boolean separateElement = ParquetFormatReader.isListElementType(repeated, current.getName()) == false;
         Type element = separateElement ? repeated.asGroupType().getType(0) : repeated;
         if (element.isPrimitive()) {
             throw unsupported(predicate, "its elements are not structures");
         }
+        int elementDefinition = level + (separateElement && element.isRepetition(Type.Repetition.OPTIONAL) ? 1 : 0);
         List<String> elementPath = new ArrayList<>(Arrays.asList(parts));
         elementPath.add(repeated.getName());
         if (separateElement) {
@@ -455,7 +490,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
             }
             leaves.add(leaf);
         }
-        return new ListLayout(slotDefinition, structure, leaves);
+        return new ListLayout(elementDefinition, structure, leaves);
     }
 
     private static boolean startsWith(String[] path, List<String> prefix) {

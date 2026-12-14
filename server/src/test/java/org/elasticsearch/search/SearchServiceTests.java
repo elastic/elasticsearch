@@ -36,6 +36,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -76,12 +77,14 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.sort.BucketedSort;
 import org.elasticsearch.search.sort.MinAndMax;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Collections;
@@ -287,6 +290,25 @@ public class SearchServiceTests extends IndexShardTestCase {
             lifecycle.closed();
         }
         return lifecycle;
+    }
+
+    public void testIndexNotFoundIfIndexDeleted() {
+        final ShardId shardId = new ShardId("index", "uuid", 0);
+        final Exception serverError = new ElasticsearchException("engine closed", new NoSuchFileException("_0.cfs"));
+
+        // the index is gone from the cluster state: a server error is reported as a missing index, keeping the original as cause
+        Exception converted = SearchService.indexNotFoundIfIndexDeleted(serverError, shardId, index -> false);
+        assertThat(converted, instanceOf(IndexNotFoundException.class));
+        assertThat(ExceptionsHelper.status(converted), equalTo(RestStatus.NOT_FOUND));
+        assertThat(((IndexNotFoundException) converted).getIndex(), equalTo(shardId.getIndex()));
+        assertThat(converted.getCause(), sameInstance(serverError));
+
+        // the index still exists: the failure is reported as is
+        assertThat(SearchService.indexNotFoundIfIndexDeleted(serverError, shardId, index -> true), sameInstance(serverError));
+
+        // client errors such as a cancellation are never turned into a missing index
+        final Exception cancelled = new TaskCancelledException("cancelled");
+        assertThat(SearchService.indexNotFoundIfIndexDeleted(cancelled, shardId, index -> false), sameInstance(cancelled));
     }
 
     public void testBadRequestIfPatternTooComplex() {

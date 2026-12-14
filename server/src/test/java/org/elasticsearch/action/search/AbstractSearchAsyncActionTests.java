@@ -38,6 +38,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.shard.ShardId;
@@ -50,6 +51,7 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.internal.AliasFilter;
@@ -69,6 +71,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportService;
 import org.junit.After;
@@ -575,6 +578,34 @@ public class AbstractSearchAsyncActionTests extends ESTestCase {
             assertTrue(otherFailure.isPresent());
             assertThat(otherFailure.get().getCause(), instanceOf(NoShardAvailableActionException.class));
             assertThat(otherFailure.get().status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        }
+    }
+
+    /**
+     * An index-not-found failure is folded into the generic 503 failure, as it may only mean that the shard is no longer on that node,
+     * unless the shard reported that the index was deleted, in which case it is kept so that the search returns a 404.
+     */
+    public void testOnShardFailureKeepsIndexDeletedFailure() {
+        final var shardId = new ShardId("index", "_na_", 0);
+        final var target = new SearchShardTarget(null, shardId, null);
+        try (ArraySearchPhaseResults<SearchPhaseResult> phaseResults = new ArraySearchPhaseResults<>(2)) {
+            final var action = createAction(
+                new SearchRequest().allowPartialSearchResults(true),
+                phaseResults,
+                ActionListener.wrap(r -> {}, e -> {}),
+                false,
+                new AtomicLong()
+            );
+            action.onShardFailure(0, target, new IndexNotFoundException(shardId.getIndex()));
+            final var deleted = new IndexNotFoundException(shardId.getIndex());
+            deleted.addMetadata(SearchService.INDEX_DELETED_METADATA_KEY, "true");
+            action.onShardFailure(1, target, new RemoteTransportException("remote", deleted));
+
+            List<ShardSearchFailure> failures = action.buildShardFailures();
+            assertThat(failures.get(0).getCause(), instanceOf(NoShardAvailableActionException.class));
+            assertThat(failures.get(0).status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+            assertThat(ExceptionsHelper.unwrapCause(failures.get(1).getCause()), instanceOf(IndexNotFoundException.class));
+            assertThat(failures.get(1).status(), equalTo(RestStatus.NOT_FOUND));
         }
     }
 

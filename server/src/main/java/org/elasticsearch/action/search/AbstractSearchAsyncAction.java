@@ -41,6 +41,7 @@ import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchPhaseResult;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -541,9 +542,11 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
      */
     void onShardFailure(final int shardIndex, SearchShardTarget shardTarget, Exception e) {
         if (TransportActions.isShardNotAvailableException(e)
-            && ExceptionsHelper.unwrapCause(e) instanceof ShardRestoringException == false) {
+            && ExceptionsHelper.unwrapCause(e) instanceof ShardRestoringException == false
+            && SearchService.isIndexDeletedFailure(e) == false) {
             // Groups shard not available exceptions under a generic exception that returns a SERVICE_UNAVAILABLE(503)
-            // temporary error. ShardRestoringException is excluded so that its 403 status is preserved.
+            // temporary error. ShardRestoringException is excluded so that its 403 status is preserved, and so is a failure that
+            // reports that the index was deleted, so that the search returns a 404.
             e = NoShardAvailableActionException.forOnShardFailureWrapper(e.getMessage());
         }
         // we don't aggregate shard on failures due to the internal cancellation,

@@ -162,9 +162,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     }
 
     @Before
-    public void checkCapability() {
-        assumeTrue("source functions are snapshot-only", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
-    }
+    public void checkCapability() {}
 
     /** The whole path: a parsed query, a registered function, rows out. */
     public void testAFunctionInAQueryReturnsItsRows() {

@@ -64,7 +64,6 @@ import org.elasticsearch.useragent.api.UserAgentParserRegistry;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlResolveFieldsAction;
@@ -504,7 +503,6 @@ public class PlanExecutorMetricsTests extends ESTestCase {
      * user would write.
      */
     public void testSourceFunctionMetric() throws Exception {
-        assumeTrue("source functions are snapshot-only", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
         IndexResolver indexResolver = mockIndexResolver();
 
         try (DataSourceModule dataSourceModule = makeDataSourceModule()) {

@@ -10,18 +10,19 @@ package org.elasticsearch.xpack.esql.parser;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
-import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -44,9 +45,16 @@ import static org.hamcrest.Matchers.startsWith;
  */
 public class SourceFunctionParserTests extends AbstractStatementParserTests {
 
-    @Before
-    public void checkCapability() {
-        assumeTrue("requires source functions in FROM", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
+    /**
+     * A release build parses a call exactly as a snapshot build does: the syntax is not gated on the build, and
+     * which names a call may use is decided by the registry during analysis.
+     */
+    public void testAReleaseBuildParsesACall() {
+        LogicalPlan plan = new EsqlParser(new EsqlConfig(false, TEST_FUNCTION_REGISTRY)).parseQuery("FROM idx, somefunc(\"a\", 1)");
+        List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
+        plan.forEachDown(UnresolvedSourceFunctionRelation.class, leaves::add);
+        assertThat(leaves, hasSize(1));
+        assertThat(leaves.get(0).call().name(), equalTo("somefunc"));
     }
 
     /** Every source-function call in the plan, in plan order. */

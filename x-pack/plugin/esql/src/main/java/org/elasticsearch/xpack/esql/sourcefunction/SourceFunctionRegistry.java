@@ -35,7 +35,7 @@ public final class SourceFunctionRegistry {
 
     /**
      * The shape a registered name may take. Narrower than the shape a call can be <i>written</i> in, and
-     * deliberately: the token is {@code DEV_SOURCE_FUNCTION_NAME}, whose body without the trailing {@code (} is
+     * deliberately: the token is {@code SOURCE_FUNCTION_NAME}, whose body without the trailing {@code (} is
      * {@code LETTER UNQUOTED_ID_BODY*} -- a letter, then letters, digits and underscores -- and the lexer is
      * declared {@code caseInsensitive=true}, so each of those letters matches in either case however the grammar's
      * own fragment is spelled. A written name is therefore matched whatever its case, which is what lets

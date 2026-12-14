@@ -444,7 +444,7 @@ public class EsqlParser {
                 // closing ')' still emits RP, and counted only there every call leaves depth one lower for the
                 // rest of the query -- after which an expression nests that much deeper than the limit allows,
                 // and a comma inside it reads as a top-level separator. Counted as the parenthesis it contains.
-                case EsqlBaseLexer.LP, EsqlBaseLexer.DEV_SOURCE_FUNCTION_NAME -> {
+                case EsqlBaseLexer.LP, EsqlBaseLexer.SOURCE_FUNCTION_NAME -> {
                     depth++;
                     leftParentheses++;
                 }

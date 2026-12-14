@@ -55,7 +55,6 @@ public class CrossClusterIntoSourceFunctionIT extends AbstractCrossClusterTestCa
     @Before
     public void requiresIntoAndSourceFunctions() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
-        assumeTrue("source functions are snapshot-only", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
     }
 
     public void testARemotePatternAFunctionReturnsIsRejected() throws Exception {

@@ -893,8 +893,9 @@ public class IndexResolver {
             return false;
         }
         if (type == NESTED) {
-            // Only a query with a command that reads nested objects asks for them, and those commands are snapshot-only.
-            return fieldsInfo.nestedScope() && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), true);
+            // Only a query with a command that reads nested objects asks for them.
+            return fieldsInfo.nestedScope()
+                && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot());
         }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;

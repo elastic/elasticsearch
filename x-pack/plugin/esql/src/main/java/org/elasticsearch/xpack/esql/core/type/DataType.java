@@ -12,6 +12,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
@@ -26,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLast
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 
 import java.io.IOException;
@@ -463,7 +465,11 @@ public enum DataType implements Writeable {
      * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It never reaches a
      * response. Where a plan still carries it to execution, it is a column of nulls.
      */
-    NESTED(builder().esType("nested").estimatedSize(0).underConstruction(TransportVersion.fromName("esql_nested_data_type"))),
+    NESTED(
+        builder().esType("nested")
+            .estimatedSize(0)
+            .underFeatureFlag(EsqlPlugin.NESTED_FEATURE_FLAG, TransportVersion.fromName("esql_nested_data_type"))
+    ),
     PARTIAL_AGG(
         builder().esType("partial_agg")
             .estimatedSize(1024)
@@ -1356,6 +1362,11 @@ public enum DataType implements Writeable {
          * Marks a type that is not supported in production yet, but is supported in snapshot builds
          * starting with the given version.
          */
+        Builder underFeatureFlag(FeatureFlag flag, TransportVersion createdVersion) {
+            this.supportedVersion = SupportedVersion.underFeatureFlag(flag, createdVersion);
+            return this;
+        }
+
         Builder underConstruction(TransportVersion createdVersion) {
             this.supportedVersion = SupportedVersion.underConstruction(createdVersion);
             return this;

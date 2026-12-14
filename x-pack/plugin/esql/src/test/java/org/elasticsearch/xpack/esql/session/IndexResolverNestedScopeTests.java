@@ -318,7 +318,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
 
     /** The parent of a nested object is a column only in a build that knows the nested type. */
     private static void assumeNestedType() {
-        assumeTrue("the nested type is under construction", DataType.NESTED.supportedVersion().supportedLocally());
+        assumeTrue("the nested type needs the nested feature flag", DataType.NESTED.supportedVersion().supportedLocally());
     }
 
     private static EsField nestedLeaf(Map<String, EsField> mapping, String collection, String name) {

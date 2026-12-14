@@ -11,9 +11,6 @@ tests:
 - class: org.elasticsearch.xpack.inference.action.filter.ShardBulkInferenceActionFilterBasicLicenseIT
   method: testLicenseInvalidForInference {p0=false}
   issue: https://github.com/elastic/elasticsearch/issues/137691
-- class: org.elasticsearch.xpack.application.OpenAiServiceUpgradeIT
-  method: testOpenAiEmbeddings {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/144440
 - class: org.elasticsearch.xpack.autoscaling.storage.ReactiveStorageIT
   tasks:
   - :x-pack:plugin:autoscaling:internalClusterTest
@@ -156,11 +153,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testOverflowToDisk
   issue: https://github.com/elastic/elasticsearch/issues/157223
-- class: org.elasticsearch.xpack.inference.services.ai21.Ai21ServiceTests
-  tasks:
-  - :x-pack:plugin:inference:test
-  method: testUnifiedCompletionInfer
-  issue: https://github.com/elastic/elasticsearch/issues/157322
 - class: org.elasticsearch.xpack.ml.integration.PyTorchModelIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
@@ -569,14 +561,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteIsOneDeleteThenOneRoutedBulk
   issue: https://github.com/elastic/elasticsearch/issues/169509
-- class: org.elasticsearch.xpack.esql.usage.UsageReportingSmokeTests
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:test
-  issue: https://github.com/elastic/elasticsearch/issues/169512
-- class: org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApiTests
-  tasks:
-  - :x-pack:plugin:esql-usage-reporting:test
-  issue: https://github.com/elastic/elasticsearch/issues/169514
 - class: org.elasticsearch.index.codec.vectors.ES814HnswScalarQuantizedVectorsFormatTests
   tasks:
   - :server:test
@@ -612,11 +596,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testHiveWhereRejectKeepLimitTenListsOnePage
   issue: https://github.com/elastic/elasticsearch/issues/169574
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelAtARandomMoment
-  issue: https://github.com/elastic/elasticsearch/issues/169670
 - class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

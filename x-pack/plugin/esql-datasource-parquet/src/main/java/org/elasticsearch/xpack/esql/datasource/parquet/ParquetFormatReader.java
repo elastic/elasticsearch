@@ -2527,9 +2527,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private ParquetPushedExpressions.TranslatedFilter resolveFilterPredicate(StorageObject object, MessageType schema) {
         if (pushedExpressions != null) {
             try {
-                // Pass the declared formats: without them the temporal arms cannot tell that the scan rescales a
-                // column relative to the statistics these predicates are compared against, and prune matching rows.
-                return pushedExpressions.toTranslatedFilter(schema, declaredDateFormats);
+                // Pass the declared formats and declared-type columns: without them the temporal and
+                // unsigned-long arms cannot tell whether the scan rescales vs null-fills a column.
+                return pushedExpressions.toTranslatedFilter(schema, declaredDateFormats, declaredTypeColumns);
             } catch (Exception e) {
                 logger.warn("Failed to resolve Parquet filter predicate for [{}], proceeding without pushdown: {}", object.path(), e);
                 return new ParquetPushedExpressions.TranslatedFilter(null, false, Set.of(), Set.of());
@@ -3498,7 +3498,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // path probes this same set.
         // Legacy FilterPredicateCompat (predicateColumnPaths == null) skips this and preloads
         // nothing here (no predicate column names). withSkipFilterLevelUsefulness preloads every
-        // predicate column. All-false masks still fetch ColumnIndex/OffsetIndex.
+        // predicate column. All-false dictionary/bloom masks still fetch ColumnIndex/OffsetIndex for
+        // groups STATISTICS kept; groups STATISTICS dropped fetch none.
         if (FilterCompat.isFilteringRequired(recordFilter)
             && predicateColumnPaths != null
             && filterPredicate != null
@@ -3524,7 +3525,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             externalIoThreads,
             dictUseful,
             bloomUseful,
-            dictionaryColumns
+            dictionaryColumns,
+            statsSurvivors
         );
         boolean metadataHandedOff = false;
         try {

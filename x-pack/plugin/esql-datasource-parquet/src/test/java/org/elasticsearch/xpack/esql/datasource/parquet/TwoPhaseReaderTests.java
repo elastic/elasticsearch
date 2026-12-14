@@ -4328,6 +4328,61 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
+    public void testInferredTimestampMicrosAsDatetimeNullFillsAndSuppressesAllMatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("code")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("ts")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("inferred_micros_as_datetime_schema");
+
+        int rowCount = 256;
+        long baseMillis = 1_704_067_200_000L;
+        byte[] fileData = buildParquetWithoutDictionary(
+            schema,
+            rowCount,
+            64L * 1024 * 1024,
+            rowCount,
+            i -> new SimpleGroupFactory(schema).newGroup()
+                .append("code", 10)
+                .append("ts", (baseMillis + i) * 1_000L)
+                .append("payload", "100")
+        );
+
+        ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME);
+        ReferenceAttribute payloadAttr = new ReferenceAttribute(Source.EMPTY, "payload", DataType.LONG);
+        List<Attribute> attrs = List.of(codeAttr, tsAttr, payloadAttr);
+        Expression codeEq10 = new Equals(Source.EMPTY, codeAttr, new Literal(Source.EMPTY, 10, DataType.INTEGER), null);
+        Expression tsGte = new GreaterThanOrEqual(Source.EMPTY, tsAttr, new Literal(Source.EMPTY, baseMillis, DataType.DATETIME), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(codeEq10, tsGte));
+
+        assertFalse(pushed.toTranslatedFilter(schema, java.util.Map.of()).allConjunctsExact());
+        assertTrue(pushed.toTranslatedFilter(schema, java.util.Map.of(), Set.of("ts")).allConjunctsExact());
+
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> warnings = new ArrayList<>();
+        // "ts" is intentionally NOT in declaredTypeColumns: simulates first_file_wins inferred DATETIME drifting to TIMESTAMP(MICROS).
+        List<Page> pages = readAllPagesWithContext(
+            (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(Set.of("payload"))
+                .withPushedFilter(pushed),
+            new CountingStorageObject(fileData, true),
+            stagedContext(attrs, 256, ErrorPolicy.STRICT, warnings::add),
+            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+        );
+        try {
+            assertEquals(0L, iterRef.get().rowGroupsWithTrivialFilter());
+            assertEquals(rowCount, pages.stream().mapToInt(Page::getPositionCount).sum());
+            assertFalse(warnings.isEmpty());
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
     /**
      * Exercises mixed row groups: 4 covered groups ([10, 12], one of which has only 10/11)
      * and 1 partial-match control row group ([10, 15]) under {@code WHERE code IN (10, 11, 12, 99) | KEEP payload}.

@@ -11,9 +11,6 @@ tests:
 - class: org.elasticsearch.xpack.inference.action.filter.ShardBulkInferenceActionFilterBasicLicenseIT
   method: testLicenseInvalidForInference {p0=false}
   issue: https://github.com/elastic/elasticsearch/issues/137691
-- class: org.elasticsearch.xpack.application.OpenAiServiceUpgradeIT
-  method: testOpenAiEmbeddings {upgradedNodes=3}
-  issue: https://github.com/elastic/elasticsearch/issues/144440
 - class: org.elasticsearch.xpack.autoscaling.storage.ReactiveStorageIT
   tasks:
   - :x-pack:plugin:autoscaling:internalClusterTest
@@ -470,11 +467,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
   issue: https://github.com/elastic/elasticsearch/issues/168351
-- class: org.elasticsearch.index.store.BytesReadHeaderIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDfsQueryThenFetchReadsMoreDataThanQueryThenFetch
-  issue: https://github.com/elastic/elasticsearch/issues/168361
 - class: org.elasticsearch.xpack.stateless.recovery.StatelessDirectRecoveryCancellationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -676,3 +668,58 @@ tests:
   tasks:
   - :x-pack:plugin:sql:qa:jdbc:v9.6.1#bwcTest
   issue: https://github.com/elastic/elasticsearch/issues/169943
+- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.expandInForkBranchesAfterRenamingParent}
+  issue: https://github.com/elastic/elasticsearch/issues/170018
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.dropParentBeforeExpand}
+  issue: https://github.com/elastic/elasticsearch/issues/170020
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.statsByParentRenamedBeforeExpand}
+  issue: https://github.com/elastic/elasticsearch/issues/170022
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_any.renameParentBeforeNestedAny}
+  issue: https://github.com/elastic/elasticsearch/issues/170024
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.filterOnParentRenamedBeforeExpand}
+  issue: https://github.com/elastic/elasticsearch/issues/170026
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.twoCollectionsAfterRenamingParent}
+  issue: https://github.com/elastic/elasticsearch/issues/170028
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testPolicyManualExecution
+  issue: https://github.com/elastic/elasticsearch/issues/169983
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testFullPolicySnapshot
+  issue: https://github.com/elastic/elasticsearch/issues/170041
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_expand.renameParentBeforeExpand}
+  issue: https://github.com/elastic/elasticsearch/issues/170044
+- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
+  issue: https://github.com/elastic/elasticsearch/issues/170050

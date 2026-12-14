@@ -41,6 +41,7 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntsRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
@@ -1311,18 +1312,21 @@ public class WildcardFieldMapper extends FieldMapper {
         @Override
         public Query termQuery(Object value, SearchExecutionContext context) {
             String searchTerm = BytesRefs.toString(value);
+            // Unlike the terms of a terms query, this copy is the query's own, so no one else has charged for it.
+            final BytesRef term = new BytesRef(searchTerm);
+            if (context != null) {
+                context.addCircuitBreakerMemory(
+                    RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes),
+                    ChildMemoryCircuitBreaker.CATEGORY_TERMS
+                );
+            }
             BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
             Integer numClauses = getApproxWildCardQuery(escapeWildcardSyntax(searchTerm), rewritten, caseSensitiveNgrams);
             if (numClauses != null && numClauses > 0) {
                 Query approxQuery = rewritten.build();
-                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, new BytesRef(searchTerm));
+                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, term);
             } else {
-                return BinaryDvConfirmedQuery.fromTerms(
-                    Queries.ALL_DOCS_INSTANCE,
-                    name(),
-                    arrayOrderBinaryDocValues,
-                    new BytesRef(searchTerm)
-                );
+                return BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, name(), arrayOrderBinaryDocValues, term);
             }
         }
 

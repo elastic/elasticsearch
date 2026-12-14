@@ -26,8 +26,9 @@ import static org.hamcrest.Matchers.instanceOf;
  * and every other test would still pass, because they build the listener by hand.
  * <p>
  * It does not show that the plugin's {@code extendedPlugins} declaration in {@code build.gradle} lets ES|QL load the extension in a real
- * installation, nor that the listener is bound to the running plugin instance. The ES|QL plugin itself is not loaded: its test
- * infrastructure is not available to this plugin (see the decision log of the branch).
+ * installation, nor that the listener is bound to the running plugin instance. The ES|QL plugin itself is not loaded: its
+ * integration test base classes are not exported to this plugin, and running them here would need a very large test classpath.
+ * {@code EsqlQueryMetricsCollectorIT} in the ES|QL module covers the step from a completed query to the listener.
  */
 public class ListenerRegistrationTests extends ESTestCase {
 

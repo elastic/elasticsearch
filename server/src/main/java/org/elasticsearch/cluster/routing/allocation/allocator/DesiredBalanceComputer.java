@@ -49,6 +49,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -86,7 +87,27 @@ public class DesiredBalanceComputer {
         Setting.Property.NodeScope
     );
 
+    /**
+     * Whether the simulation starts the shard of each move that the delegate allocator makes as soon as the allocator initializes it, so
+     * that the allocator carries on to move the other shards that cannot remain within the same call, and a long drain takes far fewer
+     * iterations. When {@code false} the allocator stops at its first change, which the computer then starts before it calls the
+     * allocator again, so every iteration makes at most one relocation, or one batch of assignments of unassigned shards.
+     * <p>
+     * This is a temporary, undocumented switch for operators, to be removed once starting shards inline has run in production. It
+     * defaults to {@code false} so that it can be rolled out gradually, and the default is to become {@code true} before it is removed.
+     * <p>
+     * It is registered only by the stateless plugin, so that it is not exposed in stateful distributions.
+     */
+    // TODO: Remove this once we default to true https://github.com/elastic/elasticsearch-team/issues/5978
+    public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
+        "cluster.routing.allocation.desired_balance.simulation.start_shards_inline",
+        false,
+        Setting.Property.OperatorDynamic,
+        Setting.Property.NodeScope
+    );
+
     private TimeValue progressLogInterval;
+    private volatile boolean startShardsInline;
     private long maxBalanceComputationTimeDuringIndexCreationMillis;
     private long numComputeCallsSinceLastConverged;
     private long numIterationsSinceLastConverged;
@@ -115,6 +136,7 @@ public class DesiredBalanceComputer {
         this.lastComputeRunConverged = true;
         this.convergenceLogMsgLevel = Level.DEBUG;
         clusterSettings.initializeAndWatch(PROGRESS_LOG_INTERVAL_SETTING, value -> this.progressLogInterval = value);
+        clusterSettings.initializeAndWatchIfRegistered(START_SHARDS_INLINE_SETTING, value -> this.startShardsInline = value);
         clusterSettings.initializeAndWatch(
             MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING,
             value -> this.maxBalanceComputationTimeDuringIndexCreationMillis = value.millis()
@@ -351,6 +373,18 @@ public class DesiredBalanceComputer {
         final int iterationCountReportInterval = computeIterationCountReportInterval(routingAllocation);
         final long timeWarningInterval = progressLogInterval.millis();
         final long computationStartedTime = timeProvider.relativeTimeInMillis();
+        final var startedInline = new AtomicBoolean(false);
+        if (startShardsInline) {
+            // the shard of each move is started as the allocator makes it, so that it is applied for the allocator's next decision
+            routingAllocation.setInlineShardStarter(initializingShard -> {
+                assert initializingShard.isRelocationTarget() : "Unexpected shard passed to in-line shard starter " + initializingShard;
+                clusterInfoSimulator.simulateShardStarted(initializingShard);
+                final var startedShard = routingNodes.startShard(initializingShard, changes, 0L);
+                routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
+                startedInline.set(true);
+                return startedShard;
+            });
+        }
         if (lastComputeRunConverged) {
             // mark our first effort at compute since a convergence,
             // so that a logging period for non-convergence warning are based from this time
@@ -383,7 +417,8 @@ public class DesiredBalanceComputer {
             delegateAllocator.allocate(routingAllocation);
             assert routingNodes.unassigned().isEmpty(); // any unassigned shards should now be ignored
 
-            hasChanges = false;
+            // shards started inline are no longer initializing, but they are changes all the same
+            hasChanges = startedInline.getAndSet(false);
             for (final var routingNode : routingNodes) {
                 for (final var shardRouting : routingNode) {
                     if (shardRouting.initializing()) {

@@ -476,8 +476,3 @@ tests:
   - :qa:mixed-cluster:v9.5.9#yamlRestTest
   method: test {yaml=search/380_sort_segments_on_timestamp/Test that index segments are NOT sorted on timestamp field when @timestamp field is dynamically added}
   issue: https://github.com/elastic/elasticsearch/issues/170512
-- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
-  tasks:
-  - :x-pack:plugin:esql:qa:testFixtures:test
-  method: testCsvTestsDataLoaderExecution
-  issue: https://github.com/elastic/elasticsearch/issues/170542

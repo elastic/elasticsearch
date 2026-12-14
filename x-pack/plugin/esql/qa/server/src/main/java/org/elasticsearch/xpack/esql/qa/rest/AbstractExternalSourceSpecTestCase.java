@@ -35,7 +35,6 @@ import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.DataSourcesS3HttpFixture;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.S3RequestLog;
 import org.junit.AfterClass;
-import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
@@ -599,8 +598,8 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
      * Runs the deterministic guard before any concrete skip or csv-spec assumption can discard
      * the representative parameter carrying it.
      */
-    @Before
-    public void runBwcReaderProfileGuardBeforeSpec() throws Exception {
+    @Override
+    protected void beforeSkipCheck() throws Exception {
         runGuardReportingClusterHealth(this::maybeRunBwcReaderProfileGuard, this::ensureTestClustersAreOk);
     }
 
@@ -741,7 +740,7 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
      * Compressed readers on nodes predating {@code external_compressed_reader_status}
      * are identified by the enclosing external-source operator's processed-split status.
      * <p>
-     * The guard is not a spec assertion, so it runs from {@link #runBwcReaderProfileGuardBeforeSpec()}
+     * The guard is not a spec assertion, so it runs from {@link #beforeSkipCheck()}
      * before concrete skip logic. The key is marked completed before
      * the guard body runs: a failure must be reported once, against one test, instead of being
      * retried and re-reported by every remaining parameter sharing the key.

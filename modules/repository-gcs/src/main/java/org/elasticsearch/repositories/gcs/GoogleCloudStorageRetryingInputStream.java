@@ -148,7 +148,7 @@ class GoogleCloudStorageRetryingInputStream extends RetryingInputStream<Long> {
                 return false;
             }
             return switch (action) {
-                // the SDK handler only knows the JDK socket exception types, see isRetryableHttpClientException
+                // the SDK handler only knows the JDK socket exception types, see `isRetryableHttpClientException`
                 case OPEN -> BaseService.EXCEPTION_HANDLER.shouldRetry(e, null)
                     || GoogleCloudStorageClientBuilder.isRetryableHttpClientException(e);
                 case READ -> e instanceof StorageException;

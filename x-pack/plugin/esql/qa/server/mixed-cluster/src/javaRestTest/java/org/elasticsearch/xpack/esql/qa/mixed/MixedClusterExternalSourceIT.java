@@ -16,6 +16,7 @@ import org.elasticsearch.client.Response;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
@@ -34,6 +35,7 @@ import org.junit.rules.TestRule;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -66,6 +68,8 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String DISTRIBUTED_AGGREGATE_DATASET = "bwc_distributed_aggregate";
     private static final String CACHE_AGGREGATE_DATASET = "bwc_cache_aggregate";
     private static final String DECLARED_DATASET = "bwc_declared";
+    private static final String HIVE_DATASET = "bwc_hive";
+    private static final String UNION_DATASET = "bwc_union";
     /**
      * Reads a copy of the projection files through a data source holding stored credentials. Those travel encrypted in the
      * plan and are decrypted by the node that reads, so a node reading for a coordinator on the other version exercises both
@@ -79,6 +83,10 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String CACHE_AGGREGATE_PREFIX = WAREHOUSE + "/bwc_cache_aggregate";
     private static final String DECLARED_PREFIX = WAREHOUSE + "/bwc_declared";
     private static final String CREDENTIALED_PREFIX = WAREHOUSE + "/bwc_credentialed";
+    private static final String HIVE_PREFIX = WAREHOUSE + "/bwc_hive";
+    private static final String UNION_PREFIX = WAREHOUSE + "/bwc_union";
+    @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+    private static final String HIVE_GLOB = "s3://" + BUCKET + "/" + HIVE_PREFIX + "/**/*.csv";
     private static final DataSourcesS3HttpFixture s3Fixture = new DataSourcesS3HttpFixture();
     // Use the no-arg factory: serverless BWC overlays an older Clusters that lacks the Path overload.
     private static final ElasticsearchCluster cluster = Clusters.mixedVersionClusterWithStateEncryption();
@@ -124,6 +132,34 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             if (part == 0) {
                 addBlobToFixture(s3Fixture.getHandler(), CACHE_AGGREGATE_PREFIX + "/part-1.csv", contents);
             }
+        }
+        // The partition column lives only in the path: rows 1-2 under region=a, rows 3-4 under region=b.
+        for (int i = 1; i <= 4; i++) {
+            String csv = "id:integer,value:integer\n" + i + "," + (i * 10) + "\n";
+            String key = HIVE_PREFIX + "/region=" + (i <= 2 ? "a" : "b") + "/part-" + i + ".csv";
+            addBlobToFixture(s3Fixture.getHandler(), key, csv.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * Files that a union-by-name read has to reconcile: the last two order their keys differently, add {@code extra}, and
+     * the third leaves {@code name} out of one row, so {@code name} is nullable in that file alone.
+     */
+    @BeforeClass
+    public static void uploadNdJsonFiles() {
+        List<String> files = List.of("""
+            {"id":1,"name":"name-1","value":10}
+            """, """
+            {"id":2,"name":"name-2","value":20}
+            """, """
+            {"value":30,"id":3,"name":"name-3","extra":"extra-3"}
+            {"value":50,"id":5,"extra":"extra-5"}
+            """, """
+            {"value":40,"id":4,"name":"name-4","extra":"extra-4"}
+            """);
+        for (int i = 0; i < files.size(); i++) {
+            byte[] contents = files.get(i).getBytes(StandardCharsets.UTF_8);
+            addBlobToFixture(s3Fixture.getHandler(), UNION_PREFIX + "/part-" + (i + 1) + ".ndjson", contents);
         }
     }
 
@@ -188,7 +224,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 QueryResult projectionResult = QueryResult.from(projection);
                 assertProjectionResult(projectionResult);
                 expectedProjection = assertConsistent(expectedProjection, projectionResult);
-                assertDistributedCsvProfile(projection, oldNodes, currentNodes);
+                assertDistributedProfile(projection, "csv", oldNodes, currentNodes);
 
                 QueryResult coordinatorOnly = QueryResult.from(
                     runQuery(
@@ -209,7 +245,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 QueryResult credentialedResult = QueryResult.from(credentialed);
                 assertEquals("stored credentials must read the same rows", projectionResult.columns(), credentialedResult.columns());
                 assertEquals("stored credentials must read the same rows", projectionResult.values(), credentialedResult.values());
-                assertDistributedCsvProfile(credentialed, oldNodes, currentNodes);
+                assertDistributedProfile(credentialed, "csv", oldNodes, currentNodes);
                 List<S3RequestLog> logs = getRequestLogs();
                 List<S3RequestLog> credentialedReads = logs.subList(logsBefore, logs.size())
                     .stream()
@@ -228,7 +264,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 assertDistributedAggregateResult(distributedAggregateResult);
                 expectedDistributedAggregate = assertConsistent(expectedDistributedAggregate, distributedAggregateResult);
                 assertColdScan(distributedAggregate);
-                assertDistributedCsvProfile(distributedAggregate, oldNodes, currentNodes);
+                assertDistributedProfile(distributedAggregate, "csv", oldNodes, currentNodes);
 
                 String cacheAggregateQuery = "FROM " + CACHE_AGGREGATE_DATASET + " | STATS count = COUNT(*) | LIMIT 1";
                 Map<String, Object> coldCacheAggregate = runQuery(coordinatorClient, cacheAggregateQuery, "coordinator_only");
@@ -257,6 +293,134 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 expectedDeclared = assertConsistent(expectedDeclared, declared);
             }
         }
+    }
+
+    /**
+     * The plan carries a dataset's schema apart from the relation's output, and the two need not match: a metadata column is
+     * output but never in the schema, a projection or a filter leaves schema columns out of the output, a Hive partition
+     * column is in the schema but not in any file, FORK reads the same dataset once per branch, and a union-by-name read
+     * reconciles files that order their columns differently and disagree on which are nullable. Each is read through an old
+     * and a current coordinator with round-robin distribution, so each version writes the schema and the other reads it.
+     */
+    public void testDatasetSchemaAcrossVersions() throws IOException {
+        registerDatasets();
+        ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
+        List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
+            nodesInfo,
+            true
+        );
+        List<EsqlDataSourceMixedClusterTestSupport.Node> currentNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
+            nodesInfo,
+            false
+        );
+
+        List<SchemaCase> cases = List.of(
+            new SchemaCase(
+                "FROM " + PROJECTION_DATASET + " METADATA _file.path | KEEP id, `_file.path` | SORT id | LIMIT 10",
+                "csv",
+                List.of(Map.of("name", "id", "type", "integer"), Map.of("name", "_file.path", "type", "keyword")),
+                List.of(
+                    List.of(1, projectionFile(1)),
+                    List.of(2, projectionFile(2)),
+                    List.of(3, projectionFile(3)),
+                    List.of(4, projectionFile(4))
+                )
+            ),
+            new SchemaCase(
+                "FROM " + PROJECTION_DATASET + " METADATA _file.path | WHERE id >= 3 | KEEP `_file.path` | SORT `_file.path` | LIMIT 10",
+                null,
+                List.of(Map.of("name", "_file.path", "type", "keyword")),
+                List.of(List.of(projectionFile(3)), List.of(projectionFile(4)))
+            ),
+            new SchemaCase(
+                "FROM " + HIVE_DATASET + " | KEEP id, region, value | SORT id | LIMIT 10",
+                "csv",
+                List.of(
+                    Map.of("name", "id", "type", "integer"),
+                    Map.of("name", "region", "type", "keyword"),
+                    Map.of("name", "value", "type", "integer")
+                ),
+                List.of(List.of(1, "a", 10), List.of(2, "a", 20), List.of(3, "b", 30), List.of(4, "b", 40))
+            ),
+            new SchemaCase(
+                "FROM " + HIVE_DATASET + " | WHERE id >= 3 | KEEP region, value | SORT value | LIMIT 10",
+                null,
+                List.of(Map.of("name", "region", "type", "keyword"), Map.of("name", "value", "type", "integer")),
+                List.of(List.of("b", 30), List.of("b", 40))
+            ),
+            new SchemaCase(
+                "FROM " + PROJECTION_DATASET + " | FORK (WHERE id < 3) (WHERE id >= 3) | KEEP id, name, value, _fork | SORT id | LIMIT 10",
+                null,
+                List.of(
+                    Map.of("name", "id", "type", "integer"),
+                    Map.of("name", "name", "type", "keyword"),
+                    Map.of("name", "value", "type", "integer"),
+                    Map.of("name", "_fork", "type", "keyword")
+                ),
+                List.of(
+                    List.of(1, "name-1", 10, "fork1"),
+                    List.of(2, "name-2", 20, "fork1"),
+                    List.of(3, "name-3", 30, "fork2"),
+                    List.of(4, "name-4", 40, "fork2")
+                )
+            ),
+            new SchemaCase(
+                "FROM " + UNION_DATASET + " | KEEP id, name, value, extra | SORT id | LIMIT 10",
+                "ndjson",
+                List.of(
+                    Map.of("name", "id", "type", "integer"),
+                    Map.of("name", "name", "type", "keyword"),
+                    Map.of("name", "value", "type", "integer"),
+                    Map.of("name", "extra", "type", "keyword")
+                ),
+                List.of(
+                    Arrays.asList(1, "name-1", 10, null),
+                    Arrays.asList(2, "name-2", 20, null),
+                    List.of(3, "name-3", 30, "extra-3"),
+                    List.of(4, "name-4", 40, "extra-4"),
+                    Arrays.asList(5, null, 50, "extra-5")
+                )
+            ),
+            new SchemaCase(
+                "FROM " + UNION_DATASET + " | WHERE name IS NULL | KEEP id | SORT id | LIMIT 10",
+                null,
+                List.of(Map.of("name", "id", "type", "integer")),
+                List.of(List.of(5))
+            )
+        );
+
+        for (EsqlDataSourceMixedClusterTestSupport.Node coordinator : List.of(oldNodes.get(0), currentNodes.get(0))) {
+            String through = " through " + (currentNodes.contains(coordinator) ? "a current" : "an old") + " coordinator";
+            try (RestClient coordinatorClient = coordinatorClient(coordinator)) {
+                for (SchemaCase schemaCase : cases) {
+                    // Older nodes warn that a union-by-name column is missing from some files; that warning, and only that
+                    // one, must not fail the request.
+                    Map<String, Object> response = runQuery(
+                        coordinatorClient,
+                        schemaCase.query(),
+                        "round_robin",
+                        warnings -> warnings.stream().anyMatch(w -> w.contains("is not present in some source files") == false)
+                    );
+                    QueryResult result = QueryResult.from(response);
+                    assertEquals(schemaCase.query() + through, schemaCase.columns(), result.columns());
+                    assertEquals(schemaCase.query() + through, schemaCase.values(), result.values());
+                    // A filter can leave some files unread, so only an unfiltered read is expected to reach every node.
+                    if (schemaCase.format() != null) {
+                        assertDistributedProfile(response, schemaCase.format(), oldNodes, currentNodes);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * A query and the exact result it must return. {@code format} names the reader every node must run, or is {@code null}
+     * when the query need not read every file.
+     */
+    private record SchemaCase(String query, @Nullable String format, List<Map<String, Object>> columns, List<List<Object>> values) {}
+
+    private static String projectionFile(int part) {
+        return "s3://" + BUCKET + "/" + PROJECTION_PREFIX + "/part-" + part + ".csv";
     }
 
     /**
@@ -325,7 +489,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                             }
                         }
                         if ("round_robin".equals(distribution)) {
-                            assertDistributedCsvProfile(result.response(), oldNodes, currentNodes);
+                            assertDistributedProfile(result.response(), "csv", oldNodes, currentNodes);
                         }
                     }
                 }
@@ -384,6 +548,10 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 }
               }
             }""");
+        DatasetRegistry.ensureDataset(client(), HIVE_DATASET, DATA_SOURCE, HIVE_GLOB, """
+            {"partition_detection": "hive"}""");
+        DatasetRegistry.ensureDataset(client(), UNION_DATASET, DATA_SOURCE, "s3://" + BUCKET + "/" + UNION_PREFIX + "/*.ndjson", """
+            {"schema_resolution": "union_by_name"}""");
     }
 
     private static String s3Glob(String prefix) {
@@ -395,7 +563,17 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     }
 
     private static Map<String, Object> runQuery(RestClient coordinatorClient, String query, String distribution) throws IOException {
+        return runQuery(coordinatorClient, query, distribution, WarningsHandler.STRICT);
+    }
+
+    private static Map<String, Object> runQuery(
+        RestClient coordinatorClient,
+        String query,
+        String distribution,
+        WarningsHandler warningsHandler
+    ) throws IOException {
         Request request = new Request("POST", "/_query");
+        request.setOptions(request.getOptions().toBuilder().setWarningsHandler(warningsHandler).build());
         request.setJsonEntity(Strings.format("""
             {
               "query": "%s",
@@ -451,20 +629,21 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     }
 
     @SuppressWarnings("unchecked")
-    private static void assertDistributedCsvProfile(
+    private static void assertDistributedProfile(
         Map<String, Object> response,
+        String format,
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes,
         List<EsqlDataSourceMixedClusterTestSupport.Node> currentNodes
     ) {
-        Set<String> csvReaderNodes = csvReaderNodes(response);
-        assertFalse("profile must contain a CsvReaderStatus", csvReaderNodes.isEmpty());
+        Set<String> readerNodes = readerNodes(response, format);
+        assertFalse("profile must contain a " + format + " reader status", readerNodes.isEmpty());
         assertTrue(
-            "round_robin must execute CSV scans on every old node that runs external scans; saw " + csvReaderNodes,
-            csvReaderNodes.containsAll(scanningNodeNames(oldNodes))
+            "round_robin must execute " + format + " scans on every old node that runs external scans; saw " + readerNodes,
+            readerNodes.containsAll(scanningNodeNames(oldNodes))
         );
         assertTrue(
-            "round_robin must execute CSV scans on every current node that runs external scans; saw " + csvReaderNodes,
-            csvReaderNodes.containsAll(scanningNodeNames(currentNodes))
+            "round_robin must execute " + format + " scans on every current node that runs external scans; saw " + readerNodes,
+            readerNodes.containsAll(scanningNodeNames(currentNodes))
         );
     }
 
@@ -480,11 +659,11 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     }
 
     @SuppressWarnings("unchecked")
-    private static Set<String> csvReaderNodes(Map<String, Object> response) {
+    private static Set<String> readerNodes(Map<String, Object> response, String format) {
         Map<String, Object> profile = (Map<String, Object>) response.get("profile");
         assertNotNull("profile is required", profile);
         List<Map<String, Object>> drivers = (List<Map<String, Object>>) profile.get("drivers");
-        Set<String> csvReaderNodes = new HashSet<>();
+        Set<String> readerNodes = new HashSet<>();
         for (Map<String, Object> driver : drivers) {
             List<Map<String, Object>> operators = (List<Map<String, Object>>) driver.get("operators");
             for (Map<String, Object> operator : operators) {
@@ -493,12 +672,12 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                     continue;
                 }
                 Map<String, Object> formatReader = (Map<String, Object>) status.get("format_reader");
-                if (formatReader != null && "csv".equals(formatReader.get("format"))) {
-                    csvReaderNodes.add((String) driver.get("node_name"));
+                if (formatReader != null && format.equals(formatReader.get("format"))) {
+                    readerNodes.add((String) driver.get("node_name"));
                 }
             }
         }
-        return csvReaderNodes;
+        return readerNodes;
     }
 
     @SuppressWarnings("unchecked")

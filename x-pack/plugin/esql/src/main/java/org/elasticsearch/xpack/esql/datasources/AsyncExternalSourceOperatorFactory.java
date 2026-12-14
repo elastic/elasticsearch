@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorProducer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThresholdAware;
@@ -161,14 +162,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // column (see ExternalSchema#dataAttributesOf(List, Set)).
     private final ExternalSchema queryDataSchema;
     /**
-     * {@link #attributes} minus the synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN}, used when
+     * {@link #attributes} minus the synthetic {@link ColumnExtractor#ROW_POSITION_COLUMN}, as fields, used when
      * we hand a "file's resolved schema" to a reader (e.g. {@link RangeReadContext#resolvedAttributes()}
      * or {@link FormatReadContext#readSchema()}). The synthetic is an optimizer-injected channel,
      * not a real column the file has — passing it to readers as a resolved file attribute invites
      * collision-style guards to misfire (see the production regression on the Parquet range path).
      * Equal to {@link #attributes} when deferred extraction is off.
      */
-    private final List<Attribute> readerResolvedAttributes;
+    private final List<DatasetField> readerResolvedAttributes;
     private final int batchSize;
     private final int maxBufferSize;
     private final int rowLimit;
@@ -220,7 +221,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * receives: readers see physicalized, projection-merged schemas, so a value derived there would not match the one
      * the coordinator derived, and a stats identity the two sides compute differently matches nothing at all.
      */
-    private final Function<List<Attribute>, String> readConfigFingerprinter;
+    private final Function<List<DatasetField>, String> readConfigFingerprinter;
     /**
      * The pre-prune unified schema, used by the rails that read a whole file with no split (native-async and the sync
      * wrapper) and therefore have no per-split read schema. Such a read is by construction one whole file, so the
@@ -228,7 +229,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * harvest goes unstamped, which safe-misses rather than sharing.
      */
     @Nullable
-    private final List<Attribute> unifiedReadSchema;
+    private final List<DatasetField> unifiedReadSchema;
     private final ExternalSliceQueue sliceQueue;
     private final ErrorPolicy errorPolicy;
     private final int parsingParallelism;
@@ -239,7 +240,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * with or without a pushed filter, skips parallel parse; STATS / full scans keep
      * {@link #maxConcurrentOpenSegments}.
      */
-    static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
+    public static final int FILTERED_LIMIT_SEGMENT_WINDOW = 2;
     /**
      * Initial concurrent producers for a filtered LIMIT: a LIMIT observed above an unpushed
      * filter, or a LIMIT pushed behind a pushed filter. Driver count is already
@@ -416,8 +417,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         Set<String> partitionColumnNames,
         Map<String, Object> partitionValues,
         Map<String, String> renames,
-        Function<List<Attribute>, String> readConfigFingerprinter,
-        @Nullable List<Attribute> unifiedReadSchema,
+        Function<List<DatasetField>, String> readConfigFingerprinter,
+        @Nullable List<DatasetField> unifiedReadSchema,
         ExternalSliceQueue sliceQueue,
         ErrorPolicy errorPolicy,
         int parsingParallelism,
@@ -464,7 +465,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.registryPrototype = registryPrototype;
         this.path = path;
         this.attributes = attributes;
-        this.readerResolvedAttributes = stripRowPosition(attributes);
+        this.readerResolvedAttributes = ExternalSchema.fieldsOf(stripRowPosition(attributes));
         this.executor = executor;
         // Fall back to the read/parse executor when no distinct consumer executor is supplied (single-pool callers,
         // e.g. tests). Production wires this to esql_worker via the builder so the drain is isolated from the parsers.
@@ -476,7 +477,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.fileList = fileList;
         this.schemaMap = schemaMap != null ? schemaMap : Map.of();
         // Route bound ExternalMetadataAttribute names through VirtualColumnIterator's constant-block
-        // path by unioning them into the partition-column set. Analyzer.bindMetadataFields builds
+        // path by unioning them into the partition-column set. Analyzer.ResolveExternalRelations builds
         // every ExternalMetadataAttribute from exactly two registries, so a third kind would fall
         // through both arms below and silently become an all-null column. Fail loud instead.
         Set<String> metadataNames = ExternalMetadataColumns.metadataNames(attributes);
@@ -600,9 +601,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Map<String, Object> partitionValues;
         private Map<String, String> renames = Map.of();
         /** Turns one file's read schema into its read-configuration identity; see the factory field. */
-        private Function<List<Attribute>, String> readConfigFingerprinter = schema -> "";
+        private Function<List<DatasetField>, String> readConfigFingerprinter = schema -> "";
         @Nullable
-        private List<Attribute> unifiedReadSchema;
+        private List<DatasetField> unifiedReadSchema;
         private ExternalSliceQueue sliceQueue;
         private ErrorPolicy errorPolicy;
         private int parsingParallelism = 1;
@@ -691,7 +692,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          * file's own coordinator-minted schema — never with the schema a reader receives, which is physicalized and
          * projection-merged and would derive a different value than the coordinator did.
          */
-        public Builder readConfigFingerprinter(Function<List<Attribute>, String> readConfigFingerprinter) {
+        public Builder readConfigFingerprinter(Function<List<DatasetField>, String> readConfigFingerprinter) {
             this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
             return this;
         }
@@ -700,7 +701,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          * The pre-prune unified schema, for the single-file rails that carry no split and therefore no per-split read
          * schema. A split-less read is by construction one whole file, so the unified schema IS that file's schema.
          */
-        public Builder unifiedReadSchema(@Nullable List<Attribute> unifiedReadSchema) {
+        public Builder unifiedReadSchema(@Nullable List<DatasetField> unifiedReadSchema) {
             this.unifiedReadSchema = unifiedReadSchema;
             return this;
         }
@@ -1509,13 +1510,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
      */
-    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<Attribute> perFileReadSchema) {
+    static List<String> perFileQueryProjection(List<String> queryProjection, @Nullable List<DatasetField> perFileReadSchema) {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || queryProjection == null || queryProjection.isEmpty()) {
             return queryProjection;
         }
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
-        for (Attribute attr : perFileReadSchema) {
+        for (DatasetField attr : perFileReadSchema) {
             if (wanted.contains(attr.name())) {
                 result.add(attr.name());
             }
@@ -1570,7 +1571,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         CloseableIterator<Page> pages,
         ColumnMapping mapping,
         @Nullable BlockFactory producerFactory,
-        @Nullable List<Attribute> perFileReadSchema,
+        @Nullable List<DatasetField> perFileReadSchema,
         @Nullable List<String> perFileCols,
         @Nullable Consumer<String> informationalWarningSink,
         @Nullable ColumnarRowDropHelper dropHelper
@@ -1845,14 +1846,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     }
 
     /**
-     * Open-segment window for this operator. Filtered LIMIT uses
-     * {@link #FILTERED_LIMIT_SEGMENT_WINDOW}; everything else uses the configured cap.
+     * Effective per-reader open-segment window. A pushed LIMIT ({@code hasPushedLimit}) skips parallel parsing and
+     * keeps one segment open per reader; an observed downstream LIMIT without a pushed LIMIT
+     * ({@code hasObservedLimit}) caps to {@link #FILTERED_LIMIT_SEGMENT_WINDOW}; everything else uses the configured
+     * cap.
+     */
+    public static int effectiveOpenSegmentWindow(boolean hasPushedLimit, boolean hasObservedLimit, int maxConcurrentOpenSegments) {
+        if (hasPushedLimit) {
+            return 1;
+        }
+        int configured = Math.max(1, maxConcurrentOpenSegments);
+        return hasObservedLimit ? Math.min(FILTERED_LIMIT_SEGMENT_WINDOW, configured) : configured;
+    }
+
+    /**
+     * Open-segment window for this operator.
      */
     private int parallelParseWindow() {
-        if (sourceLimiter == null && observedLimiter != null) {
-            return Math.min(FILTERED_LIMIT_SEGMENT_WINDOW, maxConcurrentOpenSegments);
-        }
-        return maxConcurrentOpenSegments;
+        return effectiveOpenSegmentWindow(sourceLimiter != null, observedLimiter != null, maxConcurrentOpenSegments);
     }
 
     private FormatReader readerWithDynamicThreshold(FormatReader reader) {
@@ -2193,7 +2204,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable
         StoragePath lastSchemaPath;
         @Nullable
-        List<Attribute> lastBoundSchema;
+        List<DatasetField> lastBoundSchema;
         // The header columns last read for a split of a file with several, and that file: saves the re-read when
         // this operator opens consecutive splits of one file. A null value is a real answer; the path says it was read.
         @Nullable
@@ -3034,7 +3045,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // in which case the reader falls back to per-file inference). Under UBN the query projection
         // may include columns absent from this file; perFileQueryProjection narrows to the columns
         // actually present, and the adapter (SchemaAdaptingIterator) null-fills the rest.
-        List<Attribute> perFileReadSchema = fileSplit.readSchema();
+        List<DatasetField> perFileReadSchema = fileSplit.readSchema();
         List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
 
         CloseableIterator<Page> pages = null;
@@ -3063,7 +3074,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 // no per-file pin is present (single-file / legacy). readSchema() is already free of the
                 // _rowPosition synthetic (that channel is optimizer-injected later), so it can serve as
                 // the RangeReadContext resolved attributes directly.
-                List<Attribute> perFileResolvedAttributes = perFileReadSchema != null && perFileReadSchema.isEmpty() == false
+                List<DatasetField> perFileResolvedAttributes = perFileReadSchema != null && perFileReadSchema.isEmpty() == false
                     ? perFileReadSchema
                     : readerResolvedAttributes;
                 RangeReadContext rangeCtx = new RangeReadContext(
@@ -3106,7 +3117,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         fileReader = fileReader.withSchema(PhysicalNames.translateSchema(perFileReadSchema, renames));
                     } else {
                         // Cache per file path to avoid redundant metadata fetches across splits of the same file.
-                        List<Attribute> cachedSchema = fileSplit.path().equals(state.lastSchemaPath) ? state.lastBoundSchema : null;
+                        List<DatasetField> cachedSchema = fileSplit.path().equals(state.lastSchemaPath) ? state.lastBoundSchema : null;
                         if (cachedSchema == null) {
                             StorageObject schemaObj = FileSplitProvider.newObjectForFile(storageProvider, fileSplit);
                             attachStorageMetrics(schemaObj);
@@ -3399,7 +3410,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             // Pull this file's coordinator-inferred schema from schemaInfo when available, so the
             // reader is pinned to the same inference the per-file ColumnMapping was built against.
             ColumnMapping mapping = null;
-            List<Attribute> perFileReadSchema = null;
+            List<DatasetField> perFileReadSchema = null;
             if (state.schemaInfo != null) {
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
@@ -3996,7 +4007,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean recordAlignedMacroSplit,
         boolean splitIncludesFileLeader,
         boolean splitIsFileFinal,
-        @Nullable List<Attribute> perFileReadSchema,
+        @Nullable List<DatasetField> perFileReadSchema,
         long baseFileOffset,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         @Nullable Consumer<String> partialResultsWarningSink,
@@ -4037,7 +4048,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean recordAlignedMacroSplit,
         boolean splitIncludesFileLeader,
         boolean splitIsFileFinal,
-        @Nullable List<Attribute> perFileReadSchema,
+        @Nullable List<DatasetField> perFileReadSchema,
         long baseFileOffset,
         @Nullable ConcurrentMap<String, List<Map<String, Object>>> captureSink,
         @Nullable Consumer<String> partialResultsWarningSink,

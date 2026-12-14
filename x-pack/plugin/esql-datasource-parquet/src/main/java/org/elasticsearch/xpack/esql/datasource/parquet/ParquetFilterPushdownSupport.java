@@ -87,7 +87,8 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         || dt == DataType.KEYWORD
         || dt == DataType.BOOLEAN
         || dt == DataType.DATETIME
-        || dt == DataType.DATE_NANOS;
+        || dt == DataType.DATE_NANOS
+        || dt == DataType.IP;
 
     @Override
     public PushdownResult pushFilters(List<Expression> filters) {
@@ -261,11 +262,20 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
      * a raw plan expression must rewrite first.
      */
     static boolean canConvert(Expression expr) {
+        return canConvert(expr, TYPE_SUPPORTED);
+    }
+
+    /** True if {@code expr} was already admissible before {@link DataType#IP} support. */
+    static boolean canConvertWithoutIp(Expression expr) {
+        return canConvert(expr, dt -> dt != DataType.IP && TYPE_SUPPORTED.test(dt));
+    }
+
+    private static boolean canConvert(Expression expr, Predicate<DataType> typeSupported) {
         if (PushdownPredicates.allPushdownLiteralsAgree(expr) == false) {
             return false;
         }
         if (expr instanceof EsqlBinaryComparison bc) {
-            if (PushdownPredicates.isComparison(bc, TYPE_SUPPORTED) == false) {
+            if (PushdownPredicates.isComparison(bc, typeSupported) == false) {
                 return false;
             }
             // SQL null comparisons are always UNKNOWN — only IsNull/IsNotNull handle nulls
@@ -279,54 +289,50 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             return true;
         }
         if (expr instanceof In inExpr) {
-            return PushdownPredicates.isIn(inExpr, TYPE_SUPPORTED);
+            return PushdownPredicates.isIn(inExpr, typeSupported);
         }
         if (expr instanceof IsNull isNull) {
-            return PushdownPredicates.isIsNull(isNull, TYPE_SUPPORTED);
+            return PushdownPredicates.isIsNull(isNull, typeSupported);
         }
         if (expr instanceof IsNotNull isNotNull) {
-            return PushdownPredicates.isIsNotNull(isNotNull, TYPE_SUPPORTED);
+            return PushdownPredicates.isIsNotNull(isNotNull, typeSupported);
         }
         if (expr instanceof Range range) {
-            // BooleanColumn doesn't implement SupportsLtGt — Range requires ordered comparisons
-            if (range.value() instanceof NamedExpression ne && ne.dataType() == DataType.BOOLEAN) {
+            if (declinesRange(range.value())) {
                 return false;
             }
-            return PushdownPredicates.isRange(range, TYPE_SUPPORTED);
+            return PushdownPredicates.isRange(range, typeSupported);
         }
         // The multivalue comparison functions are any-value existentials, so each carries the same statistics bound as
         // its scalar sibling and pushes as RECHECK. isFullyEvaluable accepts only the LIKE family, Not over it and And
         // of those, so it rejects these and canPush answers RECHECK. The exact predicate stays in the retained
         // FilterExec.
         if (expr instanceof MvContains mvContains) {
-            return PushdownPredicates.isMvContains(mvContains, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvContains(mvContains, typeSupported);
         }
         if (expr instanceof MvIntersects mvIntersects) {
-            return PushdownPredicates.isMvIntersects(mvIntersects, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvIntersects(mvIntersects, typeSupported);
         }
         if (expr instanceof MvInRange mvInRange) {
-            // BooleanColumn doesn't implement SupportsLtGt, so an ordered bound on one cannot be built. Unreachable
-            // through the analyzer — MvInRange.isSupportedRangeType already excludes BOOLEAN — and kept for the same
-            // reason the Range arm above keeps its own boolean check.
-            if (declinesOrderedBoolean(mvInRange.field())) {
+            if (declinesRange(mvInRange.field())) {
                 return false;
             }
-            return PushdownPredicates.isMvInRange(mvInRange, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvInRange(mvInRange, typeSupported);
         }
         if (expr instanceof MvCompare mvCompare) {
             if (declinesOrderedBoolean(mvCompare.field())) {
                 return false;
             }
-            return PushdownPredicates.isMvCompare(mvCompare, TYPE_SUPPORTED);
+            return PushdownPredicates.isMvCompare(mvCompare, typeSupported);
         }
         if (expr instanceof And and) {
-            return canConvert(and.left()) || canConvert(and.right());
+            return canConvert(and.left(), typeSupported) || canConvert(and.right(), typeSupported);
         }
         if (expr instanceof Or or) {
-            return canConvert(or.left()) && canConvert(or.right());
+            return canConvert(or.left(), typeSupported) && canConvert(or.right(), typeSupported);
         }
         if (expr instanceof Not not) {
-            return canConvert(not.field());
+            return canConvert(not.field(), typeSupported);
         }
         if (expr instanceof StartsWith sw) {
             return PushdownPredicates.isStartsWith(sw, dt -> dt == DataType.KEYWORD) && literalValueOf(sw.prefix()) != null;
@@ -361,5 +367,14 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
     /** BooleanColumn implements SupportsEqNotEq but not SupportsLtGt, so an ordered bound on it cannot be built. */
     private static boolean declinesOrderedBoolean(Expression field) {
         return field instanceof NamedExpression ne && ne.dataType() == DataType.BOOLEAN;
+    }
+
+    /**
+     * Range / mv_in_range decline BOOLEAN (BooleanColumn has no SupportsLtGt) and IP (late-mat
+     * {@code evaluateRange} returns {@code null} for {@code BytesRefBlock}, so pushing would trigger
+     * two-phase I/O without skipping any projection pages).
+     */
+    private static boolean declinesRange(Expression field) {
+        return field instanceof NamedExpression ne && (ne.dataType() == DataType.BOOLEAN || ne.dataType() == DataType.IP);
     }
 }

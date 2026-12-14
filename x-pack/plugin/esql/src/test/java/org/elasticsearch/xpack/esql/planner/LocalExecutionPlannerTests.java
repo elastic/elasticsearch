@@ -20,6 +20,7 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
@@ -37,6 +38,7 @@ import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThrea
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -52,6 +54,7 @@ import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.ColumnLoadOperator;
 import org.elasticsearch.compute.operator.DistinctByOperator;
+import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.FilterOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
@@ -97,6 +100,8 @@ import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.xpack.encryption.spi.EncryptedData;
+import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
@@ -116,6 +121,9 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
+import org.elasticsearch.xpack.esql.datasources.DataSourceCapabilities;
+import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
+import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
@@ -133,13 +141,18 @@ import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReaderFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
@@ -153,6 +166,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -203,6 +217,7 @@ import org.elasticsearch.xpack.esql.plan.physical.MMRExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
@@ -223,6 +238,7 @@ import org.hamcrest.Matcher;
 import org.junit.After;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -233,6 +249,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1593,6 +1610,106 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             runCharged(context.fileReadExecutor(), ioPool, 1);
             assertBusy(() -> assertThat(ioCharged.get(), greaterThan(0L)));
             assertThat(producerCharged.get(), equalTo(producerBeforeIo));
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testPlanTwoDatasetsRoutesChargesPerDatasetWithFallback() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(
+            getTestName(),
+            attributingBuilder("test-df-producer"),
+            attributingBuilder("test-df-io")
+        );
+        try (DataSourceModule dataSourceModule = testFileDataSourceModule()) {
+            var producerPool = (TaskExecutionTimeTrackingEsThreadPoolExecutor) threadPool.executor("test-df-producer");
+            var ioPool = (TaskExecutionTimeTrackingEsThreadPoolExecutor) threadPool.executor("test-df-io");
+            OperatorFactoryRegistry operatorFactoryRegistry = dataSourceModule.createOperatorFactoryRegistry(producerPool, ioPool);
+            AtomicLong dsACharged = new AtomicLong();
+            AtomicLong dsBCharged = new AtomicLong();
+            AtomicLong fallbackCharged = new AtomicLong();
+            TaskId queryId = new TaskId("test-node", 7);
+            var externalCompute = LocalExecutionPlanner.ExternalComputeContext.perDataset(
+                queryId,
+                Map.of(
+                    "ds_a",
+                    (nanos, cpuNanos, finishNanos) -> dsACharged.addAndGet(nanos),
+                    "ds_b",
+                    (nanos, cpuNanos, finishNanos) -> dsBCharged.addAndGet(nanos)
+                ),
+                (nanos, cpuNanos, finishNanos) -> fallbackCharged.addAndGet(nanos)
+            );
+            LocalExecutionPlanner planner = planner(operatorFactoryRegistry, true, null, externalCompute);
+
+            runExternalSourcePlan(planner, threadPool, parquetSourceWithSplit("ds_a"));
+            assertBusy(() -> {
+                assertThat(producerPool.getActiveCount(), equalTo(0));
+                assertThat(producerPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(ioPool.getActiveCount(), equalTo(0));
+                assertThat(ioPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(dsACharged.get(), greaterThan(0L));
+            });
+            assertThat(dsBCharged.get(), equalTo(0L));
+            assertThat(fallbackCharged.get(), equalTo(0L));
+
+            long aBeforeB = dsACharged.get();
+            runExternalSourcePlan(planner, threadPool, parquetSourceWithSplit("ds_b"));
+            assertBusy(() -> {
+                assertThat(producerPool.getActiveCount(), equalTo(0));
+                assertThat(producerPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(ioPool.getActiveCount(), equalTo(0));
+                assertThat(ioPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(dsBCharged.get(), greaterThan(0L));
+            });
+            assertThat(dsACharged.get(), equalTo(aBeforeB));
+            assertThat(fallbackCharged.get(), equalTo(0L));
+
+            long bBeforeUnnamed = dsBCharged.get();
+            runExternalSourcePlan(planner, threadPool, parquetSourceWithSplit(null));
+            assertBusy(() -> {
+                assertThat(producerPool.getActiveCount(), equalTo(0));
+                assertThat(producerPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(ioPool.getActiveCount(), equalTo(0));
+                assertThat(ioPool.getQueue().isEmpty(), equalTo(true));
+                assertThat(fallbackCharged.get(), greaterThan(0L));
+            });
+            assertThat(dsACharged.get(), equalTo(aBeforeB));
+            assertThat(dsBCharged.get(), equalTo(bBeforeUnnamed));
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testPlanExternalFieldExtractRoutesFileReadPerDataset() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName(), attributingBuilder("test-df-io"));
+        try (DataSourceModule dataSourceModule = testFileDataSourceModule()) {
+            var ioPool = (TaskExecutionTimeTrackingEsThreadPoolExecutor) threadPool.executor("test-df-io");
+            OperatorFactoryRegistry registry = dataSourceModule.createOperatorFactoryRegistry(Runnable::run, ioPool);
+            AtomicLong dsACharged = new AtomicLong();
+            AtomicLong dsBCharged = new AtomicLong();
+            AtomicLong fallbackCharged = new AtomicLong();
+            var externalCompute = LocalExecutionPlanner.ExternalComputeContext.perDataset(
+                new TaskId("test-node", 7),
+                Map.of(
+                    "ds_a",
+                    (nanos, cpuNanos, finishNanos) -> dsACharged.addAndGet(nanos),
+                    "ds_b",
+                    (nanos, cpuNanos, finishNanos) -> dsBCharged.addAndGet(nanos)
+                ),
+                (nanos, cpuNanos, finishNanos) -> fallbackCharged.addAndGet(nanos)
+            );
+            ExternalFieldExtractOperator.Factory extractA = planExtractFactory(registry, externalCompute, "ds_a");
+            runCharged(extractA.executor(), ioPool, 1);
+            assertBusy(() -> assertThat(dsACharged.get(), greaterThan(0L)));
+            assertThat(dsBCharged.get(), equalTo(0L));
+            assertThat(fallbackCharged.get(), equalTo(0L));
+
+            long aBeforeB = dsACharged.get();
+            ExternalFieldExtractOperator.Factory extractB = planExtractFactory(registry, externalCompute, "ds_b");
+            runCharged(extractB.executor(), ioPool, 2);
+            assertBusy(() -> assertThat(dsBCharged.get(), greaterThan(0L)));
+            assertThat(dsACharged.get(), equalTo(aBeforeB));
+            assertThat(fallbackCharged.get(), equalTo(0L));
         } finally {
             terminate(threadPool);
         }
@@ -4033,6 +4150,14 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             producer,
             fileRead
         );
+        return planExtractFactory(operatorFactoryRegistry, externalCompute, null);
+    }
+
+    private ExternalFieldExtractOperator.Factory planExtractFactory(
+        OperatorFactoryRegistry operatorFactoryRegistry,
+        LocalExecutionPlanner.ExternalComputeContext externalCompute,
+        @Nullable String datasetName
+    ) throws IOException {
         Attribute id = new FieldAttribute(
             Source.EMPTY,
             "id",
@@ -4054,6 +4179,9 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             null,
             10
         ).withDeferredExtraction();
+        if (datasetName != null) {
+            source = source.withDatasetName(datasetName);
+        }
         ExternalFieldExtractExec extract = new ExternalFieldExtractExec(Source.EMPTY, source, List.of(wide), rowPos);
         var plan = planner(operatorFactoryRegistry, true, null, externalCompute).plan(
             "test",
@@ -4070,6 +4198,204 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             .filter(ExternalFieldExtractOperator.Factory.class::isInstance)
             .findFirst()
             .orElseThrow(() -> new AssertionError("no extract factory in " + factories));
+    }
+
+    private static DataSourceModule testFileDataSourceModule() {
+        DataSourcePlugin plugin = new DataSourcePlugin() {
+            @Override
+            public Set<String> supportedSchemes() {
+                return Set.of("s3");
+            }
+
+            @Override
+            public Set<FormatSpec> formatSpecs() {
+                return Set.of(new FormatSpec("parquet", Set.of(".parquet"), Set.of(), null));
+            }
+
+            @Override
+            public Map<String, StorageProviderFactory> storageProviders(Settings settings) {
+                return Map.of("s3", StorageProviderFactory.noConfigKeys(() -> new StorageProvider() {
+                    @Override
+                    public StorageChildren listChildren(StoragePath prefix, int limit) {
+                        return null;
+                    }
+
+                    @Override
+                    public StorageObject newObject(StoragePath path) {
+                        return new AbstractTestStorageObject() {
+                            @Override
+                            public InputStream newStream() {
+                                return InputStream.nullInputStream();
+                            }
+
+                            @Override
+                            public InputStream newStream(long position, long length) {
+                                return InputStream.nullInputStream();
+                            }
+
+                            @Override
+                            public long length() {
+                                return 100L;
+                            }
+
+                            @Override
+                            public Instant lastModified() {
+                                return Instant.EPOCH;
+                            }
+
+                            @Override
+                            public boolean exists() {
+                                return true;
+                            }
+
+                            @Override
+                            public StoragePath path() {
+                                return path;
+                            }
+                        };
+                    }
+
+                    @Override
+                    public StorageObject newObject(StoragePath path, long length) {
+                        return newObject(path);
+                    }
+
+                    @Override
+                    public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+                        return newObject(path);
+                    }
+
+                    @Override
+                    public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public boolean exists(StoragePath path) {
+                        return true;
+                    }
+
+                    @Override
+                    public List<String> supportedSchemes() {
+                        return List.of("s3");
+                    }
+
+                    @Override
+                    public void close() {}
+                }));
+            }
+
+            @Override
+            public Map<String, FormatReaderFactory> formatReaders(Settings settings) {
+                return Map.of("parquet", (ignoredSettings, blockFactory) -> new DeferredNoopFormatReader(blockFactory));
+            }
+        };
+        List<DataSourcePlugin> plugins = List.of(plugin);
+        EncryptionService identityEncryption = new EncryptionService() {
+            @Override
+            public EncryptedData encrypt(byte[] bytes) {
+                return new EncryptedData("test-key", bytes.clone());
+            }
+
+            @Override
+            public byte[] decrypt(EncryptedData encryptedData) {
+                return encryptedData.payload();
+            }
+        };
+        return new DataSourceModule(
+            plugins,
+            DataSourceCapabilities.build(plugins),
+            Settings.EMPTY,
+            TestBlockFactory.getNonBreakingInstance(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new DataSourceCredentials(identityEncryption),
+            () -> false
+        );
+    }
+
+    private static final class DeferredNoopFormatReader implements NoConfigFormatReader, ColumnExtractorAware {
+        private final BlockFactory blockFactory;
+
+        private DeferredNoopFormatReader(BlockFactory blockFactory) {
+            this.blockFactory = blockFactory;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public String formatName() {
+            return "parquet";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".parquet");
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            return new CloseableIterator<>() {
+                private boolean emitted;
+
+                @Override
+                public boolean hasNext() {
+                    return emitted == false;
+                }
+
+                @Override
+                public Page next() {
+                    emitted = true;
+                    long start = System.nanoTime();
+                    while (System.nanoTime() - start < 50_000) {
+                        Thread.onSpinWait();
+                    }
+                    return new Page(blockFactory.newConstantIntBlockWith(1, 1));
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+    }
+
+    private static ExternalSourceExec parquetSourceWithSplit(@Nullable String datasetName) {
+        List<Attribute> attrs = List.of(
+            new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+        );
+        ExternalSourceExec exec = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/data.parquet",
+            "file",
+            attrs,
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withSplits(List.of(new FileSplit("file", StoragePath.of("s3://bucket/data.parquet"), 0, 100, ".parquet", Map.of(), Map.of())));
+        return datasetName == null ? exec : exec.withDatasetName(datasetName);
+    }
+
+    private static void runExternalSourcePlan(LocalExecutionPlanner planner, TestThreadPool threadPool, ExternalSourceExec source)
+        throws Exception {
+        OutputExec output = new OutputExec(source, Page::releaseBlocks);
+        var plan = planner.plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, output, EmptyIndexedByShardId.instance(), false);
+        List<Driver> drivers = plan.createDrivers("test");
+        for (Driver driver : drivers) {
+            PlainActionFuture<Void> done = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), EsExecutors.DIRECT_EXECUTOR_SERVICE, driver, Driver.DEFAULT_MAX_ITERATIONS, done);
+            done.get(10, TimeUnit.SECONDS);
+        }
     }
 
     private static final class DeferredNoopSourceFactory implements SourceOperator.SourceOperatorFactory, DeferredExtractionCapable {

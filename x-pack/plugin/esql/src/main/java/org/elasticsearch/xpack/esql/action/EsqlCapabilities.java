@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
 import java.util.HashSet;
@@ -5299,9 +5298,9 @@ public class EsqlCapabilities {
         /**
          * The fetch phase for {@code TopN}: with the {@code fetch_phase} pragma or the {@code esql.query.fetch_phase.enabled}
          * setting, a query loads the columns it only needs after its {@code TopN} for the rows that survive it. The setting
-         * is on by default in builds with the feature flag.
+         * is on by default.
          */
-        FETCH_PHASE(EsqlFlags.FETCH_PHASE_FEATURE_FLAG),
+        FETCH_PHASE,
 
         /**
          * A time-series {@code STATS} grouped by the same dimension twice (e.g. {@code BY cluster, c2 = cluster}) reads
@@ -5431,6 +5430,13 @@ public class EsqlCapabilities {
          * {@code _file.path}, reads no field, and a column's role follows from its type.
          */
         DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
+         * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
+         * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
+         * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
+         */
+        TSID_ONLY_RETURNED,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

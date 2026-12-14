@@ -94,6 +94,11 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         }
     }
 
+    /** Whether every node at {@code version} can read an expansion with a collection column. */
+    public static boolean supportsCollection(TransportVersion version) {
+        return version.supports(COLLECTION);
+    }
+
     /** Reads the collection column a peer with {@code esql_nested_expand_collection} wrote; older peers never set one. */
     @Nullable
     public static Attribute readCollection(StreamInput in) throws IOException {
@@ -206,9 +211,26 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
                     result.add(attribute);
                 }
             }
-            output = mergeOutputAttributes(expanded, result);
+            output = mergeOutputAttributes(expanded, withoutCollection(result, collection));
         }
         return output;
+    }
+
+    /**
+     * {@code attributes} without the collection column. Its elements become the expanded rows, so like an index's nested field
+     * it is not a column after the expansion.
+     */
+    public static List<Attribute> withoutCollection(List<Attribute> attributes, @Nullable Attribute collection) {
+        if (collection == null) {
+            return attributes;
+        }
+        List<Attribute> result = new ArrayList<>(attributes.size());
+        for (Attribute attribute : attributes) {
+            if (attribute.id().equals(collection.id()) == false) {
+                result.add(attribute);
+            }
+        }
+        return result;
     }
 
     private boolean expandedScope(Attribute attribute) {

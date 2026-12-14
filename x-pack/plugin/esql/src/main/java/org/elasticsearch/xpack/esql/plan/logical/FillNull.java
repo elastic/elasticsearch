@@ -267,7 +267,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             // such as _index and _score) and synthetic attributes such as the `$$<field>$converted_to$<type>` union-type
             // columns. Naming one explicitly still fills it, even alongside a `*` - what a column does must not depend on
             // whether a `*` happens to be in the same list.
-            if (leftAloneByAllFields(field) && namedTargets.contains(field.name()) == false) {
+            if (leftAloneByAllFields(field, namedTargets)) {
                 continue;
             }
             if (fillNames == null || fillNames.contains(field.name())) {
@@ -281,13 +281,14 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     }
 
     /**
-     * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
-     * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
-     * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
-     * A column that is named is still filled, see {@link #fillAliases}.
+     * Whether a {@code *} leaves the column alone and no target names it, so it is not in scope at all. A {@code *} leaves alone the
+     * internal columns, and every column whose name starts with an underscore. By convention those are metadata columns such as
+     * {@code _index} and {@code _score}, and a union or a {@code FORK} turns a metadata column into a plain reference column, so the
+     * attribute alone cannot tell it from a column that the query made. A column named in {@code namedTargets} is still in scope,
+     * even alongside a {@code *}, see {@link #fillAliases}.
      */
-    private static boolean leftAloneByAllFields(Attribute attribute) {
-        return attribute.isInternal() || attribute.name().startsWith("_");
+    private static boolean leftAloneByAllFields(Attribute attribute, Set<String> namedTargets) {
+        return (attribute.isInternal() || attribute.name().startsWith("_")) && namedTargets.contains(attribute.name()) == false;
     }
 
     public boolean fills(Attribute attribute) {
@@ -564,7 +565,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             for (Attribute attr : child().output()) {
                 // `*` never sweeps up the internals, so they were never in scope and are not "left unchanged". Naming
                 // one explicitly does put it in scope, so it is reported like any other target. Mirrors fillAliases.
-                if (leftAloneByAllFields(attr) && namedTargets.contains(attr.name()) == false) {
+                if (leftAloneByAllFields(attr, namedTargets)) {
                     continue;
                 }
                 if (attr.resolved() && filled.contains(attr.name()) == false) {
@@ -603,7 +604,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
         List<UnsupportedAttribute> result = new ArrayList<>();
         for (Attribute attr : child().output()) {
             // Mirrors unfillableTargets: `*` never sweeps up the internals.
-            if (leftAloneByAllFields(attr) && namedTargets.contains(attr.name()) == false) {
+            if (leftAloneByAllFields(attr, namedTargets)) {
                 continue;
             }
             if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull() == false) {

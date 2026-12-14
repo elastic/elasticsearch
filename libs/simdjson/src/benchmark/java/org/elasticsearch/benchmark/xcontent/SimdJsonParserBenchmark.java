@@ -97,11 +97,12 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  * <p><strong>Shapes.</strong> {@code analytics} is {@link AnalyticsDocs}: wide, flat documents whose field count,
  * string mix, integer widths and escape density were measured on real web-analytics data, so it exercises
  * the escaped-string path as well as the plain ones. {@code small_sparse} and {@code otel_nested} are hand-written.
- * {@code arrays} is hand-written too, and is the only shape with arrays: string arrays with and without escapes,
- * numeric arrays, an array of objects and a mixed-type array.
+ * {@code arrays} is hand-written too, and covers every kind of array: string arrays with and without escapes,
+ * numeric arrays, an array of objects and a mixed-type array. {@code objects_in_arrays}, also hand-written, has most of
+ * its string values in objects inside arrays, which the encoder serializes on their own.
  *
- * <p><strong>Running.</strong> Defaults cover two document shapes; {@code otel_nested}, {@code arrays} and
- * other parameters are available via {@code -p}.
+ * <p><strong>Running.</strong> Defaults cover two document shapes; {@code otel_nested}, {@code arrays},
+ * {@code objects_in_arrays} and other parameters are available via {@code -p}.
  * <pre>{@code
  * # Single-threaded (default):
  * ./gradlew :libs:simdjson:benchmark --args "SimdJsonParserBenchmark \
@@ -113,7 +114,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  *
  * # All shapes, single bulk size:
  * ./gradlew :libs:simdjson:benchmark --args "SimdJsonParserBenchmark \
- *   -p shape=analytics,otel_nested,small_sparse,arrays -p docCount=1000"
+ *   -p shape=analytics,otel_nested,small_sparse,arrays,objects_in_arrays -p docCount=1000"
  *
  * # An index routed on a field of the document, so the encoder has a sink:
  * ./gradlew :libs:simdjson:benchmark --args "SimdJsonParserBenchmark \
@@ -163,8 +164,8 @@ public class SimdJsonParserBenchmark {
     private int mappingCount;
 
     /**
-     * Document shape. {@code otel_nested} and {@code arrays} are omitted by default to keep the parameter
-     * matrix small; pass them explicitly with {@code -p shape=...}.
+     * Document shape. {@code otel_nested}, {@code arrays} and {@code objects_in_arrays} are omitted by default to keep the
+     * parameter matrix small; pass them explicitly with {@code -p shape=...}.
      */
     @Param({ "analytics", "small_sparse" })
     private String shape;
@@ -231,7 +232,7 @@ public class SimdJsonParserBenchmark {
             case "analytics" -> new String[] { "UserID" };
             case "otel_nested" -> new String[] { "resource", "service.name" };
             case "small_sparse" -> new String[] { "type" };
-            case "arrays" -> new String[] { "service" };
+            case "arrays", "objects_in_arrays" -> new String[] { "service" };
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
         indexRoutings = new IndexRouting[mappingCount];
@@ -387,6 +388,7 @@ public class SimdJsonParserBenchmark {
             case "otel_nested" -> generateOtelNested(random);
             case "small_sparse" -> generateSmallSparse(random, docIndex);
             case "arrays" -> generateArrays(random);
+            case "objects_in_arrays" -> generateObjectsInArrays(random);
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
         };
         return escapePercent > 0 ? injectEscapes(json, random, escapePercent) : json;
@@ -584,6 +586,57 @@ public class SimdJsonParserBenchmark {
         );
         sb.append(
             String.format(Locale.ROOT, ",\"attributes\":[\"%s\",%d,%b]", randomWord(random), random.nextInt(1000), random.nextBoolean())
+        );
+        return sb.append('}').toString();
+    }
+
+    /**
+     * An event-style document whose string values are mostly in objects inside arrays, which the encoder serializes on
+     * their own: flat objects, objects nested in them, and string values with {@code \/} and {@code \"} escapes and without.
+     */
+    private static String generateObjectsInArrays(Random random) {
+        StringBuilder sb = new StringBuilder(2048);
+        sb.append(
+            String.format(
+                Locale.ROOT,
+                "{\"@timestamp\":\"2025-09-23T%02d:%02d:%02dZ\",\"service\":\"%s\"",
+                random.nextInt(24),
+                random.nextInt(60),
+                random.nextInt(60),
+                randomService(random)
+            )
+        );
+        appendArrayField(
+            sb,
+            "events",
+            2 + random.nextInt(6),
+            random,
+            r -> String.format(
+                Locale.ROOT,
+                "{\"name\":\"%s\",\"level\":\"%s\",\"message\":%s,\"duration_ms\":%d,\"attributes\":{\"user\":\"%s\",\"path\":\"%s\"}}",
+                randomWord(r),
+                randomSeverity(r),
+                r.nextBoolean() ? quoted(randomMessage(r)) : quoted("said \\\"" + randomWord(r) + "\\\""),
+                r.nextInt(10_000),
+                randomWord(r),
+                "\\/api\\/" + randomWord(r) + "\\/" + randomWord(r)
+            )
+        );
+        appendArrayField(
+            sb,
+            "resources",
+            1 + random.nextInt(4),
+            random,
+            r -> String.format(
+                Locale.ROOT,
+                "{\"kind\":\"%s\",\"name\":\"%s-%s\",\"namespace\":\"%s\",\"labels\":{\"app\":\"%s\",\"env\":\"%s\"}}",
+                randomWord(r),
+                randomService(r),
+                randomHex(r, 8),
+                randomEnv(r),
+                randomService(r),
+                randomEnv(r)
+            )
         );
         return sb.append('}').toString();
     }

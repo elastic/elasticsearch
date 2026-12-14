@@ -15,7 +15,6 @@ import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.ByteUtils;
-import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestRequest;
 
@@ -32,7 +31,6 @@ public final class SliceIndexing {
     /** Slice identifier name used everywhere: request-side (path segment, per-item body field, msearch header)
      * and as the document metadata field / script-context name. */
     public static final String FIELD_NAME = "_slice";
-    public static final FeatureFlag SLICE_FEATURE_FLAG = new FeatureFlag("slice_indexing");
     public static final TransportVersion SLICE_MISSING_EXCEPTION_VERSION = TransportVersion.fromName("slice_missing_exception");
     public static final TransportVersion SEARCH_SLICE_MISSING_EXCEPTION_VERSION = TransportVersion.fromName(
         "search_slice_missing_exception"
@@ -181,9 +179,6 @@ public final class SliceIndexing {
     public static ParsedRouting parseRoutingOrSliceWithProvenance(RestRequest request) {
         final String routing = request.param("routing");
         final String slice = request.param(FIELD_NAME);
-        if (slice != null && SLICE_FEATURE_FLAG.isEnabled() == false) {
-            throw new IllegalArgumentException("request does not support [" + FIELD_NAME + "]");
-        }
         if (slice != null) {
             validateUserSliceValue(slice);
         }
@@ -206,9 +201,6 @@ public final class SliceIndexing {
     public static ParsedRouting parseSearchRoutingOrSliceWithProvenance(RestRequest request, boolean sliceSupported) {
         final String routing = request.param("routing");
         if (sliceSupported && request.hasParam(FIELD_NAME)) {
-            if (SLICE_FEATURE_FLAG.isEnabled() == false) {
-                throw new IllegalArgumentException("request does not support [" + FIELD_NAME + "]");
-            }
             if (routing != null) {
                 throw new IllegalArgumentException("[routing] is not allowed together with [" + FIELD_NAME + "]");
             }
@@ -240,14 +232,11 @@ public final class SliceIndexing {
      * Validates and normalizes a {@code _slice} value supplied inside the search {@code pit} object. A point-in-time search targets
      * no index, so it cannot carry the slice as a {@code /{index}/{_slice}/_search} path segment; instead the slice is provided as
      * the {@code _slice} field of the {@code pit} object. The value may be a single slice or a
-     * comma-separated list. Requires the slice feature flag to be enabled.
+     * comma-separated list.
      * <p>
      * Also used for the {@code _slice} in an {@code _msearch} metadata line, which is likewise a body-supplied value.
      */
     public static ParsedRouting parsePitSearchSlice(String slice) {
-        if (SLICE_FEATURE_FLAG.isEnabled() == false) {
-            throw new IllegalArgumentException("request does not support [" + FIELD_NAME + "]");
-        }
         return parseSearchPathSlice(slice);
     }
 
@@ -264,9 +253,6 @@ public final class SliceIndexing {
     public static ParsedRouting parseParamRoutingOrSliceWithProvenance(RestRequest request) {
         final String routing = request.param("routing");
         final String slice = request.param(FIELD_NAME);
-        if (slice != null && SLICE_FEATURE_FLAG.isEnabled() == false) {
-            throw new IllegalArgumentException("request does not support [" + FIELD_NAME + "]");
-        }
         if (slice != null && routing != null) {
             throw new IllegalArgumentException("[routing] is not allowed together with [" + FIELD_NAME + "]");
         }

@@ -481,8 +481,9 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
 
     /**
      * Resolve and cache the local path to the fixtures directory.
-     * Writes generated compressed variants (.gz, .zst, .zstd, .bz2, .bz) alongside the
-     * source fixtures so the LOCAL storage backend can access them from the same path.
+     * Gradle generates the compressed variants (.gz, .zst, .zstd, .bz2, .bz) alongside the
+     * source fixtures so the LOCAL storage backend can access them from the same path; any
+     * missing ones (e.g. when run from an IDE) are written here.
      * When fixtures are packaged in a JAR, the local path is unavailable and LOCAL backend
      * tests will be skipped.
      */
@@ -1505,10 +1506,11 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
         if (EsqlDataSourceMixedClusterTestSupport.isBwcTest()) {
             return;
         }
-        // Register only RERANK: external-basic.csv-spec uses test_reranker; full INFERENCE_CONFIGS includes task types
-        // not supported on these minimal clusters (e.g. SPARSE_EMBEDDING). Current-version test clusters load
-        // inference-service-test; BWC clusters omit it and capability-skip tests that require an endpoint.
-        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), List.of("test_reranker"));
+        // The external specs use test_reranker (RERANK) and test_dense_inference (DENSE_VECTOR), so only those are
+        // created: the full INFERENCE_CONFIGS includes task types these minimal clusters do not support, such as
+        // SPARSE_EMBEDDING. Current-version test clusters load inference-service-test. BWC clusters do not, and skip
+        // tests that need an endpoint through their required capabilities.
+        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), List.of("test_reranker", "test_dense_inference"));
     }
 
     @Override

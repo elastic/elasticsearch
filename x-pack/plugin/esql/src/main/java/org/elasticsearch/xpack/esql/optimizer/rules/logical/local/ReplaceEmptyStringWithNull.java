@@ -9,10 +9,10 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.local;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -21,12 +21,14 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Esq
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
-import org.elasticsearch.xpack.esql.plan.logical.AliasBindings;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Reads an empty string as a null where it meets a field that holds none, because an empty string given at index
@@ -51,25 +53,39 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
 
     @Override
     public LogicalPlan apply(LogicalPlan plan, LocalLogicalOptimizerContext context) {
-        final AttributeMap<Expression> expanded = AliasBindings.of(plan);
+        final Map<NameId, FieldAttribute> expanded = expandedChildren(plan);
         return plan.transformExpressionsDown(Expression.class, e -> rewrite(e, expanded, context));
     }
 
+    /**
+     * The mapped field each child column of a {@link NestedExpand} reads, by the id of the column. A child column reads the field of
+     * the parent document it is named after, so it holds an empty string only where that field does.
+     */
+    private static Map<NameId, FieldAttribute> expandedChildren(LogicalPlan plan) {
+        final Map<NameId, FieldAttribute> children = new HashMap<>();
+        plan.forEachDown(NestedExpand.class, expand -> {
+            for (int i = 0; i < expand.expanded().size(); i++) {
+                if (expand.sources().get(i) instanceof FieldAttribute field) {
+                    children.put(expand.expanded().get(i).id(), field);
+                }
+            }
+        });
+        return children;
+    }
+
     /** The mapped field {@code expression} reads, or null when it is not a column of one. */
-    private static FieldAttribute mappedField(Expression expression, AttributeMap<Expression> expanded) {
+    private static FieldAttribute mappedField(Expression expression, Map<NameId, FieldAttribute> expanded) {
         if (expression instanceof FieldAttribute field) {
             return field;
         }
-        return expression instanceof Attribute attribute && expanded.resolve(attribute, attribute) instanceof FieldAttribute field
-            ? field
-            : null;
+        return expression instanceof Attribute attribute ? expanded.get(attribute.id()) : null;
     }
 
     /**
      * Visited top down, so a negated comparison is answered before the comparison inside it and becomes one
      * {@link IsNotNull} rather than a negated {@link IsNull}.
      */
-    private static Expression rewrite(Expression expression, AttributeMap<Expression> expanded, LocalLogicalOptimizerContext context) {
+    private static Expression rewrite(Expression expression, Map<NameId, FieldAttribute> expanded, LocalLogicalOptimizerContext context) {
         if (expression instanceof Not not && not.field() instanceof Equals equals) {
             final Expression field = comparedToAnEmptyString(equals.left(), equals.right(), expanded, context);
             return field == null ? expression : new IsNotNull(not.source(), field);
@@ -94,7 +110,7 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
     private static Expression comparedToAnEmptyString(
         Expression left,
         Expression right,
-        AttributeMap<Expression> expanded,
+        Map<NameId, FieldAttribute> expanded,
         LocalLogicalOptimizerContext context
     ) {
         final Expression field = mappedField(left, expanded) != null ? left : mappedField(right, expanded) != null ? right : null;
@@ -112,7 +128,7 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
      */
     private static Expression substituteNullBeside(
         Expression expression,
-        AttributeMap<Expression> expanded,
+        Map<NameId, FieldAttribute> expanded,
         LocalLogicalOptimizerContext context
     ) {
         boolean besideSuchAField = false;

@@ -147,7 +147,7 @@ public class ResolveHighlightIndexKey extends ParameterizedRule<LogicalPlan, Log
     /** Whether a NESTED_EXPAND on the path to the row source outputs {@code read}: each expanded row still has one source index. */
     private static boolean expandsColumn(LogicalPlan plan, Expression read) {
         boolean[] found = new boolean[1];
-        plan.forEachDown(NestedExpand.class, expand -> found[0] |= expand.sources().contains(read));
+        plan.forEachDown(NestedExpand.class, expand -> found[0] |= expand.expanded().contains(read));
         return found[0];
     }
 

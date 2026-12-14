@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.highlight.HighlightAnalyzers;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
@@ -208,7 +209,20 @@ public class ResolveHighlightFieldMappings extends ParameterizedRule<LogicalPlan
 
         /** Bindings for {@code plan}. A branch has to use its own, or a column can resolve into another branch. */
         AttributeMap<Expression> aliases(LogicalPlan plan) {
-            return aliasesByPlan.computeIfAbsent(plan, ResolveHighlightIndexKey::aliases);
+            return aliasesByPlan.computeIfAbsent(plan, Lineage::bindings);
+        }
+
+        /** {@link ResolveHighlightIndexKey#aliases}, plus each NESTED_EXPAND column bound to the mapped field it reads. */
+        private static AttributeMap<Expression> bindings(LogicalPlan plan) {
+            AttributeMap.Builder<Expression> expanded = AttributeMap.builder();
+            plan.forEachDown(NestedExpand.class, expand -> {
+                for (int i = 0; i < expand.expanded().size(); i++) {
+                    if (expand.expanded().get(i) != expand.sources().get(i)) {
+                        expanded.put(expand.expanded().get(i), expand.sources().get(i));
+                    }
+                }
+            });
+            return ResolveHighlightIndexKey.aliases(plan).combine(expanded.build());
         }
 
         /** One map per branch of {@code merge}, in branch order, without the columns the branch fills with nulls. */

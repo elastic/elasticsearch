@@ -214,6 +214,15 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         );
     }
 
+    public void testMatchOnTextChildMergedByForkIsAccepted() {
+        nestedPlan("""
+            FROM ne_text
+            | FORK (NESTED_EXPAND items | SORT id | LIMIT 5) (NESTED_EXPAND items | SORT id | LIMIT 5)
+            | WHERE MATCH(items.note, "hello")
+            | KEEP id
+            """);
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         Eval eval = local.collect(Eval.class).getFirst();

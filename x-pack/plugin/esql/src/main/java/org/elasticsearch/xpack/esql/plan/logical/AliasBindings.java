@@ -39,13 +39,6 @@ public final class AliasBindings {
                     }
                 }
             }
-            if (p instanceof NestedExpand expand) {
-                for (int i = 0; i < expand.expanded().size(); i++) {
-                    if (expand.expanded().get(i) != expand.sources().get(i)) {
-                        bindings.put(expand.expanded().get(i), expand.sources().get(i));
-                    }
-                }
-            }
         });
         return bindings.build();
     }

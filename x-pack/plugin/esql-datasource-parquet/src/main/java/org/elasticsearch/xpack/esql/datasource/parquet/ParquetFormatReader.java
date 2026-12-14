@@ -3844,6 +3844,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<BlockMetaData> bloomCandidates = new ArrayList<>(blocks.size());
             for (int i = 0; i < blocks.size(); i++) {
                 if (statsSurvivors[i] == false) {
+                    bloomSkipped++;
                     continue;
                 }
                 BlockMetaData block = blocks.get(i);
@@ -3908,7 +3909,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (bloomSkipped > 0) {
             logger.debug(
                 "Skipped BLOOMFILTER row-group filtering for [{}] of [{}] row groups in [{}]: "
-                    + "bloom filters of the predicate columns were not pre-warmed",
+                    + "rejected by statistics, or bloom filters of the predicate columns were not pre-warmed",
                 bloomSkipped,
                 blocks.size(),
                 fileLocation
@@ -3919,6 +3920,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 counters.addRowGroupFiltered(flags[i]);
             }
             counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
+            counters.addRowGroupsBloomFilterSkipped(bloomSkipped);
         }
         return flags;
     }
@@ -3972,7 +3974,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (bloomSkipped > 0) {
             logger.debug(
                 "Skipped BLOOMFILTER row-group filtering for [{}] of [{}] row groups in [{}]: "
-                    + "bloom filters of the predicate columns were not pre-warmed",
+                    + "rejected by statistics, or bloom filters of the predicate columns were not pre-warmed",
                 bloomSkipped,
                 blocks.size(),
                 fileLocation
@@ -3983,6 +3985,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 counters.addRowGroupFiltered(flags[i]);
             }
             counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
+            counters.addRowGroupsBloomFilterSkipped(bloomSkipped);
         }
         return flags;
     }

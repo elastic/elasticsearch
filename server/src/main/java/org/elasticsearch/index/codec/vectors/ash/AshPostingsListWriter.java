@@ -86,6 +86,7 @@ public class AshPostingsListWriter {
      * Where the projection matrix of the segment being written comes from:
      * <ul>
      *     <li>trained from the segment's vectors;</li>
+     *     <li>at flush, trained, after depositing the segment's training sample with the shard's;</li>
      *     <li>the matrix the shard's segments share;</li>
      *     <li>at merge, the matrix of an input segment, reused as-is;</li>
      *     <li>at merge, the matrix of an input segment, warm-started from.</li>
@@ -95,6 +96,17 @@ public class AshPostingsListWriter {
     public sealed interface ProjectionSource {
         /** Train W from the segment's vectors. */
         record Train() implements ProjectionSource {}
+
+        /**
+         * Contribute the segment's training sample to the shard's while training W, see
+         * {@link AsymmetricHashingQuantizer#trainAccumulating}. For flushes only: depositing reads the vectors under the
+         * accumulator's lock, which is cheap only while they are on-heap, and merges read them off disk.
+         */
+        record Accumulate(SecondMomentAccumulator accumulator) implements ProjectionSource {
+            public Accumulate {
+                Objects.requireNonNull(accumulator);
+            }
+        }
 
         /** Use the shard's shared matrix if it fits, see {@link AsymmetricHashingQuantizer#useSharedIfFits}. */
         record Shared(AshProjectionMatrix matrix) implements ProjectionSource {
@@ -162,21 +174,13 @@ public class AshPostingsListWriter {
         // values at merge without cloning the corpus.
         final CheckedIntFunction<float[], IOException> vectors = floatVectorValues::vectorValue;
 
-        AsymmetricHashingQuantizer ashQuantizer = new AsymmetricHashingQuantizer(
-            ashConfig.projectedDimsFraction(),
-            ashConfig.maxProjectedDims(),
-            ashConfig.bitsPerDim(),
-            AsymmetricHashingQuantizer.Method.LEARNED,
-            ashConfig.trainingIterations(),
-            trainingFactor,
-            42L,
-            quantizerExec
-        );
+        AsymmetricHashingQuantizer ashQuantizer = AsymmetricHashingQuantizer.of(ashConfig, trainingFactor, quantizerExec);
 
         int nDims = ashQuantizer.nDims(originalDim);
 
         // Projection matrix selection:
         // - the shard's shared W: keep it unchanged, with its id, if it fits and the segment is large enough to learn W from.
+        // - flush without a shared W: deposit its training sample with the shard's other flushes', then train as below.
         // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
         // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
         // second-moment matrix, then apply a new rotation.
@@ -186,6 +190,13 @@ public class AshPostingsListWriter {
         CheckedIntFunction<float[], IOException> centroidGetter = i -> centroidSupplier.centroid(assignments[i]);
         final AsymmetricHashingQuantizer.TrainedProjection trained = switch (projectionSource) {
             case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
+            case ProjectionSource.Accumulate(SecondMomentAccumulator accumulator) -> ashQuantizer.trainAccumulating(
+                accumulator,
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter
+            );
             // useSharedIfFits, reuseIfFits and trainWarmStart check the matrix's shape themselves
             case ProjectionSource.Shared(AshProjectionMatrix matrix) -> ashQuantizer.useSharedIfFits(
                 vectors,

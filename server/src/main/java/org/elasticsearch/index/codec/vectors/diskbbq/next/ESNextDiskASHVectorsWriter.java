@@ -29,10 +29,13 @@ import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.IORunnable;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.WelfordVariance;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsListWriter;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.AsymmetricHashingQuantizer;
+import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.codec.vectors.cluster.CentroidOps;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringFloatVectorValuesSlice;
@@ -201,9 +204,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        AshPostingsListWriter.ProjectionSource projectionSource = sharedProjection(fieldInfo).<AshPostingsListWriter.ProjectionSource>map(
-            AshPostingsListWriter.ProjectionSource.Shared::new
-        ).orElseGet(AshPostingsListWriter.ProjectionSource.Train::new);
+        AshPostingsListWriter.ProjectionSource projectionSource = flushProjectionSource(fieldInfo);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -217,6 +218,33 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             projectionSource,
             ivfSegmentConfig.ashConfig().flushTrainingFactor()
         );
+    }
+
+    /**
+     * Returns where a flushed segment's W comes from, see {@link AshProjectionMatrix}: the shard's shared W; without one,
+     * with dimensionality reduction and without Procrustes iterations, the shard's {@link SecondMomentAccumulator}; or
+     * training.
+     */
+    private AshPostingsListWriter.ProjectionSource flushProjectionSource(FieldInfo fieldInfo) {
+        int originalDim = fieldInfo.getVectorDimension();
+        IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
+        int nDims = config.projectedDims(originalDim);
+        Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
+        if (shared.isEmpty() && config.sumsFlushSamples(originalDim)) {
+            Optional<SecondMomentAccumulator> accumulator = projectionRegistry.accumulator(
+                fieldInfo.name,
+                originalDim,
+                nDims,
+                sharedSampleSize(config, originalDim)
+            );
+            if (accumulator.isPresent()) {
+                return new AshPostingsListWriter.ProjectionSource.Accumulate(accumulator.get());
+            }
+            // a W was shared since
+            shared = sharedProjection(fieldInfo);
+        }
+        return shared.<AshPostingsListWriter.ProjectionSource>map(AshPostingsListWriter.ProjectionSource.Shared::new)
+            .orElseGet(AshPostingsListWriter.ProjectionSource.Train::new);
     }
 
     @Override
@@ -249,9 +277,10 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
 
     /**
      * Returns where the merged segment's W comes from, see {@link AshProjectionMatrix}: with dimensionality reduction, the
-     * shard's shared W ({@link AshProjectionRegistry}) or an input W ({@link #selectShareableCandidate}), reused if it fits;
-     * an input W to warm-start from ({@link #selectInheritanceCandidate}); or training. Only the selected input's matrix is
-     * read.
+     * shard's shared W ({@link AshProjectionRegistry}), a W learned from the flushes' pending sum
+     * ({@link AshProjectionRegistry#takePendingSum}), which becomes the shared W, or an input W
+     * ({@link #selectShareableCandidate}), reused if it fits; an input W to warm-start from
+     * ({@link #selectInheritanceCandidate}); or training. Only the selected input's matrix is read.
      */
     private AshPostingsListWriter.ProjectionSource mergeProjectionSource(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         int originalDim = fieldInfo.getVectorDimension();
@@ -263,6 +292,10 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
         if (shared.isPresent()) {
             return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shared.get());
+        }
+        Optional<AshProjectionMatrix> learned = learnedFromPendingSum(fieldInfo.name, config, originalDim, nDims);
+        if (learned.isPresent()) {
+            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(learned.get());
         }
         List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState, nDims);
         if (nDims < originalDim) {
@@ -276,6 +309,37 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             return new AshPostingsListWriter.ProjectionSource.WarmStart(warmStart.read());
         }
         return new AshPostingsListWriter.ProjectionSource.Train();
+    }
+
+    /** Learns W from the field's pending sum, if it has one, and shares it; only where flushes accumulate. */
+    private Optional<AshProjectionMatrix> learnedFromPendingSum(
+        String field,
+        IvfSegmentConfig.AshConfig config,
+        int originalDim,
+        int nDims
+    ) {
+        if (config.sumsFlushSamples(originalDim) == false) {
+            return Optional.empty();
+        }
+        Optional<AshProjectionRegistry.PendingSum> pending = projectionRegistry.takePendingSum(field, originalDim, nDims);
+        if (pending.isEmpty()) {
+            return Optional.empty();
+        }
+        AshProjectionRegistry.PendingSum pendingSum = pending.get();
+        SecondMomentAccumulator.Completed sum = pendingSum.sum();
+        try {
+            AshProjectionMatrix learned = AsymmetricHashingQuantizer.of(config, config.trainingFactor(), quantizerExec)
+                .learnedFromSecondMoment(sum.secondMoment(), sum.sampleSize(), originalDim);
+            projectionRegistry.offer(field, learned, sharedSampleSize(config, originalDim));
+            return Optional.of(learned);
+        } catch (Exception e) {
+            // best-effort: this merge falls back to its usual choice, and later merges share a W as before
+            logger.warn(() -> Strings.format("failed to learn a shared W from [%d] summed vectors of [%s]", sum.sampleSize(), field), e);
+            return Optional.empty();
+        } finally {
+            // a no-op once a W is shared
+            projectionRegistry.abandonPendingSum(field);
+        }
     }
 
     /** Returns the inputs whose W can be inherited ({@link #inheritable}) and that have live vectors for the field. */
@@ -432,6 +496,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             case AshPostingsListWriter.ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> matrix;
             case AshPostingsListWriter.ProjectionSource.WarmStart warmStart -> null;
             case AshPostingsListWriter.ProjectionSource.Train train -> null;
+            case AshPostingsListWriter.ProjectionSource.Accumulate accumulate -> null;
         };
         if (given != null && written.kind() == AshProjectionMatrix.Kind.LEARNED && given.id().equals(written.id()) == false) {
             projectionRegistry.replace(fieldInfo.name, given, written, requiredSampleSize);

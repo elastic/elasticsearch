@@ -559,6 +559,38 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         assertThat(capturedEnergy(planted, rank, trained.wT(), nDims, dim), greaterThan(rank * 0.99f));
     }
 
+    /** Vectors equal to their centroid count as sampled, so a full sample that includes them still shares its W. */
+    public void testTrainCountsVectorsEqualToTheirCentroid() throws IOException {
+        int dim = 32;
+        int rank = 8;
+        int count = randomIntBetween(10 * dim, 20 * dim);
+        float[][] vectors = VectorTestUtils.plantedVectors(
+            random(),
+            dim,
+            rank,
+            count,
+            VectorTestUtils.plantedSubspace(random(), dim, rank)
+        );
+        float[] centroid = new float[dim];
+        // every other one, so the sample includes some
+        for (int i = 0; i < count; i += 2) {
+            vectors[i] = centroid;
+        }
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            0.25f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            executor()
+        );
+        AshProjectionMatrix matrix = train(quantizer, vectors, i -> centroid).matrix();
+        assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        assertThat(matrix.trainingSampleSize(), equalTo(quantizer.trainingSize(count, dim)));
+    }
+
     public void testTrainWarmStartKeepsPlantedSubspace() throws IOException {
         int dim = 32;
         int rank = 8;
@@ -1215,7 +1247,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         );
 
         // as many vectors as the sample needs, so all of them are used
-        float[] actual = quantizer.buildSecondMoment(sharedBufferVectors, count, ord -> centroids[ord % 3], dim, count);
+        float[] actual = quantizer.buildSecondMoment(sharedBufferVectors, count, ord -> centroids[ord % 3], dim, count).secondMoment();
 
         double[] expected = new double[dim * dim];
         for (int i = 0; i < count; i++) {

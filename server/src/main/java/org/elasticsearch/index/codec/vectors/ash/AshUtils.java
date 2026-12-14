@@ -242,6 +242,15 @@ final class AshUtils {
         return refineSubspace(c, n, k, bT, MAX_MULTIPLIES, executor);
     }
 
+    /** The sum of the diagonal of a square row-major matrix: the total energy, for a second-moment matrix. */
+    static double trace(float[] matrix, int n) {
+        double trace = 0;
+        for (int i = 0; i < n; i++) {
+            trace += matrix[i * n + i];
+        }
+        return trace;
+    }
+
     /**
      * Subspace (block power) iteration: {@code B <- orth(C^s B)}. All k vectors advance at once, so the cost is
      * O(multiplies * n^2 * k), without the per-vector deflation a one-at-a-time method would need.
@@ -266,10 +275,7 @@ final class AshUtils {
         assert c.length == n * n;
         assert bT.length == n * k;
         assert maxMultiplies > 0;
-        double trace = 0;
-        for (int i = 0; i < n; i++) {
-            trace += c[i * n + i];
-        }
+        double trace = trace(c, n);
         if (trace <= 0) {
             // the matrix is zero, so every subspace captures the same (no) energy and there is nothing to refine
             return bT;

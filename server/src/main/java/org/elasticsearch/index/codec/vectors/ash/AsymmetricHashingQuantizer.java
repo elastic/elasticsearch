@@ -114,6 +114,23 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
+     * A {@link Method#LEARNED} quantizer configured by {@code ashConfig}, with a fixed seed. Flushes train with the config's
+     * flush training factor and merges with its training factor, so the caller chooses {@code trainingFactor}.
+     */
+    public static AsymmetricHashingQuantizer of(IvfSegmentConfig.AshConfig ashConfig, int trainingFactor, TaskExecutor executor) {
+        return new AsymmetricHashingQuantizer(
+            ashConfig.projectedDimsFraction(),
+            ashConfig.maxProjectedDims(),
+            ashConfig.bitsPerDim(),
+            Method.LEARNED,
+            ashConfig.trainingIterations(),
+            trainingFactor,
+            42L,
+            executor
+        );
+    }
+
+    /**
      * Creates an ASH quantizer with the given configuration.
      *
      * @param projectedDimsFraction fraction of original dimensions to project to (e.g. 0.5 for half)
@@ -207,7 +224,7 @@ public final class AsymmetricHashingQuantizer {
      * orthonormal rows of {@code basisT} retains, see {@link AshProjectionMatrix#retainedEnergy}; 0 if it has none.
      */
     private float retainedFraction(float[] secondMoment, float[] basisT, int originalDim, int nDims) {
-        double trace = trace(secondMoment, originalDim);
+        double trace = AshUtils.trace(secondMoment, originalDim);
         return trace <= 0 ? 0f : (float) (AshUtils.retainedEnergy(secondMoment, basisT, originalDim, nDims, executor) / trace);
     }
 
@@ -329,56 +346,112 @@ public final class AsymmetricHashingQuantizer {
         int originalDim,
         CheckedIntFunction<float[], IOException> centroids
     ) throws IOException {
-        int nDims = nDims(originalDim);
-
-        if (method == Method.RANDOM) {
-            return seededProjection(originalDim, nDims);
+        if (learns(count, originalDim) == false) {
+            return seededProjection(originalDim, nDims(originalDim));
         }
-
-        // Too few vectors to estimate all nDims directions well enough for merges to warm-start from: use the seeded
-        // projection
-        if (count < nDims * 2) {
-            return seededProjection(originalDim, nDims);
-        }
-
-        // No dimensionality reduction: W is a pure rotation, and any orthonormal basis spans the whole space. Procrustes
-        // iterations, when configured, still refine that rotation, so they take the general path below. Otherwise the
-        // seeded rotation is used, as nothing is learned from a sample. Merges do not inherit it, as there is nothing to
-        // inherit, see ESNextDiskASHVectorsWriter#inheritsProjection.
-        if (nDims == originalDim && nTrainingIterations == 0) {
-            return seededProjection(originalDim, nDims);
-        }
-
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
-        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-        if (trace(secondMoment, originalDim) <= 0) {
-            // every training vector is its own centroid: there is no variance to learn from
-            return seededProjection(originalDim, nDims);
-        }
-
-        return learnedFrom(secondMoment, trainingSize, vectors, count, centroids, originalDim);
+        TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize(count, originalDim));
+        return learnedOrSeeded(sample, vectors, count, centroids, originalDim);
     }
 
     /**
-     * A new W learned from the second-moment matrix of a training sample of {@code trainingSize} vectors, which has at
-     * least twice as many vectors as projected dimensions, so it can supply all of them.
+     * Trains W as {@link #train} does, contributing the flush's training sample to the shard's {@code accumulator} too: a
+     * flush that learns its own W adds the second-moment matrix it learns W from, built once, see
+     * {@link SecondMomentAccumulator#addSecondMoment}; any other deposits its sampled rows, see
+     * {@link SecondMomentAccumulator#add}.
+     */
+    TrainedProjection trainAccumulating(
+        SecondMomentAccumulator accumulator,
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids
+    ) throws IOException {
+        if (learns(count, originalDim) == false) {
+            accumulator.add(this, vectors, count, centroids);
+            return train(vectors, count, originalDim, centroids);
+        }
+        TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize(count, originalDim));
+        if (AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
+            accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
+        }
+        return learnedOrSeeded(sample, vectors, count, centroids, originalDim);
+    }
+
+    /**
+     * Whether {@link #train} learns W from {@code count} vectors, see {@link AshProjectionMatrix} and, for flushes summing
+     * their samples, {@link IvfSegmentConfig.AshConfig#sumsFlushSamples}.
+     */
+    private boolean learns(int count, int originalDim) {
+        int nDims = nDims(originalDim);
+        return method == Method.LEARNED && count >= nDims * 2 && (nDims != originalDim || nTrainingIterations != 0);
+    }
+
+    /** W learned from a segment's training sample, or the seeded projection if it has no variance to learn from. */
+    private TrainedProjection learnedOrSeeded(
+        TrainingSample sample,
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim
+    ) throws IOException {
+        if (AshUtils.trace(sample.secondMoment(), originalDim) <= 0) {
+            // every training vector is its own centroid: there is no variance to learn from
+            return seededProjection(originalDim, nDims(originalDim));
+        }
+        return learnedFrom(sample, vectors, count, centroids, originalDim);
+    }
+
+    /** The number of a segment's {@code count} vectors that W is learned from: up to {@code trainingFactor x originalDim}. */
+    int trainingSize(int count, int originalDim) {
+        return Math.min(originalDim * trainingFactor, count);
+    }
+
+    /**
+     * A new W learned from the second-moment matrix of a segment's training sample, which has at least twice as many
+     * vectors as projected dimensions, so it can supply all of them.
      */
     private TrainedProjection learnedFrom(
-        float[] secondMoment,
-        int trainingSize,
+        TrainingSample sample,
         CheckedIntFunction<float[], IOException> vectors,
         int count,
         CheckedIntFunction<float[], IOException> centroids,
         int originalDim
     ) throws IOException {
         int nDims = nDims(originalDim);
+        LearnedSubspace subspace = dominantSubspace(sample.secondMoment(), originalDim, nDims);
+        float[] wT = rotated(subspace.basisT(), vectors, count, centroids, originalDim, nDims);
+        return newProjection(wT, originalDim, nDims, sample.size(), subspace.retainedEnergy());
+    }
+
+    /**
+     * A new W learned from the second-moment matrix alone of a sample of {@code sampleSize} vectors, as a merge learns it
+     * from a {@link SecondMomentAccumulator}'s sum. The sample must have at least twice as many vectors as projected dimensions,
+     * and some variance.
+     *
+     * @throws IllegalStateException if Procrustes iterations, which need the sample's vectors, are configured
+     */
+    public AshProjectionMatrix learnedFromSecondMoment(float[] secondMoment, int sampleSize, int originalDim) {
+        if (nTrainingIterations != 0) {
+            throw new IllegalStateException("Procrustes iterations need the training sample's vectors");
+        }
+        int nDims = nDims(originalDim);
+        LearnedSubspace subspace = dominantSubspace(secondMoment, originalDim, nDims);
+        float[] wT = randomlyRotated(subspace.basisT(), originalDim, nDims);
+        return newProjection(wT, originalDim, nDims, sampleSize, subspace.retainedEnergy()).matrix();
+    }
+
+    /**
+     * The orthonormal basis of the dominant {@code nDims}-dimensional subspace of a second-moment matrix, shape
+     * {@code (nDims, originalDim)}, and the fraction of the matrix's energy it retains.
+     */
+    private record LearnedSubspace(float[] basisT, float retainedEnergy) {}
+
+    private LearnedSubspace dominantSubspace(float[] secondMoment, int originalDim, int nDims) {
         // Only the span of the top nDims eigenvectors matters, so we iterate to a subspace rather than
         // resolving eigenvectors, and then rotate it to spread the variance over the projected coordinates.
         float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
         // before rotating, which does not change it
-        float retainedEnergy = retainedFraction(secondMoment, pT, originalDim, nDims);
-        float[] wT = rotated(pT, vectors, count, centroids, originalDim, nDims, trainingSize);
-        return newProjection(wT, originalDim, nDims, trainingSize, retainedEnergy);
+        return new LearnedSubspace(pT, retainedFraction(secondMoment, pT, originalDim, nDims));
     }
 
     /**
@@ -397,10 +470,9 @@ public final class AsymmetricHashingQuantizer {
         int count,
         CheckedIntFunction<float[], IOException> centroids,
         int originalDim,
-        int nDims,
-        int trainingSize
+        int nDims
     ) throws IOException {
-        int procrustesSize = Math.min(trainingSize, MAX_PROCRUSTES_SAMPLES);
+        int procrustesSize = Math.min(trainingSize(count, originalDim), MAX_PROCRUSTES_SAMPLES);
         if (nTrainingIterations > 0 && procrustesSize >= nDims) {
             // Refine the rotation by Procrustes iterations on the sample projected onto the subspace
             float[] xTraining = buildTrainingMatrix(vectors, count, centroids, originalDim, procrustesSize);
@@ -408,17 +480,13 @@ public final class AsymmetricHashingQuantizer {
             float[] w = learnedTrainingFromBasis(xTraining, p, procrustesSize, originalDim, nDims, nTrainingIterations);
             return ESVectorUtil.transposeMatrix(w, originalDim, nDims);
         }
-        float[] rotation = AshUtils.randomOrthogonal(new Random(seed + 1), nDims, executor);
-        return ESVectorUtil.matrixMultiply(rotation, pT, nDims, nDims, originalDim, executor);
+        return randomlyRotated(pT, originalDim, nDims);
     }
 
-    /** The sum of the diagonal of a square row-major matrix: the total energy, for a second-moment matrix. */
-    private static double trace(float[] matrix, int n) {
-        double trace = 0;
-        for (int i = 0; i < n; i++) {
-            trace += matrix[i * n + i];
-        }
-        return trace;
+    /** W^T = R P^T for a random orthogonal R generated from this quantizer's seed. */
+    private float[] randomlyRotated(float[] pT, int originalDim, int nDims) {
+        float[] rotation = AshUtils.randomOrthogonal(new Random(seed + 1), nDims, executor);
+        return ESVectorUtil.matrixMultiply(rotation, pT, nDims, nDims, originalDim, executor);
     }
 
     /**
@@ -487,13 +555,11 @@ public final class AsymmetricHashingQuantizer {
             retained / candidate.retainedEnergy(),
             fits ? "reused" : "replaced"
         );
-        return fits
-            ? unchangedProjection(candidate)
-            : learnedFrom(sample.secondMoment(), sample.size(), vectors, count, centroids, originalDim);
+        return fits ? unchangedProjection(candidate) : learnedFrom(sample, vectors, count, centroids, originalDim);
     }
 
     /** The second-moment matrix of a segment's training sample, and the number of vectors sampled. */
-    private record TrainingSample(float[] secondMoment, int size) {}
+    record TrainingSample(float[] secondMoment, int size) {}
 
     /**
      * The second-moment matrix of the segment's training sample, against which an inherited matrix is checked or refined,
@@ -520,13 +586,12 @@ public final class AsymmetricHashingQuantizer {
             return null;
         }
 
-        int trainingSize = Math.min(originalDim * trainingFactor, count);
-        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-        return trace(secondMoment, originalDim) <= 0 ? null : new TrainingSample(secondMoment, trainingSize);
+        TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize(count, originalDim));
+        return AshUtils.trace(sample.secondMoment(), originalDim) <= 0 ? null : sample;
     }
 
     /** The second-moment matrix of a segment's training sample, and the subspace refined against it from an inherited one's. */
-    private record Refinement(float[] secondMoment, float[] refinedT, int trainingSize) {}
+    private record Refinement(float[] secondMoment, float[] refinedT, int sampleSize) {}
 
     /**
      * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
@@ -566,8 +631,8 @@ public final class AsymmetricHashingQuantizer {
     ) throws IOException {
         int nDims = nDims(originalDim);
         float retainedEnergy = retainedFraction(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims);
-        float[] wT = rotated(refinement.refinedT(), vectors, count, centroids, originalDim, nDims, refinement.trainingSize());
-        return newProjection(wT, originalDim, nDims, refinement.trainingSize(), retainedEnergy);
+        float[] wT = rotated(refinement.refinedT(), vectors, count, centroids, originalDim, nDims);
+        return newProjection(wT, originalDim, nDims, refinement.sampleSize(), retainedEnergy);
     }
 
     /**
@@ -583,7 +648,7 @@ public final class AsymmetricHashingQuantizer {
      * <p>
      * Package-private so that tests can check it against an independent sum.
      */
-    float[] buildSecondMoment(
+    TrainingSample buildSecondMoment(
         CheckedIntFunction<float[], IOException> vectors,
         int count,
         CheckedIntFunction<float[], IOException> centroids,
@@ -600,22 +665,70 @@ public final class AsymmetricHashingQuantizer {
         float[] blockT = new float[blockRows * originalDim];
 
         for (int start = 0; start < trainingSize; start += blockRows) {
-            int rows = Math.min(blockRows, trainingSize - start);
-            for (int i = 0; i < rows; i++) {
-                int srcIdx = sampleIndices[start + i];
-                float[] centroid = centroids.apply(srcIdx);
-                float[] vector = vectors.apply(srcIdx);
-                int base = i * originalDim;
-                System.arraycopy(vector, 0, block, base, originalDim);
-                ESVectorUtil.linearCombination(-1f, centroid, 0, block, base, originalDim); // block row = vector - centroid
-                ESVectorUtil.l2Normalize(block, base, originalDim);
-            }
-            // secondMoment += block^T @ block, which is symmetric
-            ESVectorUtil.transposeMatrix(block, rows, originalDim, blockT);
-            ESVectorUtil.matrixMultiplySymmetric(blockT, block, originalDim, rows, blockProduct, executor);
-            ESVectorUtil.linearCombination(1f, blockProduct, 1f, secondMoment);
+            int end = Math.min(start + blockRows, trainingSize);
+            centeredRows(vectors, centroids, sampleIndices, start, end, originalDim, block, 0);
+            secondMoment(block, end - start, originalDim, blockT, blockProduct);
+            ESVectorUtil.linearCombination(1f, blockProduct, secondMoment);
         }
+        return new TrainingSample(secondMoment, trainingSize);
+    }
+
+    /**
+     * Writes {@code sampleSize} sampled vectors of a segment, centered and normalized as {@link #buildSecondMoment}
+     * samples them, as consecutive rows of {@code dest} from row {@code destRow}.
+     */
+    void sampleTrainingRows(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim,
+        int sampleSize,
+        float[] dest,
+        int destRow
+    ) throws IOException {
+        int[] sampleIndices = sampleIndices(count, sampleSize);
+        Arrays.sort(sampleIndices);
+        centeredRows(vectors, centroids, sampleIndices, 0, sampleIndices.length, originalDim, dest, destRow);
+    }
+
+    /**
+     * Writes the vectors {@code indices[from, to)}, each minus its centroid and L2-normalized, as consecutive rows of
+     * {@code dest} from row {@code destRow}; a vector equal to its centroid is a zero row, which adds nothing to a
+     * second-moment matrix. Each vector is copied out as it is read, so this is safe with providers that return a
+     * shared/live buffer.
+     */
+    private static void centeredRows(
+        CheckedIntFunction<float[], IOException> vectors,
+        CheckedIntFunction<float[], IOException> centroids,
+        int[] indices,
+        int from,
+        int to,
+        int originalDim,
+        float[] dest,
+        int destRow
+    ) throws IOException {
+        for (int i = from; i < to; i++) {
+            float[] centroid = centroids.apply(indices[i]);
+            float[] vector = vectors.apply(indices[i]);
+            int base = (destRow + i - from) * originalDim;
+            System.arraycopy(vector, 0, dest, base, originalDim);
+            ESVectorUtil.linearCombination(-1f, centroid, 0, dest, base, originalDim); // row = vector - centroid
+            // l2Normalize leaves a zero row as it is
+            ESVectorUtil.l2Normalize(dest, base, originalDim);
+        }
+    }
+
+    /** The second-moment matrix {@code sum(x x^T)} of the first {@code nRows} rows of the row-major {@code rows}. */
+    float[] secondMoment(float[] rows, int nRows, int originalDim) {
+        float[] secondMoment = new float[originalDim * originalDim];
+        secondMoment(rows, nRows, originalDim, new float[nRows * originalDim], secondMoment);
         return secondMoment;
+    }
+
+    /** Writes {@code rows^T rows}, which is symmetric, over the first {@code nRows} rows to {@code result}. */
+    private void secondMoment(float[] rows, int nRows, int originalDim, float[] rowsT, float[] result) {
+        ESVectorUtil.transposeMatrix(rows, nRows, originalDim, rowsT);
+        ESVectorUtil.matrixMultiplySymmetric(rowsT, rows, originalDim, nRows, result, executor);
     }
 
     /**

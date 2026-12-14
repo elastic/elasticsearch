@@ -432,6 +432,9 @@ public class ES970DiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInde
             case AshPostingsListWriter.ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> matrix;
             case AshPostingsListWriter.ProjectionSource.WarmStart warmStart -> null;
             case AshPostingsListWriter.ProjectionSource.Train train -> null;
+            case AshPostingsListWriter.ProjectionSource.Accumulate accumulate -> throw new AssertionError(
+                "this format's flushes don't accumulate"
+            );
         };
         if (given != null && written.kind() == AshProjectionMatrix.Kind.LEARNED && given.id().equals(written.id()) == false) {
             projectionRegistry.replace(fieldInfo.name, given, written, requiredSampleSize);

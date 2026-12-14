@@ -13,21 +13,38 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The W the segments of one shard share, per field, see {@link AshProjectionMatrix}. State of the shard's
- * {@link ShardCodecStateDirectory}; a writer whose directory isn't wrapped gets a registry of its own.
+ * The W the segments of one shard share, per field, and until there is one, the sum of its flushes' samples that the next
+ * merge learns it from, see {@link AshProjectionMatrix}. A completed sum stays pending, counted in {@link #ramBytesUsed},
+ * until a merge of its field takes it or a W is shared. State of the shard's {@link ShardCodecStateDirectory}; a writer
+ * whose directory isn't wrapped gets a registry of its own.
  */
 final class AshProjectionRegistry implements Accountable {
 
-    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + RamUsageEstimator
-        .shallowSizeOfInstance(ConcurrentHashMap.class);
+    private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + 3
+        * RamUsageEstimator.shallowSizeOfInstance(ConcurrentHashMap.class);
 
     private final ConcurrentHashMap<String, AshProjectionMatrix> shared = new ConcurrentHashMap<>();
+    // the flushes of a field without a shared W add to its accumulator, until a W is shared
+    private final ConcurrentHashMap<String, SecondMomentAccumulator> accumulators = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Pending> pendingSums = new ConcurrentHashMap<>();
+
+    /** A completed {@link SecondMomentAccumulator} sum, of a field that projects {@code originalDim} to {@code nDims}. */
+    record PendingSum(SecondMomentAccumulator.Completed sum, int originalDim, int nDims) implements Pending {}
+
+    /** A field's entry in {@link #pendingSums}: its sum, or the marker of a sum a merge took. */
+    private sealed interface Pending permits PendingSum, Learning {}
+
+    /** Marks a pending sum taken by a merge that is learning W from it. */
+    private enum Learning implements Pending {
+        INSTANCE
+    }
 
     private AshProjectionRegistry() {}
 
@@ -48,7 +65,69 @@ final class AshProjectionRegistry implements Accountable {
     void offer(String field, AshProjectionMatrix matrix, int requiredSampleSize) {
         if (shareable(matrix, requiredSampleSize)) {
             shared.compute(field, (f, current) -> current == null || sameShape(current, matrix) == false ? matrix : current);
+            dropSum(field);
         }
+    }
+
+    /**
+     * Returns the field's {@link SecondMomentAccumulator} while it has neither a shared W that projects {@code originalDim}
+     * to {@code nDims} nor a pending sum; or empty. Its completed sum becomes the field's pending sum, see
+     * {@link #takePendingSum}, and once any W is shared, the accumulator is discarded. An accumulator that discards its
+     * sum, which has no variance, stays registered, so the field's flushes train as before, until a W is shared by a merge
+     * or a large flush, which removes it, or the shard restarts.
+     */
+    Optional<SecondMomentAccumulator> accumulator(String field, int originalDim, int nDims, int requiredSampleSize) {
+        // a W is shared, or a sum pending, before its field's accumulator is removed, so none is created after that
+        return Optional.ofNullable(
+            accumulators.computeIfAbsent(
+                field,
+                f -> shared(f, originalDim, nDims).isPresent() || pendingSums.containsKey(f)
+                    ? null
+                    : new SecondMomentAccumulator(
+                        originalDim,
+                        requiredSampleSize,
+                        sum -> completed(f, new PendingSum(sum, originalDim, nDims))
+                    )
+            )
+        );
+    }
+
+    /** Makes a completed sum the field's pending sum, and removes its accumulator, unless a W was shared meanwhile. */
+    void completed(String field, PendingSum pending) {
+        pendingSums.put(field, pending);
+        accumulators.remove(field);
+        // a W shared meanwhile dropped the pending sums before this one was put
+        if (shared(field, pending.originalDim(), pending.nDims()).isPresent()) {
+            pendingSums.remove(field, pending);
+        }
+    }
+
+    /**
+     * Takes the field's pending sum, if it has one of a field that projects {@code originalDim} to {@code nDims}, for a merge
+     * to learn W from; only one merge gets it. A marker takes the sum's place while the merge learns W, so the field's
+     * flushes start no new accumulator, until the merge shares a W ({@link #offer}) or calls {@link #abandonPendingSum}.
+     */
+    Optional<PendingSum> takePendingSum(String field, int originalDim, int nDims) {
+        if (pendingSums.get(field) instanceof PendingSum pending
+            && pending.originalDim() == originalDim
+            && pending.nDims() == nDims
+            && pendingSums.replace(field, pending, Learning.INSTANCE)) {
+            return Optional.of(pending);
+        }
+        return Optional.empty();
+    }
+
+    /** Clears the marker of the field's sum that a merge took ({@link #takePendingSum}) without sharing a W. */
+    void abandonPendingSum(String field) {
+        pendingSums.remove(field, Learning.INSTANCE);
+    }
+
+    private void dropSum(String field) {
+        SecondMomentAccumulator accumulator = accumulators.remove(field);
+        if (accumulator != null) {
+            accumulator.discard();
+        }
+        pendingSums.remove(field);
     }
 
     /**
@@ -64,6 +143,7 @@ final class AshProjectionRegistry implements Accountable {
                     ? replacement
                     : current
             );
+            dropSum(field);
         }
     }
 
@@ -84,6 +164,15 @@ final class AshProjectionRegistry implements Accountable {
         long ramBytesUsed = BASE_RAM_BYTES_USED;
         for (AshProjectionMatrix matrix : shared.values()) {
             ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + matrix.ramBytesUsed();
+        }
+        for (SecondMomentAccumulator accumulator : accumulators.values()) {
+            ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + accumulator.ramBytesUsed();
+        }
+        for (Pending pending : pendingSums.values()) {
+            ramBytesUsed += RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY;
+            if (pending instanceof PendingSum pendingSum) {
+                ramBytesUsed += RamUsageEstimator.sizeOf(pendingSum.sum().secondMoment());
+            }
         }
         return ramBytesUsed;
     }

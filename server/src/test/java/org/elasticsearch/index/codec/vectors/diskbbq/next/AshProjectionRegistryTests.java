@@ -10,14 +10,21 @@
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresent;
 import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresentWith;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -113,6 +120,95 @@ public class AshProjectionRegistryTests extends ESTestCase {
         registry.replace("f", learned(N_DIMS, FULL_SAMPLE), learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
         registry.replace("f", learned(N_DIMS, FULL_SAMPLE), learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
         assertThat(shared(registry), isPresentWith(sameInstance(replacement)));
+    }
+
+    /**
+     * A field has one accumulator, counted in the registry's memory, until a W learned from a full sample is shared, offered
+     * or as a replacement, which discards it.
+     */
+    public void testAccumulatorUntilProjectionIsShared() {
+        for (boolean replace : new boolean[] { false, true }) {
+            AshProjectionRegistry registry = registry();
+            long empty = registry.ramBytesUsed();
+            SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresentWith(sameInstance(accumulator)));
+            assertThat(registry.ramBytesUsed() - empty, greaterThanOrEqualTo(accumulator.ramBytesUsed()));
+
+            registry.offer("f", learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
+            assertThat("not shared", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresentWith(sameInstance(accumulator)));
+
+            AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
+            if (replace) {
+                registry.replace("f", learned(N_DIMS, FULL_SAMPLE), full, FULL_SAMPLE);
+            } else {
+                registry.offer("f", full, FULL_SAMPLE);
+            }
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
+        }
+    }
+
+    private static AshProjectionRegistry.PendingSum pendingSum() {
+        return new AshProjectionRegistry.PendingSum(
+            new SecondMomentAccumulator.Completed(new float[DIMS * DIMS], FULL_SAMPLE),
+            DIMS,
+            N_DIMS
+        );
+    }
+
+    /**
+     * A pending sum, counted in memory, replaces the field's accumulator, and is taken once, by one of concurrent takers; no
+     * accumulator starts until the taker shares a W or abandons the sum.
+     */
+    public void testPendingSumIsTakenOnce() {
+        AshProjectionRegistry registry = registry();
+        long empty = registry.ramBytesUsed();
+        registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE).orElseThrow();
+        AshProjectionRegistry.PendingSum pending = pendingSum();
+        registry.completed("f", pending);
+        assertThat(
+            registry.ramBytesUsed(),
+            equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + RamUsageEstimator.sizeOf(pending.sum().secondMoment()))
+        );
+        assertThat("none while a sum is pending", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+        assertThat("of another shape", registry.takePendingSum("f", DIMS, N_DIMS + 1), isEmpty());
+
+        List<AshProjectionRegistry.PendingSum> taken = new CopyOnWriteArrayList<>();
+        startInParallel(randomIntBetween(2, 4), i -> registry.takePendingSum("f", DIMS, N_DIMS).ifPresent(taken::add));
+        assertThat(taken, contains(sameInstance(pending)));
+        assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
+        assertThat("while W is learned", registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+        assertThat("the marker's entry", registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY));
+
+        if (randomBoolean()) {
+            AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
+            registry.offer("f", full, FULL_SAMPLE);
+            assertThat(shared(registry), isPresentWith(sameInstance(full)));
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isEmpty());
+            assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
+        } else {
+            registry.abandonPendingSum("f");
+            assertThat(registry.ramBytesUsed(), equalTo(empty));
+            assertThat(registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE), isPresent());
+        }
+        assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
+    }
+
+    /** Sharing a W, offered or as a replacement, drops the pending sum; a sum completed after that is dropped too. */
+    public void testSharedProjectionDropsPendingSum() {
+        AshProjectionRegistry registry = registry();
+        long empty = registry.ramBytesUsed();
+        registry.completed("f", pendingSum());
+        AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
+        if (randomBoolean()) {
+            registry.replace("f", learned(N_DIMS, FULL_SAMPLE), full, FULL_SAMPLE);
+        } else {
+            registry.offer("f", full, FULL_SAMPLE);
+        }
+        assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
+        registry.completed("f", pendingSum());
+        assertThat(registry.takePendingSum("f", DIMS, N_DIMS), isEmpty());
+        assertThat(registry.ramBytesUsed(), equalTo(empty + RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY + full.ramBytesUsed()));
     }
 
     public void testRamBytesUsedCountsSharedProjection() {

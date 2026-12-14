@@ -88,8 +88,20 @@ import java.util.UUID;
  *     <li>A flush or merge that rejects the shared W learns its own, which replaces it if learned from a full sample. A
  *     partial-sample W leaves it, as the segments it still fits keep using it and those it doesn't reject it too.</li>
  *     <li>The registry starts empty with every {@code Store}, as after a restart or relocation. The first full-sample W a
- *     flush or merge writes becomes shared: a merge reuses the W most of its inputs' vectors use, if it fits, and a flush
- *     learns one, onto which later merges move the older segments.</li>
+ *     flush or merge writes, or a merge learns from the flushes' sum (below), becomes shared: a merge reuses the W most of
+ *     its inputs' vectors use, if it fits, and a flush learns one, onto which later merges move the older segments.</li>
+ *     <li>Until a W is shared, each flush too small to learn W from a full sample itself deposits its training sample,
+ *     centered by cluster and normalized, per field in the registry, where the deposits are summed into one second-moment
+ *     matrix, see {@link SecondMomentAccumulator}. Once the sum covers a full sample, the next merge of the field learns W
+ *     from it, on its merge thread, so that no flush, nor the refresh waiting on it, waits for learning W. W becomes the
+ *     shared W, for later flushes and merges, as soon as the merge has learned it, and the merge then checks it against its
+ *     own vectors as it checks any shared W. Until then, flushes train as before. W learned from the sum is the one learned
+ *     from all the deposited vectors together, as the second-moment matrix is a sum over vectors. Refresh-driven flushes
+ *     have a few hundred vectors per indexing thread, so none learns W from a full sample: without the sum, the first shared
+ *     W would come from a merge of enough vectors, and every merge started before it would learn a W of its own, each of
+ *     which a search projects its query with. W learned from the sum is rotated randomly: Procrustes iterations would need
+ *     the vectors themselves, so flushes don't deposit when they are configured, nor without dimensionality reduction, where
+ *     W is the seeded rotation.</li>
  * </ul>
  */
 public final class AshProjectionMatrix implements Accountable {

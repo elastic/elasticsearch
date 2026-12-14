@@ -50,9 +50,11 @@ import java.util.Set;
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**
-     * Rewrites nested names inside {@code NESTED_ANY} onto the private schema. Leaves every other name unresolved. A column the
-     * query defines with the same name replaces the child, as a later definition does everywhere else, so that is an error. The
-     * parent column of a runtime field that shares the child's name does not: some indices own the name one way and some the other.
+     * Rewrites nested names inside {@code NESTED_ANY} onto the private schema. Leaves every other name unresolved. A name under a
+     * collection that the input has as a column is a member of that collection, whatever other columns are called. Where the input
+     * has no such column, a column the query defines with the child's name replaces the child, as a later definition does everywhere
+     * else, so that is an error; the parent column of a runtime field that shares the child's name does not, as some indices own the
+     * name one way and some the other.
      */
     public static LogicalPlan scope(LogicalPlan plan, List<Attribute> childrenOutput) {
         if (plan.expressions().stream().noneMatch(expression -> expression.anyMatch(NestedAny.class::isInstance))) {

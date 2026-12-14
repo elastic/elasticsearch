@@ -81,7 +81,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 "FROM ne | NESTED_EXPAND items",
                 "FROM ne | EVAL o = items | NESTED_EXPAND o",
                 "FROM ne | RENAME items AS i | NESTED_EXPAND i | KEEP *",
-                "FROM ne | EVAL o = items | KEEP *"
+                "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP *"
             )) {
                 LogicalPlan plan = nestedAnalyzer().statement(mode + query);
                 assertThat(mode + query, plan.output().stream().filter(a -> a.dataType() == DataType.NESTED).toList(), hasSize(0));

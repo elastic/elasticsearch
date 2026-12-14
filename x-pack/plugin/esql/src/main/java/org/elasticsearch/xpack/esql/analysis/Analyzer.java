@@ -2114,6 +2114,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return resolveExpressions(expand, childrenOutput);
             }
             NestedScopeField scope = (NestedScopeField) root.field();
+            if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
+                throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+            }
             if (origin == null) {
                 // No column of that name is the nested object. A field of that name that is nested in only some of the indices is the
                 // column, and reading it as nested is reported with how the indices differ.

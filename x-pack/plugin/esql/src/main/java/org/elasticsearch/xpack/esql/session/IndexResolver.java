@@ -801,8 +801,8 @@ public class IndexResolver {
                     continue;
                 }
                 // What is under a nested object is visible only through the private scope attached below. The nested object itself is
-                // an ordinary field, of the nested type.
-                if (nestedScope && isNested(fc) == false && NestedScopeField.inNestedScope(fc, response.get())) {
+                // an ordinary field, of the nested type, unless it is itself under a nested object.
+                if (nestedScope && isTopLevelNested(fc, response.get()) == false && NestedScopeField.inNestedScope(fc, response.get())) {
                     if (isNew) {
                         namesUnderNested.add(fc.name());
                     }
@@ -1176,6 +1176,15 @@ public class IndexResolver {
      */
     private static boolean holdsNamesBelow(IndexFieldCapabilities fc) {
         return isObject(fc) || isNested(fc) || holdsKeys(fc);
+    }
+
+    /** Whether the field is a nested object that no other nested object holds. */
+    private static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
+        if (isNested(fc) == false) {
+            return false;
+        }
+        int dot = fc.name().lastIndexOf('.');
+        return dot < 0 || NestedScopeField.pathFor(fc.name().substring(0, dot), fields) == null;
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

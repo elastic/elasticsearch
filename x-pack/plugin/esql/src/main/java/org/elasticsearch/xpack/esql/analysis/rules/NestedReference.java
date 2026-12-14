@@ -163,15 +163,16 @@ public final class NestedReference {
         return result;
     }
 
+    /** Whether the expression is the column of a nested collection, as {@link #path} says. */
+    public static boolean isCollectionColumn(Expression expression) {
+        return path(expression) != null;
+    }
+
     /**
      * The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. Where a node does not
      * know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which is the same
      * column for the commands that read the collection.
      */
-    public static boolean isCollectionColumn(Expression expression) {
-        return path(expression) != null;
-    }
-
     @Nullable
     public static String path(Expression expression) {
         if (expression instanceof UnsupportedAttribute unsupported) {

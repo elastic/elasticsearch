@@ -251,11 +251,9 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         nestedAnalyzer().error("FROM ne_conflict | EVAL o = items.sub | NESTED_EXPAND o", containsString("items.sub"));
     }
 
-    public void testNestedOneLevelOnly() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL o = items.parts | NESTED_EXPAND o",
-            containsString("NESTED_EXPAND supports one nesting level")
-        );
+    public void testANestedObjectInsideANestedObjectIsNoColumn() {
+        nestedAnalyzer().error("FROM ne | EVAL o = items.parts | NESTED_EXPAND o", containsString("Unknown column [items.parts]"));
+        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items.parts", containsString("NESTED_EXPAND supports one nesting level"));
     }
 
     public void testAliasOfAnAlias() {

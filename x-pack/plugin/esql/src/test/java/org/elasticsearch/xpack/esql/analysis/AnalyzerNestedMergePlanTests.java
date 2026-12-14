@@ -224,6 +224,47 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(names(expand.output()), contains("id", "o.sku"));
     }
 
+    public void testAnExpansionIsNotMovedBelowACommandThatReadsOrDefinesItsColumns() {
+        for (String query : List.of(
+            "FROM (FROM ne), (FROM ne) | EVAL o = items | WHERE o.qty > 1 | NESTED_EXPAND o | KEEP id",
+            "FROM (FROM ne), (FROM ne) | EVAL o = items, x = o.qty | NESTED_EXPAND o | KEEP id, x"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [o.qty]"));
+        }
+        for (String query : List.of(
+            "FROM (FROM ne), (FROM ne) | EVAL o = items, o.qty = 5 | NESTED_EXPAND o | KEEP id, o.qty",
+            "FROM (FROM ne), (FROM ne) | EVAL o = items | EVAL o.qty = 5 | NESTED_EXPAND o | KEEP id, o.qty"
+        )) {
+            nestedAnalyzer().error(query, containsString("NESTED_EXPAND requires a mapped nested field, not [o]"));
+        }
+    }
+
+    public void testAnAssignmentOfTheSameEvalThatReplacesACollectionIsSeenAfterAMerge() {
+        for (String merge : List.of("FROM (FROM ne), (FROM ne) | ", "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | ")) {
+            nestedAnalyzer().error(
+                merge + "EVAL items = 1, h = NESTED_ANY(items, items.qty > 1)",
+                containsString("NESTED_ANY cannot use [items]: a column of that name replaces it here")
+            );
+            nestedAnalyzer().error(merge + "EVAL items = 1, h = NESTED_ANY(items.qty > 1)", containsString("Unknown column [items.qty]"));
+        }
+        nestedAnalyzer().error(
+            "FROM (FROM ne | EVAL o = items), (FROM ne | EVAL o = items) | EVAL o = items, o = 1, h = NESTED_ANY(o, o.qty > 1)",
+            containsString("Unknown column [o.qty]")
+        );
+    }
+
+    public void testANestedCommandAfterOneWhoseCallBecameAHelperStillMovesIntoTheBranches() {
+        LogicalPlan any = nestedAnalyzer().statement(
+            "FROM (FROM ne), (FROM ne) | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) "
+                + "| WHERE NESTED_ANY(events, events.start > 1) | KEEP id"
+        );
+        assertThat(predicates(any).stream().map(NestedPredicate::path).toList(), containsInAnyOrder("items", "items", "events", "events"));
+        LogicalPlan expand = nestedAnalyzer().statement(
+            "FROM (FROM ne), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) OR id == \"1\" | NESTED_EXPAND events | KEEP id"
+        );
+        assertThat(expands(expand).stream().map(NestedExpand::path).toList(), contains("events", "events"));
+    }
+
     public void testFilterWithOnlyNestedConjunctsMovesCompletely() {
         LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | WHERE NESTED_ANY(items.qty > 1) AND NESTED_ANY(items.qty < 9) | KEEP id"

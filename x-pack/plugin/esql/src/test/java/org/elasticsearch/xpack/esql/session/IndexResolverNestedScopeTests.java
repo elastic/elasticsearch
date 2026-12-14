@@ -118,6 +118,15 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping.get("items"), not(instanceOf(PotentiallyUnmappedSingleTypeEsField.class)));
     }
 
+    public void testNestedObjectInsideANestedObjectIsNoColumn() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("items", "nested"), field("items.parts", "nested"), field("items.parts.pn", "keyword"))
+        );
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
+        assertThat(mapping.get("items").getProperties(), not(hasKey("parts")));
+    }
+
     public void testNestedParentKeepsTheNestedSchemaApart() {
         Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
         assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));

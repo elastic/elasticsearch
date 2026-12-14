@@ -85,7 +85,7 @@ public final class MachineLearningField {
     /**
      * Controls whether the ML controller launches the {@code pytorch_inference}
      * process inside the Sandbox2 security sandbox. This setting implements a
-     * staged 9.6 dark launch: the default is {@code false}, so sandboxing is
+     * staged dark launch: the default is {@code false}, so sandboxing is
      * disabled out of the box and the process falls back to the legacy
      * in-process seccomp system call filter, which gives {@code pytorch_inference}
      * less process and filesystem isolation for untrusted models than the

@@ -27,7 +27,7 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Integration tests for the ML "Sandbox2" work: the {@code xpack.ml.trained_models.sandbox_enabled}
- * kill-switch setting (default {@code false}, dark-launched for 9.6) and the isolated per-child IPC
+ * kill-switch setting (default {@code false}, dark-launched) and the isolated per-child IPC
  * directory used to pass {@code --input=}/{@code --output=}/{@code --restore=}/{@code --logPipe=}
  * paths to the PyTorch native process.
  *

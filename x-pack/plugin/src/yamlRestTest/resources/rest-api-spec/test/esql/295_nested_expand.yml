@@ -6,7 +6,7 @@ setup:
           path: /_query
           parameters: []
           capabilities: [nested_expand]
-      reason: "NESTED_EXPAND is snapshot-only"
+      reason: "NESTED_EXPAND needs the nested feature flag"
   - do:
       indices.create:
         index: nested_expand

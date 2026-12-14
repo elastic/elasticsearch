@@ -41,6 +41,15 @@ public interface MapLike {
     ExpressionEvaluator.Factory childEvaluator(Source source, ExpressionEvaluator.Factory map, String path);
 
     /**
+     * The key under which a field of this type keeps the child at {@code path} by itself in an index, so that the child can be
+     * loaded and queried without the rest of the map, or {@code null} when it does not keep that child by itself.
+     */
+    @Nullable
+    default String keyInIndex(String path) {
+        return null;
+    }
+
+    /**
      * The map-like type that {@code type} is, or {@code null}.
      */
     @Nullable

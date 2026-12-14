@@ -15,17 +15,20 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.DEFAULT;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
@@ -44,11 +47,12 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * value that several maps hold is in the result once for each of them.
  * <p>
  * How the child is read depends on the type of the map, which says so as a {@link MapLike}: this expression knows no type itself.
- * For a {@code flattened} value the child is parsed out of the value. Where the map is a field of an index, the child can be
- * read from the index instead, without the rest of the map. That is an optimization of this expression and has to give the same
- * result.
+ * For a {@code flattened} value the child is parsed out of the value. Where the map is a field of an index, the node that holds
+ * the index reads the child from the index instead, without the rest of the map, and makes a comparison with the child a query,
+ * as it does for a {@code FIELD_EXTRACT}: see {@link FlattenedKeyExpression}, which both implement. That is an optimization of
+ * this expression and has to give the same result.
  */
-public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
+public class MapValueRead extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "MapValueRead",
@@ -139,6 +143,22 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
             throw new EsqlIllegalArgumentException("cannot read [" + path + "] from a value of type [" + type.typeName() + "]");
         }
         return mapLike.childEvaluator(source(), toEvaluator.apply(map), path);
+    }
+
+    /**
+     * A child that a field of an index keeps by itself, see {@link MapLike#keyInIndex}. A map that the query computed has no
+     * index to read the child from.
+     */
+    @Override
+    public Optional<RootAndKey> flattenedRootAndKey() {
+        if (map instanceof FieldAttribute field) {
+            MapLike mapLike = MapLike.of(field.dataType());
+            String key = mapLike == null ? null : mapLike.keyInIndex(path);
+            if (key != null) {
+                return Optional.of(new RootAndKey(field, key));
+            }
+        }
+        return Optional.empty();
     }
 
     @Override

@@ -872,7 +872,7 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         );
     }
 
-    // ---- the read of a key from a flattened field (MapValueRead), which a data node lowers to a FlattenedKeyRead ----
+    // ---- the read of a key from a flattened field (MapValueRead), which is loaded and queried like a field_extract ----
 
     public void testMapValueReadInEvalIsLoadedAsAKey() {
         assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());

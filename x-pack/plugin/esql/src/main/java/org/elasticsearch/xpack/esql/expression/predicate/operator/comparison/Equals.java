@@ -28,7 +28,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
-import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.EsqlArithmeticOperation;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
@@ -205,7 +205,7 @@ public class Equals extends EsqlBinaryComparison
                     return new SingleValueQuery(new EqualsSyntheticSourceDelegate(source(), name, value), name, true);
                 }
             }
-            if (left() instanceof FieldExtract fe) {
+            if (left() instanceof FlattenedKeyExpression fe) {
                 Optional<String> keyedName = fe.tryAsKeyedSubfieldName(pushdownPredicates);
                 if (keyedName.isPresent()) {
                     return keyedName.map(kn -> {

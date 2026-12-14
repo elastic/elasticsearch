@@ -18,11 +18,11 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
 /**
- * {@link ExpressionEvaluator} implementation for {@link MapValueRead}.
+ * {@link ExpressionEvaluator} implementation for {@link FlattenedMapLike}.
  * This class is generated. Edit {@code EvaluatorImplementer} instead.
  */
-public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator {
-  private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(MapValueReadFlattenedEvaluator.class);
+public final class FlattenedMapLikeEvaluator implements ExpressionEvaluator {
+  private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(FlattenedMapLikeEvaluator.class);
 
   private final Source source;
 
@@ -34,7 +34,7 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
 
   private Warnings warnings;
 
-  public MapValueReadFlattenedEvaluator(Source source, ExpressionEvaluator maps, String path,
+  public FlattenedMapLikeEvaluator(Source source, ExpressionEvaluator maps, String path,
       DriverContext driverContext) {
     this.source = source;
     this.maps = maps;
@@ -68,7 +68,7 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
           continue position;
         }
         try {
-          MapValueRead.processFlattened(result, p, mapsBlock, this.path);
+          FlattenedMapLike.process(result, p, mapsBlock, this.path);
         } catch (IllegalArgumentException e) {
           warnings().registerException(e);
           result.appendNull();
@@ -80,7 +80,7 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
 
   @Override
   public String toString() {
-    return "MapValueReadFlattenedEvaluator[" + "maps=" + maps + ", path=" + path + "]";
+    return "FlattenedMapLikeEvaluator[" + "maps=" + maps + ", path=" + path + "]";
   }
 
   @Override
@@ -109,13 +109,13 @@ public final class MapValueReadFlattenedEvaluator implements ExpressionEvaluator
     }
 
     @Override
-    public MapValueReadFlattenedEvaluator get(DriverContext context) {
-      return new MapValueReadFlattenedEvaluator(source, maps.get(context), path, context);
+    public FlattenedMapLikeEvaluator get(DriverContext context) {
+      return new FlattenedMapLikeEvaluator(source, maps.get(context), path, context);
     }
 
     @Override
     public String toString() {
-      return "MapValueReadFlattenedEvaluator[" + "maps=" + maps + ", path=" + path + "]";
+      return "FlattenedMapLikeEvaluator[" + "maps=" + maps + ", path=" + path + "]";
     }
   }
 }

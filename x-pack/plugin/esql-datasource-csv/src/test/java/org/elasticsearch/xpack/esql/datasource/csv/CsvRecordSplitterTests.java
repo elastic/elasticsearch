@@ -21,6 +21,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 
 public class CsvRecordSplitterTests extends ESTestCase {
@@ -269,6 +270,63 @@ public class CsvRecordSplitterTests extends ESTestCase {
             assertEquals("record count mismatch (tsv=" + tsv + ") for data:\n" + data, parserRecords, scannerRecords);
             assertEquals(buf.length - 1, splitter.findLastRecordBoundary(buf, buf.length));
         }
+    }
+
+    /**
+     * The last boundary of a buffer is the end of the last record the record reader finds complete in it, whatever the
+     * buffer holds: stray and doubled quotes, escapes, line breaks inside quotes, every terminator, and a cut anywhere.
+     */
+    public void testLastBoundaryAgreesWithTheRecordReaderOnRandomInput() throws IOException {
+        for (int iter = 0; iter < 2000; iter++) {
+            CsvFormatOptions options = randomBoolean() ? CsvFormatOptions.DEFAULT : escaped();
+            String all = CsvLogicalRecordReaderTests.randomRecords();
+            int cut = between(0, all.length());
+            if (cut > 0 && Character.isHighSurrogate(all.charAt(cut - 1))) {
+                cut--; // half a surrogate pair is not text a file can hold
+            }
+            String data = all.substring(0, cut);
+            byte[] buf = bytes(data);
+            int expected = -1;
+            try (BufferedReader br = new BufferedReader(new StringReader(data))) {
+                CsvLogicalRecordReader recordReader = new CsvLogicalRecordReader(
+                    br,
+                    options.quoteChar(),
+                    options.delimiter(),
+                    options.escapeChar(),
+                    SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                    options.encoding(),
+                    options.quoting(),
+                    options.escaping()
+                );
+                String record;
+                while ((record = recordReader.readRecord(false)) != null) {
+                    // A record that consumed more bytes than its text holds ended on a terminator.
+                    if (recordReader.lastRecordBytes() > bytes(record).length) {
+                        expected = Math.toIntExact(recordReader.bytesRead()) - 1;
+                    }
+                }
+            }
+            // The buffer sits at a random offset in a larger array, as a chunk of a file does.
+            int offset = between(0, 5);
+            byte[] padded = new byte[offset + buf.length + between(0, 5)];
+            Arrays.fill(padded, (byte) '\n');
+            System.arraycopy(buf, 0, padded, offset, buf.length);
+            int actual = splitter(options).findLastRecordBoundary(padded, offset, buf.length);
+            assertEquals(
+                "quoting=" + options.quoting() + " data=[" + data.replace("\r", "\\r").replace("\n", "\\n") + "]",
+                expected < 0 ? -1 : offset + expected,
+                actual
+            );
+        }
+    }
+
+    /**
+     * Only whitespace separates a closed quoted region from the quote that follows it, so that quote opens a region
+     * too and the line break inside it ends no record.
+     */
+    public void testQuoteAfterAClosedQuoteAndWhitespaceOpensAgain() throws IOException {
+        byte[] buf = "a,1\nb,\"x\" \"y\nz".getBytes(StandardCharsets.UTF_8);
+        assertEquals(3, splitter(CsvFormatOptions.DEFAULT).findLastRecordBoundary(buf, buf.length));
     }
 
     public void testLoneCrBoundaryCountAgreesWithReadCsvRecord() throws IOException {

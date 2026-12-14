@@ -544,7 +544,7 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
         throw new AssertionError("reader made no progress");
     }
 
-    private static String randomRecords() {
+    static String randomRecords() {
         StringBuilder sb = new StringBuilder();
         int rows = between(0, 12);
         for (int r = 0; r < rows; r++) {
@@ -562,7 +562,16 @@ public class CsvLogicalRecordReaderTests extends ESTestCase {
                     case 5 -> randomFrom("\"a\\\"b\"", "\"c\\\\\"", "\"\\n\"", "\"d\\\ne\"");
                     case 6 -> randomFrom("a\\,b", "x\\", "\\\"y", "p\\\nq", "p\\\r\nq");
                     // A line break inside the quotes shows whether the quote opened after the leading whitespace.
-                    case 7 -> randomFrom("  \"x\"", "\t\"y,z\"", " plain", "\f\"w\"", " \"x\ny\"", "\t\"x\ny\"", "\f\"x\r\ny\"");
+                    case 7 -> randomFrom(
+                        "  \"x\"",
+                        "\t\"y,z\"",
+                        " plain",
+                        "\f\"w\"",
+                        "\"x\" \"y\nz\"",
+                        " \"x\ny\"",
+                        "\t\"x\ny\"",
+                        "\f\"x\r\ny\""
+                    );
                     case 8 -> randomFrom("\"x\"y", "\"x\" ", "\"a\"\"", "\"x\"\"y\"z");
                     case 9 -> randomFrom("ab\"c", "1\"", "a \"b\"", "Inch \" mark");
                     case 10 -> "\"unterminated";

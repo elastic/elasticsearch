@@ -25,8 +25,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
- * Runs searches on a node, to check that every index gets its own cache with the size of its settings, that a change of the
- * settings applies to a cache that is in use, and that the cache goes with its index.
+ * Runs searches on a node, to check how the node drives the caches: that it creates the cache of an index with the index settings,
+ * passes updates of the settings on, and frees the cache with its index. How a cache reacts to its settings and to the events of
+ * its index is covered by {@link org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCachesTests}.
  */
 public class WildcardAutomatonCacheLifecycleTests extends ESSingleNodeTestCase {
     private static final String MAX_BYTES = WildcardAutomatonCache.MAX_BYTES.getKey();
@@ -71,34 +72,20 @@ public class WildcardAutomatonCacheLifecycleTests extends ESSingleNodeTestCase {
         client().admin().indices().prepareUpdateSettings(index).setSettings(Settings.builder().put(MAX_BYTES, maxBytes)).get();
     }
 
-    /** Caches of different sizes, switched on, resized and off with the index settings while the indices are open. */
+    /** The node gives each index the cache of its settings, and applies an update of the settings to an index that is open. */
     public void testCachesFollowTheIndexSettings() throws Exception {
         createIndexWithData("plain", null);
-        createIndexWithData("large", "10mb");
+        createIndexWithData("cached", "10mb");
         search("plain");
-        search("large");
-        assertThat("no cache without settings", cacheOf("plain").maxBytes(), equalTo(0L));
-        assertThat(cacheOf("plain").size(), equalTo(0));
-        assertThat(cacheOf("large").maxBytes(), equalTo(10L << 20));
-        int entries = cacheOf("large").size();
-        assertThat(entries, greaterThan(0));
+        search("cached");
+        assertThat("no cache without settings", cacheOf("plain").size(), equalTo(0));
+        assertThat(cacheOf("cached").maxBytes(), equalTo(10L << 20));
+        assertThat(cacheOf("cached").size(), greaterThan(0));
 
         setMaxBytes("plain", "1mb");
         assertBusy(() -> assertThat(cacheOf("plain").maxBytes(), equalTo(1L << 20)));
         search("plain");
-        assertThat("switched on without a restart", cacheOf("plain").size(), equalTo(entries));
-
-        setMaxBytes("large", "5mb");
-        assertBusy(() -> assertThat(cacheOf("large").maxBytes(), equalTo(5L << 20)));
-        assertThat("a resized cache starts empty", cacheOf("large").size(), equalTo(0));
-        search("large");
-        search("large");
-        assertThat(cacheOf("large").hits(), greaterThan(0L));
-
-        setMaxBytes("large", "0");
-        assertBusy(() -> assertThat(cacheOf("large").maxBytes(), equalTo(0L)));
-        search("large");
-        assertThat("an index that turned its cache off does not fill it", cacheOf("large").size(), equalTo(0));
+        assertThat("switched on without a restart", cacheOf("plain").size(), greaterThan(0));
     }
 
     public void testCacheGoesWithTheIndex() throws Exception {

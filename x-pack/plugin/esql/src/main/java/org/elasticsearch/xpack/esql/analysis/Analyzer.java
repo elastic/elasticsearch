@@ -26,7 +26,6 @@ import org.elasticsearch.iplocation.api.DatabaseProperty;
 import org.elasticsearch.iplocation.api.IpDataLookupInfo;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
 import org.elasticsearch.xpack.esql.Column;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
@@ -96,6 +95,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -273,6 +273,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -791,6 +792,33 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return list;
     }
 
+    /**
+     * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
+     * of {@link #mappingAsAttributes}. A field's children are not mapped yet.
+     */
+    public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
+        List<Attribute> attributes = new ArrayList<>(fields.size());
+        for (DatasetField field : fields) {
+            attributes.add(datasetFieldAsAttribute(source, field));
+        }
+        return attributes;
+    }
+
+    /**
+     * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
+     */
+    public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
+        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
+        return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
+    }
+
+    /**
+     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
+     */
+    public static Nullability datasetFieldNullability(DatasetField field) {
+        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+    }
+
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
@@ -1042,6 +1070,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     /**
      * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
      * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * Every node that lists them above the relation loses them too, or it would reference attributes its child no longer
+     * outputs: a {@code Project} that a {@code RENAME} or {@code DROP} placed there, and the output of a {@code FORK} or other
+     * merge, which holds them as synthetic reference attributes of the same name.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
@@ -1049,14 +1080,28 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
                 return plan;
             }
-            return plan.transformUp(EsRelation.class, relation -> {
-                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
-                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            Set<String> hidden = new HashSet<>();
+            plan.forEachUp(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {
+                        hidden.add(attribute.name());
+                    }
+                }
             });
-        }
-
-        private static boolean isNestedScope(Attribute attribute) {
-            return attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField;
+            if (hidden.isEmpty()) {
+                return plan;
+            }
+            Predicate<NamedExpression> visible = e -> (e instanceof Attribute a && a.synthetic() && hidden.contains(a.name())) == false;
+            return plan.transformUp(EsRelation.class, relation -> {
+                List<Attribute> output = relation.output().stream().filter(visible).toList();
+                return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
+            }).transformUp(Project.class, project -> {
+                List<? extends NamedExpression> projections = project.projections().stream().filter(visible).toList();
+                return projections.size() == project.projections().size() ? project : project.withProjections(projections);
+            }).transformUp(MergePlan.class, merge -> {
+                List<Attribute> output = merge.output().stream().filter(visible).toList();
+                return output.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), output);
+            });
         }
     }
 
@@ -1127,7 +1172,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             var metadata = resolvedSource.metadata();
-            MetadataBindResult bindResult = bindMetadataFields(plan, metadata.schema(), context);
+            MetadataBindResult bindResult = bindMetadataFields(plan, datasetFieldsAsAttributes(plan.source(), metadata.schema()), context);
             ExternalRelation relation = new ExternalRelation(
                 plan.source(),
                 tablePath,
@@ -2112,14 +2157,58 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             children.sort(Comparator.comparing(FieldAttribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
+            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
+                FieldAttribute expandedChild = fieldAttribute(
+                    expand.source(),
+                    parentName,
+                    childName,
+                    ((NestedScopeField) child.field()).leaf(),
+                    false
+                );
                 paths.add(relative);
+                FieldAttribute parentField = runtimeParents.get(childName);
+                if (parentField == null) {
+                    expanded.add(expandedChild);
+                    continue;
+                }
+                // Some indices read the name from the parent and others from the children, so it is unsupported: the expansion
+                // does not stop, and using the name is an error
+                String message = "NESTED_EXPAND cannot read ["
+                    + childName
+                    + "]: it is a runtime field in some indices and a field of nested ["
+                    + path
+                    + "] in others";
+                List<String> types = new TreeSet<>(List.of(parentField.dataType().typeName(), expandedChild.dataType().typeName())).stream()
+                    .toList();
+                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * The columns of the runtime fields that some index defines under {@code collection}, by name. A column of a LOOKUP JOIN
+         * index is not one, as its documents are not the rows being read.
+         */
+        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(
+            List<Attribute> output,
+            NestedScopeField collection,
+            LogicalPlan input
+        ) {
+            Map<String, FieldAttribute> parents = new HashMap<>();
+            for (Attribute attribute : output) {
+                if (attribute instanceof FieldAttribute field
+                    && field.synthetic() == false
+                    && field.field() instanceof NestedScopeField == false
+                    && collection.parentRuntimeFields().contains(field.name())
+                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
+                    parents.putIfAbsent(field.name(), field);
+                }
+            }
+            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {
@@ -2605,7 +2694,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // join remote.
                 boolean hasRemoteIndices = IndependentSubqueryJoin.anyMatchInMainScope(
                     join.left(),
-                    node -> node instanceof EsRelation relation && hasRemoteIndices(relation)
+                    node -> node instanceof EsRelation relation && relation.hasRemoteIndices()
                 );
                 var newLookupJoinMode = newLookupJoinMode(join.executesOn(), hasRemoteIndices);
                 return new LookupJoin(join.source(), join.left(), join.right(), config, newLookupJoinMode);
@@ -2625,14 +2714,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             } else {
                 return ExecuteLocation.ANY;
             }
-        }
-
-        private static boolean hasRemoteIndices(EsRelation relation) {
-            return switch (relation.concreteIndices().size()) {
-                case 0 -> false;// row
-                case 1 -> relation.concreteIndices().containsKey(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) == false;
-                default -> true;
-            };
         }
 
         /**
@@ -4286,6 +4367,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return plan instanceof Describe describe ? describe : null;
     }
 
+    /**
+     * The {@code LIMIT} that {@code plan} ends with, followed only by commands that don't add rows, or {@code null}. A SORT over
+     * such a plan sees at most that many rows, so it is bounded even with no implicit limit.
+     */
+    @Nullable
+    private static Limit boundingLimit(LogicalPlan plan) {
+        while (plan instanceof Project
+            || plan instanceof Eval
+            || plan instanceof Filter
+            || plan instanceof OrderBy
+            || plan instanceof RegexExtract) {
+            plan = ((UnaryPlan) plan).child();
+        }
+        return plan instanceof Limit limit ? limit : null;
+    }
+
     private static class AddImplicitLimit extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
         @Override
         public LogicalPlan apply(LogicalPlan logicalPlan, AnalyzerContext context) {
@@ -4298,6 +4395,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // DESCRIBE returns one row per column, so a lower limit would only drop columns.
                 var source = logicalPlan.source();
                 return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
+            }
+            if (context.configuration().unlimitedResults()) {
+                // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and
+                // max_bytes, so neither the default limit nor the max-size cap applies to it. With no implicit limit PushLimitToKnn has
+                // nothing to push, so a knn with no k option and no LIMIT after it fails in Knn.postOptimizationVerification.
+                // A SORT whose input is capped by a LIMIT gets a LIMIT of that value directly above it, so that it becomes a TopN
+                // as it does on _query. It goes above the SORT and not at the root, as a command after the SORT may add rows.
+                // Any other unbounded SORT is rejected by the Verifier, so that unresolved attributes are reported first.
+                OrderBy sort;
+                while ((sort = Into.unboundedSort(logicalPlan)) != null) {
+                    Limit bound = boundingLimit(sort.child());
+                    if (bound == null) {
+                        break;
+                    }
+                    OrderBy target = sort;
+                    logicalPlan = logicalPlan.transformUp(OrderBy.class, o -> o == target ? new Limit(o.source(), bound.limit(), o) : o);
+                }
+                return logicalPlan;
             }
             // A LIMIT or a time-series aggregation in the subquery of an IN or a JOIN shapes only that subquery's result, not what
             // the query returns.
@@ -4335,9 +4450,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * For TS queries without explicit SORT or STATS, inject an implicit SORT by @timestamp DESC
      * so that the most recent points are returned first, instead of physical index order.
      */
-    private static class AddImplicitTimestampSort extends Rule<LogicalPlan, LogicalPlan> {
+    private static class AddImplicitTimestampSort extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
         @Override
-        public LogicalPlan apply(LogicalPlan plan) {
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
             if (plan instanceof Into) {
                 // INTO writes the rows as produced, so the implicit @timestamp sort must not be injected under it.
                 return plan;
@@ -4345,13 +4460,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (plan instanceof Limit limit) {
                 return injectTimestampSort(limit);
             }
+            if (context.configuration().unlimitedResults()) {
+                // AddImplicitLimit added no cap Limit to this unlimited query, so inject under the user's innermost LIMIT(s)
+                // wherever they sit; with no LIMIT there is nothing to inject under and the plan is returned unchanged.
+                return injectTimestampSort(plan);
+            }
             throw new IllegalStateException(
                 "Rule " + AddImplicitTimestampSort.class.getName() + " should run after " + AddImplicitLimit.class.getName()
             );
         }
 
-        private LogicalPlan injectTimestampSort(Limit limit) {
-            LogicalPlan child = limit.child();
+        private LogicalPlan injectTimestampSort(LogicalPlan limit) {
+            LogicalPlan child = limit instanceof Limit l ? l.child() : limit;
 
             boolean hasExplicitSortOrAggregate = child.collectFirstChildren(lp -> lp instanceof OrderBy || lp instanceof Aggregate)
                 .isEmpty() == false;

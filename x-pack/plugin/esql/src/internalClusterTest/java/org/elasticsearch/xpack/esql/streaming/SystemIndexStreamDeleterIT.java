@@ -87,8 +87,9 @@ import static org.hamcrest.Matchers.sameInstance;
  * {@link SystemIndexStreamDeleter} against the real stream system index: the requests it sends, what they do to the documents of a stream,
  * and what it makes of the answers. The deleter runs on one node of the cluster.
  * <p>
- * A stream is deleted in this order: the metadata is tombstoned (its expiration is set to the past), the pages are deleted, and the
- * metadata is deleted last, only if every page is gone. A delete that fails leaves a tombstoned stream, which the next delete finishes.
+ * A stream is deleted in this order: the metadata is tombstoned (its expiration is set to the epoch), the pages are deleted, and the
+ * metadata is deleted last, only if every page is gone. A delete that fails leaves an expired stream: another delete answers {@code false}
+ * and does nothing, and a reaper of expired streams removes what is left.
  */
 public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
 
@@ -665,7 +666,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             )
         );
         assertThat(e.getCause(), sameInstance(pageFailure));
-        assertThat("the stream is kept for a retry", metadata(id), notNullValue());
+        assertThat("the stream is kept, tombstoned, for the reaper", metadata(id), notNullValue());
         assertThat("the metadata is deleted only when all pages are", failingPages.deletes(), hasSize(0));
         assertThat("no bulk after the one that failed", failingPages.bulks(), hasSize(failedBulk + 1));
         for (int seq = 0; seq < pages; seq++) {
@@ -702,7 +703,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         );
         assertThat(e.getCause(), sameInstance(bulkFailure));
         assertThat(e.getSuppressed(), emptyArray());
-        assertThat("the stream is kept for a retry", metadata(id), notNullValue());
+        assertThat("the stream is kept, tombstoned, for the reaper", metadata(id), notNullValue());
         assertThat("the metadata is deleted only when all pages are", failingBulk.deletes(), hasSize(0));
         assertThat("no bulk after the one that failed", failingBulk.bulks(), hasSize(failedBulk + 1));
         for (int seq = 0; seq < pages; seq++) {

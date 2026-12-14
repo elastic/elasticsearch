@@ -408,7 +408,8 @@ public final class MlAutoscalingResourceTracker {
                 waitingJobs,
                 activeMlNodes,
                 mlNodes,
-                nodeLoadOf
+                nodeLoadOf,
+                autoscalingContext.modelAssignments
             );
         }
         long removeNodeMemoryInBytes = removeNode ? perNodeMemoryInBytes : 0;
@@ -439,15 +440,41 @@ public final class MlAutoscalingResourceTracker {
         List<WaitingJob> waitingJobs,
         List<DiscoveryNode> activeMlNodes,
         List<DiscoveryNode> mlNodes,
-        Function<DiscoveryNode, NodeLoad> nodeLoadOf
+        Function<DiscoveryNode, NodeLoad> nodeLoadOf,
+        Map<String, TrainedModelAssignment> modelAssignments
     ) {
         try {
-            OptionalInt strandedMinNodes = StrandedJobProbe.minNodes(waitingJobs, activeMlNodes, mlNodes, nodeLoadOf);
+            OptionalInt strandedMinNodes = StrandedJobProbe.minNodes(
+                waitingJobs,
+                activeMlNodes,
+                mlNodes,
+                nodeLoadOf,
+                inferenceMemoryChargedTwice(modelAssignments, mlNodes)
+            );
             Decision observed = new Decision(Math.max(legacy.minNodes(), strandedMinNodes.orElse(0)), legacy.removeNode());
             fragmentationAwareScaling.report(legacy, observed, waitingJobs.size(), activeMlNodes.size());
         } catch (RuntimeException e) {
             fragmentationAwareScaling.reportFailure(e);
         }
+    }
+
+    /**
+     * The memory that the node loads charge for trained model deployments beyond the legacy count.
+     * The loads charge a deployment's estimated memory on every node it is routed to with a memory-consuming state;
+     * the legacy accounting above counts it once.
+     */
+    static long inferenceMemoryChargedTwice(Map<String, TrainedModelAssignment> modelAssignments, List<DiscoveryNode> mlNodes) {
+        long charged = 0;
+        for (TrainedModelAssignment assignment : modelAssignments.values()) {
+            long chargedNodes = mlNodes.stream()
+                .map(node -> assignment.getNodeRoutingTable().get(node.getId()))
+                .filter(route -> route != null && route.getState().consumesMemory())
+                .count();
+            if (chargedNodes > 1) {
+                charged += (chargedNodes - 1) * assignment.getTaskParams().estimateMemoryUsageBytes();
+            }
+        }
+        return charged;
     }
 
     private static WaitingJob anomalyDetectionWaitingJob(PersistentTasksCustomMetadata.PersistentTask<?> task, long jobMemory) {

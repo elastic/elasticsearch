@@ -34,12 +34,16 @@ final class StrandedJobProbe {
      * but no compatible active node has a free slot and enough free memory for it,
      * while the free memory of all ML nodes covers every waiting job.
      * Returns empty if nothing is stranded or if the loads cannot be trusted.
+     *
+     * @param inferenceMemoryChargedTwice memory that the loads charge for a trained model deployment beyond what legacy autoscaling
+     *                                    counts: the loads charge it on every node of the deployment, legacy counts it once
      */
     static OptionalInt minNodes(
         List<WaitingJob> waitingJobs,
         List<DiscoveryNode> activeNodes,
         List<DiscoveryNode> tierNodes,
-        Function<DiscoveryNode, NodeLoad> loadOf
+        Function<DiscoveryNode, NodeLoad> loadOf,
+        long inferenceMemoryChargedTwice
     ) {
         if (waitingJobs.isEmpty() || activeNodes.isEmpty()) {
             return OptionalInt.empty();
@@ -49,7 +53,8 @@ final class StrandedJobProbe {
             return OptionalInt.empty();
         }
         // Legacy autoscaling already adds capacity when the whole tier cannot hold the waiting jobs.
-        long tierFreeMemory = tierNodes.stream().mapToLong(n -> loadOf.apply(n).getFreeMemoryExcludingPerNodeOverhead()).sum();
+        long tierFreeMemory = tierNodes.stream().mapToLong(n -> loadOf.apply(n).getFreeMemoryExcludingPerNodeOverhead()).sum()
+            + inferenceMemoryChargedTwice;
         if (tierFreeMemory < waitingJobs.stream().mapToLong(WaitingJob::memoryBytes).sum()) {
             return OptionalInt.empty();
         }

@@ -46,11 +46,20 @@ public class StrandedJobProbeTests extends ESTestCase {
     }
 
     private static OptionalInt minNodes(Function<DiscoveryNode, String> filter, Map<DiscoveryNode, NodeLoad> loads) {
+        return minNodes(filter, loads, 0L);
+    }
+
+    private static OptionalInt minNodes(
+        Function<DiscoveryNode, String> filter,
+        Map<DiscoveryNode, NodeLoad> loads,
+        long inferenceMemoryChargedTwice
+    ) {
         return StrandedJobProbe.minNodes(
             List.of(new WaitingJob(JOB_MEMORY, filter)),
             List.copyOf(loads.keySet()),
             List.copyOf(loads.keySet()),
-            n -> loads.get(n)
+            n -> loads.get(n),
+            inferenceMemoryChargedTwice
         );
     }
 
@@ -106,8 +115,23 @@ public class StrandedJobProbeTests extends ESTestCase {
 
     public void testNoActiveNodeShouldGiveNoFloor() {
         assertThat(
-            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), List.of(), n -> null),
+            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), List.of(), n -> null, 0L),
             equalTo(OptionalInt.empty())
         );
+    }
+
+    public void testInferenceDeploymentOnEveryNodeShouldNotHideAStrandedJob() {
+        // One deployment of 700 MB is routed to both nodes. The loads charge it twice, so the tier looks too full for the job,
+        // while legacy autoscaling counts it once and sees room.
+        long deployment = NODE_MEMORY * 7 / 10;
+        var loads = Map.of(NODE_0, inferenceNode(NODE_0, deployment).build(), NODE_1, inferenceNode(NODE_1, deployment).build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.empty()));
+        assertThat(minNodes(n -> null, loads, deployment), equalTo(OptionalInt.of(3)));
+    }
+
+    private static NodeLoad.Builder inferenceNode(DiscoveryNode node, long deploymentMemory) {
+        return emptyNode(node, NODE_MEMORY).incAssignedNativeCodeOverheadMemory(OVERHEAD)
+            .incNumAssignedNativeInferenceModels()
+            .incAssignedNativeInferenceMemory(deploymentMemory);
     }
 }

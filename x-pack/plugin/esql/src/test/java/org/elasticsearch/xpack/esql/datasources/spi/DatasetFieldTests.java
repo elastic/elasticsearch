@@ -18,6 +18,7 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class DatasetFieldTests extends ESTestCase {
 
@@ -72,6 +73,32 @@ public class DatasetFieldTests extends ESTestCase {
             () -> new DatasetField("items", DataType.OBJECT, true, nullKey)
         );
         assertThat(nullKeyError.getMessage(), equalTo("field [items] has child [qty] keyed as [null]"));
+    }
+
+    /**
+     * A child keyed by a {@code String} equal to its name but not the same object is stored under its own name, so the
+     * map holds no second copy of the text and the heap estimates, which count names only, match what is held.
+     */
+    public void testChildrenAreKeyedByTheirOwnName() {
+        DatasetField sku = DatasetField.value("sku", DataType.KEYWORD, true);
+        DatasetField qty = DatasetField.value("qty", DataType.LONG, true);
+        Map<String, DatasetField> separateKeys = new LinkedHashMap<>();
+        separateKeys.put(new StringBuilder("sku").toString(), sku);
+        separateKeys.put(new StringBuilder("qty").toString(), qty);
+        for (Map.Entry<String, DatasetField> given : separateKeys.entrySet()) {
+            assertThat(given.getKey(), not(sameInstance(given.getValue().name())));
+        }
+
+        DatasetField items = new DatasetField("items", DataType.OBJECT, true, separateKeys);
+        for (Map.Entry<String, DatasetField> child : items.children().entrySet()) {
+            assertThat(child.getKey(), sameInstance(child.getValue().name()));
+        }
+        DatasetField canonical = new DatasetField("items", DataType.OBJECT, true, Map.of(sku.name(), sku, qty.name(), qty));
+        assertThat(items, equalTo(canonical));
+        assertThat(HeapEstimates.fieldBytes(items), equalTo(HeapEstimates.fieldBytes(canonical)));
+        assertThat(HeapEstimates.columnBytes(items), equalTo(HeapEstimates.columnBytes(canonical)));
+        // A map already keyed by the names is kept as it is.
+        assertThat(items.withName("line_items").children(), sameInstance(items.children()));
     }
 
     /** {@code withName} renames the field and keeps its type, nullability and children. */

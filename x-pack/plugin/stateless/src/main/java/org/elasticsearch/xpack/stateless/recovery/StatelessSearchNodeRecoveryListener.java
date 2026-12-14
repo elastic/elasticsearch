@@ -17,13 +17,16 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.blobstore.BlobContainer;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -93,6 +96,16 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
     public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
         assert indexShard.routingEntry().isSearchable();
         beforeSearchShardRecovery(indexShard, listener);
+    }
+
+    /// Called after the shard moved to `CLOSED`. Ends the wait of its recovery on warming, if any, so that the recovery releases its
+    /// reference to the store, and with it the shard lock, instead of holding them until warming completes or times out.
+    @Override
+    public void afterIndexShardClosing(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        if (indexShard != null) {
+            assert indexShard.state() == IndexShardState.CLOSED : "expected closed shard state but is: " + indexShard.state();
+            warmingService.onShardClosing(indexShard);
+        }
     }
 
     private void beforeSearchShardRecovery(final IndexShard indexShard, final ActionListener<Void> listener) {

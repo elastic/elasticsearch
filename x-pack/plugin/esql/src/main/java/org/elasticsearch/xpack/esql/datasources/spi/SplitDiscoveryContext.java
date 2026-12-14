@@ -89,7 +89,10 @@ public record SplitDiscoveryContext(
     // Token and counters for the next listing page. Null on the first page and on the eager path.
     @Nullable ListingResume resume,
     // True when this call should list one page and return a resume rather than drain the iterator.
-    boolean pagedListing
+    boolean pagedListing,
+    // True when the enclosing plan carries a reducing operator (STATS, SORT/TopN, LIMIT BY). Used to
+    // distinguish paged reducers from unpushed LIMIT plans (e.g. MV_EXPAND | LIMIT).
+    boolean reducingScan
 ) {
     /**
      * As the canonical constructor, with {@link TransportVersion#current()} as the minimum transport version.
@@ -135,6 +138,7 @@ public record SplitDiscoveryContext(
             TransportVersion.current(),
             false,
             null,
+            false,
             false
         );
     }
@@ -184,6 +188,7 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             false,
             null,
+            false,
             false
         );
     }
@@ -232,6 +237,7 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             null,
+            false,
             false
         );
     }
@@ -322,7 +328,8 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            pagedListing
+            pagedListing,
+            reducingScan
         );
     }
 
@@ -348,7 +355,8 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             newResume,
-            pagedListing
+            pagedListing,
+            reducingScan
         );
     }
 
@@ -374,7 +382,34 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            newPagedListing
+            newPagedListing,
+            reducingScan
+        );
+    }
+
+    public SplitDiscoveryContext withReducingScan(boolean newReducingScan) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            newReducingScan
         );
     }
 
@@ -403,7 +438,8 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            pagedListing
+            pagedListing,
+            reducingScan
         );
     }
 

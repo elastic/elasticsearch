@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -49,10 +50,10 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
@@ -175,23 +176,31 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     /**
      * The top-level conjuncts of the predicate that read only child fields, for Lucene to match within each child document. A
-     * conjunct that reads anything else, or a child that a cast reads per index, is left out.
+     * conjunct that reads anything else, or a child that a cast reads per index, is left out. An input that is not a field, as a
+     * coordinator that binds the children as references sends it, is matched as the field of the child's name.
      */
     public ChildConjuncts childConjuncts() {
-        Set<NameId> fields = new HashSet<>();
-        for (Attribute input : inputs) {
-            if (input instanceof FieldAttribute && EsPhysicalOperationProviders.findUnionTypes(input) == null) {
-                fields.add(input.id());
+        Map<NameId, FieldAttribute> fields = new HashMap<>();
+        for (int i = 0; i < inputs.size(); i++) {
+            Attribute input = inputs.get(i);
+            if (EsPhysicalOperationProviders.findUnionTypes(input) != null) {
+                continue;
             }
+            fields.put(input.id(), input instanceof FieldAttribute field ? field : childField(input, path + "." + relativePaths.get(i)));
         }
         List<Expression> all = Predicates.splitAnd(body);
         List<Expression> conjuncts = new ArrayList<>();
         for (Expression conjunct : all) {
-            if (conjunct.references().stream().allMatch(attribute -> fields.contains(attribute.id()))) {
-                conjuncts.add(conjunct);
+            if (conjunct.references().stream().allMatch(attribute -> fields.containsKey(attribute.id()))) {
+                conjuncts.add(conjunct.transformUp(Attribute.class, attribute -> fields.get(attribute.id())));
             }
         }
         return new ChildConjuncts(conjuncts, conjuncts.size() == all.size());
+    }
+
+    private static FieldAttribute childField(Attribute input, String name) {
+        EsField field = new EsField(name, input.dataType(), Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        return new FieldAttribute(input.source(), name, field);
     }
 
     @Override
@@ -297,7 +306,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     /**
      * A full-text function of the body runs its query on the child documents, which a runtime field under the nested path is not
-     * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing.
+     * computed for: it is computed from the parent document. Searching one is refused rather than matching nothing. Analysis refuses
+     * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {

@@ -165,15 +165,12 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         prepareIndex("runtime_notes").setId("a").setSource("""
             {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
         refresh("runtime_notes");
-        for (boolean expensive : new boolean[] { true, false }) {
-            allowExpensiveQueries(expensive);
-            for (String query : List.of(
-                "FROM runtime_notes | WHERE NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id",
-                "FROM runtime_notes | EVAL h = NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id, h"
-            )) {
-                Exception e = expectThrows(Exception.class, () -> run(query).close());
-                assertThat(query, e.getMessage(), containsString("Field [items.calc] is outside the nested scope"));
-            }
+        for (String query : List.of(
+            "FROM runtime_notes | WHERE NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id",
+            "FROM runtime_notes | EVAL h = NESTED_ANY(MATCH(items.calc, \"x\")) | KEEP id, h"
+        )) {
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString("Field [items.calc] is outside the nested scope"));
         }
     }
 

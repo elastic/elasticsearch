@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -50,7 +51,9 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
@@ -257,32 +260,15 @@ public class NestedPredicateTests extends ESTestCase {
         assertThat(field.positionIncrementGap(), is(50));
     }
 
-    public void testAConjunctOverAnInputThatIsNotAFieldIsLeftOut() {
-        NestedPredicate predicate = analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10");
-        Attribute sku = predicate.inputs().getFirst();
-        ReferenceAttribute reference = new ReferenceAttribute(
-            sku.source(),
-            null,
-            sku.name(),
-            sku.dataType(),
-            sku.nullable(),
-            sku.id(),
-            false
-        );
-        NestedPredicate overAReference = new NestedPredicate(
-            predicate.source(),
-            predicate.path(),
-            predicate.body().transformUp(Attribute.class, attribute -> reference),
-            List.of(reference),
-            predicate.relativePaths(),
-            null,
-            predicate.configuration()
-        );
+    public void testAConjunctOverAReferenceInputIsKeptOverTheChildField() {
+        NestedPredicate predicate = boundOverReferences(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10"));
 
-        NestedPredicate.ChildConjuncts childConjuncts = overAReference.childConjuncts();
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
 
-        assertThat(childConjuncts.complete(), is(false));
-        assertThat(childConjuncts.conjuncts(), is(empty()));
+        assertThat(childConjuncts.complete(), is(true));
+        assertThat(childConjuncts.conjuncts(), hasSize(1));
+        FieldAttribute sku = as(childConjuncts.conjuncts().getFirst().references().iterator().next(), FieldAttribute.class);
+        assertThat(sku.fieldName().string(), equalTo("items.sku"));
     }
 
     public void testOnlyTopLevelConjunctsAreSplit() {
@@ -414,6 +400,26 @@ public class NestedPredicateTests extends ESTestCase {
                 return PlannerSettings.DEFAULTS;
             }
         };
+    }
+
+    /** {@code predicate} with its inputs bound as {@link ReferenceAttribute}s, as a coordinator without fields in the body binds them. */
+    public static NestedPredicate boundOverReferences(NestedPredicate predicate) {
+        Map<NameId, Attribute> references = new HashMap<>();
+        for (Attribute input : predicate.inputs()) {
+            references.put(
+                input.id(),
+                new ReferenceAttribute(input.source(), null, input.name(), input.dataType(), input.nullable(), input.id(), false)
+            );
+        }
+        return new NestedPredicate(
+            predicate.source(),
+            predicate.path(),
+            predicate.body().transformUp(Attribute.class, attribute -> references.getOrDefault(attribute.id(), attribute)),
+            predicate.inputs().stream().map(input -> references.get(input.id())).toList(),
+            predicate.relativePaths(),
+            null,
+            predicate.configuration()
+        );
     }
 
     public static NestedPredicate withParentFieldConjunct(NestedPredicate predicate) {

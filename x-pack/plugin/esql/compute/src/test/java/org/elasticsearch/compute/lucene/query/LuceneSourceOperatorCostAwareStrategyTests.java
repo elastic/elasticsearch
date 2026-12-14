@@ -140,16 +140,20 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
     }
 
     public void testStatsPointRangePicksDoc() throws IOException {
-        // A point clause is not costly for a no-limit scan, so DOC spreads the matches of a window over the drivers.
+        // A point range is not costly for a no-limit scan, so DOC spreads the matches of a window over the drivers.
         Query range = LongPoint.newRangeQuery("pt", 0, NUM_DOCS / 2);
         assertCostlyAfterRewrite(range);
         assertThat(pick(range, NO_LIMIT), equalTo(DOC));
     }
 
-    public void testStatsPointSetPicksDoc() throws IOException {
+    public void testStatsPointSetPicksSegment() throws IOException {
+        // Each DOC slice would build the set over the whole segment again, and the cost estimate of a set spread over
+        // the tree is high even when few docs match, so a point set keeps SEGMENT like a multi-term clause.
         Query set = LongPoint.newSetQuery("pt", LongStream.range(0, NUM_DOCS / 2).toArray());
         assertCostlyAfterRewrite(set);
-        assertThat(pick(set, NO_LIMIT), equalTo(DOC));
+        assertThat(pick(set, NO_LIMIT), equalTo(SEGMENT));
+        Query absent = LongPoint.newSetQuery("pt", NUM_DOCS + 1, NUM_DOCS + 3, NUM_DOCS + 5);
+        assertThat(pick(absent, NO_LIMIT), equalTo(SEGMENT));
     }
 
     public void testStatsPointRangeBelowCostThresholdPicksSegment() throws IOException {
@@ -187,6 +191,15 @@ public class LuceneSourceOperatorCostAwareStrategyTests extends ESTestCase {
             // The cost threshold still applies.
             assertThat(pick(reader, query, NO_LIMIT, 10 * NUM_DOCS), equalTo(SEGMENT));
         }
+    }
+
+    public void testStatsNegatedPointSetPicksSegment() throws IOException {
+        // A point set under MUST_NOT is still built over the whole segment in every DOC slice.
+        Query query = new BooleanQuery.Builder().add(
+            SortedNumericDocValuesField.newSlowRangeQuery("dv", 0, NUM_DOCS / 2),
+            BooleanClause.Occur.FILTER
+        ).add(LongPoint.newSetQuery("pt", LongStream.range(0, NUM_DOCS / 2).toArray()), BooleanClause.Occur.MUST_NOT).build();
+        assertThat(pick(query, NO_LIMIT), equalTo(SEGMENT));
     }
 
     public void testStatsNegatedMultiTermClausePicksSegment() throws IOException {

@@ -226,22 +226,23 @@ public class LuceneSourceOperator extends LuceneOperator {
         }
 
         /**
-         * The no-limit branch of {@link #autoStrategy(long)}: the {@link #autoPartitioning} rule, except that a point clause
-         * (a range on a date or number, a point set) is not costly, whether required or under {@code MUST_NOT}. SEGMENT never
-         * cuts a segment and sizes slices by segment docs, not matching docs, so a time window over recent data lands on few
+         * The no-limit branch of {@link #autoStrategy(long)}: the {@link #autoPartitioning} rule, except that a point range
+         * (a range on a date or number) is not costly, whether required or under {@code MUST_NOT}. SEGMENT never cuts a
+         * segment and sizes slices by segment docs, not matching docs, so a time window over recent data lands on few
          * drivers. DOC walks the point tree again in each slice, but Lucene answers a segment that lies inside the range with
-         * a match-all scorer, and DOC measured 1.2x to 1.9x the CPU of SEGMENT with narrow rows. A costly multi-term clause
-         * (terms, wildcard) still keeps SEGMENT, as each DOC slice would enumerate its terms again.
+         * a match-all scorer, and DOC measured 1.2x to 1.9x the CPU of SEGMENT with narrow rows.
+         * <p>
+         * A point set (an {@code IN} list on a number) and a costly multi-term clause (terms, wildcard) still keep SEGMENT:
+         * each DOC slice would build their set over the whole segment again. The cost estimate of a sparse point set is
+         * also coarse, and clears {@code minCostForDoc} with few or no matches: 1,000 spread values on 4M docs took DOC and
+         * 20x the CPU of SEGMENT.
          */
         private static PartitioningStrategy unlimitedScanAutoStrategy(ShardContext ctx, Query query, long minCostForDoc) {
-            return autoPartitioning(
-                ctx,
-                query,
-                DOC,
-                minCostForDoc,
-                SEGMENT,
-                containsClause(query, CostlyMultiTermQueries::isCostlyMultiTermQuery)
-            );
+            return autoPartitioning(ctx, query, DOC, minCostForDoc, SEGMENT, containsClause(query, Factory::buildsSetPerSlice));
+        }
+
+        private static boolean buildsSetPerSlice(Query query) {
+            return CostlyMultiTermQueries.isCostlyMultiTermQuery(query) || query instanceof PointInSetQuery;
         }
 
         private static PartitioningStrategy limitedScanAutoStrategy(ShardContext ctx, Query query, long minCostForDoc) {

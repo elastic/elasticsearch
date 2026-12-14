@@ -1503,8 +1503,8 @@ public class RestEsqlIT extends RestEsqlTestCase {
     }
 
     /**
-     * A point clause is not costly for a no-limit scan, so the cost threshold decides, also for a point range under
-     * {@code NOT}. A wildcard keeps {@code SEGMENT}, as each {@code DOC} slice would enumerate its terms.
+     * A point range is not costly for a no-limit scan, so the cost threshold decides, also for a range under {@code NOT}.
+     * A point set ({@code IN}) and a wildcard keep {@code SEGMENT}, as each {@code DOC} slice would build their set again.
      */
     public void testAutoPartitioningPointClauses() throws IOException {
         indexTimestampData(1);
@@ -1526,6 +1526,10 @@ public class RestEsqlIT extends RestEsqlTestCase {
 
         String wildcard = fromIndex() + " | WHERE value >= 100 AND value < 900 AND test.keyword LIKE \"value*\" | STATS AVG(value)";
         assertLuceneSourceStrategy(runWithLuceneSourceProfile(wildcard, 10, null), "SEGMENT");
+
+        // A point set stays on SEGMENT even when its estimated cost clears the threshold.
+        String in = fromIndex() + " | WHERE value IN (100, 200, 300, 400, 500) | STATS AVG(value)";
+        assertLuceneSourceStrategy(runWithLuceneSourceProfile(in, 10, null), "SEGMENT");
     }
 
     private Map<String, Object> runWithLuceneSourceProfile(

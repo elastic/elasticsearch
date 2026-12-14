@@ -263,6 +263,7 @@ public class RestEsqlStreamQueryAction extends BaseRestHandler {
                 esqlRequest,
                 restListener.resultStreamListener(),
                 request.paramAsBoolean(EsqlQueryResponse.DROP_NULL_COLUMNS_OPTION, false),
+                options.store() == StreamOptions.Store.NONE,
                 restListener::setPreHeaderFailureFooter
             );
             if (options.store() == StreamOptions.Store.NONE) {

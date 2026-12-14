@@ -73,6 +73,34 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         }
     }
 
+    public void testMultiPageListingWithNamePrefixForwardsPrefixAndTokens() throws IOException {
+        int pageCount = randomIntBetween(2, 6);
+        List<ListObjectsV2Response> pages = new ArrayList<>();
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < pageCount; i++) {
+            expected.add("01_" + i + ".csv");
+            pages.add(
+                i == pageCount - 1 ? lastPage(List.of("data/01_" + i + ".csv")) : page(List.of("data/01_" + i + ".csv"), "token-" + (i + 1))
+            );
+        }
+        S3Client client = clientReturning(pages);
+        S3StorageProvider provider = S3StorageProvider.forTesting(client, null);
+        List<String> names = new ArrayList<>();
+        try (StorageIterator iterator = provider.listObjects(PREFIX, "01", true)) {
+            while (iterator.hasNext()) {
+                names.add(iterator.next().path().objectName());
+            }
+        }
+        assertEquals(expected, names);
+
+        ArgumentCaptor<ListObjectsV2Request> requests = ArgumentCaptor.forClass(ListObjectsV2Request.class);
+        verify(client, times(pageCount)).listObjectsV2(requests.capture());
+        for (int i = 0; i < pageCount; i++) {
+            assertEquals("data/01", requests.getAllValues().get(i).prefix());
+            assertEquals(i == 0 ? null : "token-" + i, requests.getAllValues().get(i).continuationToken());
+        }
+    }
+
     public void testEmptyTruncatedPageMidListingDoesNotEndListing() throws IOException {
         int emptyPages = randomIntBetween(1, 5);
         List<ListObjectsV2Response> pages = new ArrayList<>();

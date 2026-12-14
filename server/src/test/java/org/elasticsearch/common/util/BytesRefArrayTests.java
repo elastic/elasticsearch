@@ -34,8 +34,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 public class BytesRefArrayTests extends ESTestCase {
 
@@ -844,6 +847,72 @@ public class BytesRefArrayTests extends ESTestCase {
         expectThrows(NullPointerException.class, () -> array.get(id, scratch));
         BytesRef newValue = new BytesRef(randomByteArrayOfLength(fixedLength ? 10 : between(1, 20)));
         expectThrows(NullPointerException.class, () -> array.append(newValue));
+    }
+
+    /**
+     * The first byte page grows as a small array and switches to a full recycled page only once the grown size reaches
+     * half a page, so a column with a small payload is not accounted as a full page.
+     */
+    public void testBytesFirstPagePromotionBoundary() {
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), 0)) {
+            int len = between(HALF_PAGE_SIZE * 3 / 4, SMALL_FIRST_PAGE_MAX_PAYLOAD);
+            bytes.append(randomByteArrayOfLength(len), 0, len);
+            assertThat(bytes.pages[0].length, greaterThanOrEqualTo(len));
+            assertThat(bytes.pages[0].length, lessThan(HALF_PAGE_SIZE));
+        }
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), 0)) {
+            int len = between(HALF_PAGE_SIZE, PageCacheRecycler.PAGE_SIZE_IN_BYTES);
+            bytes.append(randomByteArrayOfLength(len), 0, len);
+            assertThat(bytes.pages[0].length, equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+        }
+        // Short values appended one at a time, as when reading a text column, cross the boundary through many small grows.
+        try (BytesRefArray.Bytes bytes = new BytesRefArray.Bytes(mockBigArrays(), between(0, 64))) {
+            BytesRefBuilder expected = new BytesRefBuilder();
+            while (bytes.size() <= PageCacheRecycler.PAGE_SIZE_IN_BYTES + 1024) {
+                byte[] value = randomByteArrayOfLength(between(1, 30));
+                bytes.append(value, 0, value.length);
+                expected.append(value, 0, value.length);
+                assertFirstPageSize(bytes.size(), bytes.pages[0].length);
+            }
+            assertThat(bytes.get(0, expected.length(), new BytesRef()), equalTo(expected.get()));
+        }
+    }
+
+    /**
+     * Same as {@link #testBytesFirstPagePromotionBoundary} for the first page of int offsets.
+     */
+    public void testIntOffsetsFirstPagePromotionBoundary() {
+        try (BytesRefArray.IntOffsets offsets = new BytesRefArray.IntOffsets(mockBigArrays(), between(1, 16))) {
+            int count = PageCacheRecycler.INT_PAGE_SIZE + between(1, 1024);
+            for (int i = 0; i < count; i++) {
+                offsets.append(i);
+                assertFirstPageSize(offsets.size() * Integer.BYTES, offsets.pages[0].length);
+            }
+            for (int i = 0; i < count; i++) {
+                assertThat(offsets.get(i), equalTo(i));
+            }
+        }
+    }
+
+    private static final int HALF_PAGE_SIZE = PageCacheRecycler.PAGE_SIZE_IN_BYTES / 2;
+    /**
+     * Growing the first page adds up to an eighth of headroom, so a payload up to 7/8 of a half page must still fit in a
+     * small array. Between this and {@link #HALF_PAGE_SIZE} the headroom alone may reach half a page and promote.
+     */
+    private static final int SMALL_FIRST_PAGE_MAX_PAYLOAD = HALF_PAGE_SIZE * 7 / 8;
+
+    private static void assertFirstPageSize(long payloadBytes, int firstPageLength) {
+        if (payloadBytes <= SMALL_FIRST_PAGE_MAX_PAYLOAD) {
+            assertThat("payload " + payloadBytes, firstPageLength, lessThan(HALF_PAGE_SIZE));
+        } else if (payloadBytes >= HALF_PAGE_SIZE) {
+            assertThat("payload " + payloadBytes, firstPageLength, equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES));
+        } else {
+            assertThat(
+                "payload " + payloadBytes,
+                firstPageLength,
+                either(lessThan(HALF_PAGE_SIZE)).or(equalTo(PageCacheRecycler.PAGE_SIZE_IN_BYTES))
+            );
+        }
     }
 
     private static BigArrays mockBigArrays() {

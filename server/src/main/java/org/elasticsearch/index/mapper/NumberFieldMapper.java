@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.mapper;
 
+import com.carrotsearch.hppc.IntArrayList;
+
 import org.apache.lucene.document.DoubleField;
 import org.apache.lucene.document.DoublePoint;
 import org.apache.lucene.document.Field;
@@ -53,6 +55,7 @@ import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.MalformedSink;
 import org.elasticsearch.escf.NumberColumnTransform;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -95,6 +98,7 @@ import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParser.Token;
@@ -386,8 +390,11 @@ public class NumberFieldMapper extends FieldMapper {
                 assert indexed.get() : "[index_terms] requires [index] to be true";
                 return IndexType.terms(indexed.get(), docValuesParameters.get().enabled());
             }
-            // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
-            if (indexed.get() == false && docValuesParameters.get().enabled() && diskFormat != DocValuesDiskFormat.BINARY) {
+            if (indexed.get() == false && docValuesParameters.get().enabled()) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    // Binary doc values can't carry a doc values skipper; the ColumNAR codec keeps a skip index of its own.
+                    return IndexType.columnSkipIndex();
+                }
                 if (useTimeSeriesDocValuesSkippers(indexSettings, dimension.get())) {
                     return IndexType.skippers();
                 }
@@ -2703,9 +2710,11 @@ public class NumberFieldMapper extends FieldMapper {
             if (hasDocValues() && (blContext.fieldExtractPreference() != FieldExtractPreference.STORED || isSyntheticSource)) {
                 BlockLoaderFunctionConfig cfg = blContext.blockLoaderFunctionConfig();
                 if (diskFormat == DocValuesDiskFormat.BINARY) {
-                    // supportsBlockLoaderConfig refuses every function for these fields, so none is asked for.
-                    assert cfg == null : "no function is fused into a ColumNAR numeric block loader";
-                    return columnar.blockLoader(name());
+                    if (cfg == null) {
+                        return columnar.blockLoader(name(), null);
+                    }
+                    assert cfg.function() == BlockLoaderFunctionConfig.Function.ROUND_TO : cfg;
+                    return columnar.blockLoader(name(), ((BlockLoaderFunctionConfig.RoundToLongs) cfg).points());
                 }
                 if (cfg == null) {
                     return type.blockLoaderFromDocValues(name(), readInArrayOrder);
@@ -2739,11 +2748,10 @@ public class NumberFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            // TODO: fuse functions into ColumNAR numeric block loaders.
-            if (diskFormat == DocValuesDiskFormat.BINARY) {
-                return false;
-            }
             if (hasDocValues() && (preference != FieldExtractPreference.STORED || isSyntheticSource)) {
+                if (diskFormat == DocValuesDiskFormat.BINARY) {
+                    return config.function() == BlockLoaderFunctionConfig.Function.ROUND_TO && indexType.hasSkipIndex();
+                }
                 return switch (config.function()) {
                     case AMD_MIN, AMD_MAX, AMD_SUM, AMD_COUNT, AMD_DEFAULT, MV_MAX, MV_MIN -> true;
                     case ROUND_TO -> type == NumberType.LONG && indexType.hasDocValuesSkipper();
@@ -3006,9 +3014,8 @@ public class NumberFieldMapper extends FieldMapper {
     private static final IndexableFieldType DOUBLE_STORED_ONLY_FIELD_TYPE = new StoredField("_sentinel", 0.0).fieldType();
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
-        // ignore_malformed is not enforced by mapColumnBatch — it only matters for documents the
-        // columnar path already refuses, and refusing late falls back to the row path.
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        // mapColumnBatch applies ignore_malformed to scalar values; arrays, unions and fields with offsets fall back to the row path.
         return switch (fieldType.diskFormat) {
             case NONE -> false;
             case SORTED_NUMERIC -> indexTerms == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
@@ -3037,15 +3044,28 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        EscfColumnData outData = NumberColumnTransform.toSortableLongColumn(
-            source,
-            type,
-            coerce(),
-            ctx.recycler(),
-            nullSortableLong,
-            recordsOffsets,
-            ctx::addResource
-        );
+        MalformedSink malformedDocs = null;
+        EscfColumnData outData;
+        try (BatchMalformedValues malformed = ignoreMalformed() ? ctx.malformedValues(this, isSyntheticSource) : null) {
+            // Without a sink the first malformed value throws, so the batch falls back to the row path: with ignore_malformed off,
+            // or when the field or index layout cannot record malformed values in a batch. The converter ignores the sink for arrays.
+            if (malformed != null && malformed.handled()) {
+                malformedDocs = new MalformedSink();
+            }
+            outData = NumberColumnTransform.toSortableLongColumn(
+                source,
+                type,
+                coerce(),
+                ctx.recycler(),
+                nullSortableLong,
+                recordsOffsets,
+                ctx::addResource,
+                malformedDocs
+            );
+            if (malformedDocs != null && malformedDocs.isEmpty() == false) {
+                recordMalformed(malformed, source, malformedDocs.docs());
+            }
+        }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
             : "ARRAY source produced " + EscfColumnKind.name(outData.kind());
         if (fieldType().indexType().hasDocValuesSkipper()) {
@@ -3080,7 +3100,9 @@ public class NumberFieldMapper extends FieldMapper {
                     ctx.recycler(),
                     nullValue != null ? NumberType.FLOAT.toSortableLong(nullValue) : null,
                     false,
-                    ctx::addResource
+                    ctx::addResource,
+                    // A value malformed for half_float is skipped for the stored float too, though a float would accept it.
+                    malformedDocs == null || malformedDocs.isEmpty() ? null : MalformedSink.skipping(malformedDocs.docs())
                 );
                 ctx.addColumn(
                     LuceneLongColumn.of(halfFloatStoredData, fieldType().name(), FLOAT_STORED_ONLY_FIELD_TYPE, LongColumn.NumericKind.FLOAT)
@@ -3100,6 +3122,46 @@ public class NumberFieldMapper extends FieldMapper {
                 ctx.addColumn(offsets);
             }
         }
+    }
+
+    /**
+     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the fallback row path does,
+     * which keeps the type of the value in the row: a floating point number is a double for every number type, even where the
+     * mapper reads it as a float, so that the value stays exact.
+     */
+    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
+        for (int i = 0; i < malformedDocs.size(); i++) {
+            final int doc = malformedDocs.get(i);
+            final BytesRef encoded = switch (source.kind()) {
+                case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
+                case EscfColumnKind.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
+                case EscfColumnKind.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+                case EscfColumnKind.UNION -> encodeMalformedUnionRow(source, doc);
+                default -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed value in a column of unsupported kind [" + EscfColumnKind.name(source.kind()) + "]"
+                );
+            };
+            malformed.record(doc, encoded);
+        }
+        malformed.emit();
+    }
+
+    private static BytesRef encodeMalformedUnionRow(EscfColumn source, int doc) {
+        final byte rowType = source.getTypeByte(doc);
+        return switch (rowType) {
+            case SourceValueType.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
+            case SourceValueType.INT -> XContentDataHelper.encodeIntegral(source.getIntValue(doc));
+            case SourceValueType.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
+            // A FLOAT is a lossless compaction of a double, so store it as the double, as BatchMalformedValues does.
+            case SourceValueType.FLOAT -> XContentDataHelper.encodeDouble(source.getFloatValue(doc));
+            case SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(source.getDoubleValue(doc));
+            // The converter only reports the rows above as malformed; any other type falls back to the row path.
+            case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.BINARY, SourceValueType.KEY_VALUE,
+                SourceValueType.FIXED_ARRAY, SourceValueType.UNION_ARRAY, SourceValueType.ABSENT -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed UNION row of unsupported type [" + SourceValueType.name(rowType) + "]"
+                );
+            default -> throw new IllegalStateException("unexpected union value type [" + SourceValueType.name(rowType) + "]");
+        };
     }
 
     private static IndexableFieldType storedOnlyFieldType(NumberType type) {

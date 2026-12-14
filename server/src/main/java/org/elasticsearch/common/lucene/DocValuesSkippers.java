@@ -13,7 +13,9 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.columnar.numeric.NumericColumnSource;
 
 import java.io.IOException;
@@ -40,5 +42,37 @@ public final class DocValuesSkippers {
         }
         BinaryDocValues values = reader.getBinaryDocValues(field);
         return values instanceof NumericColumnSource column ? column.skipper() : null;
+    }
+
+    /** {@link DocValuesSkipper#globalMinValue} over the skippers that {@link #get} finds. */
+    public static long globalMinValue(IndexReader reader, String field) throws IOException {
+        long min = Long.MAX_VALUE;
+        for (LeafReaderContext leaf : reader.leaves()) {
+            if (leaf.reader().getFieldInfos().fieldInfo(field) == null) {
+                continue;
+            }
+            DocValuesSkipper skipper = get(leaf.reader(), field);
+            if (skipper == null) {
+                return Long.MIN_VALUE;
+            }
+            min = Math.min(min, skipper.minValue());
+        }
+        return min;
+    }
+
+    /** {@link DocValuesSkipper#globalMaxValue} over the skippers that {@link #get} finds. */
+    public static long globalMaxValue(IndexReader reader, String field) throws IOException {
+        long max = Long.MIN_VALUE;
+        for (LeafReaderContext leaf : reader.leaves()) {
+            if (leaf.reader().getFieldInfos().fieldInfo(field) == null) {
+                continue;
+            }
+            DocValuesSkipper skipper = get(leaf.reader(), field);
+            if (skipper == null) {
+                return Long.MAX_VALUE;
+            }
+            max = Math.max(max, skipper.maxValue());
+        }
+        return max;
     }
 }

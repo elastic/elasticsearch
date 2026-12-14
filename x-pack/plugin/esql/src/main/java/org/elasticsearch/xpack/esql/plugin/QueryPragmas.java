@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.unit.MemorySizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -22,6 +24,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -83,6 +86,31 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting("time_series_reduce_per_index", false);
 
+    /**
+     * Target coordinator memory per {@code _tsid} split. Defaults to the greater of 100 MB and 3% of the coordinator heap.
+     */
+    public static final Setting<ByteSizeValue> TIME_SERIES_SPLIT_TARGET_MEMORY = new Setting<>(
+        "time_series_split_target_memory",
+        s -> ByteSizeValue.ofBytes(
+            Math.max(ByteSizeValue.ofMb(100).getBytes(), JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * 3L / 100)
+        ).getStringRep(),
+        s -> MemorySizeValue.parseBytesSizeValueOrHeapRatio(s, "time_series_split_target_memory"),
+        memory -> {
+            if (memory.getBytes() <= 0) {
+                throw new IllegalArgumentException("[time_series_split_target_memory] must be greater than zero");
+            }
+        }
+    );
+
+    /**
+     * Caps the number of splits for a time-series query. Defaults to 20 in snapshot builds and 1 in release builds.
+     */
+    public static final Setting<Integer> TIME_SERIES_MAX_SPLITS = Setting.intSetting(
+        "time_series_max_splits",
+        Build.current().isSnapshot() ? 20 : 1,
+        1
+    );
+
     public static final Setting<Boolean> SINGLE_NODE_OPTIMIZATIONS = Setting.boolSetting("single_node_optimizations", true);
 
     public static final Setting<ByteSizeValue> FOLD_LIMIT = Setting.memorySizeSetting("fold_limit", "5%");
@@ -120,6 +148,13 @@ public final class QueryPragmas implements Writeable {
      * Valid values: "adaptive" (default), "coordinator_only", "round_robin".
      */
     public static final Setting<String> EXTERNAL_DISTRIBUTION = Setting.simpleString("external_distribution", "adaptive");
+
+    /**
+     * Snapshot-only. When true, a reducing plan ({@code STATS}, {@code SORT}/{@code TopN},
+     * {@code LIMIT BY}) that is guaranteed to scan on the coordinator lists one page at a time
+     * instead of the whole glob. Default false; LIMIT-only paging does not need this.
+     */
+    public static final Setting<Boolean> EXTERNAL_PAGED_REDUCERS = Setting.boolSetting("external_paged_reducers", false);
 
     /**
      * Query-level override for the IN subquery hash join threshold.
@@ -283,6 +318,7 @@ public final class QueryPragmas implements Writeable {
         ROUNDTO_PUSHDOWN_THRESHOLD,
         MAX_KEYWORD_SORT_FIELDS,
         EXTERNAL_DISTRIBUTION,
+        EXTERNAL_PAGED_REDUCERS,
         IN_SUBQUERY_HASH_JOIN_THRESHOLD,
         BRANCH_PARALLEL_DEGREE,
         MAX_BRANCH_COUNT,
@@ -298,7 +334,9 @@ public final class QueryPragmas implements Writeable {
         SINGLE_NODE_OPTIMIZATIONS,
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
-        FETCH_PHASE
+        FETCH_PHASE,
+        TIME_SERIES_SPLIT_TARGET_MEMORY,
+        TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
 
     private final Settings settings;
@@ -426,6 +464,14 @@ public final class QueryPragmas implements Writeable {
         return TIME_SERIES_SINGLE_PASS.get(settings);
     }
 
+    public ByteSizeValue timeSeriesSplitTargetMemory() {
+        return TIME_SERIES_SPLIT_TARGET_MEMORY.get(settings);
+    }
+
+    public int timeSeriesMaxSplits() {
+        return TIME_SERIES_MAX_SPLITS.get(settings);
+    }
+
     /**
      * Returns the query-level value when explicitly configured, or the cluster-level value otherwise.
      */
@@ -471,6 +517,14 @@ public final class QueryPragmas implements Writeable {
 
     public String externalDistribution() {
         return EXTERNAL_DISTRIBUTION.get(settings);
+    }
+
+    /**
+     * Whether coordinator-only reducing plans should page the listing. Snapshot-only;
+     * always false in a release build even if the setting is present.
+     */
+    public boolean externalPagedReducers() {
+        return Build.current().isSnapshot() && EXTERNAL_PAGED_REDUCERS.get(settings);
     }
 
     /**

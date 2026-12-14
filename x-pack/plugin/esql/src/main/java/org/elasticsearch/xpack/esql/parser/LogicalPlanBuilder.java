@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.eql.EqlRequests;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -63,12 +64,14 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Esq
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InSubquery;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.MultiColumnInSubquery;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Option;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
@@ -121,6 +124,7 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -164,6 +168,10 @@ import static org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand.TIM
 /**
  * Translates what we get back from Antlr into the data structures the rest of the planner steps will act on.  Generally speaking, things
  * which change the grammar will need to make changes here as well.
+ * <p>
+ * When a command lets users name its output columns, those names must be checked for the reserved {@code _} prefix. This happens
+ * automatically for {@code name = ...}, but a name given in any other way, like {@code ... AS name} or inside a string, needs a
+ * call to {@link #warnIfReservedColumnName}; see there.
  */
 public class LogicalPlanBuilder extends ExpressionBuilder {
     /**
@@ -178,6 +186,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     private static final Set<String> FROM_MODE_KEYWORDS = Set.of("metadata", "with");
 
     private static final String HIGHLIGHT_PREFIX_KEYWORD = "prefix";
+    private static final String INTO_INVALID_COLLISIONS_MESSAGE = "Invalid value [{}] for option [{}] in INTO, expected one of {}";
     private static final String DENSE_VECTOR_SUFFIX_KEYWORD = "suffix";
 
     public LogicalPlanBuilder(ParsingContext context) {
@@ -218,7 +227,11 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     public EsqlStatement visitStatements(EsqlBaseParser.StatementsContext ctx) {
         List<QuerySetting> settings = new ArrayList<>();
         for (EsqlBaseParser.SetCommandContext setCommandContext : ctx.setCommand()) {
-            settings.add(visitSetCommand(setCommandContext));
+            QuerySetting setting = visitSetCommand(setCommandContext);
+            settings.add(setting);
+            if (anyParamValue() != null && setting.name().equals(QuerySettings.PARAM_ANY_VALUE.name())) {
+                applyAnyParamValueSetting(setting);
+            }
         }
 
         List<LetBinding> letBindings = new ArrayList<>(ctx.letCommand().size());
@@ -233,6 +246,25 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         LogicalPlan query = visitSingleStatement(ctx.singleStatement());
         return new EsqlStatement(query, settings, letBindings);
+    }
+
+    /**
+     * Makes a {@code SET param_any_value} the value of the statement's reserved parameter value, so the last one wins, as it does
+     * when {@link QuerySettings#resolve} folds the settings. The value can come from a parameter: parameters in {@code SET} values are
+     * never taken for the reserved value, so there is no dependency between the two.
+     * A value of another type or an empty one is left as it is: the settings validation rejects it right after the parsing.
+     */
+    private void applyAnyParamValueSetting(QuerySetting setting) {
+        // a list of strings is a keyword literal too
+        if (setting.value() instanceof Literal literal
+            && literal.dataType() == DataType.KEYWORD
+            && literal.value() != null
+            && literal.value() instanceof List<?> == false) {
+            String value = BytesRefs.toString(literal.value());
+            if (value.isEmpty() == false) {
+                anyParamValue(value);
+            }
+        }
     }
 
     @Override
@@ -332,10 +364,14 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
                 // Validate each pattern individually,
                 // as multiple invalid patterns could be combined to form a valid one
                 // see https://github.com/elastic/elasticsearch/issues/136750
+                Grok.Parser patternParser;
                 try {
-                    Grok.pattern(source, pattern);
+                    patternParser = Grok.pattern(source, pattern);
                 } catch (SyntaxException e) {
                     throw new ParsingException(source(ctx.string(i)), "Invalid GROK pattern [{}]: [{}]", pattern, e.getMessage());
+                }
+                for (Attribute extracted : patternParser.extractedFields()) {
+                    warnIfReservedColumnName(source(ctx.string(i)), extracted.name());
                 }
             }
 
@@ -410,6 +446,9 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
                 Dissect.Parser esqlDissectParser = new Dissect.Parser(pattern, appendSeparator, parser);
                 List<Attribute> keys = esqlDissectParser.keyAttributes(src);
+                for (Attribute key : keys) {
+                    warnIfReservedColumnName(source(ctx.string()), key.name());
+                }
 
                 return new Dissect(src, p, expression(ctx.primaryExpression()), esqlDissectParser, keys);
             } catch (DissectException e) {
@@ -620,13 +659,17 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             return IntoOptions.DEFAULT;
         }
         Map<String, Expression> optionExpressionsByName = new LinkedHashMap<>();
+        // Lowercased name -> name as written, so an unknown option is reported the way the user typed it
+        Map<String, String> writtenNames = new LinkedHashMap<>();
         // The entries, not the folded map: it keeps only the last value of a name, which would hide an invalid one before it
         for (EntryExpression entry : optionsExpression.entryExpressions()) {
             if (entry.key() instanceof Literal key) {
-                String name = BytesRefs.toString(key.value()).toLowerCase(Locale.ROOT);
+                String written = BytesRefs.toString(key.value());
+                String name = written.toLowerCase(Locale.ROOT);
                 if (optionExpressionsByName.put(name, entry.value()) != null) {
                     throw new ParsingException(entry.value().source(), "Duplicate option [{}] in INTO", name);
                 }
+                writtenNames.put(name, written);
             } else {
                 throw new ParsingException(entry.key().source(), "Option names must be literals in INTO");
             }
@@ -635,16 +678,22 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         boolean refresh = booleanOption(optionExpressionsByName, Option.REFRESH, IntoOptions.DEFAULT.refresh());
         boolean keepGoing = booleanOption(optionExpressionsByName, Option.KEEP_GOING, IntoOptions.DEFAULT.keepGoing());
 
+        Collisions collisions = IntoOptions.DEFAULT.collisions();
+        Expression collisionsExpr = optionExpressionsByName.remove(Option.COLLISIONS.optionName());
+        if (collisionsExpr != null) {
+            collisions = intoCollisions(collisionsExpr);
+        }
+
         if (optionExpressionsByName.isEmpty() == false) {
             throw new ParsingException(
                 source,
                 "Invalid option{} {} in INTO, expected one of {}",
                 optionExpressionsByName.size() > 1 ? "s" : "",
-                optionExpressionsByName.keySet(),
+                optionExpressionsByName.keySet().stream().map(writtenNames::get).toList(),
                 Option.NAMES
             );
         }
-        return IntoOptions.builder().refresh(refresh).keepGoing(keepGoing).build();
+        return IntoOptions.builder().refresh(refresh).keepGoing(keepGoing).collisions(collisions).build();
     }
 
     /** Removes {@code name} from {@code optionExpressionsByName}, so that whatever remains afterwards is an unknown option. */
@@ -657,6 +706,16 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             return value;
         }
         throw new ParsingException(expression.source(), "Option [{}] must be a boolean literal", option.optionName());
+    }
+
+    private static Collisions intoCollisions(Expression value) {
+        String option = Option.COLLISIONS.optionName();
+        if (value instanceof Literal lit && DataType.isString(lit.dataType()) && lit.value() != null) {
+            String text = BytesRefs.toString(lit.value());
+            return Collisions.parse(text)
+                .orElseThrow(() -> new ParsingException(value.source(), INTO_INVALID_COLLISIONS_MESSAGE, text, option, Collisions.NAMES));
+        }
+        throw new ParsingException(value.source(), "Option [{}] must be one of {}", option, Collisions.NAMES);
     }
 
     @Override
@@ -993,7 +1052,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         EsqlBaseParser.FieldsContext groupingsCtx,
         EsqlBaseParser.AggFieldsContext aggregatesCtx
     ) {
-        List<NamedExpression> groupings = visitGrouping(groupingsCtx);
+        List<NamedExpression> groupings = visitGrouping(groupingsCtx, aggregatesCtx == null ? 0 : aggregatesCtx.aggField().size());
         List<NamedExpression> aggregates = new ArrayList<>(visitAggFields(aggregatesCtx));
         return ParserUtils.buildStats(source, new ArrayList<>(groupings), aggregates);
     }
@@ -1014,7 +1073,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         List<Alias> aggFields = visitAggFields(ctx.stats);
         List<NamedExpression> aggregates = new ArrayList<>(aggFields);
-        List<NamedExpression> groupings = visitGrouping(ctx.grouping);
+        List<NamedExpression> groupings = visitGrouping(ctx.grouping, aggFields.size());
         aggregates.addAll(groupings);
         return input -> new InlineStats(source, new Aggregate(source, input, new ArrayList<>(groupings), aggregates));
     }
@@ -1179,6 +1238,12 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
         if (parsedTargetPvalueColumn != null && parsedTargetPvalueColumn.qualifier() != null) {
             throw qualifiersUnsupportedInFieldDefinitions(parsedTargetPvalueColumn.source(), ctx.targetPvalue.getText());
+        }
+        if (parsedTargetTypeColumn != null) {
+            warnIfReservedColumnName(parsedTargetTypeColumn.source(), parsedTargetTypeColumn.name());
+        }
+        if (parsedTargetPvalueColumn != null) {
+            warnIfReservedColumnName(parsedTargetPvalueColumn.source(), parsedTargetPvalueColumn.name());
         }
 
         Attribute targetType = new ReferenceAttribute(
@@ -1414,8 +1479,12 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             throw new ParsingException(source, "JOIN is in preview and only available in SNAPSHOT build");
         }
 
-        if (ctx.type.getType() == EsqlBaseParser.DEV_JOIN_LEFT && ctx.subqueryJoinTarget() != null) {
-            return leftOuterSubqueryJoin(source, ctx.subqueryJoinTarget(), ctx.joinCondition());
+        if (ctx.subqueryJoinTarget() != null) {
+            return switch (ctx.type.getType()) {
+                case EsqlBaseParser.DEV_JOIN_LEFT -> subqueryJoin(source, JoinTypes.LEFT, ctx.subqueryJoinTarget(), ctx.joinCondition());
+                case EsqlBaseParser.DEV_JOIN_INNER -> subqueryJoin(source, JoinTypes.INNER, ctx.subqueryJoinTarget(), ctx.joinCondition());
+                default -> throw new AssertionError("the grammar has no [" + ctx.type.getText() + " JOIN] on a subquery");
+            };
         }
 
         if (ctx.type.getType() != EsqlBaseParser.JOIN_LOOKUP) {
@@ -1467,22 +1536,26 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2}. Each field names a column on both sides.
+     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2} or {@code INNER JOIN (subquery) ON field1, field2}. Each field
+     * names a column on both sides.
      */
-    private PlanFactory leftOuterSubqueryJoin(
+    private PlanFactory subqueryJoin(
         Source source,
+        JoinType type,
         EsqlBaseParser.SubqueryJoinTargetContext target,
         EsqlBaseParser.JoinConditionContext condition
     ) {
         if (target.subquery() == null) {
             throw new ParsingException(
                 source(target),
-                "LEFT OUTER JOIN requires a subquery, found [{}]; use [(FROM {})] instead",
+                "{} JOIN requires a subquery, found [{}]; use [(FROM {})] instead",
+                type.joinName(),
                 target.getText(),
                 target.getText()
             );
         }
         var expressions = visitList(this, condition.booleanExpression(), Expression.class);
+        rejectAnyParams(expressions, "in a subquery JOIN condition");
         for (Expression expression : expressions) {
             if (expression instanceof UnresolvedAttribute == false) {
                 throw new ParsingException(
@@ -1494,10 +1567,24 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         List<Attribute> joinFields = processFieldBasedJoin(expressions).joinFields();
         LogicalPlan subquery = visitSubquery(target.subquery());
-        return p -> new SubqueryJoin(source, p, subquery, new JoinConfig(JoinTypes.LEFT, joinFields, joinFields, null));
+        return p -> new SubqueryJoin(source, p, subquery, new JoinConfig(type, joinFields, joinFields, null));
     }
 
     private record JoinInfo(List<Attribute> joinFields, List<Expression> joinExpressions) {}
+
+    /**
+     * A join condition is not a filter that can drop a part, as the join keys are what the join is about: a parameter that stands
+     * for "Any" in it is reported with that reason, and not with the error of the condition not being what a join supports.
+     */
+    private void rejectAnyParams(List<Expression> conditions, String where) {
+        for (Expression condition : conditions) {
+            List<Expression> anyParams = condition.collect(AnyParam.class::isInstance);
+            if (anyParams.isEmpty() == false) {
+                AnyParam any = (AnyParam) anyParams.getFirst();
+                throw anyParamError(anyParamValue(), any.source(), any.parameterText(), where);
+            }
+        }
+    }
 
     @Override
     public JoinInfo visitJoinCondition(EsqlBaseParser.JoinConditionContext ctx) {
@@ -1505,6 +1592,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (expressions.isEmpty()) {
             throw new ParsingException(source(ctx), "JOIN ON clause cannot be empty");
         }
+        rejectAnyParams(expressions, "in a LOOKUP JOIN condition");
 
         // Inspect the first expression to determine the type of join (field-based or expression-based)
         // We treat literals as field-based as it is more likely the user was trying to write a field name
@@ -1780,7 +1868,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             throw new ParsingException(source, "RERANK command is disabled in settings.");
         }
 
-        List<Alias> rerankFields = visitFields(ctx.rerankFields);
+        List<Alias> rerankFields = visitInputFields(ctx.rerankFields);
         Expression queryText = expression(ctx.queryText);
         Attribute scoreAttribute = visitQualifiedName(ctx.targetField, new UnresolvedAttribute(source, MetadataAttribute.SCORE));
         if (scoreAttribute.qualifier() != null) {
@@ -1859,7 +1947,10 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
                 HIGHLIGHT_PREFIX_KEYWORD
             );
         }
-        return BytesRefs.toString(visitString(ctx.prefix).fold(FoldContext.small()));
+        String prefix = BytesRefs.toString(visitString(ctx.prefix).fold(FoldContext.small()));
+        // The prefix starts every generated column name.
+        warnIfReservedColumnName(source(ctx.prefix), prefix);
+        return prefix;
     }
 
     private Highlight applyHighlightOptions(Highlight h, EsqlBaseParser.CommandNamedParametersContext ctx) {
@@ -2212,6 +2303,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source, "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source, ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 promqlQuery = s;
             } else {
@@ -2254,10 +2346,14 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             promqlStartLine,
             promqlStartColumn,
             context.params(),
+            anyParamValue(),
             context.viewName()
         );
 
         String valueColumnName = getValueColumnName(ctx.valueName(), promqlQuery);
+        if (ctx.valueName() != null) {
+            warnIfReservedColumnName(source(ctx.valueName()), valueColumnName);
+        }
 
         UnresolvedRelation unresolvedRelation = new UnresolvedRelation(
             source,
@@ -2449,6 +2545,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             return param.value().toString();
         } else if (ctx.QUOTED_IDENTIFIER() != null) {
             throw new ParsingException(source(ctx), "Parameter value [{}] must not be a quoted identifier", ctx.getText());
@@ -2473,6 +2570,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (param == null) {
                 throw new ParsingException(source(ctx), "No value found for parameter [{}]", ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             }
+            rejectAnyParam(context.params(), anyParamValue(), param, source(ctx), ctx.NAMED_OR_POSITIONAL_PARAM().getText());
             if (param.value() instanceof String s) {
                 return new IndexPattern(source(ctx), s);
             }

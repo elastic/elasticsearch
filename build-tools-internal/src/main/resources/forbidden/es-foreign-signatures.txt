@@ -1,0 +1,20 @@
+# Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+# or more contributor license agreements. Licensed under the "Elastic License
+# 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+# Public License v 1"; you may not use this file except in compliance with, at
+# your election, the "Elastic License 2.0", the "GNU Affero General Public
+# License v3.0 only", or the "Server Side Public License, v 1".
+
+# Applied to every project that applies elasticsearch.foreign-api, not all of which have
+# org.elasticsearch.foreign on their classpath.
+@ignoreMissingClasses
+
+# The binding framework's own linking and loading helpers. Generated code calls them from classes
+# forbidden-apis does not scan; any other use is reviewed and suppressed per use with @SuppressForbidden.
+@defaultMessage Declare the library with @LibrarySpecification instead; see libs/foreign-library/README.md
+org.elasticsearch.foreign.LinkerHelper#functionAddress(java.lang.String)
+org.elasticsearch.foreign.LinkerHelper#functionAddressOrNull(java.lang.String)
+org.elasticsearch.foreign.LinkerHelper#downcallHandle(java.lang.String, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker$Option[])
+org.elasticsearch.foreign.LinkerHelper#downcallHandle(java.lang.foreign.MemorySegment, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker$Option[])
+org.elasticsearch.foreign.LinkerHelper#downcallHandleWithSystemError(java.lang.String, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker$Option[])
+org.elasticsearch.foreign.LoaderHelper#loadLibrary(java.lang.String)

@@ -836,12 +836,15 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     }
 
     private static int elementSize(ElementType type) {
+        // Exhaustive so a new element type does not compile until this hash decides whether its width is fixed.
+        // Negative means variable width. Only BYTES_REF is actually encoded on that path.
         return switch (type) {
             case NULL -> 0;
             case BOOLEAN -> 1;
             case INT -> Integer.BYTES;
             case LONG, DOUBLE -> Long.BYTES;
-            default -> -1;
+            case BYTES_REF, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
+                DOUBLE_RANGE -> -1;
         };
     }
 
@@ -1008,7 +1011,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                             keys[i * keyLength + offset] = booleanVector.getBoolean(positionOffset + i) ? (byte) 1 : (byte) 0;
                         }
                     }
-                    default -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                    // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this path.
+                    case null -> throw new NullPointerException("element type must not be null");
+                    case NULL, FLOAT, BYTES_REF, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST,
+                        LONG_RANGE, DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
                 }
             }
         }
@@ -1057,7 +1063,12 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                                     b.appendBoolean(bytes[r].bytes[bytes[r].offset + columnOffset] != 0);
                                 }
                             }
-                            default -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                            // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this path.
+                            case null -> throw new NullPointerException("element type must not be null");
+                            case NULL, FLOAT, BYTES_REF, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST,
+                                LONG_RANGE, DOUBLE_RANGE -> throw new IllegalStateException(
+                                    "unsupported type: " + specs.get(g).elementType()
+                                );
                         }
                     }
                 }
@@ -1145,9 +1156,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         /**
          * Per-chunk cache of {@code BYTES_REF} values, indexed as {@code [bytesRefIdx][rowInChunk]}.
          * Populated in {@link #collectRowSizes} (where each value is read once) and consumed in
-         * {@link #serializeColumns}, avoiding a second {@code getBytesRef} call per row.
+         * {@link #serializeColumns}, avoiding a second {@code getBytesRef} call per row. Created by the first
+         * {@link #bulkAdd}, as a hash with many key columns may never take this path.
          */
-        private final BytesRef[][] bytesRefCache;
+        private BytesRef[][] bytesRefCache;
 
         private byte[] keyBuf;
         private long usedBytes;
@@ -1203,12 +1215,9 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             // + hashes(BATCH_SIZE) + rowNulls(BATCH_SIZE) longs + rowKeys(BATCH_SIZE) BytesRef objects
             // + keyBuf
             // + rowKeys(BATCH_SIZE) + vectors(specs.size()) + nullableBlocks(specs.size()) + brVectors(brCount) refs
-            // + bytesRefCache: brCount inner-array refs + brCount * BATCH_SIZE refs + brCount * BATCH_SIZE BytesRef objects
-            final long brCacheBytes = (long) brCount * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + (long) BATCH_SIZE
-                * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + BYTES_REF_SHALLOW_BYTES));
             final long refBytes = (long) (BATCH_SIZE + 2 * specs.size() + brCount) * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
             final long fixedBytes = (long) (emitBatchSize + 2 * specs.size()) * Integer.BYTES + (long) BATCH_SIZE * (2 * Long.BYTES
-                + BYTES_REF_SHALLOW_BYTES) + INITIAL_KEY_BUF + refBytes + brCacheBytes;
+                + BYTES_REF_SHALLOW_BYTES) + INITIAL_KEY_BUF + refBytes;
             blockFactory.adjustBreaker(fixedBytes);
             this.usedBytes = fixedBytes;
             boolean success = false;
@@ -1222,12 +1231,6 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 this.keyBuf = new byte[INITIAL_KEY_BUF];
                 this.vectors = new Vector[specs.size()];
                 this.brVectors = new BytesRefVector[brCount];
-                this.bytesRefCache = new BytesRef[brCount][BATCH_SIZE];
-                for (int b = 0; b < brCount; b++) {
-                    for (int i = 0; i < BATCH_SIZE; i++) {
-                        this.bytesRefCache[b][i] = new BytesRef();
-                    }
-                }
                 success = true;
             } finally {
                 if (success == false) {
@@ -1254,6 +1257,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             int positionOffset = 0;
             final int[] cursors = new int[BATCH_SIZE];
             int dummy = 0;
+            ensureBytesRefCache();
             anyNullable = false;
             for (int g = 0; g < specs.size(); g++) {
                 final Block block = page.getBlock(specs.get(g).channel());
@@ -1387,6 +1391,25 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
             return rows;
         }
 
+        private void ensureBytesRefCache() {
+            if (bytesRefCache != null) {
+                return;
+            }
+            final int brCount = brVectors.length;
+            // brCount inner-array refs + brCount * BATCH_SIZE refs + brCount * BATCH_SIZE BytesRef objects
+            final long bytes = (long) brCount * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + (long) BATCH_SIZE
+                * (RamUsageEstimator.NUM_BYTES_OBJECT_REF + BYTES_REF_SHALLOW_BYTES));
+            blockFactory.adjustBreaker(bytes);
+            usedBytes += bytes;
+            final BytesRef[][] cache = new BytesRef[brCount][BATCH_SIZE];
+            for (int b = 0; b < brCount; b++) {
+                for (int i = 0; i < BATCH_SIZE; i++) {
+                    cache[b][i] = new BytesRef();
+                }
+            }
+            bytesRefCache = cache;
+        }
+
         private void ensureKeyBuf(int size) {
             if (keyBuf.length >= size) {
                 return;
@@ -1459,7 +1482,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                         cursors[i] = c + Integer.BYTES + br.length;
                     }
                 }
-                default -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this path.
+                case null -> throw new NullPointerException("element type must not be null");
+                case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
+                    DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
             }
         }
 
@@ -1527,7 +1553,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                             cursors[i] = c + Integer.BYTES + br.length;
                         }
                     }
-                    default -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                    // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this path.
+                    case null -> throw new NullPointerException("element type must not be null");
+                    case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
+                        DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
                 }
             }
         }
@@ -1600,7 +1629,10 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                                     k.offset += Integer.BYTES + len;
                                 }
                             }
-                            default -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
+                            // case null makes this an exhaustive switch. Without it, a new element type still compiles and skips this path.
+                            case null -> throw new NullPointerException("element type must not be null");
+                            case NULL, FLOAT, DOC, COMPOSITE, UNKNOWN, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TDIGEST, LONG_RANGE,
+                                DOUBLE_RANGE -> throw new IllegalStateException("unsupported type: " + specs.get(g).elementType());
                         }
                     }
                 }

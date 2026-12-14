@@ -154,7 +154,7 @@ class MutedTestPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
     def "muting a single parameter of a parameterized test leaves its siblings running"() {
         given:
         muteTest("org.acme.ParameterizedTest", "someTest {phase=1}")
-        copyRandomizedRunnerSources("src/test/java")
+        RandomizedRunnerSources.sources().each { path, source -> file("src/test/java/${path}").text = source }
         file("src/test/java/org/acme/ParameterizedTest.java").text = """
             package org.acme;
 
@@ -220,7 +220,7 @@ class MutedTestPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
      * The body is the content of the class, whose methods must use the fully qualified name of the JUnit annotations.
      */
     private File randomizedClass(String sourceDir, String className, Closure<String> body) {
-        copyRandomizedRunnerSources(sourceDir)
+        RandomizedRunnerSources.sources().each { path, source -> file("${sourceDir}/${path}").text = source }
 
         int lastDot = className.lastIndexOf('.')
         File sourceFile = file("${sourceDir}/${className.replace('.', '/')}.java")
@@ -238,12 +238,7 @@ class MutedTestPluginFuncTest extends AbstractGradleInternalPluginFuncTest {
         sourceFile
     }
 
-    private void copyRandomizedRunnerSources(String sourceDir) {
-        file("${sourceDir}/org/elasticsearch/test/junit/runner/ESRandomizedRunner.java").text =
-            new File(System.getProperty("es.randomized.runner.source")).text
-        file("${sourceDir}/org/elasticsearch/test/junit/runner/IterationSeeds.java").text =
-            new File(System.getProperty("es.randomized.runner.iteration.seeds.source")).text
-    }
+    
 
     private void addOtherTestSourceSet() {
         buildFile << """

@@ -6,12 +6,12 @@ FROM books METADATA _score
 | SORT _score DESC
 | LIMIT 100
 | RERANK rerank_score = "hobbit" ON title, description WITH { "inference_id" : "test_reranker" }
-| EVAL original_score = _score, _score = rerank_score + original_score
-| SORT _score
+| EVAL original_score = _score, combined_score = rerank_score + original_score
+| SORT combined_score
 | LIMIT 3
 ```
 
-| title:text | _score:double | rerank_score:double |
+| title:text | combined_score:double | rerank_score:double |
 | --- | --- | --- |
 | The Lord of the Rings Poster Collection: Six Paintings by Alan Lee (No. 1) | 0.7976278 | 0.125 |
 | A Middle English Reader and Vocabulary | 1.043297 | 0.07692308 |

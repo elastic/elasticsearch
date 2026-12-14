@@ -50,6 +50,27 @@ setup:
           known: "a"
           other: "b"
 
+  # A single request answers if the copy has _ignored for document 1 and if exists sees it. Failures of the
+  # next section are then easy to attribute. The node that served the request ends up in the stash dump.
+  - do:
+      search:
+        index: test_columnar_beyond_limit
+        body:
+          query:
+            ids:
+              values: [ "1" ]
+          explain: true
+          docvalue_fields: [ _ignored ]
+          aggs:
+            with_ignored:
+              filter:
+                exists:
+                  field: _ignored
+  - match: { hits.total.value: 1 }
+  - set: { hits.hits.0._node: served_by_node }
+  - match: { hits.hits.0.fields._ignored.0: "beyond_limit" }
+  - match: { aggregations.with_ignored.doc_count: 1 }
+
   - do:
       search:
         index: test_columnar_beyond_limit

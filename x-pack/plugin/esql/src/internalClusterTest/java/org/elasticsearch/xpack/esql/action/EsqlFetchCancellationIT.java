@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
@@ -45,6 +44,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -191,17 +191,27 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
 
     /**
      * Cancelled at a random moment of a query that runs freely, before the query phase starts, during it, during the
-     * fetch or once the query ended.
+     * fetch or once the query ended. One round waits until its query opened a fetch context before it picks the moment:
+     * a cancel that comes within a few milliseconds of the start can beat every data node of every round to it.
      */
     public void testCancelAtARandomMoment() throws Exception {
         SimplePauseFieldPlugin.release();
-        List<String> queries = List.of(
+        List<String> queriesWithTheFetchPhase = List.of(
             "FROM " + INDEX + " | SORT ts DESC | LIMIT 10 | KEEP ts, payload",
-            "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause",
-            "FROM " + INDEX + " | KEEP ts, payload"
+            "FROM " + INDEX + " | WHERE pause >= 0 | SORT ts DESC | LIMIT 50 | KEEP ts, payload, pause"
         );
+        // a plain LIMIT loads its columns eagerly and opens no fetch context
+        String queryWithoutTheFetchPhase = "FROM " + INDEX + " | KEEP ts, payload";
+        int roundThatWaitsForAFetchContext = between(0, 9);
         for (int round = 0; round < 10; round++) {
-            ActionFuture<EsqlQueryResponse> query = start(randomFrom(queries));
+            ActionFuture<EsqlQueryResponse> query;
+            if (round == roundThatWaitsForAFetchContext) {
+                int openedBefore = opened.size();
+                query = start(randomFrom(queriesWithTheFetchPhase));
+                assertBusy(() -> assertThat(opened.size(), greaterThan(openedBefore)));
+            } else {
+                query = start(randomBoolean() ? randomFrom(queriesWithTheFetchPhase) : queryWithoutTheFetchPhase);
+            }
             safeSleep(between(0, 20));
             cancel();
             try {
@@ -211,7 +221,6 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
             }
             assertEveryContextClosedOffTransportThreads();
         }
-        assertThat("some rounds opened fetch contexts", opened, not(empty()));
     }
 
     private ActionFuture<EsqlQueryResponse> start(String query) {
@@ -248,15 +257,10 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Whether {@code e} is how a cancelled query fails. A query cancelled while the coordinator sends its node requests can
-     * also fail with "no shard copies found", with the fetch phase on or off.
+     * Whether {@code e} is how a cancelled query fails.
      */
     private static boolean failedBecauseCancelled(Exception e) {
-        if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-            return true;
-        }
-        Throwable noShardCopies = ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class);
-        return noShardCopies != null && noShardCopies.getMessage().contains("no shard copies found");
+        return ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
     }
 
     /**

@@ -22,9 +22,12 @@ import org.apache.lucene.search.SortedNumericSortField;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
+import org.elasticsearch.columnar.numeric.MultiLevelSkipIndexCodec;
 import org.elasticsearch.columnar.numeric.NumericBinaryValues;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.settings.Settings;
@@ -41,8 +44,14 @@ import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.fielddata.plain.ColumnarLongIndexFieldData;
 import org.elasticsearch.index.fielddata.plain.ColumnarNumericSortField;
+import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference;
+import org.elasticsearch.index.mapper.TestBlock;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.docvalues.ColumnarLongsBlockLoader;
+import org.elasticsearch.index.mapper.blockloader.docvalues.fn.RoundToLongsFromDocValuesBlockLoader;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -63,6 +72,8 @@ import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.search.aggregations.metrics.Min;
 import org.elasticsearch.search.aggregations.metrics.Sum;
 import org.elasticsearch.search.aggregations.metrics.ValueCount;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.MinAndMax;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.xcontent.ObjectPath;
@@ -205,6 +216,121 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
                 assertEquals(expectedMax, found.maxValue());
             }
         });
+    }
+
+    /**
+     * {@code ROUND_TO} is fused into the block loader of a ColumNAR long column. A page whose values all round to one point, as the
+     * skip index shows, is a constant block.
+     */
+    public void testRoundTo() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
+        final long[] points = { -1_000_000, 0, 1_000, 1_000_000 };
+        // Either every value rounds to the same point or values spread over all the points.
+        final boolean onePoint = randomBoolean();
+        final boolean sparse = onePoint == false && randomBoolean();
+        final int docs = between(1, 20_000);
+        final BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < docs; i++) {
+            final String value = sparse && randomInt(9) == 0
+                ? ""
+                : ",\"l\":" + (onePoint ? randomLongBetween(1_000, 999_999) : randomLongBetween(-2_000_000, 2_000_000));
+            bulk.add(prepareIndex(WITH_CODEC).setSource("{\"@timestamp\":\"2024-01-01T00:00:00Z\"" + value + "}", XContentType.JSON));
+        }
+        assertNoFailures(bulk.get());
+        indicesAdmin().prepareForceMerge(WITH_CODEC).setMaxNumSegments(1).get();
+        indicesAdmin().prepareRefresh(WITH_CODEC).get();
+
+        final MappedFieldType fieldType = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(WITH_CODEC))
+            .mapperService()
+            .fieldType(FIELD);
+        assertTrue(fieldType.supportsBlockLoaderConfig(new BlockLoaderFunctionConfig.RoundToLongs(points), FieldExtractPreference.NONE));
+        assertFalse(
+            fieldType.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.MV_MAX),
+                FieldExtractPreference.NONE
+            )
+        );
+
+        forEachLeaf(WITH_CODEC, leaf -> {
+            try (
+                BlockLoader.ColumnAtATimeReader values = new ColumnarLongsBlockLoader(FIELD).reader(NoopCircuitBreaker.INSTANCE, leaf);
+                BlockLoader.ColumnAtATimeReader rounded = new ColumnarLongsBlockLoader(FIELD, points).reader(
+                    NoopCircuitBreaker.INSTANCE,
+                    leaf
+                )
+            ) {
+                int doc = 0;
+                while (doc < leaf.reader().maxDoc()) {
+                    final int[] page = new int[Math.min(between(1, 500), leaf.reader().maxDoc() - doc)];
+                    for (int i = 0; i < page.length; i++) {
+                        page[i] = doc++;
+                    }
+                    final TestBlock expected = (TestBlock) values.read(TestBlock.factory(), TestBlock.docs(page), 0, false);
+                    final TestBlock actual = (TestBlock) rounded.read(TestBlock.factory(), TestBlock.docs(page), 0, false);
+                    assertEquals(expected.size(), actual.size());
+                    for (int i = 0; i < expected.size(); i++) {
+                        final Long value = (Long) expected.get(i);
+                        assertEquals(value == null ? null : RoundToLongsFromDocValuesBlockLoader.roundTo(value, points), actual.get(i));
+                    }
+                    // The skip index covers a dense column in intervals of INTERVAL_SIZE documents.
+                    final int interval = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
+                    if (onePoint && page[0] / interval == page[page.length - 1] / interval) {
+                        assertTrue("every value of a page within an interval rounds to the same point", actual.isConstant());
+                    }
+                }
+            }
+        });
+    }
+
+    /** A shard's sort bounds cover every value of the column, in every segment. */
+    public void testShardSortBounds() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
+        assertNull("no segment has the field", shardSortBounds(WITH_CODEC, null));
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (int segment = between(1, 4); segment > 0; segment--) {
+            final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            for (int doc = between(1, 50); doc > 0; doc--) {
+                final List<Long> values = randomList(1, 3, () -> randomLongBetween(-1_000_000, 1_000_000));
+                min = Math.min(min, Collections.min(values));
+                max = Math.max(max, Collections.max(values));
+                bulk.add(
+                    prepareIndex(WITH_CODEC).setSource("{\"@timestamp\":\"2024-01-01T00:00:00Z\",\"l\":" + values + "}", XContentType.JSON)
+                );
+            }
+            assertNoFailures(bulk.get());
+        }
+        final MinAndMax<?> bounds = shardSortBounds(WITH_CODEC, null);
+        assertNotNull(bounds);
+        assertEquals(min, bounds.getMin());
+        assertEquals(max, bounds.getMax());
+        final MinAndMax<?> doubleBounds = shardSortBounds(WITH_CODEC, "double");
+        assertNotNull(doubleBounds);
+        assertEquals((double) min, doubleBounds.getMin());
+        assertEquals((double) max, doubleBounds.getMax());
+    }
+
+    private MinAndMax<?> shardSortBounds(String index, String numericType) throws IOException {
+        final IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index));
+        try (Engine.Searcher searcher = indexService.getShard(0).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            final SearchExecutionContext context = indexService.newSearchExecutionContext(
+                0,
+                0,
+                searcher,
+                () -> 0L,
+                null,
+                Map.of(),
+                null,
+                null
+            );
+            final FieldSortBuilder sort = new FieldSortBuilder(FIELD);
+            if (numericType != null) {
+                sort.setNumericType(numericType);
+            }
+            return FieldSortBuilder.getMinMaxOrNull(context, sort);
+        }
     }
 
     /**

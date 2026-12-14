@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -88,7 +89,8 @@ final class RolledLogReader {
                     handedOver = true;
                     return new SequenceInputStream(Collections.enumeration(opened));
                 }
-            } catch (NoSuchFileException | EOFException e) {
+            } catch (NoSuchFileException | AccessDeniedException | EOFException e) {
+                // On Windows a deleted file stays listed, and opening it is denied, until every handle to it is closed.
                 lastFailure = e;
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed to open log file " + live + " and the files it was rolled into", e);

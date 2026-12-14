@@ -22,6 +22,7 @@ import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.LeafFieldComparator;
 import org.apache.lucene.search.LongValues;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BitSet;
@@ -96,6 +97,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         this.alwaysMatchTailQuery = true;
     }
 
+    /** Whether the search reads only the tail of each segment, where it can. Visible for tests. */
+    public boolean isMatchTailQuery() {
+        return alwaysMatchTailQuery;
+    }
+
     private SortedNumericLongValues loadDocValues(LeafReaderContext context) {
         final LeafNumericFieldData data = indexFieldData.load(context);
         SortedNumericLongValues values;
@@ -141,14 +147,22 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                     @Override
                     protected XNumericComparator<Long>.CompetitiveDISIBuilder buildCompetitiveDISIBuilder(LeafReaderContext context)
                         throws IOException {
-                        if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
-                        // the tail holds the best hits only if every document has one value, which the last one confirms
-                            || lastDocumentHasSingleValue(context, fieldname) == false) {
+                        if (alwaysMatchTailQuery == false
+                            || segmentSortedByDescTimestamp(context) == false
+                            || allDocsHaveExactlyOneValue(context, fieldname) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
                         int maxDoc = context.reader().maxDoc();
                         int start = Math.max(0, context.reader().numDocs() - numHits - 1);
                         return new CompetitiveDISIBuilder(this) {
+                            @Override
+                            protected void setScorer(Scorable scorer) throws IOException {
+                                // Jump to the tail now, not after the queue is full. A dense match-all scorer collects the whole segment in
+                                // one call, so an update made during collection comes too late. The collector must not need to
+                                // see every hit.
+                                doUpdateCompetitiveIterator();
+                            }
+
                             @Override
                             protected int docCount() {
                                 return maxDoc; // missing values are never competitive
@@ -258,26 +272,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         };
     }
 
-    /**
-     * Whether the segment's last document has a value and no document has more than one, so that the index sort and the search
-     * sort order documents by the same value.
-     */
-    private boolean lastDocumentHasSingleValue(LeafReaderContext context, String field) throws IOException {
-        final int last = context.reader().maxDoc() - 1;
-        if (indexFieldData != null) {
-            final SortedNumericLongValues values = indexFieldData.load(context).getLongValues();
-            return values.isSingleton() && values.advanceExact(last);
-        }
-        final NumericDocValues values = DocValues.unwrapSingleton(DocValues.getSortedNumeric(context.reader(), field));
-        return values != null && values.advanceExact(last);
-    }
-
     private static boolean firstAndLastDocumentsHaveValue(SortedSetDocValues values, int maxDoc) throws IOException {
         return values.advanceExact(0) && values.advanceExact(maxDoc - 1);
     }
 
-    // Checks that the current segment is either directly sorted by descending timestamp (with missing values last, or with no
-    // missing values at all),
+    // Checks that the current segment is either directly sorted by descending timestamp,
     // or that it is sorted by host.name and then timestamp, where host.name has either no
     // values or only a single value, so timestamp is effectively the primary sort.
     private static boolean segmentSortedByDescTimestamp(LeafReaderContext context) throws IOException {
@@ -287,13 +286,6 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         }
         for (SortField sortField : sort.getSort()) {
             if ("@timestamp".equals(sortField.getField())) {
-                if (sortField.getMissingValue() != null) {
-                    long missingValue = (long) sortField.getMissingValue();
-                    // Missing-first only matters if some documents lack a @timestamp, otherwise the segment order is the same.
-                    if (missingValue != Long.MIN_VALUE && allDocsHaveValue(context.reader(), "@timestamp") == false) {
-                        return false;
-                    }
-                }
                 return sortField.getReverse();
             }
             if (isHostNameSingletonInSegment(context, sortField)) {
@@ -304,7 +296,26 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         return false;
     }
 
-    // Whether every document of the segment has a value for the field, false if that can't be determined cheaply.
+    /**
+     * Whether every document of the segment has exactly one value for the field, false if that can't be determined cheaply.
+     * <p>
+     * The tail holds the best hits only then. Documents without a value sort last, so they can fill the end of the segment. And the
+     * segment order uses one value of a multi-valued document while the sort can use another. The data stream timestamp mapper rejects
+     * both for new documents, but an index that got the mapper later can have old documents with no value or with many.
+     * A runtime field that shadows {@code @timestamp} is never single-valued, so its values, which are not in index sort order, are
+     * rejected here too.
+     */
+    private boolean allDocsHaveExactlyOneValue(LeafReaderContext context, String field) throws IOException {
+        LeafReader reader = context.reader();
+        if (allDocsHaveValue(reader, field) == false) {
+            return false;
+        }
+        if (indexFieldData == null) {
+            return DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) != null;
+        }
+        return loadDocValues(context).isSingleton();
+    }
+
     private static boolean allDocsHaveValue(LeafReader reader, String field) throws IOException {
         DocValuesSkipper skipper = DocValuesSkippers.get(reader, field);
         if (skipper != null) {

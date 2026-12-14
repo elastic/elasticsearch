@@ -206,7 +206,12 @@ public class TransportUpdateByQueryAction extends HandledTransportAction<UpdateB
             }
 
             @Override
-            protected CtxMap<UpdateByQueryMetadata> execute(PaginatedHitSource.Hit doc, Map<String, Object> source) {
+            protected CtxMap<UpdateByQueryMetadata> execute(
+                PaginatedHitSource.Hit doc,
+                Map<String, Object> source,
+                boolean routingFromSlice
+            ) {
+                // routingFromSlice is unused: update-by-query scripts cannot change routing, see updateRequest
                 if (update == null) {
                     update = scriptService.compile(script, UpdateByQueryScript.CONTEXT);
                 }

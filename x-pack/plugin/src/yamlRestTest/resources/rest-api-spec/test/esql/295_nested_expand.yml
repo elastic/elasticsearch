@@ -1188,10 +1188,10 @@ setup:
   - match: { values.0: ["a", "hello"] }
   - match: { values.1: ["b", "hello there"] }
   - do:
-      catch: '/\[QSTR\] function cannot be used after NESTED_EXPAND/'
+      catch: '/\[KQL\] function cannot be used after NESTED_EXPAND/'
       esql.query:
         body:
-          query: 'FROM ne_match | NESTED_EXPAND items | WHERE QSTR("items.note:hello") | KEEP id, items.note | LIMIT 10'
+          query: 'FROM ne_match | NESTED_EXPAND items | WHERE KQL("items.note:hello") | KEEP id, items.note | LIMIT 10'
   - do:
       esql.query:
         body:
@@ -2117,3 +2117,140 @@ setup:
           query: 'FROM ne_empty_tag | NESTED_EXPAND items | WHERE items.tag != "" | KEEP id, items.tag | LIMIT 10'
   - length: { values: 1 }
   - match: { values.0: ["a", "t"] }
+
+---
+"A query string over expanded children searches each row with the analyzer of each child":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_qstr_nested_expand_columns]
+      reason: "A query string searches expanded children only on nodes with this behavior"
+  - do:
+      indices.create:
+        index: ne_qstr
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              title:
+                type: text
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                  stemmed:
+                    type: text
+                    analyzer: english
+                  tag:
+                    type: keyword
+                  qty:
+                    type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_qstr", "_id": "a" } }
+          - { "id": "a", "title": "hello world", "items": [ { "note": "hello world", "stemmed": "running dogs", "tag": "x1", "qty": 1 }, { "note": "goodbye", "stemmed": "walking", "tag": "y", "qty": 2 } ] }
+          - { "index": { "_index": "ne_qstr", "_id": "b" } }
+          - { "id": "b", "title": "bye", "items": [ { "note": "say Hello there", "stemmed": "jumping", "tag": "x2", "qty": 2 } ] }
+          - { "index": { "_index": "ne_qstr", "_id": "c" } }
+          - { "id": "c", "title": "none", "items": [] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.note:hello") | KEEP id, items.note | SORT id, items.note | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "hello world"] }
+  - match: { values.1: ["b", "say Hello there"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.stemmed:run") | KEEP id, items.stemmed | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "running dogs"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.tag:X1") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.note:hello AND items.tag:x1") | KEEP id, items.note, items.tag | LIMIT 10'
+  - length: { values: 1 }
+  - match: { values.0: ["a", "hello world", "x1"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.note:goodbye AND items.tag:x1") | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("hello", {"default_field": "items.note"}) | KEEP id, items.note | SORT id, items.note | LIMIT 10'
+  - length: { values: 2 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE QSTR("items.note:hello") OR id == "c" | KEEP id | SORT id | LIMIT 10'
+  - length: { values: 3 }
+  - match: { values.0: ["a"] }
+  - match: { values.1: ["b"] }
+  - match: { values.2: ["c"] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | NESTED_EXPAND items | WHERE NOT QSTR("items.note:hello") | KEEP id, items.note | SORT id, items.note | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", "goodbye"] }
+  - match: { values.1: ["c", null] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_qstr | WHERE QSTR("title:hello") | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - length: { values: 2 }
+
+---
+"A query string after NESTED_EXPAND only searches the text and keyword children":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_qstr_nested_expand_columns]
+      reason: "A query string searches expanded children only on nodes with this behavior"
+  - do:
+      indices.create:
+        index: ne_qstr_reject
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                  qty:
+                    type: long
+  - do:
+      catch: '/\[QSTR\] cannot search \[id\] after NESTED_EXPAND/'
+      esql.query:
+        body:
+          query: 'FROM ne_qstr_reject | NESTED_EXPAND items | WHERE QSTR("id:a") | KEEP id | LIMIT 10'
+  - do:
+      catch: '/\[QSTR\] cannot search \[items.qty\] after NESTED_EXPAND/'
+      esql.query:
+        body:
+          query: 'FROM ne_qstr_reject | NESTED_EXPAND items | WHERE QSTR("items.qty:1") | KEEP id | LIMIT 10'

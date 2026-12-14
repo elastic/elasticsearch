@@ -24,11 +24,13 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.RuntimeQueryString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
@@ -496,10 +498,107 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | WHERE MATCH(items.v::keyword, \"1\") | KEEP id");
     }
 
-    public void testQueryStringOnExpandedChildIsRejected() {
+    public void testQueryStringOnTextExpandedChildSearchesThatColumn() {
+        RuntimeQueryString qstr = queryStringOver("FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"items.note:a\") | KEEP id");
+        assertThat(columnNames(qstr), contains("items.note"));
+        assertThat(qstr.isRuntimeSearch(), is(true));
+    }
+
+    public void testQueryStringOnKeywordExpandedChildSearchesThatColumn() {
+        RuntimeQueryString qstr = queryStringOver("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id");
+        assertThat(columnNames(qstr), contains("items.sku"));
+    }
+
+    public void testQueryStringSearchesTheExpandedColumnsNotTheOriginalFields() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id");
+        RuntimeQueryString qstr = queryStringOver(plan);
+        Attribute column = expandedColumn(expand(plan), "items.sku");
+        assertThat(qstr.columns(), contains(column));
+        assertThat(qstr.columns().getFirst(), instanceOf(ReferenceAttribute.class));
+    }
+
+    public void testQueryStringFieldPatternSearchesTheColumnsItMatches() {
+        RuntimeQueryString qstr = queryStringOver("FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"items.s\\\\*:a\") | KEEP id");
+        assertThat(columnNames(qstr), contains("items.stemmed"));
+    }
+
+    public void testQueryStringWithoutAFieldSearchesEveryTextAndKeywordChild() {
+        RuntimeQueryString qstr = queryStringOver("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"a\") | KEEP id");
+        assertThat(columnNames(qstr), contains("items.sku"));
+        qstr = queryStringOver("FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"a\") | KEEP id");
+        assertThat(columnNames(qstr), contains("items.legacy", "items.note", "items.stemmed"));
+    }
+
+    public void testQueryStringDefaultFieldOptionNarrowsTheColumns() {
+        RuntimeQueryString qstr = queryStringOver(
+            "FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"a\", {\"default_field\": \"items.note\"}) | KEEP id"
+        );
+        assertThat(columnNames(qstr), contains("items.note"));
+    }
+
+    public void testQueryStringOverSeveralFieldsSearchesEachOnce() {
+        RuntimeQueryString qstr = queryStringOver(
+            "FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"items.note:a AND (items.stemmed:b OR items.note:c)\") | KEEP id"
+        );
+        assertThat(columnNames(qstr), contains("items.note", "items.stemmed"));
+    }
+
+    public void testQueryStringKeepsItsOptionsAndQuery() {
+        RuntimeQueryString qstr = queryStringOver(
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\", {\"default_operator\": \"AND\"}) | KEEP id"
+        );
+        assertThat(qstr.query().sourceText(), equalTo("\"items.sku:a\""));
+        assertThat(qstr.options(), instanceOf(MapExpression.class));
+    }
+
+    public void testQueryStringBesideAParentConditionIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") AND id == \"1\" | KEEP id");
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") OR id == \"1\" | KEEP id");
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE NOT QSTR(\"items.sku:a\") | KEEP id");
+    }
+
+    public void testQueryStringBesideAnotherChildSearchIsAccepted() {
+        nestedAnalyzer().query(
+            "FROM ne_text | NESTED_EXPAND items | WHERE QSTR(\"items.note:a\") AND MATCH(items.stemmed, \"b\") | KEEP id"
+        );
+    }
+
+    public void testQueryStringOnAParentFieldAfterExpansionIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id",
-            containsString("[QSTR] function cannot be used after NESTED_EXPAND")
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"id:a\") | KEEP id",
+            containsString("[QSTR] cannot search [id] after NESTED_EXPAND: it searches only the text and keyword children [items.sku]")
+        );
+    }
+
+    public void testQueryStringOnANumericExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.qty:1\") | KEEP id",
+            containsString(
+                "[QSTR] cannot search [items.qty] after NESTED_EXPAND: it searches only the text and keyword children [items.sku]"
+            )
+        );
+    }
+
+    public void testQueryStringOnAnUnknownChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.nope:a\") | KEEP id",
+            containsString("[QSTR] cannot search [items.nope] after NESTED_EXPAND")
+        );
+    }
+
+    public void testQueryStringOnAChildTheQueryDroppedIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_text | NESTED_EXPAND items | KEEP id, items.stemmed | WHERE QSTR(\"items.note:a\")",
+            containsString(
+                "[QSTR] cannot search [items.note] after NESTED_EXPAND: it searches only the text and keyword children [items.stemmed]"
+            )
+        );
+    }
+
+    public void testQueryStringWithoutAnyTextOrKeywordChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | KEEP id, items.qty | WHERE QSTR(\"a\")",
+            containsString("[QSTR] after NESTED_EXPAND needs a text or keyword child to search")
         );
     }
 
@@ -1117,6 +1216,21 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     static void assertConsistentOnceAligned(LogicalPlan plan) {
         plan.forEachDown(node -> assertThat(names(node.output()), everyItem(not(startsWith(NestedScopeField.PREFIX)))));
         assertConsistent(plan.transformUp(MergePlan.class, MergeBranchAlignment::alignBranches));
+    }
+
+    private RuntimeQueryString queryStringOver(String query) {
+        return queryStringOver(nestedAnalyzer().query(query));
+    }
+
+    private static RuntimeQueryString queryStringOver(LogicalPlan plan) {
+        List<RuntimeQueryString> found = new ArrayList<>();
+        plan.forEachExpressionDown(RuntimeQueryString.class, found::add);
+        assertThat(found, hasSize(1));
+        return found.getFirst();
+    }
+
+    private static List<String> columnNames(RuntimeQueryString qstr) {
+        return qstr.columns().stream().map(Attribute::name).toList();
     }
 
     private static NestedExpand expand(LogicalPlan plan) {

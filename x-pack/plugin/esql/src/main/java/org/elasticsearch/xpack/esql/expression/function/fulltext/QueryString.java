@@ -112,6 +112,7 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(QueryString.class)
         .binaryConfig(QueryString::new)
+        .snapshotCapabilities("nested_expand_columns")
         .name("qstr");
 
     private final Configuration configuration;
@@ -322,6 +323,10 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
 
     public Expression options() {
         return options;
+    }
+
+    Configuration configuration() {
+        return configuration;
     }
 
     public static final Set<DataType> QUERY_DATA_TYPES = Set.of(KEYWORD, TEXT);

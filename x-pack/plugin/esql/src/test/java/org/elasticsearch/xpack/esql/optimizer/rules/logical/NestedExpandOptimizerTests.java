@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.RuntimeQueryString;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -118,6 +119,26 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(match.isRuntimeSearch(), is(true));
         var expand = as(filter.child(), NestedExpand.class);
         as(expand.child(), EsRelation.class);
+    }
+
+    /**
+     * A query string searches the child columns it names, so like any condition on child columns it stays above the expansion
+     * instead of being pushed to the source of the parents, where the children are not fields of the parent documents.
+     */
+    public void testQueryStringOnChildColumnStaysAbove() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\")" + KEEP);
+        var limit = asLimit(as(plan, Project.class).child(), 1000, false);
+        var filter = as(limit.child(), Filter.class);
+        var qstr = as(filter.condition(), RuntimeQueryString.class);
+        assertThat(qstr.columns().stream().map(Attribute::name).toList(), contains("items.sku"));
+        var expand = as(filter.child(), NestedExpand.class);
+        as(expand.child(), EsRelation.class);
+    }
+
+    public void testQueryStringKeepsTheColumnsItSearchesAlive() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id");
+        var expand = plan.collect(NestedExpand.class).getFirst();
+        assertThat(names(expand.expanded()), contains("items.sku"));
     }
 
     /**

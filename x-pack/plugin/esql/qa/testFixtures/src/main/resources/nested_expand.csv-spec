@@ -208,6 +208,288 @@ c          | null
 d          | nothing
 ;
 
+qstrOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+qstrOnKeywordChild
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.tag:x1")
+| KEEP id, items.tag
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword
+a          | x1
+d          | x1
+;
+
+qstrOnKeywordChildIsExact
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.tag:X1")
+| KEEP id, items.tag
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword
+;
+
+qstrConjunctionHoldsPerRow
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello AND items.tag:x1")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | hello world      | x1
+;
+
+qstrConjunctionDoesNotSpanTheRowsOfAParent
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:goodbye AND items.tag:x1")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+;
+
+qstrPhraseOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:\"hello world\"")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+qstrFieldPattern
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.\\*:x1")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | hello world      | x1
+d          | nothing          | x1
+;
+
+qstrWithoutAField
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("goodbye")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | goodbye          | y
+;
+
+qstrDefaultFieldOption
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("hello", {"default_field": "items.note"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+qstrDefaultOperatorOption
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("world hello", {"default_field": "items.note", "default_operator": "AND"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+qstrPrefixTerm
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hel*")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+notQstrKeepsRowsWithoutTheField
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE NOT QSTR("items.note:hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+c          | null
+d          | nothing
+;
+
+qstrOrParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello") OR id == "d"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+qstrAndParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello") AND id == "b"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+b          | say Hello there
+;
+
+qstrThenStats
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| STATS c = COUNT(*) BY id
+| SORT id
+;
+
+c:long | id:keyword
+1      | a
+1      | b
+;
+
+qstrFieldExists
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("_exists_:items.note")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+notQstrFieldExists
+required_capability: nested_expand
+required_capability: nested_expand_fulltext_columns
+required_capability: fn_qstr_nested_expand_columns
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE NOT QSTR("_exists_:items.note")
+| KEEP id, items.note
+;
+
+id:keyword | items.note:text
+c          | null
+;
+
 matchOnChildAfterRename
 required_capability: nested_expand
 required_capability: nested_expand_fulltext_columns

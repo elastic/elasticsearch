@@ -16,6 +16,8 @@ import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.WildcardQuery;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -64,6 +66,28 @@ public class RuntimeSearchExecutionContextTests extends ESTestCase {
 
     public void testExistsIsMatchNone() {
         assertThat(query(QueryBuilders.queryStringQuery("_exists_:title").field("title")), instanceOf(MatchNoDocsQuery.class));
+    }
+
+    public void testExistsIsAnyTermWhenSupported() {
+        NamedAnalyzer standard = Lucene.STANDARD_ANALYZER;
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(
+            Map.of("title", standard, "body", standard),
+            Map.of(),
+            false,
+            true
+        );
+        Query query = HighlightQueryBuilders.toLuceneQuery(QueryBuilders.queryStringQuery("_exists_:title").field("title"), context);
+        assertThat(query, equalTo(new WildcardQuery(new Term("title", "*"))));
+    }
+
+    public void testSearchableFieldsDoNotIncludeTheFieldNamesFieldWhenExistsIsSupported() {
+        RuntimeSearchExecutionContext context = RuntimeSearchExecutionContext.create(
+            Map.of("title", Lucene.STANDARD_ANALYZER),
+            Map.of(),
+            false,
+            true
+        );
+        assertThat(context.getMatchingFieldNames("*"), containsInAnyOrder("title"));
     }
 
     public void testBareLiteralExpandsOverOnFields() {

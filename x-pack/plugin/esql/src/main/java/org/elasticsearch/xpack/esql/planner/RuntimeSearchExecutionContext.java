@@ -19,6 +19,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.fielddata.IndexFieldData;
+import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -65,6 +66,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
     private final Map<String, MappedFieldType> fields;
     private final IndexAnalyzers indexAnalyzers;
     private final boolean lenientFields;
+    private final boolean supportsExists;
 
     public static RuntimeSearchExecutionContext create(List<String> fieldNames) {
         return create(fieldNames, Lucene.STANDARD_ANALYZER);
@@ -102,6 +104,19 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         Map<String, NamedAnalyzer> extraAnalyzers,
         boolean lenientFields
     ) {
+        return create(fieldAnalyzers, extraAnalyzers, lenientFields, false);
+    }
+
+    /**
+     * @param supportsExists when {@code true}, a field existence query ({@code _exists_:f}, {@code f:*}) matches when the field holds a
+     *                       term; otherwise it is a match-none query, as no field names are indexed
+     */
+    public static RuntimeSearchExecutionContext create(
+        Map<String, NamedAnalyzer> fieldAnalyzers,
+        Map<String, NamedAnalyzer> extraAnalyzers,
+        boolean lenientFields,
+        boolean supportsExists
+    ) {
         Map<String, MappedFieldType> fields = new LinkedHashMap<>();
         Map<String, NamedAnalyzer> analyzers = new LinkedHashMap<>();
         fieldAnalyzers.forEach((name, analyzer) -> {
@@ -115,7 +130,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         if (fieldAnalyzers.isEmpty() == false) {
             analyzers.putIfAbsent(DEFAULT_ANALYZER_KEY, fieldAnalyzers.values().iterator().next());
         }
-        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields);
+        return new RuntimeSearchExecutionContext(fields, IndexAnalyzers.of(analyzers), lenientFields, supportsExists);
     }
 
     private static IndexSettings syntheticIndexSettings() {
@@ -130,7 +145,12 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         return new IndexSettings(meta, Settings.EMPTY);
     }
 
-    private RuntimeSearchExecutionContext(Map<String, MappedFieldType> fields, IndexAnalyzers indexAnalyzers, boolean lenientFields) {
+    private RuntimeSearchExecutionContext(
+        Map<String, MappedFieldType> fields,
+        IndexAnalyzers indexAnalyzers,
+        boolean lenientFields,
+        boolean supportsExists
+    ) {
         super(
             0,                              // shardId
             0,                              // shardRequestIndex
@@ -158,6 +178,7 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
         this.fields = fields;
         this.indexAnalyzers = indexAnalyzers;
         this.lenientFields = lenientFields;
+        this.supportsExists = supportsExists;
     }
 
     @Override
@@ -167,6 +188,10 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
 
     @Override
     protected MappedFieldType fieldType(String name) {
+        if (supportsExists && FieldNamesFieldMapper.NAME.equals(name)) {
+            // A disabled _field_names makes the query string parser ask for a term of any value instead of the field names index.
+            return FieldNamesFieldMapper.FieldNamesFieldType.get(false);
+        }
         return fields.get(name);
     }
 
@@ -183,9 +208,23 @@ public final class RuntimeSearchExecutionContext extends SearchExecutionContext 
                 return Set.of();
             }
             // Exact fields outside this context must fail instead of silently matching nothing.
-            throw new IllegalArgumentException("field [" + pattern + "] is not one of the searchable fields " + fields.keySet());
+            throw new UnsearchableFieldException(pattern, fields.keySet());
         }
         return fields.keySet().stream().filter(f -> Regex.simpleMatch(pattern, f)).collect(Collectors.toSet());
+    }
+
+    /** A query named a field that is not one of the exposed columns. */
+    public static final class UnsearchableFieldException extends IllegalArgumentException {
+        private final String field;
+
+        private UnsearchableFieldException(String field, Set<String> searchable) {
+            super("field [" + field + "] is not one of the searchable fields " + searchable);
+            this.field = field;
+        }
+
+        public String field() {
+            return field;
+        }
     }
 
     /** Avoids the inherited searcher lookup because this context has no searcher. */

@@ -16,6 +16,7 @@ import org.apache.lucene.search.Sort;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.client.internal.Client;
@@ -542,6 +543,30 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                     ex.addSuppressed(inner);
                     throw ex;
                 }
+            } catch (ElasticsearchException ex) {
+                if (DiscoveryNode.isStateless(this.indexSettings.getNodeSettings()) == false) {
+                    throw ex;
+                }
+                // Stateless does not fsync the shard state file (see IndexShard#persistMetadata), so it may be unreadable
+                // after an OS crash. Local shard data is never reused in stateless, so delete the shard's directories in every
+                // data path, without reading them, and create the shard as new.
+                logger.warn(() -> format("%s failed to read shard state, deleting shard directories and creating it as new", shardId), ex);
+                try {
+                    nodeEnv.deleteShardDirectoryUnderLock(
+                        lock,
+                        this.indexSettings,
+                        shardPaths -> indexFoldersDeletionListener.beforeShardFoldersDeleted(
+                            shardId,
+                            this.indexSettings,
+                            shardPaths,
+                            IndexRemovalReason.FAILURE
+                        )
+                    );
+                } catch (Exception inner) {
+                    ex.addSuppressed(inner);
+                    throw ex;
+                }
+                path = null;
             }
 
             if (path == null) {

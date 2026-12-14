@@ -30,7 +30,7 @@ ENRICH [mode:]policy [ON match_field] [WITH [new_name1 = ]field1, [new_name2 = ]
     the enrich policy first.
 
 `mode`
-:   The mode of the enrich command in cross cluster {{esql}}.
+:   The mode of the enrich command in cross cluster {{esql}}: `_coordinator` or `_remote`.
     Prefix the policy name with the mode and a colon, for example `_coordinator:hosts`.
     See [enrich across clusters](/reference/query-languages/esql/esql-cross-clusters.md#ccq-enrich).
 

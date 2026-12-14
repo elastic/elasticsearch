@@ -245,10 +245,11 @@ public class FieldExtract extends EsqlScalarFunction implements BlockLoaderExpre
     }
 
     /**
-     * Appends the value that the JSON object {@code str} holds under {@code key} to {@code builder}.
+     * Appends the value that the JSON object {@code str} holds under {@code key} to {@code builder}: a position with the value,
+     * or a {@code null} position where the key holds {@code null} or an object. {@code str} is only read up to the key.
      *
-     * @return {@code false}, with nothing appended, when {@code str} does not hold {@code key}
-     * @throws IllegalArgumentException when {@code str} is not valid JSON
+     * @return {@code false}, with nothing appended, when {@code str} is no JSON object or does not hold {@code key}
+     * @throws IllegalArgumentException when {@code str} cannot be parsed up to the key
      */
     public static boolean appendTopLevelKey(BytesRefBlock.Builder builder, BytesRef str, String key) {
         try (

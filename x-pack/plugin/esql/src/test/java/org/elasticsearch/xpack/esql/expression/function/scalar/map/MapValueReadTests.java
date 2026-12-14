@@ -8,21 +8,34 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.compute.data.BlockUtils.toJavaObject;
+import static org.elasticsearch.compute.expression.ConstantEvaluators.CONSTANT_NULL_FACTORY;
+import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.driverContext;
+import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.evaluator;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class MapValueReadTests extends ESTestCase {
 
@@ -90,10 +103,52 @@ public class MapValueReadTests extends ESTestCase {
         );
     }
 
-    public void testANullMapHasANullChild() {
-        MapValueRead read = read(new Literal(Source.EMPTY, null, DataType.FLATTENED), "host");
-        assertThat(read.fold(FoldContext.small()), nullValue());
-        assertThat(read(Literal.NULL, "host").typeResolved().resolved(), equalTo(true));
+    /**
+     * Runs the evaluator on a page, where rows with the child, without the child and without a map are next to each other.
+     */
+    public void testRowsWithAndWithoutAMap() {
+        List<CircuitBreaker> breakers = new ArrayList<>();
+        DriverContext context = driverContext(breakers);
+        ExpressionEvaluator.Factory factory = evaluator(read(field("attrs"), "host"));
+        try (BytesRefBlock.Builder maps = context.blockFactory().newBytesRefBlockBuilder(4)) {
+            maps.appendBytesRef(new BytesRef("{\"host\":\"a\"}"));
+            maps.appendNull();
+            maps.appendBytesRef(new BytesRef("{\"port\":\"1\"}"));
+            maps.appendBytesRef(new BytesRef("{\"host\":[\"b\",\"c\"]}"));
+            Page page = new Page(maps.build());
+            try (ExpressionEvaluator evaluator = factory.get(context); Block block = evaluator.eval(page)) {
+                assertThat(block.getPositionCount(), equalTo(4));
+                assertThat(toJavaObject(block, 0), equalTo(new BytesRef("a")));
+                assertThat(block.isNull(1), equalTo(true));
+                assertThat(block.isNull(2), equalTo(true));
+                assertThat(toJavaObject(block, 3), equalTo(List.of(new BytesRef("b"), new BytesRef("c"))));
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        for (CircuitBreaker breaker : breakers) {
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * A map of the null type, as a {@code null} literal is, has a child of the null type and needs no evaluator of its own.
+     */
+    public void testAMapOfTheNullTypeHasANullChild() {
+        MapValueRead read = read(Literal.NULL, "host");
+        assertThat(read.typeResolved().resolved(), equalTo(true));
+        assertThat(read.dataType(), equalTo(DataType.NULL));
+        // The map is not evaluated, so there is nothing to make its evaluator with
+        assertThat(read.toEvaluator(null), sameInstance(CONSTANT_NULL_FACTORY));
+    }
+
+    /**
+     * A map that cannot be {@code null} can lack the child, so the read can always be {@code null}.
+     */
+    public void testIsNullableOverAMapThatIsNot() {
+        Literal map = flattened("{}");
+        assertThat(map.nullable(), equalTo(Nullability.FALSE));
+        assertThat(read(map, "host").nullable(), equalTo(Nullability.TRUE));
     }
 
     public void testOnlyAMapHasChildren() {

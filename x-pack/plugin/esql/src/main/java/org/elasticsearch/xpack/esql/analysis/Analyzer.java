@@ -782,7 +782,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
-     * of {@link #mappingAsAttributes}. A field's children are not mapped yet.
+     * of {@link #mappingAsAttributes}. A field's children are not columns: the nested commands reach them through the scope
+     * {@link AttachDatasetNestedScope} attaches.
      */
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
         List<Attribute> attributes = new ArrayList<>(fields.size());

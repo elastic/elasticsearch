@@ -1,5 +1,5 @@
 pr: 169336
-summary: "A file wider than `schema_max_fields` is no longer refused when the dataset's columns are already fixed"
+summary: "A file wider than `schema_max_fields` is no longer refused when the dataset's columns are already fixed by the first file"
 area: ES|QL
 type: bug
 issues: []
@@ -7,13 +7,13 @@ breaking:
   area: ES|QL
   title: The external schema width limit applies only to a schema the query has to infer
   details: >-
-    `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit only the
-    schema a query has to infer from a file. When the columns are already fixed, for example
-    declared in `mappings` or taken from the first file under `first_file_wins`, each file is
-    matched against them, and a file wider than `schema_max_fields` is no longer refused for its
-    width. Header columns and NDJSON fields the schema doesn't name are skipped. A row of a
-    headerless CSV or TSV file with more fields than the schema is a malformed row, which
-    `error_mode` handles.
+    `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit only the schema
+    a query has to infer from a file. When the first file fixes the columns under `first_file_wins`,
+    each later file is matched against them, and a file wider than `schema_max_fields` is no longer
+    refused for its width. Header columns and NDJSON fields the schema doesn't name are skipped. A
+    row of a headerless CSV or TSV file with more fields than the schema is a malformed row, which
+    `error_mode` handles. A dataset that declares its columns in `mappings` already read files wider
+    than `schema_max_fields`, and still does up to 100,000.
   impact: >-
     A dataset that declares its columns is now refused over a file wider than 100,000 columns or
     fields, where it was read before: a CSV or TSV file whose header row is that wide, and a

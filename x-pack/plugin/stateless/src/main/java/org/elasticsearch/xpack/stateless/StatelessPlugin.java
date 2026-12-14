@@ -156,6 +156,7 @@ import org.elasticsearch.xpack.stateless.allocation.StatelessAllocationDecider;
 import org.elasticsearch.xpack.stateless.allocation.StatelessBalancingWeightsFactory;
 import org.elasticsearch.xpack.stateless.allocation.StatelessExistingShardsAllocator;
 import org.elasticsearch.xpack.stateless.allocation.StatelessIndexSettingProvider;
+import org.elasticsearch.xpack.stateless.allocation.StatelessRestoreInProgressUpdater;
 import org.elasticsearch.xpack.stateless.allocation.StatelessShardRelocationOrder;
 import org.elasticsearch.xpack.stateless.allocation.StatelessShardRoutingRoleStrategy;
 import org.elasticsearch.xpack.stateless.allocation.StatelessThrottlingConcurrentRecoveriesAllocationDecider;
@@ -943,6 +944,8 @@ public class StatelessPlugin extends Plugin
                     rerouteService
                 )::onNewInfo
             );
+
+        services.allocationService().setRestoreInProgressUpdaterFactory(StatelessRestoreInProgressUpdater::new);
 
         recoveryCommitRegistrationHandler.set(new RecoveryCommitRegistrationHandler(client, clusterService));
 

@@ -27,7 +27,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
 
     private final IndexMetadataUpdater indexMetadataUpdater = new IndexMetadataUpdater();
     private final RoutingNodesChangedObserver nodesChangedObserver = new RoutingNodesChangedObserver();
-    private final RestoreService.RestoreInProgressUpdater restoreInProgressUpdater = new RestoreService.RestoreInProgressUpdater();
+    private final RestoreService.RestoreInProgressUpdater restoreInProgressUpdater;
     private final ResizeSourceIndexSettingsUpdater resizeSourceIndexUpdater = new ResizeSourceIndexSettingsUpdater();
 
     private final RoutingChangesObserver routingChangesObserver;
@@ -57,7 +57,8 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         long currentNanoTime,
         boolean isSimulating,
         RoutingChangesObserver changesObserver,
-        boolean preserveDecisionLabels
+        boolean preserveDecisionLabels,
+        RestoreService.RestoreInProgressUpdater restoreInProgressUpdater
     ) {
         super(deciders, clusterState, clusterInfo, shardSizeInfo, currentNanoTime, preserveDecisionLabels);
         if (routingNodes == null || routingNodes.isReadOnly()) {
@@ -65,6 +66,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
         }
         this.routingNodes = routingNodes;
         this.isSimulating = isSimulating;
+        this.restoreInProgressUpdater = restoreInProgressUpdater;
         this.routingChangesObserver = new RoutingChangesObserver.DelegatingRoutingChangesObserver(
             nodesChangedObserver,
             indexMetadataUpdater,

@@ -37,7 +37,8 @@ import java.util.concurrent.TimeUnit;
  * Merges plain segments into one, to measure what chunk bounds cost in a merge and what a merge saves by inheriting a
  * rejection. Every arm but {@code INHERIT} reads inputs that record no verdict, so it works the bounds out from the
  * values. {@code REJECT} minus {@code OFF} is what a rejected column pays, and {@code REJECT} minus {@code INHERIT} is
- * what inheriting saves.
+ * what inheriting saves. Only {@code OFF}, {@code REJECT} and {@code INHERIT} run by default. Select {@code COLLECT} and
+ * {@code KEEP} with {@code -p arm=}.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -52,7 +53,7 @@ public class ColumnarPlainSkipMergeBenchmark {
         BenchmarkLogging.configure();
     }
 
-    @Param({ "OFF", "COLLECT", "REJECT", "KEEP", "INHERIT" })
+    @Param({ "OFF", "REJECT", "INHERIT" })
     PlainSkipArm arm;
 
     @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })

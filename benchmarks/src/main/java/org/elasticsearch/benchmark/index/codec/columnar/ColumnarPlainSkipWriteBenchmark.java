@@ -34,7 +34,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Writes one plain segment, to measure what chunk bounds cost at flush, whether they are kept or not. {@code COLLECT}
  * minus {@code OFF} is the cost of collecting, {@code REJECT} minus {@code COLLECT} of assessing, {@code KEEP} minus
- * {@code REJECT} of writing them, and {@code REJECT} minus {@code OFF} is what a rejected column pays.
+ * {@code REJECT} of writing them, and {@code REJECT} minus {@code OFF} is what a rejected column pays. Only {@code OFF} and {@code REJECT} run by default.
+ * Select {@code COLLECT} and {@code KEEP} with {@code -p arm=}.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -49,7 +50,7 @@ public class ColumnarPlainSkipWriteBenchmark {
         BenchmarkLogging.configure();
     }
 
-    @Param({ "OFF", "COLLECT", "REJECT", "KEEP" })
+    @Param({ "OFF", "REJECT" })
     PlainSkipArm arm;
 
     @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })

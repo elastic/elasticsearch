@@ -32,15 +32,7 @@ public class ColumnarPlainStringTermsSlicingBenchmark extends AbstractStringTerm
     private StringFormat format;
 
     @Param(
-        {
-            "SORTED_POD_NAME",
-            "SORTED_HOSTNAME",
-            "DESCENDING_POD_NAME",
-            "CLUSTERED_POD_NAME",
-            "OUTLIERS_POD_NAME",
-            "UUID_V7",
-            "SHUFFLED_POD_NAME",
-            "TRACE_ID" }
+        { "SORTED_POD_NAME", "SORTED_HOSTNAME", "DESCENDING_POD_NAME", "CLUSTERED_POD_NAME", "UUID_V7", "SHUFFLED_POD_NAME", "TRACE_ID" }
     )
     private StringData data;
 

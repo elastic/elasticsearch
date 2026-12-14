@@ -27,14 +27,18 @@ import java.io.IOException;
  * <p>The query string carried by this request is only used for logging and display; it plays no
  * role in execution.
  */
-public final class PreparedEsqlQueryRequest extends EsqlQueryRequest {
+public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
 
     public static final String PREPARED_QUERY_PREFIX = "[pre-built plan] ";
 
     private final EsqlStatement statement;
     private final String queryDescription;
 
-    private PreparedEsqlQueryRequest(boolean async, EsqlStatement statement, String queryDescription) {
+    /**
+     * Initializes a local request. Subclasses that build a statement during parsing can pass {@code null}
+     * and implement {@link #parse} and {@link #statement}.
+     */
+    protected PreparedEsqlQueryRequest(boolean async, EsqlStatement statement, String queryDescription) {
         super(async, null);
         this.statement = statement;
         this.queryDescription = PREPARED_QUERY_PREFIX + queryDescription;

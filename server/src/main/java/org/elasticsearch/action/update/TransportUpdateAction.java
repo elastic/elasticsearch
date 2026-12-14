@@ -302,6 +302,11 @@ public class TransportUpdateAction extends TransportInstanceSingleOperationActio
                         IndexRequest indexRequest = result.action();
                         // we fetch it from the index request so we don't generate the bytes twice, its already done in the index request
                         final BytesReference indexSourceBytes = indexRequest.source();
+                        final XContentType updatedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source map when the response returns a filtered source.
+                        final Map<String, Object> updatedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(indexRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DocWriteResponse>wrap(response -> {
@@ -322,8 +327,8 @@ public class TransportUpdateAction extends TransportInstanceSingleOperationActio
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        updatedSourceAsMap,
+                                        updatedSourceContentType,
                                         indexSourceBytes
                                     )
                                 );
@@ -334,6 +339,11 @@ public class TransportUpdateAction extends TransportInstanceSingleOperationActio
                     }
                     case DELETED -> {
                         DeleteRequest deleteRequest = result.action();
+                        final XContentType deletedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source when the response returns a filtered source.
+                        final Map<String, Object> deletedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(deleteRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DeleteResponse>wrap(response -> {
@@ -354,8 +364,8 @@ public class TransportUpdateAction extends TransportInstanceSingleOperationActio
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        deletedSourceAsMap,
+                                        deletedSourceContentType,
                                         null
                                     )
                                 );

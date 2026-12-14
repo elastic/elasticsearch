@@ -32,6 +32,7 @@ import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.operator.WarningSourceLocation;
 import org.elasticsearch.compute.operator.Warnings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.fielddata.BinaryScriptFieldData;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.LeafFieldData;
@@ -272,7 +273,10 @@ public final class SingleValueMatchQuery extends Query {
                 ScoreMode scoreMode
             ) throws IOException {
                 final int maxDoc = context.reader().maxDoc();
-                var approximationIterator = getApproximationIterator(context.reader(), fieldData.getFieldName(), maxDoc);
+                // A runtime field can emit values for docs missing the mapped field it shadows.
+                var approximationIterator = fieldData instanceof BinaryScriptFieldData
+                    ? DocIdSetIterator.all(maxDoc)
+                    : getApproximationIterator(context.reader(), fieldData.getFieldName(), maxDoc);
                 if (FieldData.unwrapSingleton(sortedBinaryDocValues) != null
                     || sortedBinaryDocValues.getValueMode() == ValueMode.SINGLE_VALUED) {
                     return new PredicateScorerSupplier(

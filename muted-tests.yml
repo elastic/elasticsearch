@@ -325,11 +325,6 @@ tests:
   - :server:internalClusterTest
   method: testQueryVectorBase64Parity
   issue: https://github.com/elastic/elasticsearch/issues/167830
-- class: org.elasticsearch.xpack.stateless.vector.StatelessDirectIORestIT
-  tasks:
-  - :x-pack:plugin:stateless:javaRestTest
-  method: testBasicIndexAndSearchVectors
-  issue: https://github.com/elastic/elasticsearch/issues/168015
 - class: org.elasticsearch.xpack.inference.integration.CCMServiceIT
   tasks:
   - :x-pack:plugin:inference:internalClusterTest
@@ -345,8 +340,57 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:k8s-timeseries-increase.increase_of_double_no_grouping_promql}
   issue: https://github.com/elastic/elasticsearch/issues/168543
-- class: org.elasticsearch.repositories.s3.S3BlobContainerRetriesTests
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
   tasks:
-  - :modules:repository-s3:test
-  method: testReadWithIndicesPurposeRetriesForever
-  issue: https://github.com/elastic/elasticsearch/issues/168729
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testMixedOperationsDuringSplit
+  issue: https://github.com/elastic/elasticsearch/issues/157847
+- class: org.elasticsearch.indices.stats.IndexStatsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testSimpleStats
+  issue: https://github.com/elastic/elasticsearch/issues/168905
+- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testPreferredNodeIdsAreUsedDuringRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/168942
+- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
+  tasks:
+  - :test:external-modules:test-esql-heap-attack:javaRestTest
+  method: testCancelTailRequest
+  issue: https://github.com/elastic/elasticsearch/issues/153203
+- class: org.elasticsearch.xpack.remotecluster.CrossClusterEsqlRCS2UnavailableRemotesIT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testEsqlRcs2UnavailableRemoteScenarios
+  issue: https://github.com/elastic/elasticsearch/issues/169374
+- class: org.elasticsearch.repositories.hdfs.SecureHaHdfsFailoverTestSuiteIT
+  tasks:
+  - :plugins:repository-hdfs:javaRestTestHdfs2
+  issue: https://github.com/elastic/elasticsearch/issues/169526
+- class: org.elasticsearch.repositories.blobstore.testkit.analyze.S3RepositoryAnalysisRestIT
+  tasks:
+  - :x-pack:plugin:snapshot-repo-test-kit:qa:s3:javaRestTest
+  method: testRepositoryAnalysis
+  issue: https://github.com/elastic/elasticsearch/issues/169911
+- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
+  tasks:
+  - :x-pack:plugin:esql:qa:testFixtures:test
+  method: testCsvTestsDataLoaderExecution
+  issue: https://github.com/elastic/elasticsearch/issues/169903
+- class: org.elasticsearch.xpack.test.rest.XPackRestIT
+  tasks:
+  - :x-pack:plugin:yamlRestTest
+  method: test {yaml=ml/jobs_get_result_influencers/Test get influencers given exclude_interim false}
+  issue: https://github.com/elastic/elasticsearch/issues/169993
+- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
+  tasks:
+  - :test:external-modules:test-esql-heap-attack:javaRestTest
+  method: testManyRequests
+  issue: https://github.com/elastic/elasticsearch/issues/170036
+- class: org.elasticsearch.xpack.security.apikey.ApiKeyRestIT
+  tasks:
+  - :x-pack:plugin:security:qa:security-trial:javaRestTest
+  method: testBulkUpdateExpirationTimeApiKey
+  issue: https://github.com/elastic/elasticsearch/issues/170055

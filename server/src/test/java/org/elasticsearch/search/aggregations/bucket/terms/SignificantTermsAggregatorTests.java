@@ -39,6 +39,7 @@ import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.BinaryFieldMapper;
+import org.elasticsearch.index.mapper.BooleanFieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
@@ -65,6 +66,7 @@ import org.elasticsearch.search.aggregations.CardinalityUpperBound;
 import org.elasticsearch.search.aggregations.bucket.sampler.random.InternalRandomSampler;
 import org.elasticsearch.search.aggregations.bucket.sampler.random.RandomSamplerAggregationBuilder;
 import org.elasticsearch.search.aggregations.bucket.terms.SignificanceLookup.BackgroundFrequencyForBytes;
+import org.elasticsearch.search.aggregations.bucket.terms.SignificanceLookup.BackgroundFrequencyForLong;
 import org.elasticsearch.search.aggregations.bucket.terms.SignificantTermsAggregatorFactory.ExecutionMode;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.ChiSquare;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.GND;
@@ -95,6 +97,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class SignificantTermsAggregatorTests extends AggregatorTestCase {
 
@@ -809,6 +812,111 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         });
+    }
+
+    /**
+     * A boolean field's frequencies are looked up as {@code long} terms, but its term query is a {@code TermQuery}, so that they read a
+     * terms enum and keep the background filter's bit set like a keyword field does. Releasing it drops its charge, and a frequency
+     * looked up afterwards builds it again.
+     */
+    public void testBooleanFieldReleasesBackgroundFilterMatches() throws IOException {
+        BooleanFieldMapper.BooleanFieldType flagField = new BooleanFieldMapper.BooleanFieldType("flag");
+        HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
+        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        withBooleanReader(reader -> {
+            long bitSetBytes = FixedBitSetCost.bytes(reader.maxDoc());
+            try (AggregationContext context = newAggregationContext(reader, breakerService, flagField, keywordField("group"))) {
+                // With one owning bucket the lookup itself allocates nothing, so the bit set is all that is charged.
+                boolean oneOwningBucket = randomBoolean();
+                SignificanceLookup lookup = new SignificanceLookup(
+                    context,
+                    SamplingContext.NONE,
+                    flagField,
+                    DocValueFormat.BOOLEAN,
+                    QueryBuilders.termQuery("group", "a")
+                );
+                long beforeLookup = breaker.getUsed();
+                try (
+                    BackgroundFrequencyForLong frequencies = lookup.longLookup(
+                        context.bigArrays(),
+                        oneOwningBucket ? CardinalityUpperBound.ONE : CardinalityUpperBound.MANY
+                    )
+                ) {
+                    assertThat(frequencies.freq(1), equalTo(BOOLEAN_DOCS / 4L));
+                    long withBitSet = breaker.getUsed();
+                    assertThat(withBitSet - beforeLookup, oneOwningBucket ? equalTo(bitSetBytes) : greaterThanOrEqualTo(bitSetBytes));
+
+                    frequencies.releaseBackgroundFilterMatches();
+                    assertThat(breaker.getUsed(), equalTo(withBitSet - bitSetBytes));
+
+                    assertThat(frequencies.freq(0), equalTo(BOOLEAN_DOCS / 4L));
+                    assertThat(breaker.getUsed(), oneOwningBucket ? equalTo(withBitSet) : greaterThanOrEqualTo(withBitSet));
+                }
+                assertThat(breaker.getUsed(), equalTo(beforeLookup));
+            }
+        });
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * {@code significant_terms} on a boolean field runs in {@link NumericTermsAggregator}, which releases the background filter's bit set
+     * once it has looked up the frequencies of its buckets, like the aggregators of keyword fields.
+     */
+    public void testBooleanFieldBackgroundFilterChargeIsReleasedOnceAggregatorIsBuilt() throws IOException {
+        BooleanFieldMapper.BooleanFieldType flagField = new BooleanFieldMapper.BooleanFieldType("flag");
+        // Records what is charged for the background filter's matches, so that the test sees the bit set was built at all.
+        AtomicLong chargedForMatches = new AtomicLong();
+        CircuitBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(10)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (SignificanceLookup.BREAKER_LABEL.equals(label)) {
+                    chargedForMatches.addAndGet(bytes);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        SignificantTermsAggregationBuilder agg = significantTerms("sig_flag").field("flag")
+            .backgroundFilter(QueryBuilders.termQuery("group", "a"));
+        withBooleanReader(reader -> {
+            try (
+                AggregationContext context = newAggregationContext(reader, requestBreakerService(breaker), flagField, keywordField("group"))
+            ) {
+                Aggregator aggregator = createAggregator(agg, context);
+                assertThat(aggregator, instanceOf(NumericTermsAggregator.class));
+                aggregator.preCollection();
+                context.searcher().search(new TermQuery(new Term("group", "b")), singleThreadedCollectorManager(aggregator.asCollector()));
+                aggregator.postCollection();
+                long beforeBuild = breaker.getUsed();
+                aggregator.buildTopLevel();
+                assertThat(chargedForMatches.get(), equalTo(FixedBitSetCost.bytes(reader.maxDoc())));
+                assertThat(breaker.getUsed(), equalTo(beforeBuild));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    private static final int BOOLEAN_DOCS = 100;
+
+    /**
+     * Runs {@code test} on a single segment of {@link #BOOLEAN_DOCS} documents with a boolean field {@code flag}, alternating, and a
+     * keyword field {@code group}, {@code a} for the first half and {@code b} for the second.
+     */
+    private void withBooleanReader(CheckedConsumer<DirectoryReader, IOException> test) throws IOException {
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
+            for (int i = 0; i < BOOLEAN_DOCS; i++) {
+                boolean flag = i % 2 == 0;
+                Document doc = new Document();
+                doc.add(new StringField("flag", flag ? "T" : "F", Field.Store.NO));
+                doc.add(new SortedNumericDocValuesField("flag", flag ? 1 : 0));
+                doc.add(new StringField("group", i < BOOLEAN_DOCS / 2 ? "a" : "b", Field.Store.NO));
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertEquals("test expects a single segment", 1, reader.leaves().size());
+                test.accept(reader);
+            }
+        }
     }
 
     private static SignificanceLookup backgroundLookup(AggregationContext context, MappedFieldType fieldType, String backgroundTerm)

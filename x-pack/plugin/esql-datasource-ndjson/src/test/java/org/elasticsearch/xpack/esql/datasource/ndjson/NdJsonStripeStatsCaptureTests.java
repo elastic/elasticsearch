@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.ndjson;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -19,10 +20,6 @@ import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
@@ -34,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.CountingMtimeStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -56,6 +54,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
@@ -197,6 +196,63 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
             "byte-array cap-drop must publish no stats (external_max_record_size is not fingerprinted)",
             sink.get(o.path().toString())
         );
+    }
+
+    /**
+     * The same two-byte extremum is harvested at the default and withheld at one.
+     */
+    public void testTheWidthSettingReachesTheStripeHarvest() throws Exception {
+        byte[] bytes = ndjsonKeyword(6);
+
+        Map<String, Object> atDefault = stripeMetadata(bytes, FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES);
+        assertEquals(
+            "a two-byte extremum is harvested under the default",
+            new BytesRef("k0"),
+            SourceStatisticsSerializer.extractColumnMin(atDefault, "k")
+        );
+
+        Map<String, Object> narrowed = stripeMetadata(bytes, 1);
+        assertNull("one byte withholds it", SourceStatisticsSerializer.extractColumnMin(narrowed, "k"));
+        assertNull("one byte withholds it", SourceStatisticsSerializer.extractColumnMax(narrowed, "k"));
+        assertEquals("and the row count survives", 6L, ((Number) narrowed.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+    }
+
+    /** {"a":N,"k":"kN"} — a LONG beside a two-byte KEYWORD. */
+    private static byte[] ndjsonKeyword(int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            sb.append("{\"a\":").append(i).append(",\"k\":\"k").append(i).append("\"}\n");
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private Map<String, Object> stripeMetadata(byte[] bytes, int maxExtremumBytes) throws Exception {
+        StorageObject o = memoryObject(bytes);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .projectedColumns(List.of("a", "k"))
+            .batchSize(1000)
+            .recordAligned(true)
+            .firstSplit(true)
+            .lastSplit(true)
+            .stats(0, 4096, true)
+            .statsMaxExtremumBytes(maxExtremumBytes)
+            .build();
+        ConcurrentMap<String, List<Map<String, Object>>> sink = ExternalStatsCapture.newSink();
+        try (
+            var handle = ExternalStatsCapture.bind(sink);
+            CloseableIterator<Page> it = new NdJsonFormatReader(null, blockFactory).read(o, ctx)
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        assertNotNull("the read must publish a contribution", raw);
+        return reconcileToMetadata(raw, List.of(longCol("a"), keywordCol("k")));
+    }
+
+    private static DatasetField keywordCol(String name) {
+        return datasetColumn(name, DataType.KEYWORD, true);
     }
 
     /**
@@ -397,7 +453,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
     public void testAllScopeHarvestsUnprojectedField() throws Exception {
         byte[] full = ndjsonTwoField(10); // a=0..9, b=100..109 (LONG)
         long stripe = 4096; // one stripe over the whole file
-        List<Attribute> twoFieldSchema = List.of(longCol("a"), longCol("b"));
+        List<DatasetField> twoFieldSchema = List.of(longCol("a"), longCol("b"));
 
         List<Map<String, Object>> allFrags = captureScoped(full, 0, true, true, 1000, stripe, List.of("a"), StripeColumnScope.ALL);
         Map<String, Object> meta = reconcileToMetadata(allFrags, twoFieldSchema);
@@ -433,7 +489,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
     public void testAllScopeUnderCountStarHarvestsEveryField() throws Exception {
         byte[] full = ndjsonTwoField(10);
         long stripe = 4096;
-        List<Attribute> twoFieldSchema = List.of(longCol("a"), longCol("b"));
+        List<DatasetField> twoFieldSchema = List.of(longCol("a"), longCol("b"));
 
         List<Map<String, Object>> allFrags = captureScoped(full, 0, true, true, 1000, stripe, List.of(), StripeColumnScope.ALL);
         Map<String, Object> meta = reconcileToMetadata(allFrags, twoFieldSchema);
@@ -451,8 +507,8 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
         assertFalse("PROJECTED+COUNT(*) commits no field b", hasAnyColumnStat(projFrags, "b"));
     }
 
-    private static Attribute longCol(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.LONG, Nullability.TRUE, null, false);
+    private static DatasetField longCol(String name) {
+        return datasetColumn(name, DataType.LONG, true);
     }
 
     // {"a":N,"b":100+N}\n — two LONG fields, fixed structure.
@@ -465,7 +521,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
     }
 
     /** Reconciles fragments through the production cache service and returns the enriched safeMetadata. */
-    private Map<String, Object> reconcileToMetadata(List<Map<String, Object>> fragments, List<Attribute> schema) throws Exception {
+    private Map<String, Object> reconcileToMetadata(List<Map<String, Object>> fragments, List<DatasetField> schema) throws Exception {
         assertFalse("expected real reader fragments", fragments.isEmpty());
         String fingerprint = (String) fragments.get(0).get(ExternalStats.CONFIG_FINGERPRINT_KEY);
         long mtime = ((Number) fragments.get(0).get(ExternalStats.MTIME_MILLIS_KEY)).longValue();
@@ -563,7 +619,7 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
             .build();
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings)) {
             SchemaCacheKey key = SchemaCacheKey.build(path, mtime, testIdentity(), false);
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, true));
             service.getOrComputeSchema(
                 key,
                 k -> SchemaCacheEntry.from(schema, "ndjson", path, Map.of(ExternalStats.CONFIG_FINGERPRINT_KEY, fingerprint), Map.of())
@@ -586,12 +642,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
         return out;
     }
 
-    public void testStreamingRecoverySkewSafeMissesStripeCapture() throws Exception {
-        // reader-B2 (elastic/elasticsearch#150920): on the STREAMING decoder path a lenient parse-error recovery
-        // rebuilds the parser and resets the byte baseline (parserSliceStart stays 0), so every record after the
-        // malformed line is attributed a stripe TOO EARLY. forEachRun's alignment is count-only and NDJSON has no
-        // emit-time byte tripwire, so the mis-attributed stripes would commit. Must safe-miss. Proven to publish
-        // skewed fragments without the offsetBaselineLost gate.
+    public void testStreamingRecoveryKeepsStripeOffsetsExact() throws Exception {
+        // A lenient parse-error recovery on the streaming path re-anchors on the chunk buffer, so record offsets stay
+        // file-global and stripe capture still publishes: the malformed record is simply absent from its stripe.
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 30; i++) {
             sb.append(i == 6 ? "{\"a\":!}\n" : "{\"a\":" + (i % 10) + "}\n"); // record 6 malformed, same 8-byte width
@@ -615,12 +668,15 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
                 it.next().releaseBlocks();
             }
         }
-        assertNull("a streaming-recovery offset-baseline reset must safe-miss the whole stripe publish", sink.get(o.path().toString()));
+        List<Map<String, Object>> raw = sink.get(o.path().toString());
+        assertNotNull("recovery must not disable stripe capture", raw);
+        long totalRows = raw.stream().mapToLong(m -> ((Number) m.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue()).sum();
+        assertEquals("every record except the malformed one is harvested", 29L, totalRows);
     }
 
     public void testCleanStreamingScanStillHarvestsStripes() throws Exception {
-        // Over-suppression guard: offsetBaselineLost fires ONLY on recovery, so a clean streaming scan (no
-        // malformed line) still harvests + publishes stripe stats. Also the suite's first streaming-path coverage.
+        // A clean streaming scan (no malformed line) harvests + publishes stripe stats. Also the suite's first
+        // streaming-path coverage.
         byte[] bytes = ndjson(0, 12);
         StorageObject o = streamingMemoryObject(bytes);
         FormatReadContext ctx = FormatReadContext.builder()
@@ -669,7 +725,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -814,7 +872,9 @@ public class NdJsonStripeStatsCaptureTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override

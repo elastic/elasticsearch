@@ -18,6 +18,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 
 import java.util.List;
 import java.util.function.Function;
@@ -338,15 +339,35 @@ public final class ExternalSourceSettings {
     );
 
     /**
-     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker behind the
-     * state the coordinator planned from, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness});
-     * each wait bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
-     * escape hatch, not a knob to tune. {@code 0} fails at once.
+     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker that has not
+     * applied its first state, a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}), or a coordinator
+     * whose workers for a group of splits are all gone, waiting for one that can take them; each wait bounded on its own.
+     * Not documented: a healthy node applies a state in well under a second, so this is an escape hatch, not a knob to tune.
+     * {@code 0} fails at once.
      */
     public static final Setting<TimeValue> WORKER_READY_TIMEOUT = Setting.timeSetting(
         "esql.external.worker_ready_timeout",
         TimeValue.timeValueSeconds(10),
         TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * The most CPU time one query that reads an external source may use, in all the components that are billed: planning, split
+     * discovery, driver execution and the CPU of format readers, summed over every node. A query that exceeds it is cancelled with
+     * an error that names this setting, and is reported as cancelled, so it is not billed. {@code -1} (the default) or {@code 0}
+     * means no cap.
+     * <p>
+     * Best effort: the cap is enforced from the CPU that has been measured, which is never more than the CPU that was spent, so a
+     * query is never cut that did not exceed the cap, and a query can exceed it by what is spent before it is measured. A data node
+     * measures its own CPU about once a second; the coordinator learns the CPU of a data node only when that node finishes or fails.
+     * A node on which thread CPU time is not available measures nothing, and the cap never fires there.
+     */
+    public static final Setting<TimeValue> MAX_QUERY_CPU_TIME = Setting.timeSetting(
+        "esql.external.max_query_cpu_time",
+        TimeValue.MINUS_ONE,
+        TimeValue.MINUS_ONE,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -454,6 +475,13 @@ public final class ExternalSourceSettings {
      * An explicit value overrides the formula and is not clipped by heap; planning memory for the kept
      * files is charged to the request breaker, so a cap the node cannot hold fails with a
      * circuit-breaking exception instead of exhausting the heap.
+     * <p>
+     * Under streamed reducer paging the cap is resident unclaimed files, decremented as splits
+     * are claimed, plus an in-flight refill page once planned. Low-water overlap can hold two
+     * planned pages, so a user cap near one LIST page (the default S3 page is 1,000 keys) may
+     * trip on page 2. Prefetch LIST+filter of the next page is checked against this page alone
+     * because those files are not resident until planned. {@link #MAX_LISTED_OBJECTS} stays
+     * cumulative for every listing.
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",
@@ -807,12 +835,39 @@ public final class ExternalSourceSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * When true, external source compute requests on data nodes wait in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for the estimated
+     * reader memory before starting execution when {@code search.max_in_flight_query_memory} is
+     * configured. Dynamic so it can be toggled without restart.
+     */
+    public static final Setting<Boolean> ADMISSION_DATA_NODE_ENABLED = Setting.boolSetting(
+        "esql.external.admission.data_node.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * How long an external source compute request on a data node waits in
+     * {@link org.elasticsearch.search.scheduling.QueryScheduler#admitAsync} for memory admission
+     * before failing with 429. Dynamic so it can be tuned without restart.
+     */
+    public static final Setting<TimeValue> ADMISSION_DATA_NODE_TIMEOUT = Setting.timeSetting(
+        "esql.external.admission.data_node.timeout",
+        TimeValue.timeValueMillis(QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static List<Setting<?>> settings() {
         return List.of(
             MAX_CONCURRENT_REQUESTS,
             MAX_CONCURRENT_SEGMENTATORS,
             THROTTLE_MAX_RETRY_DURATION,
             WORKER_READY_TIMEOUT,
+            MAX_QUERY_CPU_TIME,
             FIRST_ATTEMPT_LISTING_FILES,
             MAX_DISCOVERED_FILES,
             MAX_LISTED_OBJECTS,
@@ -822,6 +877,8 @@ public final class ExternalSourceSettings {
             MAX_DECOMPRESSION_RATIO_ZSTD,
             SCHEMA_MAX_FIELDS,
             ADMISSION_RESCUE_ENABLED,
+            ADMISSION_DATA_NODE_ENABLED,
+            ADMISSION_DATA_NODE_TIMEOUT,
             WORKLOAD_IDENTITY_ENABLED,
             WORKLOAD_IDENTITY_ENABLED_OLD,
             MANAGED_IDENTITY_ENABLED,

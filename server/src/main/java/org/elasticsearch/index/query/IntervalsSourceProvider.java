@@ -22,6 +22,8 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.VersionedNamedWriteable;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.common.util.CachedSupplier;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -39,10 +41,14 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstructorArg;
@@ -58,6 +64,102 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstr
 public abstract class IntervalsSourceProvider implements NamedWriteable, ToXContentFragment {
 
     public abstract IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException;
+
+    /**
+     * Builds the source together with the width of every interval it can return, if that width is fixed.
+     * <p>
+     * {@link Disjunction} uses the width to keep alternatives of the same width together. Lucene rewrites a
+     * disjunction under an unordered, ordered or {@code max_gaps} source into one copy of that source per
+     * alternative, so that minimization cannot hide a match of a longer alternative behind a shorter one.
+     * Intervals of the same width can never contain one another, so alternatives that share a fixed width do
+     * not need to be split, and the number of copies drops from the product of the number of alternatives to
+     * the product of the number of distinct widths. This mirrors apache/lucene#17084, which is only available
+     * from Lucene 11.
+     * <p>
+     * A source that groups alternatives only returns the minimal intervals over all alternatives of a group, not over
+     * each alternative. That is only safe where nothing needs the other intervals, so we only group where every
+     * enclosing source up to the query is an {@code any_of} or an {@code all_of} without a filter whose sub-sources
+     * all split into fixed-width pieces, see {@link Combine#getSizedSource}. Everywhere else, e.g. in a filter, in
+     * a phrase or under {@code max_gaps} next to a sub-source with a variable width, next to an equal sub-source, or
+     * in a filtered source, we build the source without grouping, as before. Lucene 11 groups in all of these places
+     * and can lose or gain matches there.
+     * <p>
+     * Implementations must only report a fixed width when every interval of the source has exactly that width
+     * in every document, including at the start and end of a field. The default reports a variable width.
+     */
+    SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+        return SizedSource.variable(getSource(context, fieldType));
+    }
+
+    /**
+     * Builds the source without grouping alternatives by width, as it was built before {@link #getSizedSource}.
+     */
+    final IntervalsSource getUngroupedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+        return getSizedSource(context, fieldType).ungrouped();
+    }
+
+    /**
+     * An {@link IntervalsSource} together with what grouping by width needs to know about it:
+     * <ul>
+     *   <li>{@code width}: the width of all of its intervals, or {@link #VARIABLE_WIDTH} if the width is not
+     *   fixed.</li>
+     *   <li>{@code fixedPieces}: whether every source that Lucene splits it into when it pulls up its disjunctions
+     *   has a fixed width. This holds for a fixed-width source, and also for a disjunction of alternatives of
+     *   different fixed widths.</li>
+     *   <li>{@code ungroupedSupplier}: if it contains a group of alternatives built by
+     *   {@link Disjunction#groupByWidth}, builds the same source without grouping, for where grouping is not safe. It
+     *   reuses the sources already built for the alternatives, and is only called where needed, since building some
+     *   sources without grouping can fail with too many disjunctions to expand. {@code null} if nothing is grouped.</li>
+     * </ul>
+     * See {@link #getSizedSource}.
+     */
+    record SizedSource(IntervalsSource source, int width, boolean fixedPieces, @Nullable Supplier<IntervalsSource> ungroupedSupplier) {
+        static final int VARIABLE_WIDTH = -1;
+
+        SizedSource {
+            Objects.requireNonNull(source);
+            assert width > 0 || width == VARIABLE_WIDTH : width;
+            assert width == VARIABLE_WIDTH || fixedPieces : "a fixed-width source is a fixed-width piece";
+        }
+
+        SizedSource(IntervalsSource source, int width) {
+            this(source, width, width != VARIABLE_WIDTH, null);
+        }
+
+        static SizedSource variable(IntervalsSource source) {
+            return new SizedSource(source, VARIABLE_WIDTH, false, null);
+        }
+
+        boolean isFixedWidth() {
+            return width != VARIABLE_WIDTH;
+        }
+
+        boolean grouped() {
+            return ungroupedSupplier != null;
+        }
+
+        /**
+         * The source without grouping alternatives, as it was built before {@link #getSizedSource}.
+         */
+        IntervalsSource ungrouped() {
+            return ungroupedSupplier == null ? source : ungroupedSupplier.get();
+        }
+
+        /**
+         * Wraps {@code ungrouped} so that it is built at most once, or returns {@code null} if nothing is grouped.
+         */
+        static Supplier<IntervalsSource> ungroupedSupplier(boolean grouped, Supplier<IntervalsSource> ungrouped) {
+            return grouped ? CachedSupplier.wrap(ungrouped) : null;
+        }
+
+        static List<IntervalsSource> ungrouped(List<SizedSource> sources) {
+            List<IntervalsSource> ungrouped = new ArrayList<>(sources.size());
+            for (SizedSource source : sources) {
+                ungrouped.add(source.ungrouped());
+            }
+            return ungrouped;
+        }
+    }
 
     public abstract void extractFields(Set<String> fields);
 
@@ -168,7 +270,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             this.useField = in.readOptionalString();
         }
 
-        private static IntervalsSource intervals(
+        private static SizedSource intervals(
             TextFamilyFieldType fieldType,
             String text,
             int maxGaps,
@@ -182,11 +284,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                     return fieldType.termIntervals(term, context);
                 }
             };
-            return builder.analyzeText(text, maxGaps, ordered);
+            return builder.analyzeTextWithWidth(text, maxGaps, ordered);
         }
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return getSizedSource(context, fieldType).source();
+        }
+
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
             NamedAnalyzer analyzer = null;
             if (this.analyzer != null) {
                 analyzer = context.getIndexAnalyzers().get(this.analyzer);
@@ -197,14 +304,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             if (analyzer == null) {
                 analyzer = fieldType.getTextSearchInfo().searchAnalyzer();
             }
-            IntervalsSource source = intervals(fieldType, query, maxGaps, ordered, analyzer, context);
+            SizedSource sized = intervals(fieldType, query, maxGaps, ordered, analyzer, context);
+            IntervalsSource source = sized.source();
             if (useField != null) {
                 source = Intervals.fixField(useField, source);
             }
             if (filter != null) {
-                source = filter.filter(source, context, fieldType);
+                return SizedSource.variable(filter.filter(source, context, fieldType));
             }
-            return source;
+            return new SizedSource(source, sized.width());
         }
 
         @Override
@@ -332,15 +440,85 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
-            List<IntervalsSource> sources = new ArrayList<>();
+            return getSizedSource(ctx, fieldType).source();
+        }
+
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<SizedSource> sources = new ArrayList<>(subSources.size());
+            if (filter != null) {
+                // the filter needs all intervals of the alternatives
+                for (IntervalsSourceProvider provider : subSources) {
+                    sources.add(provider.getSizedSource(ctx, fieldType));
+                }
+                return SizedSource.variable(filter.filter(Intervals.or(SizedSource.ungrouped(sources)), ctx, fieldType));
+            }
+            collectAlternatives(ctx, fieldType, sources);
+            return groupByWidth(sources);
+        }
+
+        /**
+         * Collects the alternatives of this disjunction, flattening nested disjunctions without a filter into it.
+         * Lucene flattens nested disjunctions itself, but not the width groups built by {@link #groupByWidth}, so
+         * without this {@code any_of(P, Q, R)} and {@code any_of(any_of(P, Q), R)} would build unequal sources. An
+         * unordered source deduplicates equal sub-sources so that each needs its own interval, and with unequal
+         * sources a single occurrence of {@code P} could satisfy both. An {@code all_of} with a single sub-source and
+         * no filter builds that sub-source unchanged, so it is looked through too.
+         */
+        private void collectAlternatives(SearchExecutionContext ctx, TextFamilyFieldType fieldType, List<SizedSource> alternatives)
+            throws IOException {
             for (IntervalsSourceProvider provider : subSources) {
-                sources.add(provider.getSource(ctx, fieldType));
+                while (provider instanceof Combine wrapper && wrapper.filter == null && wrapper.subSources.size() == 1) {
+                    provider = wrapper.subSources.get(0);
+                }
+                if (provider instanceof Disjunction nested && nested.filter == null) {
+                    nested.collectAlternatives(ctx, fieldType, alternatives);
+                } else {
+                    alternatives.add(provider.getSizedSource(ctx, fieldType));
+                }
             }
-            IntervalsSource source = Intervals.or(sources.toArray(new IntervalsSource[0]));
-            if (filter == null) {
-                return source;
+        }
+
+        /**
+         * Combines alternatives into a disjunction, keeping alternatives that share a fixed width greater than one
+         * together in a disjunction that Lucene does not split when it is nested in an unordered, ordered or
+         * {@code max_gaps} source. Lucene already keeps alternatives of width one together. See
+         * {@link IntervalsSourceProvider#getSizedSource}.
+         */
+        static SizedSource groupByWidth(List<SizedSource> alternatives) {
+            Map<Integer, List<IntervalsSource>> fixedByWidth = new LinkedHashMap<>();
+            List<IntervalsSource> others = new ArrayList<>();
+            for (SizedSource alternative : alternatives) {
+                if (alternative.width() > 1) {
+                    fixedByWidth.computeIfAbsent(alternative.width(), w -> new ArrayList<>()).add(alternative.source());
+                } else {
+                    others.add(alternative.source());
+                }
             }
-            return filter.filter(source, ctx, fieldType);
+            List<IntervalsSource> sources = new ArrayList<>(fixedByWidth.size() + others.size());
+            boolean grouped = false;
+            for (List<IntervalsSource> group : fixedByWidth.values()) {
+                sources.add(group.size() == 1 ? group.get(0) : Intervals.or(false, group));
+                grouped |= group.size() > 1;
+            }
+            sources.addAll(others);
+            IntervalsSource source = Intervals.or(sources);
+
+            int width = alternatives.isEmpty() ? SizedSource.VARIABLE_WIDTH : alternatives.get(0).width();
+            boolean fixedPieces = alternatives.isEmpty() == false;
+            for (SizedSource alternative : alternatives) {
+                if (alternative.width() != width) {
+                    width = SizedSource.VARIABLE_WIDTH;
+                }
+                fixedPieces &= alternative.fixedPieces();
+                grouped |= alternative.grouped();
+            }
+            return new SizedSource(
+                source,
+                width,
+                fixedPieces,
+                SizedSource.ungroupedSupplier(grouped, () -> Intervals.or(SizedSource.ungrouped(alternatives)))
+            );
         }
 
         @Override
@@ -443,15 +621,101 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
-            List<IntervalsSource> ss = new ArrayList<>();
+            return getSizedSource(ctx, fieldType).source();
+        }
+
+        /**
+         * Builds the combination, keeping the alternatives of its sub-sources grouped by width only where that cannot
+         * lose matches.
+         * <p>
+         * A combination only returns its minimal intervals, and grouping only keeps the minimal intervals over all
+         * alternatives of a group rather than over each alternative. When every sub-source splits into fixed-width
+         * pieces, the intervals that grouping hides contain one that it keeps with the same pieces, so they are not
+         * minimal and have more gaps, and nothing is lost. With a sub-source of variable width, a hidden interval can
+         * be the one that a filter, a phrase or {@code max_gaps} needs, e.g. in {@code a a e b b x x f e f c} with
+         * {@code max_gaps: 2} over {@code any_of("a a", "b b")}, {@code c} and an ordered {@code e}...{@code f},
+         * {@code [3,10]} has 3 gaps and hides {@code [0,10]}, which has 2. A filter needs all intervals of what it
+         * filters. In these cases we build the sub-sources without grouping, as before. An enclosing combination makes
+         * the same decision about this one, which only reports fixed-width pieces if it is a block.
+         * <p>
+         * An ordered or unordered combination also builds its sub-sources without grouping if any of them are equal
+         * without grouping, see {@link #equalUngroupedSubSources}. Lucene 11 groups in all of these cases.
+         */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<SizedSource> sized = new ArrayList<>(subSources.size());
+            boolean fixedPieces = true;
             for (IntervalsSourceProvider provider : subSources) {
-                ss.add(provider.getSource(ctx, fieldType));
+                SizedSource sub = provider.getSizedSource(ctx, fieldType);
+                sized.add(sub);
+                fixedPieces &= sub.fixedPieces();
+            }
+            if (filter != null) {
+                IntervalsSource source = IntervalBuilder.combineSources(SizedSource.ungrouped(sized), maxGaps, ordered);
+                return SizedSource.variable(filter.filter(source, ctx, fieldType));
+            }
+            boolean isBlock = sized.size() == 1 || (ordered && maxGaps == 0);
+            if (sized.size() > 1) {
+                List<IntervalsSource> ungroupedSubSources = null;
+                if (fixedPieces == false) {
+                    ungroupedSubSources = SizedSource.ungrouped(sized);
+                } else if (isBlock == false) {
+                    ungroupedSubSources = equalUngroupedSubSources(sized);
+                }
+                if (ungroupedSubSources != null) {
+                    fixedPieces = false;
+                    for (int i = 0; i < sized.size(); i++) {
+                        SizedSource sub = sized.get(i);
+                        if (sub.grouped()) {
+                            sized.set(i, new SizedSource(ungroupedSubSources.get(i), sub.width(), sub.fixedPieces(), null));
+                        }
+                    }
+                }
+            }
+            List<IntervalsSource> ss = new ArrayList<>(sized.size());
+            // an ordered combination without gaps is a block of its sub-sources, so its width is their sum
+            long width = 0;
+            boolean grouped = false;
+            for (SizedSource sub : sized) {
+                ss.add(sub.source());
+                width = sub.isFixedWidth() && width >= 0 ? width + sub.width() : SizedSource.VARIABLE_WIDTH;
+                grouped |= sub.grouped();
             }
             IntervalsSource source = IntervalBuilder.combineSources(ss, maxGaps, ordered);
-            if (filter != null) {
-                return filter.filter(source, ctx, fieldType);
+            Supplier<IntervalsSource> ungrouped = SizedSource.ungroupedSupplier(
+                grouped,
+                () -> IntervalBuilder.combineSources(SizedSource.ungrouped(sized), maxGaps, ordered)
+            );
+            if (isBlock == false) {
+                return new SizedSource(source, SizedSource.VARIABLE_WIDTH, false, ungrouped);
             }
-            return source;
+            if (width <= 0 || width > Integer.MAX_VALUE) {
+                return new SizedSource(source, SizedSource.VARIABLE_WIDTH, fixedPieces, ungrouped);
+            }
+            return new SizedSource(source, (int) width, true, ungrouped);
+        }
+
+        /**
+         * Whether grouping can change which sub-sources are equal. Lucene replaces equal sub-sources of an ordered (if
+         * adjacent) or unordered source with one source that needs a separate occurrence for each of them, and whose
+         * width depends on which occurrences it picks. Grouping can make sub-sources unequal that are equal without
+         * it, e.g. {@code any_of("a b c", "d e c")} and a phrase of {@code any_of("a b", "d e")} followed by
+         * {@code c}, so that a single occurrence matches both, or a single occurrence that used to follow the other.
+         * Next to equal sub-sources, it can also hide an interval that {@code max_gaps} needs, as for a sub-source
+         * with a variable width. A block does not replace equal sub-sources.
+         * <p>
+         * Returns the sub-sources built without grouping if any of them are equal, or {@code null} otherwise.
+         * <p>
+         * This needs every sub-source built without grouping, so a sub-source with too many disjunctions to expand fails
+         * here with the expansion error, as before grouping. Grouping it could be exact, but whether it equals a sibling
+         * can only be told by expanding it, and otherwise the matches would depend on the clause limit.
+         */
+        private static List<IntervalsSource> equalUngroupedSubSources(List<SizedSource> sized) {
+            if (sized.stream().noneMatch(SizedSource::grouped)) {
+                return null;
+            }
+            List<IntervalsSource> ungrouped = SizedSource.ungrouped(sized);
+            return new HashSet<>(ungrouped).size() < ungrouped.size() ? ungrouped : null;
         }
 
         @Override
@@ -588,6 +852,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             return source;
         }
 
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
+        }
+
         @Override
         public void extractFields(Set<String> fields) {
             if (useField != null) {
@@ -705,6 +975,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -834,6 +1110,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -972,6 +1254,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -1133,6 +1421,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -1315,7 +1609,8 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 ifs._setCancellationCheck((context.searcher() instanceof ContextIndexSearcher cis) ? cis::checkCancelled : null);
                 return new ScriptFilterSource(input, script.getIdOrCode(), ifs);
             }
-            IntervalsSource filterSource = filter.getSource(context, fieldType);
+            // the filter needs all intervals of its source, so it does not group alternatives, see getSizedSource
+            IntervalsSource filterSource = filter.getUngroupedSource(context, fieldType);
             return switch (type) {
                 case "containing" -> Intervals.containing(input, filterSource);
                 case "contained_by" -> Intervals.containedBy(input, filterSource);

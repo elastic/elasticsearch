@@ -18,12 +18,12 @@ import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
@@ -37,9 +37,9 @@ import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.containsString;
@@ -331,6 +331,28 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
         assertThat(e.getMessage(), containsString("query resolved to 3 branches in total, exceeding the limit of 2"));
         assertThat(e.getMessage(), containsString("query resolved to 4 branches in total, exceeding the limit of 2"));
         assertThat(e.getMessage(), containsString("query resolved to 2 nested union levels, exceeding the limit of 1"));
+    }
+
+    /**
+     * The subquery of a JOIN runs on its own, like an IN subquery, so its branches count against the limits apart from the main
+     * query's, which has two here and the subquery three.
+     */
+    public void testNestedSubqueryLimitsForJoinSubqueryAreIndependent() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        String query = """
+            FROM test, (FROM test | WHERE languages > 1)
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (
+                FROM languages, (FROM languages | WHERE language_code > 1), (FROM languages | WHERE language_code > 2)
+              ) ON language_code
+            """;
+        Settings atLimit = Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT.getKey(), 3).build();
+        Settings beyondLimit = Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT.getKey(), 2).build();
+
+        planSubquery(query, atLimit);
+        VerificationException e = expectThrows(VerificationException.class, () -> planSubquery(query, beyondLimit));
+        assertThat(e.getMessage(), containsString("Found 1 problem"));
+        assertThat(e.getMessage(), containsString("query resolved to 3 branches in total, exceeding the limit of 2"));
     }
 
     public void testNestedLimitsAgainstClusterSettings() {
@@ -641,10 +663,10 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
     }
 
     private static ExternalSourceMetadata heavySchema(String resource) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override
@@ -653,7 +675,7 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

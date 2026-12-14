@@ -89,11 +89,31 @@ public class SubqueryJoinParserTests extends AbstractStatementParserTests {
         expectError("FROM left | LEFT OUTER JOIN (FROM right) ON 1", "JOIN on a subquery only supports a comma separated list of fields");
     }
 
-    public void testInnerJoin() {
+    public void testInnerJoinSubquery() {
         assumeDevVersion();
-        for (String target : List.of("(FROM right | KEEP key)", "right")) {
-            expectError("FROM left | INNER JOIN " + target + " ON key", "only LOOKUP JOIN available, INNER JOIN unsupported");
-        }
+        List<Attribute> key = List.of(attribute("key"));
+        assertQuery(
+            "FROM left | INNER JOIN (FROM right | KEEP key) ON key",
+            new SubqueryJoin(
+                EMPTY,
+                relation("left"),
+                new Keep(EMPTY, relation("right"), key),
+                new JoinConfig(JoinTypes.INNER, key, key, null)
+            )
+        );
+    }
+
+    public void testInnerJoinIndexPatternTarget() {
+        assumeDevVersion();
+        expectError("FROM left | INNER JOIN right ON key", "INNER JOIN requires a subquery, found [right]; use [(FROM right)] instead");
+    }
+
+    public void testInnerJoinExpressionJoinCondition() {
+        assumeDevVersion();
+        expectError(
+            "FROM left | INNER JOIN (FROM right) ON a1 == a2",
+            "JOIN on a subquery only supports a comma separated list of fields in ON"
+        );
     }
 
     public void testOuterKeyword() {

@@ -3,11 +3,11 @@
 ## Running benchmarks
 
 Run from the `benchmarks/` directory using the `run` task with `--args`. Always use the fully-qualified class
-name including package to avoid ambiguity. Always pipe through `tee /tmp/bench/<descriptive_name>` using a filename that reflects the task (e.g. `tee /tmp/bench/paged_write`).
+name including package to avoid ambiguity. Always pipe through `tee /tmp/bench/<descriptive_name>` using a filename that reflects the task (e.g. `tee /tmp/bench/keyword_topn_logsdb`).
 
 ```
 cd benchmarks
-../gradlew run --args "org.elasticsearch.benchmark._nightly.BytesBuilderBenchmark -pdata=1000_ints -pimpl=paged -poperation=write -rf json -rff build/jmh-result.json" | tee /tmp/bench/paged_write
+../gradlew run --args "org.elasticsearch.benchmark.search.KeywordTopNBenchmark -pindexMode=logsdb -pnumDocs=10000 -psize=10 -rf json -rff build/jmh-result.json" | tee /tmp/bench/keyword_topn_logsdb
 ```
 
 ## ColumNAR transform benchmarks
@@ -81,10 +81,14 @@ the shape's `Expect`, so a fallback can never be measured as a fast column resul
 
 Facts about the code the catalog pins down:
 
-- Arrays mixing float-exact and non-float-exact values (`[50.5, 50.4]`) encode as UNION and fall
-  back at `mapColumnBatch`; the floating `mv1to4` shapes are therefore fallback shapes.
-- Explicit JSON nulls make a UNION column and fall back; absent values ride the validity bitset.
-- `doc_values=false` is rejected by columnar mode at mapping time; `scaled_float` is the only
+- With the simdjson ESCF encoder, arrays mixing float-exact and non-float-exact values (`[50.5, 50.4]`)
+  encode as UNION and fall back at `mapColumnBatch`; the floating `mv1to4` shapes are therefore fallback
+  shapes, and only when that encoder is on (the default in snapshot builds), so they are opt-in.
+- Explicit JSON nulls make a UNION column, which `NumberFieldMapper` maps row by row, so `long.nullexplicit` is a column
+  shape; absent values ride the validity bitset.
+- `scaled_float` does not map an explicit JSON null in a UNION column, so `scaled_float.nullexplicit` falls back at
+  `mapColumnBatch` with either encoder; it is the default fallback shape.
+- `doc_values=false` is rejected by columnar mode at mapping time. The catalog currently has no
   resolve-level fallback shape.
 - The JSON token kind, not the mapping type, selects the transform: integers into a `long` field
   alias the input column, doubles or numeric strings allocate.
@@ -133,3 +137,35 @@ A new family (keyword, date, ...) needs its own generator and mapping fragment b
 fixture. Keep building batches through `IndexingFixture`'s `BulkShardBatch` round trip: ESCF long
 columns are not 8-byte aligned, so `EscfBatch.parse` over a paged `BytesReference` asserts under
 `-ea` and silently drops off the columnar path without it.
+
+## ES|QL response formats: JSON vs CSV vs Arrow
+
+`org.elasticsearch.benchmark.esql.ResponseFormatBenchmark` serializes one `EsqlQueryResponse` as `json`, `csv` or
+`arrow`, draining each as a chunked REST body with netty's 256 KiB size hint. Use it to A/B changes to
+`org.elasticsearch.xpack.esql.formatter` (e.g. the Arrow `BlockArrowFormatter` family).
+
+- Per-row timing (`ns/op` is per row), `-prof gc` for B/row allocated, plus aux counters `maxChunkBytes`
+  (largest chunk held in memory before being written), `chunks` and `outputBytes`.
+- With the default `recycler=pooled`, `gc.alloc.rate.norm` is what the formatter allocates beyond the output pages.
+  `-p recycler=nonRecycling` adds the output size to it.
+- Schemas (`-p schema=`): `numeric`, `strings`, `mixed`, `nullable`, `multivalued`, `ip`, `ordinals`, `booleans`, `wide`
+  (plus the very wide ones below).
+  `-p pageRows=` sets rows per page; ES|QL targets about 256 KiB of block data per page, so narrow schemas have far more
+  rows per page than `wide` ones.
+  `-p pageRows=target` picks, per schema, the rows that make a page about 256 KiB, like a real query; use it to judge
+  `maxChunkBytes`, since fixed page sizes overstate it for wide schemas.
+- Fixed cost of a column in a page: schemas `veryWide`, `wideLongs`, `wideStrings` (500 columns) with a small `pageRows`
+  (16 or 64). Bytes per column and page = `gc.alloc.rate.norm * pageRows / 500`. Pages beyond 25 are shared, to bound memory.
+- `SmallResponseFormatBenchmark` times a whole response of one page of 1 or 100 rows (`us/op` and `B/op` per response):
+  the cost of starting a response (formatters, schema), which per-row results hide.
+- `ip` is the only transformed-column schema: `version` needs the `mapper-version` module, which is not on the benchmark
+  classpath.
+
+```
+cd benchmarks
+../gradlew run --args "org.elasticsearch.benchmark.esql.ResponseFormatBenchmark -p format=arrow -prof gc -rf json -rff build/jmh-result.json" | tee /tmp/bench/response_format_arrow
+```
+
+`./gradlew run` exits 0 even when the benchmark throws, so grep the output for `Exception`. The self-test runs when
+the class loads; do not skip it. Correctness of the Arrow output across block implementations is covered by
+`ArrowBlockImplementationsTests`.

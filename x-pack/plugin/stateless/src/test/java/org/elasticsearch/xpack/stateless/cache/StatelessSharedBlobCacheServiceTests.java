@@ -57,7 +57,6 @@ import static org.elasticsearch.blobcache.shared.SharedBlobCacheServiceTestUtils
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheServiceTestUtils.randomRegionTimestampMillis;
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 import static org.elasticsearch.xpack.stateless.TestUtils.newCacheService;
-import static org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING;
 import static org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService.STATELESS_CACHE_EVICTION_POLICY_DEGRADATION_THRESHOLD_SETTING;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -411,9 +410,6 @@ public class StatelessSharedBlobCacheServiceTests extends ESTestCase {
                     SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(),
                     ByteSizeValue.ofBytes(cacheRegionSizeInBytes(1)).getStringRep()
                 )
-                // The default factory ignores boost preference and always returns DefaultEvictionPolicy,
-                // including when the preference is enabled (previously that selected another policy).
-                .put(STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING.getKey(), randomBoolean())
                 .put("path.home", createTempDir())
                 .build();
             final var taskQueue = new DeterministicTaskQueue();
@@ -428,21 +424,9 @@ public class StatelessSharedBlobCacheServiceTests extends ESTestCase {
         }
     }
 
-    public void testCacheMaintenanceSettingsDefaultToTrueIndependentlyOfCacheBoostPreference() {
-        for (boolean cacheBoostPreferenceEnabled : new boolean[] { true, false }) {
-            final var settings = Settings.builder()
-                .put(STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING.getKey(), cacheBoostPreferenceEnabled)
-                .build();
-            for (Setting<Boolean> maintenanceSetting : CACHE_MAINTENANCE_SETTINGS) {
-                assertThat(maintenanceSetting.get(settings), is(true));
-            }
-        }
+    public void testCacheMaintenanceSettingsDefaultToTrue() {
         for (Setting<Boolean> maintenanceSetting : CACHE_MAINTENANCE_SETTINGS) {
-            assertThat(
-                "maintenance settings default to true regardless of boost preference",
-                maintenanceSetting.get(Settings.EMPTY),
-                is(true)
-            );
+            assertThat(maintenanceSetting.getKey(), maintenanceSetting.get(Settings.EMPTY), is(true));
         }
     }
 

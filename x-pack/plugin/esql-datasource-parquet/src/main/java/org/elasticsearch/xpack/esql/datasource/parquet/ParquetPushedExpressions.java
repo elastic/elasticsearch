@@ -34,15 +34,14 @@ import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
-import org.elasticsearch.xpack.esql.datasources.pushdown.WildcardLikeShape;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -71,7 +70,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -126,28 +124,55 @@ final class ParquetPushedExpressions {
 
     /**
      * Compiled form of a {@link WildcardLike}: the runnable matcher, a flag indicating that the
-     * source automaton accepts every input, and an optional shape decomposition extracted from
-     * case-sensitive patterns of the affix-contains family (see {@link WildcardLikeShape}). The
-     * {@link #matchesAll} flag is computed against the case-aware automaton (the same one passed
-     * to {@link ByteRunAutomaton}), so the fast path in {@link #evaluateWildcardLike} is
-     * consistent with the runtime case-sensitivity setting — it does not silently fall through
-     * to the per-row loop just because the pattern's internal case-insensitive cache disagrees
-     * with the requested flag.
+     * source automaton accepts every input, and optional UTF-8 affix slices mapped once from
+     * {@link WildcardPattern#shape()}. The {@link #matchesAll} flag is computed against the
+     * case-aware automaton (the same one passed to {@link ByteRunAutomaton}), so the fast path
+     * in {@link #evaluateWildcardLike} is consistent with the runtime case-sensitivity setting
+     * — it does not silently fall through to the per-row loop just because the pattern's
+     * internal case-insensitive cache disagrees with the requested flag.
      *
      * <p>{@code matcher} is {@code null} when the pattern failed to determinize; the caller treats
      * that as "fall back to FilterExec" (return {@code null} from evaluateWildcardLike).
      *
-     * <p>{@code shape} is non-null only for case-sensitive patterns of the form
-     * {@code prefix*literal*suffix} (and all degenerate forms — {@code prefix*}, {@code *suffix},
-     * {@code *literal*}, {@code prefix*suffix}, {@code prefix*literal*}, {@code *literal*suffix}).
-     * When present, {@link #evaluateWildcardLike} dispatches to
+     * <p>{@code shape} is non-null only for case-sensitive patterns that {@code shape()} classifies
+     * as prefix/suffix/contains/affix. When present, {@link #evaluateWildcardLike} dispatches to
      * {@link ByteMatchers#affixContains} instead of the per-byte automaton: short JDK-intrinsified
      * affix equality checks reject the bulk of non-matching values cheaply, and the SIMD-backed
      * substring scan handles the literal middle. Byte-substring against UTF-8 is codepoint-correct
      * because UTF-8 is self-synchronizing on valid inputs (the KEYWORD contract).
      */
-    private record CompiledWildcard(ByteRunAutomaton matcher, boolean matchesAll, @Nullable WildcardLikeShape shape) {
+    private record CompiledWildcard(ByteRunAutomaton matcher, boolean matchesAll, @Nullable AffixBytes shape) {
         static final CompiledWildcard FAILED = new CompiledWildcard(null, false, null);
+    }
+
+    /**
+     * UTF-8 slices for {@link ByteMatchers#affixContains}. Empty pattern segments are
+     * {@code null} so the matcher skips them. Built once per compiled pattern.
+     */
+    private record AffixBytes(@Nullable BytesRef prefix, @Nullable BytesRef literal, @Nullable BytesRef suffix) {}
+
+    /**
+     * Map {@link WildcardPattern#shape()} onto UTF-8 affix slices. {@link WildcardPattern.Shape.General}
+     * has no fast path. The case-insensitive gate stays in the caller.
+     */
+    @Nullable
+    private static AffixBytes affixBytes(WildcardPattern.Shape shape) {
+        return switch (shape) {
+            case WildcardPattern.Shape.Prefix(String lit) -> new AffixBytes(emptyToNull(lit), null, null);
+            case WildcardPattern.Shape.Suffix(String lit) -> new AffixBytes(null, null, emptyToNull(lit));
+            case WildcardPattern.Shape.Contains(String lit) -> new AffixBytes(null, emptyToNull(lit), null);
+            case WildcardPattern.Shape.Affix(String prefix, String middle, String suffix) -> new AffixBytes(
+                emptyToNull(prefix),
+                emptyToNull(middle),
+                emptyToNull(suffix)
+            );
+            case WildcardPattern.Shape.General ignored -> null;
+        };
+    }
+
+    @Nullable
+    private static BytesRef emptyToNull(String s) {
+        return s.isEmpty() ? null : new BytesRef(s);
     }
 
     /**
@@ -1213,9 +1238,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> rawValues = new ArrayList<>();
         for (Expression item : items) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                rawValues.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    rawValues.add(val);
+                }
+            } else {
+                // canConvert(And) is disjunctive, so a non-literal IN item (e.g. a column reference
+                // under a nested AND inside OR) can reach here. Decline the whole IN rather than
+                // skipping only that item, which would make the predicate stricter.
+                return null;
             }
         }
         if (rawValues.isEmpty()) {
@@ -1552,38 +1584,6 @@ final class ParquetPushedExpressions {
     }
 
     /**
-     * Evaluates a single expression against blocks decoded from specific columns. Used by
-     * multi-stage Phase 1 where each stage evaluates one expression at a time. Dictionary
-     * memoization is intentionally not threaded here: this path does not own a row-group
-     * lifecycle compatible with the cache's invalidation contract, so the underlying
-     * {@code evaluateExpression} call receives a {@code null} cache and dictionary bitmaps
-     * are recomputed per batch. The full-filter path through {@link #evaluateFilter} is
-     * what carries the memoization map across batches.
-     *
-     * @param expr             the expression to evaluate
-     * @param blocks           decoded blocks indexed by column position (may have nulls for non-stage columns)
-     * @param attributes       the projected attribute list for column name resolution
-     * @param rowCount         the number of rows in the batch
-     * @param intermediateMask optional cumulative mask from prior stages (for mask short-circuit)
-     * @return survivor mask, or null if all rows survive
-     */
-    WordMask evaluateSingleExpression(
-        Expression expr,
-        Block[] blocks,
-        List<Attribute> attributes,
-        int rowCount,
-        @Nullable WordMask intermediateMask
-    ) {
-        Map<String, Block> blockMap = new HashMap<>();
-        for (int i = 0; i < blocks.length; i++) {
-            if (blocks[i] != null && i < attributes.size()) {
-                blockMap.put(attributes.get(i).name(), blocks[i]);
-            }
-        }
-        return evaluateExpression(expr, blockMap, rowCount, intermediateMask, null);
-    }
-
-    /**
      * Evaluates the held filter expressions against {@code predicateBlocks} and returns a
      * survivor mask. Returns {@code null} when every row survives (the caller can then skip
      * compaction entirely); otherwise returns {@code reusable} populated with the surviving
@@ -1605,10 +1605,25 @@ final class ParquetPushedExpressions {
      * the dictionary content is fixed so memoized results remain valid for every batch.
      *
      * <p>A {@code null} cache is permitted and preserves the original per-batch behavior;
-     * this matters for callers that do not know the row-group lifecycle (e.g. unit tests
-     * and the multi-stage single-expression path).
+     * this matters for callers that do not know the row-group lifecycle (e.g. unit tests).
      */
     WordMask evaluateFilter(
+        Map<String, Block> predicateBlocks,
+        int rowCount,
+        WordMask reusable,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
+        return evaluateExpressions(expressions, predicateBlocks, rowCount, reusable, dictCache);
+    }
+
+    /**
+     * Evaluates a conjunctively AND-ed {@code subset} of pushed expressions against
+     * {@code predicateBlocks} and returns a survivor mask, or {@code null} when every row
+     * survives. Used both by {@link #evaluateFilter} for the full expression list and by
+     * staged predicate evaluation in {@link OptimizedParquetColumnIterator}.
+     */
+    WordMask evaluateExpressions(
+        List<Expression> subset,
         Map<String, Block> predicateBlocks,
         int rowCount,
         WordMask reusable,
@@ -1617,7 +1632,7 @@ final class ParquetPushedExpressions {
         reusable.setAll(rowCount);
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
-        for (Expression expr : expressions) {
+        for (Expression expr : subset) {
             WordMask exprResult = evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
             evaluated++;
             if (exprResult != null) {
@@ -2330,9 +2345,16 @@ final class ParquetPushedExpressions {
     ) {
         List<Object> values = new ArrayList<>();
         for (Expression item : inExpr.list()) {
-            Object val = literalValueOf(item);
-            if (val != null) {
-                values.add(val);
+            if (item instanceof Literal lit) {
+                Object val = lit.value();
+                if (val != null) {
+                    values.add(val);
+                }
+            } else {
+                // Decline non-literal IN items (e.g. a column reference carried through partial AND):
+                // skipping only that item would drop matching rows, whereas null keeps all rows
+                // for the retained FilterExec under RECHECK.
+                return null;
             }
         }
         if (values.isEmpty()) {
@@ -2760,7 +2782,7 @@ final class ParquetPushedExpressions {
     }
 
     private static Predicate<BytesRef> matcherFor(CompiledWildcard compiled) {
-        WildcardLikeShape shape = compiled.shape();
+        AffixBytes shape = compiled.shape();
         if (shape != null) {
             BytesRef prefix = shape.prefix();
             BytesRef literal = shape.literal();
@@ -2940,7 +2962,7 @@ final class ParquetPushedExpressions {
                 // Affix-contains shape detection is opt-in for case-sensitive patterns. Skip the
                 // matchesAll case (already handled by an upstream shortcut) so the shape only
                 // exists on the SIMD-eligible path; this keeps the dispatcher contract trivial.
-                WildcardLikeShape shape = (wl.caseInsensitive() || matchesAll) ? null : WildcardLikeShape.of(wl.pattern().pattern());
+                AffixBytes shape = (wl.caseInsensitive() || matchesAll) ? null : affixBytes(wl.pattern().shape());
                 compiled = new CompiledWildcard(new ByteRunAutomaton(automaton), matchesAll, shape);
             } catch (IllegalArgumentException | TooComplexToDeterminizeException e) {
                 logger.debug(

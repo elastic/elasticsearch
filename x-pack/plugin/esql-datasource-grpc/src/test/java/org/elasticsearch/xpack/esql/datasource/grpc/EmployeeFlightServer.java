@@ -29,7 +29,9 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Booleans;
+import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.BufferedReader;
 import java.io.Closeable;
@@ -40,6 +42,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * In-memory Arrow Flight server that serves employee data from the employees.csv test fixture.
@@ -66,6 +72,7 @@ public class EmployeeFlightServer implements Closeable {
     );
 
     private final BufferAllocator allocator;
+    private final ExecutorService executor = newExecutor();
     private final FlightServer server;
     private final Location location;
     private final int numEndpoints;
@@ -89,8 +96,20 @@ public class EmployeeFlightServer implements Closeable {
         this.location = Location.forGrpcInsecure("localhost", port);
         this.numEndpoints = numEndpoints;
         loadEmployees();
-        this.server = FlightServer.builder(allocator, location, new EmployeeProducer()).build();
+        this.server = FlightServer.builder(allocator, location, new EmployeeProducer()).executor(executor).build();
         this.server.start();
+    }
+
+    /**
+     * FlightServer shuts its default executor down before the in-flight calls complete, so gRPC's late callbacks get
+     * rejected, failing the test (see #167930). So the fixture owns the executor and terminates it after the server.
+     * Once shut down, it runs a task on the thread submitting it, instead of rejecting it.
+     */
+    private static ExecutorService newExecutor() {
+        // newCachedThreadPool() always returns a ThreadPoolExecutor, whose constructors are forbidden APIs
+        var executor = (ThreadPoolExecutor) Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "flight-server"));
+        executor.setRejectedExecutionHandler((task, pool) -> task.run());
+        return executor;
     }
 
     public int port() {
@@ -262,7 +281,11 @@ public class EmployeeFlightServer implements Closeable {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while closing FlightServer", e);
         } finally {
-            allocator.close();
+            try {
+                ThreadPool.terminate(executor, 10, TimeUnit.SECONDS);
+            } finally {
+                allocator.close();
+            }
         }
     }
 }

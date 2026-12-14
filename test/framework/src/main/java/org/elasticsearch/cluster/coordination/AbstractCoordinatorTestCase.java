@@ -23,6 +23,7 @@ import org.elasticsearch.action.admin.cluster.node.hotthreads.TransportNodesHotT
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterModule;
+import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
@@ -66,6 +67,7 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.discovery.DiscoveryModule;
@@ -73,6 +75,7 @@ import org.elasticsearch.discovery.SeedHostsProvider;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.gateway.ClusterStateUpdaters;
+import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.gateway.MockGatewayMetaState;
 import org.elasticsearch.gateway.PersistedClusterStateService;
@@ -80,6 +83,7 @@ import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.DisruptableMockTransport;
@@ -106,7 +110,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -121,7 +128,6 @@ import java.util.stream.Stream;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptySet;
-import static java.util.Collections.singleton;
 import static org.elasticsearch.cluster.coordination.AbstractCoordinatorTestCase.Cluster.DEFAULT_DELAY_VARIABILITY;
 import static org.elasticsearch.cluster.coordination.ClusterBootstrapService.BOOTSTRAP_PLACEHOLDER_PREFIX;
 import static org.elasticsearch.cluster.coordination.CoordinationStateTestCluster.clusterState;
@@ -368,6 +374,20 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
             return addedNodes;
         }
 
+        ClusterNode addMasterIneligibleDataNode() {
+            final int nodeIndex = nextNodeIndex.getAndIncrement();
+            final ClusterNode clusterNode = new ClusterNode(
+                nodeIndex,
+                createDiscoveryNode(nodeIndex, Set.of(DiscoveryNodeRole.DATA_ROLE)),
+                Cluster.this::createFreshPersistedState,
+                Settings.EMPTY,
+                nodeHealthService
+            );
+            logger.info("--> adding master-ineligible data node [{}]", clusterNode.getLocalNode().descriptionWithoutAttributes());
+            clusterNodes.add(clusterNode);
+            return clusterNode;
+        }
+
         public static void becomeCandidate(ClusterNode node, String reason) {
             synchronized (node.coordinator.mutex) {
                 node.coordinator.becomeCandidate(reason);
@@ -380,6 +400,86 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
 
         public void runRandomly() {
             runRandomly(true, true, EXTREME_DELAY_VARIABILITY);
+        }
+
+        /**
+         * Nodes that {@link #runRandomly} restarted with different roles, which it must restore before it returns.
+         */
+        private final Set<String> rolesChangedNodeIds = new HashSet<>();
+
+        /**
+         * Whether a node in {@link #rolesChangedNodeIds} was restarted as a master-ineligible data node rather than as a coordinating-only
+         * node. At most one node is in this state at a time.
+         */
+        private boolean hasDataOnlyDemotedNode;
+
+        private void rebootNode(ClusterNode clusterNode, UnaryOperator<ClusterNode> restart) {
+            clusterNode.close();
+            clusterNodes.forEach(cn -> deterministicTaskQueue.scheduleNow(cn.onNode(new Runnable() {
+                @Override
+                public void run() {
+                    cn.transportService.disconnectFromNode(clusterNode.getLocalNode());
+                }
+
+                @Override
+                public String toString() {
+                    return "disconnect from " + clusterNode.getLocalNode() + " after shutdown";
+                }
+            })));
+            clusterNodes.replaceAll(cn -> cn == clusterNode ? restart.apply(cn) : cn);
+        }
+
+        /**
+         * Occasionally chooses to restart a master-eligible node with different roles, recording the change so that it can be undone.
+         */
+        @Nullable
+        private Set<DiscoveryNodeRole> chooseDifferentRoles(ClusterNode clusterNode) {
+            if (canRestartWithDifferentRoles() == false
+                || clusterNode.getLocalNode().isMasterNode() == false
+                || rolesChangedNodeIds.contains(clusterNode.getId())
+                || (randomBoolean() && randomBoolean()) == false) {
+                return null;
+            }
+            if (hasDataOnlyDemotedNode == false && randomBoolean() && remainingVotersFormQuorum(clusterNode)) {
+                // Safe because a master-ineligible node's votes are ignored, so losing its asynchronous writes cannot lose anything that
+                // the cluster relied on, as long as the other voters can still elect a master without it: restarting it as master-eligible
+                // later results in a stale voting configuration which prevents it from winning an election itself.
+                rolesChangedNodeIds.add(clusterNode.getId());
+                hasDataOnlyDemotedNode = true;
+                return Set.of(DiscoveryNodeRole.DATA_ROLE);
+            }
+            // Always safe, even for a majority of the master-eligible nodes, as the persisted state is retained on disk.
+            rolesChangedNodeIds.add(clusterNode.getId());
+            return emptySet();
+        }
+
+        /**
+         * @return whether every other master-eligible node's voting configurations (both accepted and committed) still have a quorum of
+         * master-eligible nodes if the given node were master-ineligible.
+         */
+        private boolean remainingVotersFormQuorum(ClusterNode demotedNode) {
+            final Set<String> remainingVoters = clusterNodes.stream()
+                .filter(cn -> cn != demotedNode && cn.getLocalNode().isMasterNode())
+                .map(ClusterNode::getId)
+                .collect(Collectors.toSet());
+            boolean foundConfiguration = false;
+            for (final ClusterNode cn : clusterNodes) {
+                if (cn.getLocalNode().isMasterNode() == false) {
+                    continue;
+                }
+                final ClusterState state = cn.persistedState.getLastAcceptedState();
+                for (final var configuration : List.of(state.getLastAcceptedConfiguration(), state.getLastCommittedConfiguration())) {
+                    if (configuration.getNodeIds().isEmpty()
+                        || configuration.getNodeIds().contains(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)) {
+                        continue; // not yet bootstrapped, or not a real configuration
+                    }
+                    foundConfiguration = true;
+                    if (configuration.hasQuorum(remainingVoters) == false) {
+                        return false;
+                    }
+                }
+            }
+            return foundConfiguration;
         }
 
         /**
@@ -421,6 +521,13 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                         blackholedNodes.clear();
                         deterministicTaskQueue.setExecutionDelayVariabilityMillis(DEFAULT_DELAY_VARIABILITY);
                         logger.debug("----> [runRandomly {}] reducing delay variability and running until [{}ms]", step, finishTime);
+                        // Reinstate the roles of any nodes that were restarted with different roles
+                        for (final String demotedNodeId : List.copyOf(rolesChangedNodeIds)) {
+                            logger.debug("----> [runRandomly {}] restoring roles of [{}]", step, demotedNodeId);
+                            rebootNode(getNodeById(demotedNodeId), n -> n.restartedNodeWithRoles(ALL_ROLES_EXCEPT_VOTING_ONLY));
+                        }
+                        rolesChangedNodeIds.clear();
+                        hasDataOnlyDemotedNode = false;
                     } else {
                         logger.debug(
                             "----> [runRandomly {}] running until [{}ms] with delay variability of [{}ms]",
@@ -467,22 +574,12 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                             clusterNode.submitSetAutoShrinkVotingConfiguration(autoShrinkVotingConfiguration);
                         }).run();
                     } else if (allowReboots && rarely()) {
-                        // reboot random node
+                        // reboot random node, occasionally with different roles
                         final ClusterNode clusterNode = getAnyNode();
-                        logger.debug("----> [runRandomly {}] rebooting [{}]", thisStep, clusterNode.getId());
-                        clusterNode.close();
-                        clusterNodes.forEach(cn -> deterministicTaskQueue.scheduleNow(cn.onNode(new Runnable() {
-                            @Override
-                            public void run() {
-                                cn.transportService.disconnectFromNode(clusterNode.getLocalNode());
-                            }
-
-                            @Override
-                            public String toString() {
-                                return "disconnect from " + clusterNode.getLocalNode() + " after shutdown";
-                            }
-                        })));
-                        clusterNodes.replaceAll(cn -> cn == clusterNode ? cn.restartedNode() : cn);
+                        // no role changes once cooling down, since there'd be no opportunity to restore them
+                        final Set<DiscoveryNodeRole> newRoles = coolDown && finishTime == -1 ? chooseDifferentRoles(clusterNode) : null;
+                        logger.debug("----> [runRandomly {}] rebooting [{}] with new roles {}", thisStep, clusterNode.getId(), newRoles);
+                        rebootNode(clusterNode, newRoles == null ? ClusterNode::restartedNode : n -> n.restartedNodeWithRoles(newRoles));
                     } else if (rarely()) {
                         final ClusterNode clusterNode = getAnyNode();
                         clusterNode.onNode(() -> {
@@ -824,6 +921,10 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
             List<ClusterNode> allLeaders = clusterNodes.stream().filter(ClusterNode::isLeader).collect(Collectors.toList());
             assertThat("leaders", allLeaders, not(empty()));
             return randomFrom(allLeaders);
+        }
+
+        ClusterNode getNodeById(String nodeId) {
+            return clusterNodes.stream().filter(clusterNode -> clusterNode.getId().equals(nodeId)).findFirst().orElseThrow();
         }
 
         private final ConnectionStatus preferredUnknownNodeConnectionStatus = randomFrom(
@@ -1253,11 +1354,34 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                 Function<Long, Long> adaptCurrentTerm,
                 Settings settings
             ) {
+                // Restart tests today largely take the roles from `localNode` rather than looking at `settings`, except for a few which
+                // demote a master-eligible node to be master-ineligible.
+                // TODO fix callers to specify roles properly in settings, and adapt this logic to ignore `localNode`.
+                final Set<DiscoveryNodeRole> newRoles = localNode.isMasterNode() && DiscoveryNode.isMasterNode(settings)
+                    ? ALL_ROLES_EXCEPT_VOTING_ONLY
+                    : isMasterIneligibleDataNode(localNode) ? Set.of(DiscoveryNodeRole.DATA_ROLE)
+                    : emptySet();
+                return restartedNode(adaptGlobalMetadata, adaptCurrentTerm, settings, newRoles);
+            }
+
+            /**
+             * Restart this node with exactly the given roles, e.g. to promote a node that was previously master-ineligible.
+             */
+            ClusterNode restartedNodeWithRoles(Set<DiscoveryNodeRole> newRoles) {
+                return restartedNode(Function.identity(), Function.identity(), nodeSettings, newRoles);
+            }
+
+            private ClusterNode restartedNode(
+                Function<Metadata, Metadata> adaptGlobalMetadata,
+                Function<Long, Long> adaptCurrentTerm,
+                Settings settings,
+                Set<DiscoveryNodeRole> newRoles
+            ) {
                 final DiscoveryNode newLocalNode = DiscoveryNodeUtils.builder(localNode.getId())
                     .name(localNode.getName())
                     .ephemeralId(UUIDs.randomBase64UUID(random()))  // generated deterministically for repeatable tests
                     .address(randomBoolean() ? buildNewFakeTransportAddress() : localNode.getAddress())
-                    .roles(localNode.isMasterNode() && DiscoveryNode.isMasterNode(settings) ? ALL_ROLES_EXCEPT_VOTING_ONLY : emptySet())
+                    .roles(newRoles)
                     .build();
                 try {
                     final var restartedNode = new ClusterNode(
@@ -1718,7 +1842,7 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
             BooleanSupplier disruptStorage,
             ThreadPool threadPool
         ) {
-            return new MockPersistedState(localNode, disruptStorage);
+            return new MockPersistedState(localNode, disruptStorage, threadPool);
         }
 
         @Override
@@ -1740,9 +1864,18 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                 adaptCurrentTerm,
                 currentTimeInMillisSupplier,
                 namedWriteableRegistry,
-                disruptStorage
+                disruptStorage,
+                threadPool
             );
         }
+    }
+
+    /**
+     * @return whether {@link Cluster#runRandomly} may restart master-eligible nodes with different roles (restoring them before it
+     * returns). Off by default: only subclasses whose nodes have role-dependent local persisted state, as in production, should enable it.
+     */
+    protected boolean canRestartWithDifferentRoles() {
+        return false;
     }
 
     protected CoordinatorStrategy createCoordinatorStrategy() {
@@ -1912,10 +2045,24 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         .collect(Collectors.toUnmodifiableSet());
 
     protected DiscoveryNode createDiscoveryNode(int nodeIndex, boolean masterEligible) {
+        return createDiscoveryNode(
+            nodeIndex,
+            masterEligible ? ALL_ROLES_EXCEPT_VOTING_ONLY : randomBoolean() ? Set.of(DiscoveryNodeRole.DATA_ROLE) : emptySet()
+        );
+    }
+
+    protected DiscoveryNode createDiscoveryNode(int nodeIndex, Set<DiscoveryNodeRole> roles) {
         return DiscoveryNodeUtils.builder("node" + nodeIndex)
             .ephemeralId(UUIDs.randomBase64UUID(random()))  // generated deterministically for repeatable tests
-            .roles(masterEligible ? ALL_ROLES_EXCEPT_VOTING_ONLY : emptySet())
+            .roles(roles)
             .build();
+    }
+
+    /**
+     * @return whether this node's persisted state is written asynchronously, if it is on disk
+     */
+    private static boolean isMasterIneligibleDataNode(DiscoveryNode node) {
+        return node.isMasterNode() == false && node.canContainData();
     }
 
     /**
@@ -2087,27 +2234,34 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
     class MockPersistedState implements CoordinationState.PersistedState {
         private final DiscoveryNode localNode;
         private final CoordinationState.PersistedState delegate;
-        private final NodeEnvironment nodeEnvironment;
         private final BooleanSupplier disruptStorage;
 
-        MockPersistedState(DiscoveryNode localNode, BooleanSupplier disruptStorage) {
+        @Nullable // if using in-memory simulated persistence, in which case inMemoryPersistedState != null
+        private final NodeEnvironment nodeEnvironment;
+
+        @Nullable // if using real disk persistence, in which case nodeEnvironment != null
+        private final InMemoryPersistedState inMemoryPersistedState;
+
+        MockPersistedState(DiscoveryNode localNode, BooleanSupplier disruptStorage, ThreadPool threadPool) {
             this.localNode = localNode;
             this.disruptStorage = disruptStorage;
             try {
                 if (rarely()) {
+                    inMemoryPersistedState = null;
                     nodeEnvironment = newNodeEnvironment();
                     nodeEnvironments.add(nodeEnvironment);
-                    final MockGatewayMetaState gatewayMetaState = new MockGatewayMetaState(localNode);
-                    gatewayMetaState.start(Settings.EMPTY, nodeEnvironment, xContentRegistry());
+                    final MockGatewayMetaState gatewayMetaState = new MockGatewayMetaState(localNode, asyncWriteExecutor(threadPool));
+                    gatewayMetaState.start(gatewayMetaStateSettings(localNode), nodeEnvironment, xContentRegistry());
                     delegate = gatewayMetaState.getPersistedState();
                 } else {
                     nodeEnvironment = null;
-                    delegate = new InMemoryPersistedState(
-                        0L,
-                        ClusterStateUpdaters.addStateNotRecoveredBlock(
-                            clusterState(0L, 0L, localNode, VotingConfiguration.EMPTY_CONFIG, VotingConfiguration.EMPTY_CONFIG, 0L)
-                        )
+                    final var persistence = simulatePersistence(
+                        localNode,
+                        new InMemoryPersistedState(0L, emptyState(localNode)),
+                        threadPool
                     );
+                    inMemoryPersistedState = persistence.onDisk();
+                    delegate = persistence.inUse();
                 }
             } catch (IOException e) {
                 throw new UncheckedIOException("Unable to create MockPersistedState", e);
@@ -2121,15 +2275,15 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
             Function<Long, Long> adaptCurrentTerm,
             LongSupplier currentTimeInMillisSupplier,
             NamedWriteableRegistry namedWriteableRegistry,
-            BooleanSupplier disruptStorage
+            BooleanSupplier disruptStorage,
+            ThreadPool threadPool
         ) {
             this.localNode = newLocalNode;
             this.disruptStorage = disruptStorage;
             try {
                 if (oldState.nodeEnvironment != null) {
                     nodeEnvironment = oldState.nodeEnvironment;
-                    final Metadata updatedMetadata = adaptGlobalMetadata.apply(oldState.getLastAcceptedState().metadata());
-                    final long updatedTerm = adaptCurrentTerm.apply(oldState.getCurrentTerm());
+                    inMemoryPersistedState = null;
 
                     final Settings.Builder writerSettings = Settings.builder();
                     if (randomBoolean()) {
@@ -2139,92 +2293,51 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                         );
                     }
 
-                    if (updatedMetadata != oldState.getLastAcceptedState().metadata() || updatedTerm != oldState.getCurrentTerm()) {
-                        try (
-                            PersistedClusterStateService.Writer writer = new PersistedClusterStateService(
-                                nodeEnvironment,
-                                xContentRegistry(),
-                                new ClusterSettings(writerSettings.build(), ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-                                currentTimeInMillisSupplier,
-                                ESTestCase::randomBoolean
-                            ).createWriter()
-                        ) {
+                    final var persistedClusterStateService = new PersistedClusterStateService(
+                        nodeEnvironment,
+                        xContentRegistry(),
+                        new ClusterSettings(writerSettings.build(), ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+                        currentTimeInMillisSupplier,
+                        ESTestCase::randomBoolean
+                    );
+
+                    // Check for potential restart-time metadata changes (e.g. `elasticsearch-node` commands). We can't use the state inside
+                    // `oldState` because that might include changes that never made it to disk on master-ineligible nodes, so we load the
+                    // on-disk state here while the node is down. We do this even if no rewrite is needed, or if the state we're loading is
+                    // already in `oldState`, but that's ok as it's very small and these restarts are pretty rare.
+                    final var onDiskState = persistedClusterStateService.loadBestOnDiskState();
+                    final Metadata updatedMetadata = adaptGlobalMetadata.apply(onDiskState.metadata);
+                    final long updatedTerm = adaptCurrentTerm.apply(onDiskState.currentTerm);
+
+                    if (updatedMetadata != onDiskState.metadata || updatedTerm != onDiskState.currentTerm) {
+                        try (var writer = persistedClusterStateService.createWriter()) {
                             writer.writeFullStateAndCommit(
                                 updatedTerm,
-                                ClusterState.builder(oldState.getLastAcceptedState()).metadata(updatedMetadata).build()
+                                ClusterState.builder(ClusterName.DEFAULT)
+                                    .version(onDiskState.lastAcceptedVersion)
+                                    .metadata(updatedMetadata)
+                                    .build()
                             );
                         }
                     }
-                    final MockGatewayMetaState gatewayMetaState = new MockGatewayMetaState(newLocalNode);
-                    gatewayMetaState.start(Settings.EMPTY, nodeEnvironment, xContentRegistry());
+                    final MockGatewayMetaState gatewayMetaState = new MockGatewayMetaState(newLocalNode, asyncWriteExecutor(threadPool));
+                    gatewayMetaState.start(gatewayMetaStateSettings(newLocalNode), nodeEnvironment, xContentRegistry());
                     delegate = gatewayMetaState.getPersistedState();
                 } else {
                     nodeEnvironment = null;
-                    BytesStreamOutput outStream = new BytesStreamOutput();
+                    assertNotNull(oldState.inMemoryPersistedState);
+
+                    // the node starts with the state that was on disk when it stopped
+                    final long persistedCurrentTerm = oldState.inMemoryPersistedState.getCurrentTerm();
+                    final ClusterState persistedLastAcceptedState = oldState.inMemoryPersistedState.getLastAcceptedState();
+
+                    final BytesStreamOutput outStream = new BytesStreamOutput();
                     outStream.setTransportVersion(TransportVersion.current());
-
-                    final long persistedCurrentTerm;
-
-                    if ( // node is master-ineligible either before or after the restart ...
-                    (oldState.getLastAcceptedState().nodes().getLocalNode().isMasterNode() && newLocalNode.isMasterNode()) == false
-                        // ... and it's accepted some non-initial state so we can roll back ...
-                        && (oldState.getLastAcceptedState().term() > 0L || oldState.getLastAcceptedState().version() > 0L)
-                        // ... and we're feeling lucky ...
-                        && randomBoolean()) {
-
-                        // ... then we might not have reliably persisted the cluster state, so emulate a rollback
-
-                        persistedCurrentTerm = randomLongBetween(0L, oldState.getCurrentTerm());
-                        final long lastAcceptedTerm = oldState.getLastAcceptedState().term();
-                        final long lastAcceptedVersion = oldState.getLastAcceptedState().version();
-
-                        final long newLastAcceptedTerm;
-                        final long newLastAcceptedVersion;
-
-                        if (lastAcceptedVersion == 0L) {
-                            newLastAcceptedTerm = randomLongBetween(0L, Math.min(persistedCurrentTerm, lastAcceptedTerm - 1));
-                            newLastAcceptedVersion = randomNonNegativeLong();
-                        } else {
-                            newLastAcceptedTerm = randomLongBetween(0L, Math.min(persistedCurrentTerm, lastAcceptedTerm));
-                            newLastAcceptedVersion = randomLongBetween(
-                                0L,
-                                newLastAcceptedTerm == lastAcceptedTerm ? lastAcceptedVersion - 1 : Long.MAX_VALUE
-                            );
-                        }
-                        final VotingConfiguration newVotingConfiguration = new VotingConfiguration(
-                            randomBoolean() ? emptySet() : singleton(randomAlphaOfLength(10))
-                        );
-                        final long newValue = randomLong();
-
-                        logger.trace(
-                            "rolling back persisted cluster state on master-ineligible node [{}]: "
-                                + "previously currentTerm={}, lastAcceptedTerm={}, lastAcceptedVersion={} "
-                                + "but now currentTerm={}, lastAcceptedTerm={}, lastAcceptedVersion={}",
-                            newLocalNode,
-                            oldState.getCurrentTerm(),
-                            lastAcceptedTerm,
-                            lastAcceptedVersion,
-                            persistedCurrentTerm,
-                            newLastAcceptedTerm,
-                            newLastAcceptedVersion
-                        );
-
-                        clusterState(
-                            newLastAcceptedTerm,
-                            newLastAcceptedVersion,
-                            newLocalNode,
-                            newVotingConfiguration,
-                            newVotingConfiguration,
-                            newValue
-                        ).writeTo(outStream);
+                    final Metadata updatedMetadata = adaptGlobalMetadata.apply(persistedLastAcceptedState.metadata());
+                    if (updatedMetadata != persistedLastAcceptedState.metadata()) {
+                        ClusterState.builder(persistedLastAcceptedState).metadata(updatedMetadata).build().writeTo(outStream);
                     } else {
-                        persistedCurrentTerm = oldState.getCurrentTerm();
-                        final Metadata updatedMetadata = adaptGlobalMetadata.apply(oldState.getLastAcceptedState().metadata());
-                        if (updatedMetadata != oldState.getLastAcceptedState().metadata()) {
-                            ClusterState.builder(oldState.getLastAcceptedState()).metadata(updatedMetadata).build().writeTo(outStream);
-                        } else {
-                            oldState.getLastAcceptedState().writeTo(outStream);
-                        }
+                        persistedLastAcceptedState.writeTo(outStream);
                     }
 
                     final StreamInput inStream = new NamedWriteableAwareStreamInput(
@@ -2232,13 +2345,139 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                         namedWriteableRegistry
                     );
                     // adapt cluster state to new localNode instance and add blocks
-                    delegate = new InMemoryPersistedState(
+                    final var loadedState = new InMemoryPersistedState(
                         adaptCurrentTerm.apply(persistedCurrentTerm),
                         ClusterStateUpdaters.addStateNotRecoveredBlock(ClusterState.readFrom(inStream, newLocalNode))
                     );
+                    final var persistence = simulatePersistence(newLocalNode, loadedState, threadPool);
+                    inMemoryPersistedState = persistence.onDisk();
+                    delegate = persistence.inUse();
                 }
             } catch (IOException e) {
                 throw new UncheckedIOException("Unable to create MockPersistedState", e);
+            }
+        }
+
+        private static ClusterState emptyState(DiscoveryNode node) {
+            return ClusterStateUpdaters.addStateNotRecoveredBlock(
+                clusterState(0L, 0L, node, VotingConfiguration.EMPTY_CONFIG, VotingConfiguration.EMPTY_CONFIG, 0L)
+            );
+        }
+
+        /**
+         * @param onDisk the simulated on-disk state, which is what the node starts with after a restart
+         * @param inUse the state that the node uses while running, which writes to {@code onDisk} to an extent that depends on its roles
+         */
+        private record SimulatedPersistence(InMemoryPersistedState onDisk, CoordinationState.PersistedState inUse) {}
+
+        /**
+         * Simulates the persistence that a node has in production, in which the state that it uses is related to its state on disk
+         * according to its roles.
+         *
+         * @param loadedState the state that was on disk when the node started
+         */
+        private SimulatedPersistence simulatePersistence(DiscoveryNode node, InMemoryPersistedState loadedState, ThreadPool threadPool) {
+            if (node.isMasterNode()) {
+                // writes go directly to the disk
+                return new SimulatedPersistence(loadedState, loadedState);
+            } else if (node.canContainData()) {
+                // writes go to the disk asynchronously, and so some may be lost if the node stops
+                // NB if `disruptStorage` is set then the synchronous in-memory writes can fail, which isn't possible in prod. The
+                // data doesn't make it to disk either way, and we also cover cases where the async write doesn't run before the node shuts
+                // down, so this extra failure possibility is ok.
+                return new SimulatedPersistence(
+                    loadedState,
+                    MockGatewayMetaState.newAsyncPersistedState(loadedState, asyncWriteExecutor(threadPool))
+                );
+            } else {
+                return new SimulatedPersistence(
+                    loadedState,
+                    MockGatewayMetaState.newCoordinatingOnlyPersistedState(
+                        loadedState,
+                        () -> possiblyFail("before writing the coordinating-only node's on-disk state")
+                    )
+                );
+            }
+        }
+
+        /**
+         * @return an executor for the asynchronous writes of a master-ineligible data node's persisted state, which runs them on the
+         * node's simulated thread pool but skips any that have not run by the time this persisted state is closed, simulating a node that
+         * crashes before its pending writes complete. This also avoids writing to a persisted state that has already been closed. Closing
+         * this persisted state is what shuts the executor down. Everything in these tests runs on a single thread, so there is no need for
+         * any synchronization.
+         */
+        private ExecutorService asyncWriteExecutor(ThreadPool threadPool) {
+            final var delegate = threadPool.generic();
+
+            class AsyncWriteExecutorService extends AbstractExecutorService {
+                @SuppressForbidden(reason = "delegates to an executor that properly rethrows errors")
+                AsyncWriteExecutorService() {}
+
+                @Override
+                public void execute(Runnable command) {
+                    delegate.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isClosed() == false) {
+                                command.run();
+                            }
+                        }
+
+                        @Override
+                        public String toString() {
+                            return "discardable " + command;
+                        }
+                    });
+                }
+
+                @Override
+                public void shutdown() {
+                    // shutting down is the same as closing the persisted state, which discards the tasks
+                    assert isClosed() : "shutting down an executor of a persisted state that is not closed";
+                }
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    assert isClosed() : "shutting down an executor of a persisted state that is not closed";
+                    return List.of();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return isClosed();
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return isClosed();
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    assert isClosed() : "awaiting termination of an executor of a persisted state that is not closed";
+                    return isClosed();
+                }
+
+                private boolean isClosed() {
+                    return openPersistedStates.contains(MockPersistedState.this) == false;
+                }
+            }
+
+            return new AsyncWriteExecutorService();
+        }
+
+        /**
+         * {@code GatewayMetaState} chooses what kind of persisted state to create based on the node's settings rather than its
+         * {@link DiscoveryNode}, but the settings in these tests don't otherwise describe the node's roles, so describe them.
+         */
+        private static Settings gatewayMetaStateSettings(DiscoveryNode node) {
+            if (node.isMasterNode()) {
+                return Settings.EMPTY;
+            } else if (node.canContainData()) {
+                return NodeRoles.dataOnlyNode();
+            } else {
+                return NodeRoles.noRoles();
             }
         }
 
@@ -2271,6 +2510,15 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         public void setLastAcceptedState(ClusterState clusterState) {
             possiblyFail("before writing last-accepted state of term=" + clusterState.term() + ", version=" + clusterState.version());
             delegate.setLastAcceptedState(clusterState);
+        }
+
+        @Override
+        public void markLastAcceptedStateAsCommitted() {
+            if (localNode.isMasterNode() || localNode.canContainData()) {
+                CoordinationState.PersistedState.super.markLastAcceptedStateAsCommitted();
+            } else {
+                delegate.markLastAcceptedStateAsCommitted();
+            }
         }
 
         @Override

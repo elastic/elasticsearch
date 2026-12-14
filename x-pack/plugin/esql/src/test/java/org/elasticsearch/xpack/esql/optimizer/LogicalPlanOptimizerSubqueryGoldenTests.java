@@ -14,13 +14,12 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
@@ -29,8 +28,8 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 
 /**
  * Captures the analyzed and logically-optimized plans for subquery-in-{@code FROM} scenarios.
@@ -594,7 +593,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
      * {@code before_pack_dims_agg}.
      */
     public void testWithoutGroupingInsideSubqueryUnion() {
-        assumeTrue("requires WITHOUT grouping", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             FROM employees, (TS k8s | STATS avg_cost = AVG(network.cost) BY WITHOUT(pod, region))
             | KEEP emp_no, avg_cost, _timeseries
@@ -607,7 +605,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
      * own id instead of renaming the grouping.
      */
     public void testWithoutGroupingAliasInsideSubqueryUnion() {
-        assumeTrue("requires WITHOUT grouping", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             FROM employees, (TS k8s | STATS avg_cost = AVG(network.cost) BY dims = WITHOUT(pod, region))
             | KEEP emp_no, avg_cost, dims
@@ -621,7 +618,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
      * or the export is orphaned and nullified as an input field.
      */
     public void testWithoutUnmappedDimensionNullifyInsideSubqueryUnion() {
-        assumeTrue("requires WITHOUT grouping", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             SET unmapped_fields="nullify";
             FROM employees, (TS k8s | STATS max_cost = MAX(network.cost) BY WITHOUT(missing_dimension))
@@ -634,7 +630,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
      * resolution time, so the {@code WITHOUT(...)} grouping must already carry its final {@code _timeseries} name.
      */
     public void testWithoutGroupingFollowedByFork() {
-        assumeTrue("requires WITHOUT grouping", EsqlCapabilities.Cap.ESQL_WITHOUT_GROUPING.isEnabled());
         builder("""
             TS k8s
             | STATS avg_cost = AVG(network.cost) BY WITHOUT(pod, region)
@@ -969,7 +964,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testSameConversionResolvedOnLaterPassBeforeFork() {
-        assumeTrue("Requires FORK", EsqlCapabilities.Cap.FORK_V9.isEnabled());
         builder("""
             SET unmapped_fields="nullify";
             FROM (FROM employees), (FROM employees, employees_incompatible)
@@ -1171,7 +1165,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     public void testImplicitDateNanosCastOverViewsInNestedSubqueries() {
-        assumeTrue("Requires FORK", EsqlCapabilities.Cap.FORK_V9.isEnabled());
         runGoldenTest("""
             FROM sample_data, (FROM nanos_view, (FROM mixed_view))
             | FORK (WHERE true) (WHERE true)
@@ -1348,7 +1341,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     private static final String SALARIES_LONG_RESOURCE = "s3://bucket/salaries_long.parquet";
 
     private void runNestedHeavyGoldenTest(String query) {
-        assumeTrue("Requires external data source FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         builder(query).stages(STAGES)
             .datasetMetadata(heavyDatasetMetadata())
             .externalSourceResolution(heavyExternalSourceResolution())
@@ -1356,7 +1348,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private void runNestedHeavyGoldenTest(String query, Map<String, String> views) {
-        assumeTrue("Requires external data source FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         builder(query).stages(STAGES)
             .datasetMetadata(heavyDatasetMetadata())
             .externalSourceResolution(heavyExternalSourceResolution())
@@ -1370,7 +1361,6 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
      * {@code UNSUPPORTED} salary column.
      */
     private TestBuilder salariesExternalDatasetBuilder(String query) {
-        assumeTrue("Requires external data source FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         return builder(query).stages(STAGES)
             .datasetMetadata(salariesDatasetMetadata())
             .externalSourceResolution(salariesExternalSourceResolution());
@@ -1399,10 +1389,10 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceResolution.ResolvedSource salariesSource(String path, DataType salaryType) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("name", DataType.KEYWORD),
-            referenceAttribute("salary", salaryType)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("name", DataType.KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -1411,7 +1401,7 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 
@@ -1446,10 +1436,10 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
     }
 
     private static ExternalSourceMetadata schemaFor(String resource) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", DataType.INTEGER),
-            referenceAttribute("salary", DataType.INTEGER),
-            referenceAttribute("dept", DataType.INTEGER)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", DataType.INTEGER, false),
+            datasetColumn("salary", DataType.INTEGER, false),
+            datasetColumn("dept", DataType.INTEGER, false)
         );
         return new ExternalSourceMetadata() {
             @Override
@@ -1458,7 +1448,7 @@ public class LogicalPlanOptimizerSubqueryGoldenTests extends GoldenTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

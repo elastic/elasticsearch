@@ -34,6 +34,7 @@ public final class ExchangeBuffer {
     private final SubscribableListener<Void> completionFuture = new SubscribableListener<>();
 
     private volatile boolean noMoreInputs = false;
+    private volatile boolean discardingPages = false;
 
     public ExchangeBuffer(int maxSize) {
         this(maxSize, page -> {});
@@ -58,7 +59,9 @@ public final class ExchangeBuffer {
         }
         if (noMoreInputs) {
             // O(N) but acceptable because it only occurs with the stop API, and the queue size should be very small.
-            if (page.batchMetadata() == null) {
+            // A batch page outlives a finish that keeps the pages, as its reader still needs every page of the batch. A buffer
+            // that discards its pages has no reader left, so it releases batch pages too.
+            if (page.batchMetadata() == null || discardingPages) {
                 if (queue.removeIf(p -> p == page)) {
                     discard(page);
                     final int size = queueSize.decrementAndGet();
@@ -73,7 +76,23 @@ public final class ExchangeBuffer {
         }
     }
 
+    /**
+     * The next page, or {@code null} if there is none. Once the buffer {@link #finish finished} with {@code drainingPages}, it
+     * hands out no page: its reader is gone. A page that a sink adds during that finish can miss both the drain of
+     * {@link #finish} and the check of {@link #addPage}, when a reader takes it in between. So the reader discards it, and
+     * {@code onDiscard} hears of it like of every other page the buffer drops.
+     */
     public Page pollPage() {
+        Page page = takePage();
+        // read after the page is taken, so a page taken once the finish started is never handed out
+        while (page != null && discardingPages) {
+            discard(page);
+            page = takePage();
+        }
+        return page;
+    }
+
+    private Page takePage() {
         final var page = queue.poll();
         if (page != null && queueSize.decrementAndGet() == maxSize - 1) {
             notifyNotFull();
@@ -139,7 +158,7 @@ public final class ExchangeBuffer {
 
     private void discardPages() {
         Page p;
-        while ((p = pollPage()) != null) {
+        while ((p = takePage()) != null) {
             discard(p);
         }
     }
@@ -153,6 +172,11 @@ public final class ExchangeBuffer {
     }
 
     public void finish(boolean drainingPages) {
+        if (drainingPages) {
+            // Set before noMoreInputs, so that an addPage that sees noMoreInputs from this call also sees discardingPages. An
+            // addPage that still reads discardingPages as false queued its page before this, so discardPages below releases it.
+            discardingPages = true;
+        }
         noMoreInputs = true;
         if (drainingPages) {
             discardPages();

@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -104,6 +105,11 @@ public class AdaptiveStrategyTests extends ESTestCase {
         ExternalDistributionPlan plan = strategy.planDistribution(context);
 
         assertFalse(plan.distributed());
+        assertTrue(AdaptiveStrategy.isLimitOnly(planWithLimit));
+        assertFalse(AdaptiveStrategy.isLimitOnly(source));
+        LogicalPlan limitInFragment = new Limit(Source.EMPTY, limitExpr, EsqlTestUtils.emptySource());
+        assertFalse(AdaptiveStrategy.isLimitOnly(new FragmentExec(limitInFragment)));
+        assertFalse(AdaptiveStrategy.isLimitOnly(createPlanWithAggregation()));
     }
 
     public void testTopNWithMultipleSplitsDistributes() {

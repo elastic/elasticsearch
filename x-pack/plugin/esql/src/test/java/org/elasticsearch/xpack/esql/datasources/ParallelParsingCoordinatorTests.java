@@ -2881,6 +2881,33 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         assertEquals(0L, breaker.getUsed());
     }
 
+    /**
+     * A close step that throws does not keep the leader's header names charged: the storage object's close throws an
+     * unchecked exception on an early close, and the charge is still refunded.
+     */
+    public void testLeaderHeaderColumnsAreRefundedWhenACloseStepThrows() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        StorageObject obj = new InMemoryStorageObject(lines(200)) {
+            @Override
+            public void close() {
+                throw new IllegalStateException("close step failed");
+            }
+        };
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            CloseableIterator<Page> iter = readWithHeaderBreaker(reader, obj, exec, breaker);
+            assertTrue(iter.hasNext());
+            iter.next().releaseBlocks();
+            assertEquals(HeapEstimates.stringBytes("line-0000"), breaker.getUsed());
+            IllegalStateException e = expectThrows(IllegalStateException.class, iter::close);
+            assertEquals("close step failed", e.getMessage());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
     private static CloseableIterator<Page> readWithHeaderBreaker(
         HeaderReadingLineReader reader,
         StorageObject obj,

@@ -283,6 +283,28 @@ public class AnalyzerTests extends AnalyzerTestCase {
     }
 
     /**
+     * The analyzer types each known {@code METADATA} name: the relation's last columns, in the order written, of the registered type
+     * and with the name's own token as source.
+     */
+    public void testKnownMetadataNamesResolveInDeclaredOrder() {
+        LogicalPlan plan = analyzer().addDefaultIndex().query("FROM test METADATA _index, _id");
+        List<EsRelation> relations = plan.collect(EsRelation.class);
+        assertThat(relations, hasSize(1));
+        List<Attribute> output = relations.get(0).output();
+        List<Attribute> metadata = output.subList(output.size() - 2, output.size());
+        assertThat(metadata.stream().map(Attribute::name).toList(), contains(MetadataAttribute.INDEX, "_id"));
+        for (Attribute attribute : metadata) {
+            MetadataAttribute typed = as(attribute, MetadataAttribute.class);
+            MetadataAttribute registered = as(MetadataAttribute.create(Source.EMPTY, typed.name()), MetadataAttribute.class);
+            assertThat(typed.dataType(), equalTo(registered.dataType()));
+            assertThat(typed.searchable(), equalTo(registered.searchable()));
+            assertThat(typed.source().text(), equalTo(typed.name()));
+        }
+        assertThat(metadata.get(0).source().columnNumber(), equalTo(20));
+        assertThat(metadata.get(1).source().columnNumber(), equalTo(28));
+    }
+
+    /**
      * A missing index reports only itself: a known {@code METADATA} name next to it adds no line of its own.
      */
     public void testUnresolvedIndexWithKnownMetadataReportsOnlyTheIndex() {

@@ -9,8 +9,11 @@
 
 package org.elasticsearch.common;
 
+import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.core.Releasable;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.OptionalInt;
 import java.util.Random;
 
@@ -38,7 +41,12 @@ public class TestUUIDSource implements UUIDSource {
 
     @Override
     public String base64UUID() {
-        return delegate.base64UUID();
+        // The fixed timestamp makes nearby sequence values produce UUIDs that can differ only in Base64 letter case.
+        // Mix the entire UUID so this does not cause frequent collisions on case-insensitive filesystems, while retaining
+        // the usual 15-byte / 20-character format. Hashing needs no additional randomness or clock reads.
+        final byte[] bytes = delegate.base64UUID().getBytes(StandardCharsets.US_ASCII);
+        final var hash = MurmurHash3.hash128(bytes, 0, bytes.length, 0, new MurmurHash3.Hash128());
+        return Strings.BASE_64_NO_PADDING_URL_ENCODER.encodeToString(Arrays.copyOf(hash.getBytes(), TimeBasedUUIDGenerator.SIZE_IN_BYTES));
     }
 
     @Override

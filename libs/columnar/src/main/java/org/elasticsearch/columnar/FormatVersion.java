@@ -38,7 +38,8 @@ package org.elasticsearch.columnar;
  *       {@code readFrom} methods.
  *   <li>Register the new id in the relevant registry (field types, numeric transforms and terminals,
  *       block-byte codecs, skip-index codecs).
- *   <li>Add BASELINE fixtures to a BWC fixture test class before the bump merges.
+ *   <li>Extend the documents of {@code ColumnarFormatVersionRoundTripTests}, which writes and reads back every version, to
+ *       cover what the new version changes.
  * </ol>
  */
 public record FormatVersion(int version) {
@@ -53,8 +54,26 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_SKIP_INDEX_PLAIN = new FormatVersion(1);
 
+    /**
+     * The metadata records how many bytes each of its blocks of values occupies in the data file, which it kept only the
+     * start of before: the values of a numeric column, the values of a block sequence, and the chunks of a chunked byte
+     * stream. A reader of older metadata does not know them, so it cannot say how much disk those parts use without reading
+     * them.
+     */
+    public static final FormatVersion VERSION_VALUES_LENGTH = new FormatVersion(2);
+
+    /**
+     * The integration drops nulls before they reach the codec, so a string column holds no null slot and its metadata records
+     * no null count. An index writes all of its segments in one version, so a merge into this version never meets a null slot,
+     * and writing one throws.
+     */
+    public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
+
+    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
+    public static final long UNKNOWN_LENGTH = -1;
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_SKIP_INDEX_PLAIN;
+    public static final FormatVersion CURRENT = VERSION_NO_NULL_SLOTS;
 
     public FormatVersion {
         if (version < 0) {

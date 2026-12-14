@@ -20,8 +20,8 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 62 | Form-encoded `POST` | `Content-Type: application/x-www-form-urlencoded` | `406 Not Acceptable`.<br>{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` Accepted when [security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled, [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true`, and the request is authenticated. TLS must terminate at {{es}}. Otherwise, use `GET` | Accepted | - |
-| 63 | `warnings` and `infos` | `quantile(2, x)` | Not returned. The only warning is `results truncated due to limit` | Returned | - |
+| 69 | Form-encoded `POST` | `Content-Type: application/x-www-form-urlencoded` | `406 Not Acceptable`.<br>{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` Accepted when [security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled, [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true`, and the request is authenticated. TLS must terminate at {{es}}. Otherwise, use `GET` | Accepted | - |
+| 70 | `warnings` and `infos` | `quantile(2, x)` | Not returned. The only warning is `results truncated due to limit` | Returned | - |
 :::
 
 ### Expression queries [prometheus-compatibility-expression-queries]
@@ -37,7 +37,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 64 | Query parameters that the [{{promql}} HTTP API]({{es-apis}}group/endpoint-prometheus) doesn't list | `lookback_delta=1m`, `stats=all` | Configure clients to omit them. {{es}} returns `400 Bad Request` | [#149939]({{es-issue}}149939) |
+| 71 | Query parameters that the [{{promql}} HTTP API]({{es-apis}}group/endpoint-prometheus) doesn't list | `lookback_delta=1m`, `stats=all` | Configure clients to omit them. {{es}} returns `400 Bad Request` | [#149939]({{es-issue}}149939) |
 :::
 
 ### Querying metadata [prometheus-compatibility-querying-metadata]
@@ -53,7 +53,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 65 | `start` and `end` more than one day apart in series, label names, and `__name__` label values queries {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `GET /api/v1/series?match[]=up&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z` | Only the most recent day of the range is read. {applies_to}`serverless: unavailable` The `esql.query.metrics_info_max_time_range` cluster setting changes the limit | `start` and `end` are approximate bounds, including for ranges longer than one day | - |
+| 72 | `start` and `end` more than one day apart in series, label names, and `__name__` label values queries {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `GET /api/v1/series?match[]=up&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z` | Only the most recent day of the range is read. {applies_to}`serverless: unavailable` The `esql.query.metrics_info_max_time_range` cluster setting changes the limit | `start` and `end` are approximate bounds, including for ranges longer than one day | - |
 :::
 
 ### Querying metric metadata [prometheus-compatibility-querying-metric-metadata]
@@ -69,7 +69,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 66 | `help` in the [metric metadata API]({{es-apis}}operation/operation-prometheus-metadata) {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `GET /api/v1/metadata` | Empty | The metric's `HELP` text | [#157230]({{es-issue}}157230) |
+| 73 | `help` in the [metric metadata API]({{es-apis}}operation/operation-prometheus-metadata) {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `GET /api/v1/metadata` | Empty | The metric's `HELP` text | [#157230]({{es-issue}}157230) |
 :::
 
 ### Querying exemplars [prometheus-compatibility-querying-exemplars]
@@ -85,7 +85,7 @@ They apply only to the [{{prom}}-compatible HTTP API](/reference/query-languages
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 67 | `start` and `end` of exemplar queries | `GET /api/v1/query_exemplars?query=up` | Required | Optional. Without them, all stored exemplars are considered | - |
-| 68 | `offset` in exemplar queries | `rate(m[5m] offset 1h)` | Only the exemplars that influenced the returned metric values and fall into the requested time range are returned. For example, with `offset 1h`, only exemplars older than one hour are returned, so a time range shorter than the offset returns no exemplars | The `offset` is ignored. The exemplars recorded in the requested time range are returned, even though they don't influence the metric values | - |
-| 69 | Number of exemplars | `GET /api/v1/query_exemplars` | At most the 10,000 most recent exemplars. Exemplars are stored like other documents and follow the retention of their data stream | All exemplars still held in the fixed-size in-memory exemplar storage | - |
+| 74 | `start` and `end` of exemplar queries | `GET /api/v1/query_exemplars?query=up` | Required | Optional. Without them, all stored exemplars are considered | - |
+| 75 | `offset` in exemplar queries | `rate(m[5m] offset 1h)` | Only the exemplars that influenced the returned metric values and fall into the requested time range are returned. For example, with `offset 1h`, only exemplars older than one hour are returned, so a time range shorter than the offset returns no exemplars | The `offset` is ignored. The exemplars recorded in the requested time range are returned, even though they don't influence the metric values | - |
+| 76 | Number of exemplars | `GET /api/v1/query_exemplars` | At most the 10,000 most recent exemplars. Exemplars are stored like other documents and follow the retention of their data stream | All exemplars still held in the fixed-size in-memory exemplar storage | - |
 :::

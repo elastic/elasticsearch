@@ -14,6 +14,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import org.apache.hc.core5.http.nio.ssl.TlsStrategy;
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.network.NetworkAddress;
@@ -39,6 +40,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,9 +63,11 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocketFactory;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -251,7 +255,7 @@ public class HttpUsagePublisherTests extends ESTestCase {
                         "held " + status,
                         HttpUsagePublisher.class.getCanonicalName(),
                         Level.WARN,
-                        "the Usage API answered with status [" + status + "]*the usage records stay pending"
+                        "usage-reporting batch-held: deployment=\"*\" detail=\"*status [" + status + "]*: the usage records stay pending\""
                     )
                 );
                 assertWholeBatchFailure(publisher.publish(records(4)), PublishResult.FailureClass.RETRYABLE, String.valueOf(status));
@@ -270,7 +274,7 @@ public class HttpUsagePublisherTests extends ESTestCase {
                         "warned " + status,
                         HttpUsagePublisher.class.getCanonicalName(),
                         Level.WARN,
-                        "the Usage API answered with status [" + status + "]*the usage records stay pending"
+                        "usage-reporting batch-held: deployment=\"*\" detail=\"*status [" + status + "]*: the usage records stay pending\""
                     )
                 );
                 publisher.publish(records(2));
@@ -417,7 +421,8 @@ public class HttpUsagePublisherTests extends ESTestCase {
                     "batch held",
                     HttpUsagePublisher.class.getCanonicalName(),
                     Level.WARN,
-                    "the Usage API rejected records of the batch and accepted none*they stay pending*status [400]*"
+                    "usage-reporting batch-held: deployment=\"*\" detail=\"the Usage API rejected records of the batch and "
+                        + "accepted none*they stay pending*status [400]*\""
                 )
             );
             publisher.publish(records(3));
@@ -829,6 +834,212 @@ public class HttpUsagePublisherTests extends ESTestCase {
         @Override
         public SSLEngine engine(String host, int port) {
             throw new UnsupportedOperationException();
+        }
+    }
+
+    private HttpUsagePublisher newPublisher(TimeValue timeout, UsageReportingMetrics metrics) {
+        return new HttpUsagePublisher(uri(), timeout, profile, SERIALIZER, metrics);
+    }
+
+    private static Map<String, Object> status(String status) {
+        return Map.of(UsageReportingMetrics.STATUS_ATTRIBUTE, status);
+    }
+
+    public void testAnAcceptedRequestIsCountedWithItsSizeAndDuration() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        try (HttpUsagePublisher metered = newPublisher(TimeValue.timeValueSeconds(10), recorded.metrics)) {
+            List<UsageRecord> batch = records(3);
+            assertThat(metered.publish(batch).acceptedIds(), equalTo(ids(batch)));
+        }
+
+        assertThat(recorded.counter(UsageReportingMetrics.REQUESTS_TOTAL), equalTo(1L));
+        assertThat(recorded.histogram(UsageReportingMetrics.REQUEST_SIZE), contains((long) "id-0,id-1,id-2".length()));
+        assertThat(recorded.histogram(UsageReportingMetrics.REQUEST_DURATION), hasSize(1));
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL), equalTo(0L));
+    }
+
+    public void testEveryRequestOfASplitBatchIsCountedAndTheRejectionsAreErrors() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        statusFor = ids -> ids.contains("id-1") ? 400 : 201;
+        try (HttpUsagePublisher metered = newPublisher(TimeValue.timeValueSeconds(10), recorded.metrics)) {
+            metered.publish(records(4));
+        }
+
+        assertThat(recorded.counter(UsageReportingMetrics.REQUESTS_TOTAL), equalTo((long) requests.size()));
+        assertThat(recorded.histogram(UsageReportingMetrics.REQUEST_DURATION), hasSize(requests.size()));
+        long rejected = requests.stream().filter(r -> r.ids().contains("id-1")).count();
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("400")), equalTo(rejected));
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL), equalTo(rejected));
+    }
+
+    public void testFailuresAreCountedByStatusOrByKind() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        // A long timeout for the answers, so that a slow machine cannot turn one of them into a timeout; a short one only for the stall.
+        try (HttpUsagePublisher metered = newPublisher(TimeValue.timeValueSeconds(30), recorded.metrics)) {
+            statusFor = ids -> 503;
+            metered.publish(records(1));
+            statusFor = ids -> 403;
+            metered.publish(records(1));
+            statusFor = ids -> -1;
+            metered.publish(records(1));
+        }
+        try (HttpUsagePublisher stalled = newPublisher(TimeValue.timeValueMillis(300), recorded.metrics)) {
+            statusFor = ids -> 0;
+            stalled.publish(records(1));
+        }
+        try (HttpUsagePublisher failing = new HttpUsagePublisher(uri(), TimeValue.timeValueSeconds(10), profile, records -> {
+            throw new UnsupportedOperationException("not yet");
+        }, recorded.metrics)) {
+            failing.publish(records(1));
+        }
+
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("503")), equalTo(1L));
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("403")), equalTo(1L));
+        // The dropped connection is an io error; the stalled request is a timeout, or an io error if even connecting took longer than
+        // the short timeout on a slow machine, which the JDK client reports as a failed exchange: both are accepted, never anything else.
+        long io = recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("io"));
+        long timeout = recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("timeout"));
+        assertThat(io, greaterThanOrEqualTo(1L));
+        assertThat(io + timeout, equalTo(2L));
+        assertThat(recorded.counter(UsageReportingMetrics.ERRORS_TOTAL, status("local")), equalTo(1L));
+        // The request that could not even be built was not sent, and is not a request.
+        assertThat(recorded.counter(UsageReportingMetrics.REQUESTS_TOTAL), equalTo(4L));
+    }
+
+    public void testAHeldBatchIsWarnedAboutOnceWhileItLastsAndTheEndIsLoggedOnce() throws Exception {
+        statusFor = ids -> 202;
+        String logger = HttpUsagePublisher.class.getCanonicalName();
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "first hold",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting batch-held: deployment=\"*\" detail=\"*status [202]*stay pending\""
+                )
+            );
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new MockLog.UnseenEventExpectation("repeated hold", logger, Level.WARN, "*"));
+            publisher.publish(records(2));
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+        statusFor = ids -> 201;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation("cleared", logger, Level.INFO, "usage-reporting batch-held-cleared: deployment=\"*\"")
+            );
+            publisher.publish(records(2));
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+        // A new problem after the end is warned about again.
+        statusFor = ids -> 202;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "hold again",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting batch-held: deployment=\"*\" detail=\"*status [202]*stay pending\""
+                )
+            );
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testAHeldBatchWithAnotherMessageIsWarnedAboutAgain() throws Exception {
+        String logger = HttpUsagePublisher.class.getCanonicalName();
+        statusFor = ids -> 202;
+        publisher.publish(records(2));
+        statusFor = ids -> 404;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "changed",
+                    logger,
+                    Level.WARN,
+                    "usage-reporting batch-held: deployment=\"*\" detail=\"*status [404]*stay pending\""
+                )
+            );
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Records accepted next to an isolated bad one end the hold: the end is logged and a later whole-batch rejection is logged again. */
+    public void testAnAcceptedRecordEndsTheHoldEvenWhenAnotherIsRejected() throws Exception {
+        String logger = HttpUsagePublisher.class.getCanonicalName();
+        statusFor = ids -> 400;
+        publisher.publish(records(3)); // held
+        List<UsageRecord> batch = records(2);
+        String good = batch.get(0).id();
+        statusFor = ids -> ids.contains(good) && ids.size() == 1 ? 201 : 400;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation("cleared", logger, Level.INFO, "usage-reporting batch-held-cleared: deployment=\"*\"")
+            );
+            publisher.publish(batch);
+            mockLog.assertAllExpectationsMatched();
+        }
+        statusFor = ids -> 400;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new MockLog.SeenEventExpectation("held again", logger, Level.WARN, "usage-reporting batch-held: *"));
+            publisher.publish(records(3));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** A 202 for a later part of a split batch is a hold of its own: the acceptance of an earlier part must not close it at once. */
+    public void testAnAcceptanceBeforeAHoldInTheSamePublishDoesNotCloseIt() throws Exception {
+        String logger = HttpUsagePublisher.class.getCanonicalName();
+        List<UsageRecord> batch = records(4);
+        Set<String> firstHalf = Set.copyOf(batch.subList(0, 2).stream().map(UsageRecord::id).toList());
+        statusFor = ids -> ids.size() == 4 ? 413 : firstHalf.containsAll(ids) ? 201 : 202;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new MockLog.SeenEventExpectation("held", logger, Level.WARN, "usage-reporting batch-held: *"));
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("not cleared", logger, Level.INFO, "usage-reporting batch-held-cleared*")
+            );
+            publisher.publish(batch);
+            mockLog.assertAllExpectationsMatched();
+        }
+        // The whole recovery is one line, not one per state.
+        statusFor = ids -> 201;
+        try (MockLog mockLog = MockLog.capture(HttpUsagePublisher.class)) {
+            mockLog.addExpectation(new LineCounter(Level.INFO, "usage-reporting batch-held-cleared", 1));
+            publisher.publish(records(2));
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** Counts the events of a level that start with a text: {@link MockLog} says that an event was seen, not how often. */
+    private static class LineCounter implements MockLog.LoggingExpectation {
+        private final AtomicInteger count = new AtomicInteger();
+        private final Level level;
+        private final String prefix;
+        private final int expected;
+
+        LineCounter(Level level, String prefix, int expected) {
+            this.level = level;
+            this.prefix = prefix;
+            this.expected = expected;
+        }
+
+        @Override
+        public void match(LogEvent event) {
+            if (event.getLevel() == level && event.getMessage().getFormattedMessage().startsWith(prefix)) {
+                count.incrementAndGet();
+            }
+        }
+
+        @Override
+        public void assertMatched() {
+            assertThat("lines starting with [" + prefix + "]", count.get(), equalTo(expected));
         }
     }
 }

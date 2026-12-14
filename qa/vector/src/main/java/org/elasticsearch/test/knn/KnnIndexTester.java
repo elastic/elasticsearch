@@ -55,6 +55,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.SegmentCalibrationParameters;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93BinaryQuantizedVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93FlatVectorFormat;
@@ -92,6 +93,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -938,6 +940,7 @@ public class KnnIndexTester {
     static void numSegments(Path indexPath, Results result) throws IOException {
         try (Directory dir = KnnIndexer.getDirectory(indexPath); IndexReader reader = DirectoryReader.open(dir)) {
             result.numSegments = reader.leaves().size();
+            logProjectionMatrices(reader);
         } catch (IOException e) {
             throw new IOException("Failed to get segment count for index at " + indexPath, e);
         }
@@ -946,8 +949,33 @@ public class KnnIndexTester {
     static void numSegments(Directory dir, Results result) throws IOException {
         try (IndexReader reader = DirectoryReader.open(dir)) {
             result.numSegments = reader.leaves().size();
+            logProjectionMatrices(reader);
         } catch (IOException e) {
             throw new IOException("Failed to get segment count for dir: " + dir, e);
+        }
+    }
+
+    /**
+     * Logs how many distinct ASH projection matrices the segments use, and how many segments use each, as a search projects
+     * its query once per distinct matrix.
+     */
+    private static void logProjectionMatrices(IndexReader reader) throws IOException {
+        if (logger.isInfoEnabled() == false) {
+            return;
+        }
+        // in the order the segments first use each matrix, which the logged counts follow
+        Map<UUID, Integer> segmentsById = new LinkedHashMap<>();
+        for (LeafReaderContext ctx : reader.leaves()) {
+            ESNextDiskASHVectorsReader.projectionMatrixId(ctx.reader(), KnnIndexer.VECTOR_FIELD)
+                .ifPresent(id -> segmentsById.merge(id, 1, Integer::sum));
+        }
+        if (segmentsById.isEmpty() == false) {
+            logger.info(
+                "ASH projection matrices: [{}] distinct across [{}] segments, segments per matrix {}",
+                segmentsById.size(),
+                reader.leaves().size(),
+                segmentsById.values()
+            );
         }
     }
 

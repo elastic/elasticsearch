@@ -143,6 +143,7 @@ import org.elasticsearch.search.rescore.RescorerBuilder;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.search.searchafter.SearchAfterBuilder;
 import org.elasticsearch.search.slice.SliceBuilder;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -312,6 +313,32 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         "search.max_open_scroll_context",
         500,
         0,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
+    /**
+     * Most queries this node coordinates at once. A query it only serves as a data node does not count.
+     * {@code -1} does not limit them.
+     */
+    public static final Setting<Integer> MAX_IN_FLIGHT_QUERIES = Setting.intSetting(
+        "search.max_in_flight_queries",
+        -1,
+        -1,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
+    /**
+     * Percentage of the heap available to this node that memory charged through query circuit breakers may reach.
+     * Bytes charged straight to the node request breaker are not counted. A multi-search does that for the aggregation
+     * bytes it keeps after each child search returns. {@code -1} does not limit them.
+     */
+    public static final Setting<Double> MAX_IN_FLIGHT_QUERY_MEMORY = Setting.doubleSetting(
+        "search.max_in_flight_query_memory",
+        -1,
+        -1,
+        100,
         Property.Dynamic,
         Property.NodeScope
     );
@@ -566,6 +593,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         maxOpenScrollContext = MAX_OPEN_SCROLL_CONTEXT.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_OPEN_SCROLL_CONTEXT, this::setMaxOpenScrollContext);
+        queryScheduler.setMaxInFlightQueries(MAX_IN_FLIGHT_QUERIES.get(settings));
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_IN_FLIGHT_QUERIES, queryScheduler::setMaxInFlightQueries);
+        queryScheduler.setMaxQueryMemoryPercent(MAX_IN_FLIGHT_QUERY_MEMORY.get(settings));
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(MAX_IN_FLIGHT_QUERY_MEMORY, queryScheduler::setMaxQueryMemoryPercent);
 
         lowLevelCancellation = LOW_LEVEL_CANCELLATION_SETTING.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(LOW_LEVEL_CANCELLATION_SETTING, this::setLowLevelCancellation);
@@ -1355,19 +1386,24 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     private static void setDirectoryMetrics(SearchPhaseResult result, Supplier<DirectoryMetrics> metricsDelta, SearchContext context) {
-        result.setDirectoryMetrics(chargeAndAddSearchLoad(metricsDelta.get().merge(context.getWorkerThreadsMetrics()), context));
+        result.setDirectoryMetrics(chargeAndAddQueryMetrics(metricsDelta.get().merge(context.getWorkerThreadsMetrics()), context));
     }
 
     private static void setFetchDirectoryMetrics(SearchPhaseResult result, SearchContext context) {
         result.setDirectoryMetrics(
-            chargeAndAddSearchLoad(context.getFetchThreadsMetrics().merge(context.getWorkerThreadsMetrics()), context)
+            chargeAndAddQueryMetrics(context.getFetchThreadsMetrics().merge(context.getWorkerThreadsMetrics()), context)
         );
     }
 
     /**
-     * Adds the load of the phase to its result, after charging the running task so far.
+     * Adds the load of the phase to its result, after charging the running task so far, and the peak memory of the query
+     * on this node.
      */
-    private static DirectoryMetrics chargeAndAddSearchLoad(DirectoryMetrics metrics, SearchContext context) {
+    private static DirectoryMetrics chargeAndAddQueryMetrics(DirectoryMetrics metrics, SearchContext context) {
+        QueryScheduler.QueryPart queryPart = context.queryPart();
+        if (queryPart != null) {
+            metrics = metrics.merge(SearchMemoryMetrics.directoryMetricsOf(queryPart));
+        }
         QueryLoad.Charging searchLoad = context.searchLoad();
         if (searchLoad == null) {
             return metrics;
@@ -2167,6 +2203,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         if (searchLoad != null) {
             context.searchLoad(searchLoad);
         }
+
+        context.queryPart(part);
 
         // Release the memory used for query construction once the search context is closed, before its part.
         context.addReleasable(context.getSearchExecutionContext()::releaseQueryConstructionMemory);
@@ -3408,11 +3446,43 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     /**
-     * Opens the coordination part of the query that {@code task} coordinates. It closes at the latest when {@code task}
-     * is removed.
+     * Opens the coordination part of the query that {@code task} coordinates. Coordinating actions open it at the
+     * start of the request, so the query is tracked through rewrite and can-match. It closes when the action
+     * listener completes, and at the latest when {@code task} is removed.
+     * <p>
+     * A query with no tracked ancestor on this node is rejected when this node already coordinates
+     * {@link #MAX_IN_FLIGHT_QUERIES}, or when memory charged through the query circuit breakers already holds
+     * {@link #MAX_IN_FLIGHT_QUERY_MEMORY} of the heap available to this node. Both default to no limit. A query under a
+     * tracked ancestor skips that check and is still counted, so the count can pass the limit.
      */
     public QueryScheduler.QueryPart coordinate(Task task) {
-        return queryScheduler.part(new TaskId(clusterService.localNode().getId(), task.getId()), task.getId());
+        String localNodeId = clusterService.localNode().getId();
+        TaskId queryId = new TaskId(localNodeId, task.getId());
+        if (hasTrackedLocalAncestor(task)) {
+            return queryScheduler.coordinate(queryId, task.getId());
+        }
+        return queryScheduler.admit(queryId, task);
+    }
+
+    /**
+     * Whether a local ancestor of {@code task} is already a query tracked on this node. Ancestors coordinated on
+     * another node do not count: their searches are new queries here.
+     */
+    private boolean hasTrackedLocalAncestor(Task task) {
+        String localNodeId = clusterService.localNode().getId();
+        TaskId parentId = task.getParentTaskId();
+        Set<Long> seen = new HashSet<>();
+        while (parentId.isSet() && localNodeId.equals(parentId.getNodeId()) && seen.add(parentId.getId())) {
+            if (queryScheduler.tracks(new TaskId(localNodeId, parentId.getId()))) {
+                return true;
+            }
+            Task parent = taskManager.getTask(parentId.getId());
+            if (parent == null) {
+                return false;
+            }
+            parentId = parent.getParentTaskId();
+        }
+        return false;
     }
 
     /**

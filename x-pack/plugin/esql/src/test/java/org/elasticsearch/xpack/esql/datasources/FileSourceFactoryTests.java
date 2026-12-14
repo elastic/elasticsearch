@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
@@ -20,13 +21,21 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -47,6 +56,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.InputStream;
 import java.time.Instant;
@@ -54,6 +64,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -405,6 +416,98 @@ public class FileSourceFactoryTests extends ESTestCase {
         return captured.get();
     }
 
+    public void testPruningConditionsBindingAndExclusions() {
+        AtomicReference<List<Expression>> captured = new AtomicReference<>();
+        FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formats.registerLazy(
+            "test-parquet",
+            (s, bf) -> new StubFormatReader("test-parquet", ".parquet", new AtomicReference<>(), captured),
+            Settings.EMPTY,
+            null
+        );
+        formats.registerExtension(".parquet", "test-parquet");
+        StorageProviderRegistry storages = new StorageProviderRegistry(Settings.EMPTY);
+        storages.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+        FileSourceFactory factory = new FileSourceFactory(storages, formats, new DecompressionCodecRegistry(), Settings.EMPTY);
+
+        NameId id1 = new NameId();
+        ReferenceAttribute stale = new ReferenceAttribute(Source.EMPTY, null, "logical_id", DataType.INTEGER, Nullability.TRUE, id1, false);
+        ReferenceAttribute bound = new ReferenceAttribute(Source.EMPTY, null, "renamed_id", DataType.INTEGER, Nullability.TRUE, id1, false);
+        ReferenceAttribute retyped = new ReferenceAttribute(Source.EMPTY, null, "logical_id", DataType.LONG, Nullability.TRUE, id1, false);
+        ReferenceAttribute wrongId = new ReferenceAttribute(Source.EMPTY, "renamed_id", DataType.INTEGER);
+        ReferenceAttribute dropped = new ReferenceAttribute(Source.EMPTY, "dropped", DataType.INTEGER);
+        ReferenceAttribute part = new ReferenceAttribute(Source.EMPTY, "year", DataType.INTEGER);
+        ReferenceAttribute synth = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "synth",
+            DataType.INTEGER,
+            Nullability.TRUE,
+            new NameId(),
+            true
+        );
+        Attribute virt = new ExternalMetadataAttribute(Source.EMPTY, "_file.name", DataType.KEYWORD);
+        Attribute meta = new MetadataAttribute(Source.EMPTY, MetadataAttribute.INDEX, DataType.KEYWORD, true);
+
+        List<Expression> conds = List.of(
+            new Equals(Source.EMPTY, stale, new Literal(Source.EMPTY, 5, DataType.INTEGER)),
+            new Equals(Source.EMPTY, retyped, new Literal(Source.EMPTY, 5L, DataType.LONG)),
+            new Equals(Source.EMPTY, dropped, new Literal(Source.EMPTY, 1, DataType.INTEGER)),
+            new Equals(Source.EMPTY, wrongId, new Literal(Source.EMPTY, 2, DataType.INTEGER)),
+            new Equals(Source.EMPTY, part, new Literal(Source.EMPTY, 2024, DataType.INTEGER)),
+            new Equals(Source.EMPTY, synth, new Literal(Source.EMPTY, 3, DataType.INTEGER)),
+            new Equals(Source.EMPTY, virt, new Literal(Source.EMPTY, new BytesRef("a.parquet"), DataType.KEYWORD)),
+            new Equals(Source.EMPTY, meta, new Literal(Source.EMPTY, new BytesRef("idx"), DataType.KEYWORD))
+        );
+        SourceOperatorContext.Builder ctx = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/data.parquet"))
+            .partitionColumnNames(Set.of("year"))
+            .declaredReadSpec(DeclaredReadSpec.of(Map.of("renamed_id", "phys_id"), null, null, null))
+            .pruningConditions(conds)
+            .executor(Runnable::run);
+        factory.operatorFactory().create(ctx.attributes(List.of(bound, part, synth, virt, meta)).build());
+        assertEquals(1, captured.get().size());
+        assertEquals("phys_id", captured.get().get(0).references().iterator().next().name());
+
+        // Zero-column projection must drop conditions instead of reviving unifiedSchema by name.
+        captured.set(null);
+        factory.operatorFactory()
+            .create(
+                ctx.attributes(List.of())
+                    .unifiedSchema(new ExternalSchema(List.of(DatasetField.value("logical_id", DataType.INTEGER, true))))
+                    .build()
+            );
+        assertTrue(captured.get() == null || captured.get().isEmpty());
+
+        // Strict DATE_NANOS cross-file adapter cast preserves pruning conditions in readerForFile (Hive row-group contract).
+        DriverContext dc = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, BLOCK_FACTORY, null);
+        FileSplit nanosSplit = FileSplit.withReadSchema(
+            "file",
+            StoragePath.of("s3://bucket/data.parquet"),
+            0L,
+            10L,
+            "test-parquet",
+            Map.of(),
+            Map.of(),
+            new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS }),
+            List.of(DatasetField.value("phys_id", DataType.DATETIME, false))
+        );
+        SourceOperatorContext strictNanos = ctx.attributes(List.of(bound))
+            .unifiedSchema(new ExternalSchema(List.of(DatasetField.value("renamed_id", DataType.DATE_NANOS, false))))
+            .sliceQueue(new ExternalSliceQueue(List.of(nanosSplit)))
+            .build();
+        try (SourceOperator op = factory.operatorFactory().create(strictNanos).get(dc)) {
+            while (op.isFinished() == false) {
+                Page page = op.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(1, captured.get().size());
+    }
+
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
@@ -435,15 +538,35 @@ public class FileSourceFactoryTests extends ESTestCase {
         /** Set only by the harvest-scope test, which is the one case that drives a read. */
         @Nullable
         private final AtomicReference<FormatReadContext> captured;
+        @Nullable
+        private final AtomicReference<List<Expression>> capturedPruning;
 
         StubFormatReader(String formatName, String extension) {
-            this(formatName, extension, null);
+            this(formatName, extension, null, null);
         }
 
         StubFormatReader(String formatName, String extension, @Nullable AtomicReference<FormatReadContext> captured) {
+            this(formatName, extension, captured, null);
+        }
+
+        StubFormatReader(
+            String formatName,
+            String extension,
+            @Nullable AtomicReference<FormatReadContext> captured,
+            @Nullable AtomicReference<List<Expression>> capturedPruning
+        ) {
             this.formatName = formatName;
             this.extensions = List.of(extension);
             this.captured = captured;
+            this.capturedPruning = capturedPruning;
+        }
+
+        @Override
+        public FormatReader withPruningConditions(List<Expression> pruningConditions) {
+            if (capturedPruning != null) {
+                capturedPruning.set(pruningConditions);
+            }
+            return this;
         }
 
         @Override

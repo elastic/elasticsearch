@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169668
+summary: Count all pages of streamed external file listings in the ES|QL query profile
+type: bug

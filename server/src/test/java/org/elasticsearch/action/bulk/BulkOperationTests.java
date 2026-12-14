@@ -68,10 +68,12 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperException;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.stats.IndexingPressureStats;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
@@ -109,6 +111,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
@@ -285,6 +288,7 @@ public class BulkOperationTests extends ESTestCase {
     };
 
     private TestThreadPool threadPool;
+    private final IndexingPressure indexingPressure = new IndexingPressure(Settings.EMPTY);
     private final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
     private final TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(meterRegistry);
 
@@ -1605,7 +1609,8 @@ public class BulkOperationTests extends ESTestCase {
 
     /**
      * Runs the scenario's bulk against shards that behave as its outcomes say, and checks that the listener completes once, the bulk
-     * took batch pages and released all of them, and every dispatched write shard received a batch.
+     * took batch pages and released all of them, and every dispatched write shard received a batch. Each sent batch counts once as
+     * coordinating bytes, short-circuited batches count too, and the count is back to 0 once the bulk completes.
      */
     private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state) throws IOException {
         BulkRequest bulkRequest = scenario.providedBatch() ? providedBatchRequest(scenario) : xContentBatchRequest(scenario);
@@ -1617,9 +1622,13 @@ public class BulkOperationTests extends ESTestCase {
         });
         bulkRequest.incrementalState(new BulkRequest.IncrementalState(shortCircuited, false));
         Set<ShardId> batchShards = ConcurrentCollections.newConcurrentSet();
+        long totalCoordinatingBytesBefore = indexingPressure.stats().getTotalCoordinatingBytes();
+        long totalCoordinatingRequestsBefore = indexingPressure.stats().getTotalCoordinatingRequests();
+        AtomicLong sentBatchBytes = new AtomicLong();
         NodeClient client = getNodeClient((request, listener) -> {
             if (request.getBulkShardBatch() != null) {
                 batchShards.add(request.shardId());
+                sentBatchBytes.addAndGet(request.getBulkShardBatch().getBatch().ramBytesUsed());
             }
             if (scenario.outcomes().get(request.shardId()) == ShardOutcome.FAIL) {
                 listener.onFailure(new MapperException("failed " + request.shardId()));
@@ -1644,6 +1653,19 @@ public class BulkOperationTests extends ESTestCase {
         assertThat(scenario.toString(), completions.get(), equalTo(1));
         assertThat(scenario + " took no batch pages", obtainedBatchPages.get(), greaterThan(0));
         assertThat(scenario + " still holds batch pages", recycler.activePageCount(), equalTo(0));
+        IndexingPressureStats pressure = indexingPressure.stats();
+        long chargedBytes = pressure.getTotalCoordinatingBytes() - totalCoordinatingBytesBefore;
+        if (shortCircuited.isEmpty()) {
+            assertThat(scenario + " counted other bytes than the sent batches", chargedBytes, equalTo(sentBatchBytes.get()));
+        } else {
+            assertThat(scenario + " did not count the short-circuited batches", chargedBytes, greaterThan(sentBatchBytes.get()));
+        }
+        assertThat(scenario + " still counts batch bytes", pressure.getCurrentCoordinatingBytes(), equalTo(0L));
+        assertThat(
+            scenario + " counted batches as coordinating requests",
+            pressure.getTotalCoordinatingRequests(),
+            equalTo(totalCoordinatingRequestsBefore)
+        );
         return new BatchResult(response.get(), failure.get(), batchShards);
     }
 
@@ -2079,7 +2101,8 @@ public class BulkOperationTests extends ESTestCase {
             dataStreamFailureStoreSettings,
             failureStoreNodeFeatureEnabled,
             batchIndexingEnabled,
-            recycler
+            recycler,
+            indexingPressure
         );
     }
 

@@ -2234,6 +2234,33 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    /**
+     * A FORK branch whose only reference is its own {@code METADATA} name still counts as referencing something, so the query does
+     * not ask for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadata() {
+        assertFieldNames("FROM employees METADATA _index | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", INDEX_METADATA_FIELD);
+    }
+
+    /**
+     * A {@code METADATA} pattern or unknown name is not a reference: a FORK branch whose only "reference" it would be still asks
+     * for every field.
+     */
+    public void testForkBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames("FROM employees METADATA _ind* | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+        assertFieldNames("FROM employees METADATA _bogus | FORK (STATS c = COUNT(*)) (STATS d = COUNT(*))", ALL_FIELDS);
+    }
+
+    /**
+     * The same for subquery branches whose only {@code METADATA} names are a pattern and an unknown name.
+     */
+    public void testSubqueryBranchesReferencingOnlyMetadataPatternOrUnknownName() {
+        assertFieldNames(
+            "FROM (FROM employees METADATA _ind* | STATS c = COUNT(*)), (FROM employees METADATA _bogus | STATS d = COUNT(*))",
+            ALL_FIELDS
+        );
+    }
+
     public void testForkFieldsWithKeepAfterFork() {
         assertFieldNames("""
             FROM test

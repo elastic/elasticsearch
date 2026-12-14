@@ -26,7 +26,7 @@ public class AshD4Q8Tests extends ESTestCase {
         double exact = 0;
         long levelSum = 0;
         for (int j = 0; j < nDims; j++) {
-            exact += query[j] * (levels[j] - center);
+            exact = Math.fma(query[j], levels[j] - center, exact);
             levelSum += levels[j];
         }
         AshPreparedQuery prepared = AshD4Q8.buildQuery(query, nDims);

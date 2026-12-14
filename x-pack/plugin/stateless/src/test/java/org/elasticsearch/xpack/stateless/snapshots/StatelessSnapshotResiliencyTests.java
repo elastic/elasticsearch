@@ -1250,7 +1250,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         cacheWarmingService,
                         new RefreshManagerService.Noop(),
                         reshardIndexService,
-                        statelessCommitService.getCommitBCCResolverForShard(newConfig.getShardId()),
+                        statelessCommitService.getCommitBlobsDependenciesResolverForShard(newConfig.getShardId()),
                         DocumentParsingProvider.EMPTY_INSTANCE,
                         new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                         new IndexEngineDynamicSettings(

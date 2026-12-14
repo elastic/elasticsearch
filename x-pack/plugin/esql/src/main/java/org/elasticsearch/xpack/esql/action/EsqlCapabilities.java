@@ -5427,16 +5427,17 @@ public class EsqlCapabilities {
         FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
 
         /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
          * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
          * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
          * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
          */
         TSID_ONLY_RETURNED,
-
-         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
-         * {@code _file.path}, reads no field, and a column's role follows from its type.
-         */
-        DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

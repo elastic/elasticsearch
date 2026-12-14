@@ -956,39 +956,29 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     /**
-     * The shard's registry starts empty when the shard opens again, as after a restart, and the full-sample W of its
-     * segments becomes shared as they open, which flushes then use. Segments are read with the format Lucene builds by
-     * name, so they are written with its dimension-derived configuration, at a dimension it reduces.
+     * The shard's shared W starts empty when the shard opens again, as after a restart; a merge then reuses the W its inputs
+     * share, which becomes the shared W, and the flushes that follow use it.
      */
-    public void testReopenedShardSharesTheProjectionOfItsSegments() throws IOException {
-        int dims = 512;
-        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(
-            dims,
-            null,
-            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM
-        );
-        int nDims = config.projectedDims(dims);
-        int minLearned = 2 * nDims;
-        int fullSample = config.trainingFactor() * dims;
-        float[] planted = plantedSubspace(dims);
+    public void testReopenedShardSharesTheProjectionItsMergeReuses() throws IOException {
+        float[] planted = plantedSubspace(MERGE_DIMS);
         try (Directory raw = newDirectory()) {
             AshProjectionMatrix shared;
-            try (IndexWriter w = new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashDimsDerivedFormat()))) {
-                writeSegments(w, dims, planted, new int[] { randomIntBetween(minLearned, minLearned + 100), fullSample });
+            try (IndexWriter w = shardWriter(raw)) {
+                writeSegments(
+                    w,
+                    MERGE_DIMS,
+                    planted,
+                    new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE), randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) }
+                );
                 List<AshProjectionMatrix> segments = projectionMatrices(w);
-                assertThat(segments.get(0).trainingSampleSize(), lessThan(fullSample));
-                shared = segments.get(1);
-                assertThat(shared.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
+                shared = segments.get(0);
+                assertThat(segments.get(1).id(), equalTo(shared.id()));
             }
-            try (IndexWriter w = new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashDimsDerivedFormat()))) {
-                AshProjectionRegistry registry = AshProjectionRegistry.of(w.getDirectory());
-                assertThat(registry.shared("f", dims, nDims), isEmpty());
-                // opens the segments, as the shard's engine does when it starts
-                DirectoryReader.open(w).close();
-                assertThat(registry.shared("f", dims, nDims).orElseThrow().id(), equalTo(shared.id()));
-
-                writeSegments(w, dims, planted, new int[] { randomIntBetween(minLearned, minLearned + 100) });
-                assertThat(projectionMatrices(w).get(2).id(), equalTo(shared.id()));
+            try (IndexWriter w = shardWriter(raw)) {
+                w.forceMerge(1);
+                assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+                assertThat(projectionMatrices(w).get(1).id(), equalTo(shared.id()));
             }
         }
     }

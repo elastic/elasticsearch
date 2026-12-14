@@ -12,21 +12,18 @@ package org.elasticsearch.index.codec.vectors.diskbbq.next;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
-import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
-import java.io.IOException;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * The W the segments of one shard share, per field, and until there is one, the sum of its flushes' samples that the next
  * merge learns it from, see {@link AshProjectionMatrix}. A completed sum stays pending, counted in {@link #ramBytesUsed},
- * until a merge of its field takes it or a W is shared. Writers offer the W they write, and readers that of the segments
- * they open. State of the shard's {@link ShardCodecStateDirectory}; a writer or reader whose directory isn't wrapped gets
- * a registry of its own.
+ * until a merge of its field takes it or a W is shared. State of the shard's {@link ShardCodecStateDirectory}; a writer
+ * whose directory isn't wrapped gets a registry of its own.
  */
 final class AshProjectionRegistry implements Accountable {
 
@@ -74,24 +71,6 @@ final class AshProjectionRegistry implements Accountable {
             dropSum(field);
         }
         return shared(field, matrix.originalDim(), matrix.nDims()).orElse(matrix);
-    }
-
-    /**
-     * Offers the W of a segment of the field that opened, with the header {@code header}: it becomes the field's shared W if
-     * learned from at least {@code requiredSampleSize} vectors and the field has no shared W, of any shape, as a reader
-     * doesn't know the shape the field's writers use now. Reads W only then.
-     */
-    void offerOpened(
-        String field,
-        AshProjectionMatrix.Header header,
-        CheckedSupplier<AshProjectionMatrix, IOException> matrix,
-        int requiredSampleSize
-    ) throws IOException {
-        if (header.learnedFromAtLeast(requiredSampleSize) && shared.containsKey(field) == false) {
-            if (shared.putIfAbsent(field, matrix.get()) == null) {
-                dropSum(field);
-            }
-        }
     }
 
     /**

@@ -147,7 +147,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /** The sample a W must have been learned from to be shared or reused as-is: a merge's full sample. */
-    static int sharedSampleSize(IvfSegmentConfig.AshConfig config, int originalDim) {
+    private static int sharedSampleSize(IvfSegmentConfig.AshConfig config, int originalDim) {
         return config.trainingFactor() * originalDim;
     }
 

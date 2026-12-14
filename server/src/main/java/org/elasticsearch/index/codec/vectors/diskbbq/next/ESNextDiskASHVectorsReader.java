@@ -33,7 +33,6 @@ import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.ash.AshQueryProjection;
 import org.elasticsearch.index.codec.vectors.cluster.ClusteringVectorValues;
 import org.elasticsearch.index.codec.vectors.cluster.KMeansFloatVectorValues;
-import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIndexFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.CentroidIterator;
 import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
@@ -69,14 +68,15 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
 
     private final int queryBitsPerDim;
 
-    /**
-     * @param ashConfigResolver the format's ASH configuration, for query quantization and to offer the shard's
-     *                          {@link AshProjectionRegistry} the W writers would share, see {@link #offerSharedProjections}
-     */
+    public ESNextDiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
+        throws IOException {
+        this(state, getFormatReader, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+    }
+
     public ESNextDiskASHVectorsReader(
         SegmentReadState state,
         GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader,
-        AshConfigResolver ashConfigResolver
+        int queryBitsPerDim
     ) throws IOException {
         super(
             state,
@@ -92,40 +92,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             ESNextDiskASHVectorsFormat.DYNAMIC_VISIT_RATIO
         );
         this.queryProjections = new ConcurrentHashMap<>();
-        this.queryBitsPerDim = ashConfigResolver.queryBitsPerDim();
-        offerSharedProjections(state, ashConfigResolver);
-    }
-
-    /**
-     * Offers the shard's {@link AshProjectionRegistry} the W of each field that a writer of the field would share, so that
-     * after the shard opens again, as after a restart or relocation, its flushes and merges share the W of its segments
-     * rather than learn their own until a merge reuses one. Reads only the W's header, and W itself only if it is offered
-     * to a field that has no shared W.
-     * <p>
-     * Lucene builds the format that reads a segment by name, so {@code ashConfigResolver} is the format's default, which
-     * derives the configuration from the dimension as the mapping does; mappings differ from it only in bits per dimension,
-     * which neither W's shape nor its sample depend on. A W of another shape, as under another configuration, is not offered.
-     */
-    private void offerSharedProjections(SegmentReadState state, AshConfigResolver ashConfigResolver) throws IOException {
-        AshProjectionRegistry registry = AshProjectionRegistry.of(state.segmentInfo.dir);
-        for (FieldInfo fieldInfo : state.fieldInfos) {
-            AshProjectionMatrix.Header header = getProjectionMatrixHeader(fieldInfo);
-            if (header == null) {
-                continue;
-            }
-            int originalDim = fieldInfo.getVectorDimension();
-            IvfSegmentConfig.AshConfig config = ashConfigResolver.resolve(originalDim);
-            int nDims = config.projectedDims(originalDim);
-            // writers share W only with dimensionality reduction, and a W of another configuration's shape is not shared
-            if (nDims < originalDim && header.hasShape(originalDim, nDims)) {
-                registry.offerOpened(
-                    fieldInfo.name,
-                    header,
-                    () -> getProjectionMatrix(fieldInfo),
-                    ESNextDiskASHVectorsWriter.sharedSampleSize(config, originalDim)
-                );
-            }
-        }
+        this.queryBitsPerDim = queryBitsPerDim;
     }
 
     private ESNextDiskASHVectorsReader(ESNextDiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
@@ -291,7 +258,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
      * across a merge without re-training. The matrix is read from the segment on every call, so that open segments
      * do not keep its float W^T in memory.
      */
-    final AshProjectionMatrix getProjectionMatrix(FieldInfo fieldInfo) throws IOException {
+    AshProjectionMatrix getProjectionMatrix(FieldInfo fieldInfo) throws IOException {
         IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
         return slice == null ? null : AshProjectionMatrix.read(slice);
     }
@@ -319,7 +286,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
      * Returns the {@link AshProjectionMatrix.Header} of the ASH projection matrix W for the given field, or {@code null} if
      * this segment does not have one. Reads only the header, so a merge can choose which input segment's matrix to read.
      */
-    final AshProjectionMatrix.Header getProjectionMatrixHeader(FieldInfo fieldInfo) throws IOException {
+    AshProjectionMatrix.Header getProjectionMatrixHeader(FieldInfo fieldInfo) throws IOException {
         IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
         return slice == null ? null : AshProjectionMatrix.readHeader(slice);
     }

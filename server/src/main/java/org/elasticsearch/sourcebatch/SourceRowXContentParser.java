@@ -577,9 +577,9 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     /**
      * The text of the current double. A scalar sits in a column that renders it: a dense DOUBLE column returns the
      * client's spelling when it stored one and the canonical rendering otherwise (see {@code EscfColumnData#lexicalForms()}).
-     * An array element or a key-value value renders canonically; they do not carry spellings yet.
+     * An element of an array kept as a column is rendered the same way by the array's DOUBLE child. An element of an
+     * inline array or a key-value value renders canonically; they do not carry spellings yet.
      */
-    /** The current double's text: its stored spelling when the column or the array's child kept one, else its canonical rendering. */
     private String doubleText() {
         if (scalarDoubleCol >= 0) {
             return row.getStringValue(scalarDoubleCol).string();
@@ -753,8 +753,9 @@ public final class SourceRowXContentParser extends AbstractXContentParser {
     protected float doFloatValue() {
         return switch (numericType()) {
             case SourceValueType.FLOAT -> cachedFloat;
-            // A scalar's text is the client's (see doubleText), so the float matches the JSON parser's; an array element's is
-            // only the canonical rendering, which can differ on the rare doubles where narrowing needs the text.
+            // The text of a scalar or of a columnar array element is the client's (see doubleText), so the float matches the
+            // JSON parser's; an inline array element's or a key-value value's is only the canonical rendering, which can differ
+            // on the rare doubles where narrowing needs the text.
             case SourceValueType.DOUBLE -> FloatNarrowing.isFloatMidpoint(cachedDouble)
                 ? Float.parseFloat(doubleText())
                 : (float) cachedDouble;

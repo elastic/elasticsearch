@@ -73,6 +73,7 @@ public record SourceOperatorContext(
     int filteredLimitRampStart,
     boolean deferredExtraction,
     DeclaredReadSpec declaredReadSpec,
+    List<ElementRead> elementReads,
     TransportVersion minTransportVersion,
     @Nullable TaskId queryId,
     List<Expression> pruningConditions
@@ -96,6 +97,7 @@ public record SourceOperatorContext(
             ? Collections.unmodifiableSet(new LinkedHashSet<>(partitionColumnNames))
             : Set.of();
         declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
+        elementReads = elementReads != null ? List.copyOf(elementReads) : List.of();
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
         pruningConditions = pruningConditions != null ? List.copyOf(pruningConditions) : List.of();
 
@@ -160,6 +162,7 @@ public record SourceOperatorContext(
             1,
             false,
             DeclaredReadSpec.NONE,
+            List.of(),
             TransportVersion.current(),
             null,
             List.of()
@@ -206,6 +209,7 @@ public record SourceOperatorContext(
             1,
             false,
             DeclaredReadSpec.NONE,
+            List.of(),
             TransportVersion.current(),
             null,
             List.of()
@@ -251,6 +255,7 @@ public record SourceOperatorContext(
             1,
             false,
             DeclaredReadSpec.NONE,
+            List.of(),
             TransportVersion.current(),
             null,
             List.of()
@@ -294,6 +299,7 @@ public record SourceOperatorContext(
             1,
             false,
             DeclaredReadSpec.NONE,
+            List.of(),
             TransportVersion.current(),
             null,
             List.of()
@@ -335,6 +341,7 @@ public record SourceOperatorContext(
         private int filteredLimitRampStart = 1;
         private boolean deferredExtraction;
         private DeclaredReadSpec declaredReadSpec = DeclaredReadSpec.NONE;
+        private List<ElementRead> elementReads = List.of();
         private TransportVersion minTransportVersion = TransportVersion.current();
         @Nullable
         private TaskId queryId;
@@ -502,6 +509,15 @@ public record SourceOperatorContext(
         }
 
         /**
+         * The list columns whose element fields the reader packs into the column's channel instead of its values, as
+         * {@link FormatReader#withElementReads} takes them. Empty unless the plan expands a dataset column.
+         */
+        public Builder elementReads(List<ElementRead> elementReads) {
+            this.elementReads = elementReads;
+            return this;
+        }
+
+        /**
          * The oldest transport version in the cluster of the node that reads, which decides how the reader binds a file
          * when part of the query may be read by an older node. Defaults to this build's version.
          */
@@ -548,6 +564,7 @@ public record SourceOperatorContext(
                 filteredLimitRampStart,
                 deferredExtraction,
                 declaredReadSpec,
+                elementReads,
                 minTransportVersion,
                 queryId,
                 pruningConditions

@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -91,6 +92,8 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
      * {@link ClassCastException} naming no column.
      */
     private final ElementType[] expectedElementTypes;
+    /** Per output slot, whether it carries packed element fields rather than the column's values. */
+    private final boolean[] elementColumn;
     /**
      * Lazily-created sink for per-value reconciliation-cast failures, shared by every page of
      * this iterator so the warning cap is per file read. Mirrors the readers' declared-coercion
@@ -199,6 +202,35 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         @Nullable Consumer<String> informationalWarningSink,
         @Nullable ColumnarRowDropHelper dropHelper
     ) {
+        this(
+            delegate,
+            outputSchema,
+            mapping,
+            blockFactory,
+            rowPositionInputIndex,
+            perFileColumnTypes,
+            informationalWarningSink,
+            dropHelper,
+            Set.of()
+        );
+    }
+
+    /**
+     * @param elementColumns the output columns the reader was asked to read element fields into: their block is the
+     *                       {@code COMPOSITE} block {@code NestedElements} describes, or a null block for a file without the
+     *                       column, whatever the column's declared type, and is passed through as it is
+     */
+    SchemaAdaptingIterator(
+        CloseableIterator<Page> delegate,
+        List<DatasetField> outputSchema,
+        ColumnMapping mapping,
+        BlockFactory blockFactory,
+        int rowPositionInputIndex,
+        @Nullable DataType[] perFileColumnTypes,
+        @Nullable Consumer<String> informationalWarningSink,
+        @Nullable ColumnarRowDropHelper dropHelper,
+        Set<String> elementColumns
+    ) {
         if (outputSchema.size() != mapping.width()) {
             throw new IllegalArgumentException(
                 "output schema size ["
@@ -217,16 +249,28 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         this.informationalWarningSink = informationalWarningSink;
         this.dropHelper = dropHelper;
         this.outputColumnNames = outputSchema.stream().map(DatasetField::name).toArray(String[]::new);
-        this.expectedElementTypes = outputSchema.stream()
-            .map(f -> DeclaredTypeCoercions.elementTypeFor(f.dataType()))
-            .toArray(ElementType[]::new);
+        this.expectedElementTypes = new ElementType[outputSchema.size()];
+        this.elementColumn = new boolean[outputSchema.size()];
+        for (int i = 0; i < outputSchema.size(); i++) {
+            elementColumn[i] = elementColumns.contains(outputColumnNames[i]);
+            if (elementColumn[i] && mapping.cast(i) != null) {
+                // A cast reads the block as the column's own values, which the element block is not.
+                throw new IllegalArgumentException(
+                    "cannot read the elements of [" + outputColumnNames[i] + "]: a file holds it as [" + mapping.cast(i) + "] values"
+                );
+            }
+            // The element block's type is not the column's: DeclaredTypeCoercions has no type for it.
+            expectedElementTypes[i] = elementColumn[i]
+                ? ElementType.COMPOSITE
+                : DeclaredTypeCoercions.elementTypeFor(outputSchema.get(i).dataType());
+        }
         // Defer absent-column warnings to first adaptPage: splits whose row groups are entirely
         // pruned by predicate statistics return zero rows, so warning at construction time would
         // mislead the user about a column that never affected the result.
         if (informationalWarningSink != null) {
             List<String> toWarn = null;
             for (int i = 0; i < mapping.width(); i++) {
-                if (mapping.localIndex(i) == -1) {
+                if (mapping.localIndex(i) == -1 && elementColumn[i] == false) {
                     DataType dt = outputSchema.get(i).dataType();
                     if (dt != DataType.NULL && dt != DataType.UNSUPPORTED) {
                         if (toWarn == null) {
@@ -428,6 +472,10 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
         }
         for (int i = 0; i < expectedElementTypes.length; i++) {
             ElementType actual = schemaAdapted.getBlock(i).elementType();
+            if (elementColumn[i]) {
+                checkElementBlock(i, actual, schemaAdapted.getPositionCount());
+                continue;
+            }
             if (actual != ElementType.NULL && actual != expectedElementTypes[i]) {
                 throw new IllegalStateException(
                     "column ["
@@ -440,6 +488,24 @@ final class SchemaAdaptingIterator implements CloseableIterator<Page>, ColumnExt
                 );
             }
         }
+    }
+
+    /**
+     * A null block in an element column reads as rows without elements. That is right for a file without the column, which
+     * the mapping fills, and for a batch with no rows; for a file that has the column it means the reader dropped the
+     * request, and expanding it would return one null row per parent instead of the elements.
+     */
+    private void checkElementBlock(int slot, ElementType actual, int positions) {
+        if (actual == ElementType.COMPOSITE || (actual == ElementType.NULL && (positions == 0 || mapping.localIndex(slot) == -1))) {
+            return;
+        }
+        throw new IllegalStateException(
+            "column ["
+                + outputColumnNames[slot]
+                + "]: reader emitted block of element type ["
+                + actual
+                + "] but its elements were requested"
+        );
     }
 
     @Override

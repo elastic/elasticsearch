@@ -230,6 +230,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     @Nullable
     private final List<DatasetField> unifiedReadSchema;
+    /** The columns whose channel carries packed element fields; see {@link Builder#elementColumns}. */
+    private final Set<String> elementColumns;
     private final ExternalSliceQueue sliceQueue;
     private final ErrorPolicy errorPolicy;
     private final int parsingParallelism;
@@ -359,8 +361,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private volatile String thresholdColumnName;
     /**
      * Pre-formatted dataset label set by the planner after factory construction, e.g.
-     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for inline
-     * {@code EXTERNAL} and tests that do not wire it. Passed to each operator in
+     * {@code "in dataset [tmax] from data source [noaa] (s3)"}. {@code null} for a source read from a path rather
+     * than a dataset, and for tests that do not wire it. Passed to each operator in
      * {@link #get(DriverContext)} so classified failures carry the dataset context.
      */
     @Nullable
@@ -426,6 +428,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         Map<String, String> renames,
         Function<List<DatasetField>, String> readConfigFingerprinter,
         @Nullable List<DatasetField> unifiedReadSchema,
+        Set<String> elementColumns,
         ExternalSliceQueue sliceQueue,
         ErrorPolicy errorPolicy,
         int parsingParallelism,
@@ -521,6 +524,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.renames = renames == null ? Map.of() : renames;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
+        this.elementColumns = Set.copyOf(elementColumns);
         this.sliceQueue = sliceQueue;
         if (this.sliceQueue != null) {
             this.sliceQueue.setThresholdSkip(split -> {
@@ -611,6 +615,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Function<List<DatasetField>, String> readConfigFingerprinter = schema -> "";
         @Nullable
         private List<DatasetField> unifiedReadSchema;
+        private Set<String> elementColumns = Set.of();
         private ExternalSliceQueue sliceQueue;
         private ErrorPolicy errorPolicy;
         private int parsingParallelism = 1;
@@ -710,6 +715,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          */
         public Builder unifiedReadSchema(@Nullable List<DatasetField> unifiedReadSchema) {
             this.unifiedReadSchema = unifiedReadSchema;
+            return this;
+        }
+
+        /**
+         * The columns the reader was asked to read element fields into ({@code FormatReader#withElementReads}): their
+         * channel carries a {@code COMPOSITE} block rather than a block of the column's type, so schema adaptation must
+         * expect it and never cast it.
+         */
+        public Builder elementColumns(Set<String> elementColumns) {
+            this.elementColumns = elementColumns;
             return this;
         }
 
@@ -886,6 +901,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 renames,
                 readConfigFingerprinter,
                 unifiedReadSchema,
+                elementColumns,
                 sliceQueue,
                 errorPolicy,
                 parsingParallelism,
@@ -1042,7 +1058,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 Releasables.close(producerMemory, this::releaseOperator);
             });
             driverContext.addAsyncAction();
-            // Implements async STOP semantics for coordinator-only EXTERNAL plans: when the user fires
+            // Implements async STOP semantics for coordinator-only external-source plans: when the user fires
             // {@code POST /_query/async/{id}/stop}, the task's stop-hook list fans out to each driver's
             // {@link DriverContext}, which calls this hook. {@code buffer.stop()} is {@code finish(false)}
             // that also records the cut in the same transition, so the operator status reports it as partial
@@ -1631,7 +1647,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             rowPositionInputIndex,
             perFileColumnTypes,
             informationalWarningSink,
-            dropHelper
+            dropHelper,
+            elementColumns
         );
     }
 

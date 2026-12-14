@@ -72,6 +72,12 @@ public class OperatorFactoryRegistry {
         ExternalSourceFactory sf = sourceType != null ? sourceFactories.get(sourceType) : null;
         if (sf != null) {
             if (sf instanceof ConnectorFactory cf) {
+                if (context.elementReads().isEmpty() == false) {
+                    // A connector reads the columns it is asked for; it would put nulls where the elements belong.
+                    throw new IllegalArgumentException(
+                        "source type [" + sourceType + "] cannot read the elements of [" + context.elementReads().getFirst().column() + "]"
+                    );
+                }
                 Connector connector = cf.open(context.config());
                 List<String> projectedColumns = new ArrayList<>(context.attributes().size());
                 for (Attribute attr : context.attributes()) {

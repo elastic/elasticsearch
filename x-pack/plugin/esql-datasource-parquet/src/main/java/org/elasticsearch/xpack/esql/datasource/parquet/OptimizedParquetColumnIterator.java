@@ -4876,19 +4876,25 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int[] survivorPositions,
         int survivorCount
     ) {
-        return ParquetColumnDecoding.readListColumnSurvivors(
-            listColumnReaders[colIndex],
-            info,
-            rowsToRead,
-            blockFactory,
-            attributes.get(colIndex).name(),
-            coercionWarnings(),
-            listColumnSink,
-            warningSink,
-            nullListElementWarnings(),
-            survivorPositions,
-            survivorCount
-        );
+        try {
+            return ParquetColumnDecoding.readListColumnSurvivors(
+                listColumnReaders[colIndex],
+                info,
+                rowsToRead,
+                blockFactory,
+                attributes.get(colIndex).name(),
+                coercionWarnings(),
+                listColumnSink,
+                warningSink,
+                nullListElementWarnings(),
+                survivorPositions,
+                survivorCount
+            );
+        } catch (CircuitBreakingException e) {
+            throw e;
+        } catch (Exception e) {
+            throw wrapColumnReadException(colIndex, e);
+        }
     }
 
     private void validateListColumnsExhausted() {

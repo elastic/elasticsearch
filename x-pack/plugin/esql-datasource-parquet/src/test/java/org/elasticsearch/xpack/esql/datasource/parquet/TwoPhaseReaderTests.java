@@ -3802,6 +3802,28 @@ public class TwoPhaseReaderTests extends ESTestCase {
         } finally {
             prunedPages.forEach(Page::releaseBlocks);
         }
+
+        // 4. Malformed IP on a SURVIVING row still fails with column/file attribution preserved
+        byte[] badSurvivorData = buildParquetWithoutDictionary(schema, 4, i -> {
+            Group g = new SimpleGroupFactory(schema).newGroup();
+            g.add("id", (long) i);
+            if (i == 0 || i == 2) {
+                g.add("tag", "drop_" + i);
+                addStringList(g, "ips", "10.0.0.1");
+            } else {
+                g.add("tag", "keep_" + i);
+                addStringList(g, "ips", i == 1 ? "not-an-ip-1" : "10.0.0.9");
+            }
+            return g;
+        });
+        ParquetFormatReader badSurvivorReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withPushedFilter(
+            projPush.pushedFilter()
+        ).withDeclaredTypeColumns(Set.of("ips"));
+        InvalidArgumentException err = expectThrows(
+            InvalidArgumentException.class,
+            () -> readAllPages(badSurvivorReader, new CountingStorageObject(badSurvivorData, false), ctx, null, null)
+        );
+        assertTrue(err.getMessage(), err.getMessage().contains("column [ips]: cannot read [keyword] as [ip]"));
     }
 
     private Expression randomPushableConjunct(List<Attribute> attributes, boolean[] isListCol) {

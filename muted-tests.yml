@@ -522,11 +522,6 @@ tests:
   - :x-pack:plugin:ccr:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/163486
-- class: org.elasticsearch.xpack.spatial.index.fielddata.LatLonGeometryRelationVisitorTests
-  tasks:
-  - :x-pack:plugin:spatial:test
-  method: testPoint
-  issue: https://github.com/elastic/elasticsearch/issues/163502
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestCompatTest

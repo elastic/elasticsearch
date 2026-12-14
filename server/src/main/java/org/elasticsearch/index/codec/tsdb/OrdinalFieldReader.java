@@ -44,6 +44,10 @@ public interface OrdinalFieldReader {
 
     /**
      * Decodes one block of ordinal values.
+     *
+     * <p>The producer may drive one decoder from more than one reader of the same doc values, such as its
+     * iterator and its random-access view, interleaving their blocks. So a decoder must keep no state from one
+     * call to the next: any buffer it holds is scratch for a single call.
      */
     @FunctionalInterface
     interface Decoder {

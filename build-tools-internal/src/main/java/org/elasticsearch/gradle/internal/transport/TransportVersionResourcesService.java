@@ -82,6 +82,8 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     private final Path transportResourcesDir;
     private final Path rootDir;
     private final AtomicReference<String> baseRefName = new AtomicReference<>();
+    // set with baseRefName, when the commit this change branched from is unknown and the target's head is used instead
+    private volatile boolean baseRefIsTargetHead;
     private final AtomicReference<Set<String>> upstreamResources = new AtomicReference<>(null);
     private final AtomicReference<Set<String>> changedResources = new AtomicReference<>(null);
 
@@ -266,6 +268,12 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return gitCommand("show", getBaseRefName() + ":" + path);
     }
 
+    /** Whether {@link #getFileFromBaseRef} reads the target branch's head, because git could not find the commit this change branched from. */
+    public boolean baseRefIsTargetHead() {
+        getBaseRefName();
+        return baseRefIsTargetHead;
+    }
+
     /** Retrieve an upper bound from the given git ref by name, or null if it doesn't exist at that ref */
     public TransportVersionUpperBound getUpperBoundFromRef(String ref, String name) {
         Path resourcePath = getUpperBoundRelativePath(name);
@@ -361,6 +369,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                                 + "]; falling back to upstream ref directly for transport version resources"
                         );
                         refName = upstreamRef;
+                        baseRefIsTargetHead = true;
                     } else {
                         mergeBase = mergeBase.strip();
                         // In shallow CI clones the merge-base commit may exist as a ref but its tree objects may
@@ -374,6 +383,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                                     + "] for transport version resources"
                             );
                             refName = upstreamRef;
+                            baseRefIsTargetHead = true;
                         } else {
                             refName = mergeBase;
                         }

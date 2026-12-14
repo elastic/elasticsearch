@@ -297,7 +297,7 @@ New indices are created with the branch's highest id, so a change that adds inde
 Never renumber an index version to match main: a copied id claims every change main gated below it, including changes the release branch does not have.
 Never remove an index version a branch has, on main or a release branch: any build of that branch may have created indices with it, and a removed id can later be reused for a different change. To revert a change, keep its index version and add a new one, on a release branch by adding it on main first and backporting it.
 The `validateIndexVersions` precommit task enforces this. Every build, including local runs and builds after merge, checks that a released branch adds no id above its frozen base id's patch ids, that the branch's own patch ids have no gaps, and that 9.5 defines no id between `9_107_0_00` and `9_111_0_00`.
-PR builds also read their target branch from `BUILDKITE_PULL_REQUEST_BASE_BRANCH`: if it is main, a release branch or the serverless patch branch, no id the target had where the change branched off may be removed, and if it is a release branch or the serverless patch branch, the change is also compared with main.
+PR builds also read their target branch from `BUILDKITE_PULL_REQUEST_BASE_BRANCH`: if it is main, a release branch or the serverless patch branch, no id the target had where the change branched off may be removed, and if it is a release branch or the serverless patch branch, the ids the change adds or changes must match main. When git cannot find where the change branched off, the removed id check is skipped.
 
 ## Cluster Features
 

@@ -41,6 +41,12 @@ class ValidateIndexVersionsFuncTest extends AbstractTransportVersionFuncTest {
         commitAll("rename-on-main")
         execute("git checkout test")
 
+        and: "the change adds a patch id that main does not have"
+        indexVersions.text = indexVersions.text.replace(
+            "def(9_107_0_00, Version.LUCENE_10_5_0);",
+            "def(9_107_0_00, Version.LUCENE_10_5_0);\n                static final IndexVersion PATCH = def(9_107_0_01, Version.LUCENE_10_5_0);"
+        )
+
         and: "a remote on GitHub's elastic organization that fetches only 9.6, like CI's clone, and is served by this repository over ssh"
         def ssh = file("fake-ssh")
         ssh.text = "#!/bin/sh\nexec git-upload-pack '${testProjectDir.root}'\n"
@@ -62,7 +68,9 @@ class ValidateIndexVersionsFuncTest extends AbstractTransportVersionFuncTest {
         def result = gradleRunnerWithEnv(env, ":precommit", "-x", ":validateChangelogs").buildAndFail()
 
         then:
-        result.output.contains("Index version [FIRST (Lucene 10.5.0) = 9_107_0_00] is [RENAMED (Lucene 10.5.0)] on main.")
+        result.output.contains("Index version [PATCH (Lucene 10.5.0) = 9_107_0_01] is not on main.")
+        // the change leaves FIRST alone, so main's rename need not be backported first
+        result.output.contains("FIRST") == false
     }
 
     def "builds that are not PRs do not read git"() {

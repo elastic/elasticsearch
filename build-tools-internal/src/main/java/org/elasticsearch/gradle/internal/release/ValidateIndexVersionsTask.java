@@ -40,6 +40,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import javax.inject.Inject;
@@ -58,9 +59,9 @@ import static org.elasticsearch.gradle.internal.release.AbstractVersionsTask.IND
  *   than the id {@code x.y.0} shipped with, so the branch can only add patch ids.</li>
  *   <li>The branch's own patch ids, those above its highest base id, must follow each other without a gap.</li>
  *   <li>In a PR build whose target branch is main, a release branch or the serverless patch branch, no id the target had at the commit the
- *   change branched from may be removed.</li>
- *   <li>In a PR build whose target branch is a release branch or the serverless patch branch, every id must exist on main with the same
- *   name and Lucene version, and every main base id below the branch's highest id must exist on the branch.
+ *   change branched from may be removed. Skipped when git cannot find that commit, since ids the target gained since would read as removed.</li>
+ *   <li>In a PR build whose target branch is a release branch or the serverless patch branch, every id the change adds or changes must exist
+ *   on main with the same name and Lucene version, and every main base id below the branch's highest id must exist on the branch.
  *   A base id the change adds must not follow a patch id, and a change that adds ids must raise the branch's highest id. Reads main, and
  *   the target branch at the commit the change branched from, from git.</li>
  * </ul>
@@ -110,7 +111,8 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
             getPatchBranchName().getOrNull(),
             () -> getGit().get().getFileFromElasticBranch("main", INDEX_VERSIONS_FILE_PATH),
             // the target as the change branched from it, since CI builds the change without merging the target's later commits into it
-            () -> getGit().get().getFileFromBaseRef(INDEX_VERSIONS_FILE_PATH)
+            () -> getGit().get().getFileFromBaseRef(INDEX_VERSIONS_FILE_PATH),
+            () -> getGit().get().baseRefIsTargetHead()
         );
         if (errors.isEmpty() == false) {
             throw new GradleException(String.join(System.lineSeparator(), errors) + System.lineSeparator() + HOW_TO_FIX);
@@ -119,7 +121,8 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
 
     /**
      * Runs every check. {@code main} and {@code targetBase} return {@code IndexVersions.java} of main and of the target branch where the change branched off.
-     * {@code main} is only called for targets compared with main, and {@code targetBase} also for main itself.
+     * {@code main} is only called for targets compared with main, and {@code targetBase} also for main itself. {@code targetBaseIsHead} says
+     * whether {@code targetBase} returned the target's head instead, because git could not find where the change branched off.
      */
     static List<String> check(
         Version version,
@@ -128,7 +131,8 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
         String target,
         String patchBranch,
         Supplier<String> main,
-        Supplier<String> targetBase
+        Supplier<String> targetBase,
+        BooleanSupplier targetBaseIsHead
     ) {
         Map<Integer, String> branch = readDefinitions(branchSource);
         if (branch.isEmpty()) {
@@ -156,9 +160,12 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
         // main is included since serverless creates indices with main's highest id, and main has reused the id of a reverted change
         if (followsMain || "main".equals(target)) {
             Map<Integer, String> onTarget = readDefinitions(targetBase.get());
-            errors.addAll(checkRemovedIds(branch.keySet(), onTarget, target));
+            // the target's head would report every id it gained after the change branched off as removed, so PRs behind it would fail
+            if (targetBaseIsHead.getAsBoolean() == false) {
+                errors.addAll(checkRemovedIds(branch.keySet(), onTarget, target));
+            }
             if (followsMain) {
-                errors.addAll(checkAgainstMain(branch, readDefinitions(main.get()), on95 ? MISSING_FROM_MAIN_ON_9_5 : Set.of()));
+                errors.addAll(checkAgainstMain(branch, onTarget, readDefinitions(main.get()), on95 ? MISSING_FROM_MAIN_ON_9_5 : Set.of()));
                 errors.addAll(checkAddedIds(branch.keySet(), onTarget.keySet()));
             }
         }
@@ -299,10 +306,24 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
         return errors;
     }
 
-    static List<String> checkAgainstMain(Map<Integer, String> branch, Map<Integer, String> main, Set<Integer> allowedMissing) {
+    /**
+     * Only ids the change adds or changes relative to {@code onTarget} must match main, so a rename on main does not fail every PR to a
+     * release branch until it is backported. Unchanged ids cannot be reused differently, since {@link #checkRemovedIds} keeps main's ids.
+     * Ids before 8.11's format are exempt, as in {@link #checkRemovedIds}.
+     */
+    static List<String> checkAgainstMain(
+        Map<Integer, String> branch,
+        Map<Integer, String> onTarget,
+        Map<Integer, String> main,
+        Set<Integer> allowedMissing
+    ) {
         List<String> errors = new ArrayList<>();
         int highestId = 0;
         for (var definition : branch.entrySet()) {
+            highestId = Math.max(highestId, definition.getKey());
+            if (definition.getKey() < FIRST_DETACHED_ID || definition.getValue().equals(onTarget.get(definition.getKey()))) {
+                continue;
+            }
             String onMain = main.get(definition.getKey());
             if (onMain == null) {
                 errors.add("Index version [" + label(definition) + "] is not on main.");
@@ -311,13 +332,12 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                     "Index version [" + label(definition) + "] is [" + onMain + "] on main. If main changed it, backport that change."
                 );
             }
-            highestId = Math.max(highestId, definition.getKey());
         }
         // Every main base id below the branch's highest id must be on the branch. Patch ids below the branch's highest base id belong to
         // older branches, so they are exempt. Patch ids above it are this branch's own, which checkOwnPatchIdsContiguous checks.
         for (var definition : main.entrySet()) {
             int id = definition.getKey();
-            boolean required = id < highestId && (id < FIRST_PATCH_FORMAT_ID || id % 100 == 0);
+            boolean required = id >= FIRST_DETACHED_ID && id < highestId && (id < FIRST_PATCH_FORMAT_ID || id % 100 == 0);
             if (required && branch.containsKey(id) == false && allowedMissing.contains(id) == false) {
                 errors.add(
                     "Index version [" + label(definition) + "] from main is missing, but this branch has [" + format(highestId) + "]."

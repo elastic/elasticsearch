@@ -89,7 +89,7 @@ public final class IVFSegmentScan {
      * {@code order}, then the rest of the plan's centroid order. The first list each part takes is prefetched here.
      * @param bounds the fewest entries a list holds, by its length, that the order was listed by: checked as the parts read lists
      */
-    void plan(SegmentSearchPlan plan, PostingMetadata[] order, PostingListBounds bounds, IndexInput postingLists) throws IOException {
+    void setPlan(SegmentSearchPlan plan, PostingMetadata[] order, PostingListBounds bounds, IndexInput postingLists) throws IOException {
         assert this.order == null : "a scan is planned once";
         for (int list = 0; list < Math.min(parts, order.length); list++) {
             postingLists.prefetch(order[list].offset(), order[list].length());

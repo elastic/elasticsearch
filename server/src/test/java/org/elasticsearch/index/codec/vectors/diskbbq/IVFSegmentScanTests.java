@@ -187,7 +187,7 @@ public class IVFSegmentScanTests extends ESTestCase {
     /** Plans the scan with that order. It asks for the first list of each part through a view that logs "first prefetch". */
     private static void plan(IVFSegmentScan scan, SegmentSearchPlan plan, PostingMetadata[] order, List<String> events) throws IOException {
         IndexInput postingLists = new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.allocate(1))), "lists");
-        scan.plan(plan, order, BOUNDS, new FilterIndexInput("logging", postingLists) {
+        scan.setPlan(plan, order, BOUNDS, new FilterIndexInput("logging", postingLists) {
             @Override
             public void prefetch(long offset, long length) {
                 events.add("first prefetch " + offset / LIST_BYTES);

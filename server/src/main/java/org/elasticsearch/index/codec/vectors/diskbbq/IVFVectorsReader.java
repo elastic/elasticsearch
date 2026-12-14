@@ -464,7 +464,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             ? budget
             : filteredContinuationBudget(budget, plan.percentFiltered(), knnCollector.k());
         final PostingListBounds bounds = postingListBounds(query.fieldInfo(), query.entry());
-        segmentScan.plan(plan, postingOrder(plan.centroidOrder(), listed, bounds), bounds, query.entry().postingListSlice(ivfClusters));
+        segmentScan.setPlan(plan, postingOrder(plan.centroidOrder(), listed, bounds), bounds, query.entry().postingListSlice(ivfClusters));
     }
 
     /** A query of the segment's field: what planning a search and visiting posting lists both need. */

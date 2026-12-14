@@ -21,7 +21,6 @@ import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
@@ -197,6 +196,10 @@ final class ParquetNestedMaskBuilder implements Releasable {
         return new Masks(survivors, columnValues);
     }
 
+    private static boolean isTrue(Block block, int position) {
+        return block instanceof BooleanBlock booleans && booleans.getBoolean(booleans.getFirstValueIndex(position));
+    }
+
     private record Answers(boolean[] matched, boolean[] unknown) {
         boolean isTrue(int row) {
             return matched[row];
@@ -234,7 +237,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
             Block constant = evaluator.eval(new Page(1));
             try {
                 boolean childUnknown = constant.getValueCount(0) != 1;
-                boolean childMatched = childUnknown == false && Boolean.TRUE.equals(BlockUtils.toJavaObject(constant, 0));
+                boolean childMatched = childUnknown == false && isTrue(constant, 0);
                 for (int r = 0; r < rows; r++) {
                     if (structure.first()[r + 1] > structure.first()[r]) {
                         matched[r] = childMatched;
@@ -262,17 +265,13 @@ final class ParquetNestedMaskBuilder implements Releasable {
             page = new Page(elements, blocks);
             result = evaluator.eval(page);
             int[] first = structure.first();
-            BooleanBlock booleans = result instanceof BooleanBlock b ? b : null;
             for (int r = 0; r < rows; r++) {
                 for (int e = first[r]; e < first[r + 1]; e++) {
                     if (result.getValueCount(e) != 1) {
                         unknown[r] = true;
                         continue;
                     }
-                    boolean satisfied = booleans != null
-                        ? booleans.getBoolean(booleans.getFirstValueIndex(e))
-                        : Boolean.TRUE.equals(BlockUtils.toJavaObject(result, e));
-                    if (satisfied) {
+                    if (isTrue(result, e)) {
                         matched[r] = true;
                         break;
                     }

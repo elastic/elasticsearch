@@ -144,7 +144,7 @@ This circuit breaker can be configured using the following settings:
 ```{applies_to}
 stack: preview 9.7
 ```
-The segment build circuit breaker limits the memory that flushes and merges use while they build segment data structures for `bbq_disk` ASH vector fields. When a flush or merge can't reserve the memory it needs to build new structures, it reuses existing structures instead of failing. This may reduce recall for subsequent searches.
+The segment build circuit breaker limits the memory that flushes and merges use while they build segment data structures for `bbq_disk` ASH vector fields. When a flush or merge can't reserve the memory it needs to build new structures, it reuses available existing structures instead of failing. This might reduce recall for subsequent searches.
 
 This circuit breaker can be configured using the following settings:
 

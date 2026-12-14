@@ -228,7 +228,7 @@ public class AshPostingsListWriter {
             // projection had been chosen without training
             Optional<AshProjectionMatrix> fallback = projectionSource.existingMatrix();
             if (fallback.isPresent()) {
-                logger.warn(
+                logger.info(
                     "ASH projection training for field [{}] refused by circuit breaker [{}], using existing projection [{}]",
                     fieldInfo.name,
                     breaker.getName(),
@@ -236,7 +236,7 @@ public class AshPostingsListWriter {
                 );
                 trained = AsymmetricHashingQuantizer.unchangedProjection(fallback.get());
             } else {
-                logger.warn(
+                logger.info(
                     "ASH projection training for field [{}] refused by circuit breaker [{}], using random projection",
                     fieldInfo.name,
                     breaker.getName()

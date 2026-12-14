@@ -267,10 +267,14 @@ public final class AsymmetricHashingQuantizer {
         long d = originalDim;
         long k = nDims;
         long block = Math.min(trainingSize, SECOND_MOMENT_BLOCK_ROWS);
-        long floats = 2 * d * d + 2 * block * d + 8 * d * k + k * k;
+        // secondMoment + blockProduct + block + blockT + dominantSubspace + randomOrthogonal + another spare d*k
+        // this over-estimates a bit, as these blocks are not all allocated all at once
+        // there are also several smaller allocations not included here, so we make sure those are covered by default
+        long floats = 2 * d * d + 2 * block * d + 4 * d * k + k * k + d * k;
         long procrustesSize = Math.min(trainingSize, MAX_PROCRUSTES_SAMPLES);
         if (nTrainingIterations > 0 && procrustesSize >= nDims) {
-            floats += procrustesSize * d + 4 * procrustesSize * k + procrustesSize + 2 * d * k + 6 * k * k;
+            // xTraining + xLD + xLdT + xTransformed + centeredCodes + codeNorms + p + w + m + r + 4x procrustes arrays
+            floats += procrustesSize * d + 4 * procrustesSize * k + procrustesSize + 2 * d * k + 2 * k * k + 4 * k * k;
         }
         // sampleIndices holds all the indices and the sample's copy of them at once
         long ints = (long) count + trainingSize;
@@ -281,7 +285,9 @@ public final class AsymmetricHashingQuantizer {
     static long sampledEnergyBytes(int count, int originalDim, int nDims) {
         long sample = Math.min(count, FIT_CHECK_SAMPLE_SIZE);
         long block = Math.min(sample, SECOND_MOMENT_BLOCK_ROWS);
+        // sample array
         long ints = (long) count + sample;
+        // + block + projected
         return (ints + block * originalDim + block * nDims) * Float.BYTES;
     }
 

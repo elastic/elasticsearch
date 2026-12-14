@@ -57,7 +57,7 @@ public class DiskBBQPlugin extends Plugin implements InternalVectorFormatProvide
      * failing. Configured with {@code breaker.segment_build.limit}, {@code .overhead} and {@code .type}.
      */
     public static final String SEGMENT_BUILD_CIRCUIT_BREAKER_NAME = "segment_build";
-    // enough for one training run of the largest supported vector dimensions on a 1GB heap, and bounds concurrent merges
+    // enough for one training run of the largest supported vector dimensions on a 1GB heap (with zero procrustes iterations)
     private static final double SEGMENT_BUILD_CIRCUIT_BREAKER_LIMIT_HEAP_FRACTION = 0.30;
     private static final double SEGMENT_BUILD_CIRCUIT_BREAKER_OVERHEAD = 1.0;
 

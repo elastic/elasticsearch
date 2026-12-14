@@ -51,6 +51,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -601,6 +603,75 @@ public class IngestModelMemoryServiceTests extends ESTestCase {
             assertThat(requirement.isExact(), is(true));
         });
         verify(trainedModelProvider, times(2)).getTrainedModel(eq("model-a"), eq(GetTrainedModelsAction.Includes.empty()), any(), any());
+    }
+
+    public void testRevalidationRequestedDuringInFlightFetchShouldRunAfterItCompletes() throws Exception {
+        stubModelConfig("model-a", 500L);
+        ClusterState current = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a")));
+        service.clusterChanged(new ClusterChangedEvent("test", current, masterClusterState(ClusterState.EMPTY_STATE.metadata())));
+        assertBusy(() -> assertThat(service.getRequiredHeapBytes().heapBytes(), equalTo(500L)));
+        assertBusy(() -> assertThat(service.hasScheduledFetchesForTests(), is(false)));
+
+        CountDownLatch fetchStarted = new CountDownLatch(1);
+        CountDownLatch releaseFetch = new CountDownLatch(1);
+        AtomicInteger revalidationFetches = new AtomicInteger();
+        doAnswer(invocation -> {
+            ActionListener<TrainedModelConfig> listener = invocation.getArgument(3);
+            if (revalidationFetches.incrementAndGet() == 1) {
+                fetchStarted.countDown();
+                safeAwait(releaseFetch);
+                listener.onFailure(new RuntimeException("transient failure"));
+            } else {
+                listener.onFailure(new ResourceNotFoundException("Could not find trained model [model-a]"));
+            }
+            return null;
+        }).when(trainedModelProvider).getTrainedModel(eq("model-a"), eq(GetTrainedModelsAction.Includes.empty()), any(), any());
+
+        service.revalidateResolvedModelSizesForTests();
+        safeAwait(fetchStarted);
+        // The first revalidation is in flight and its size is already visible; this request must not be dropped.
+        service.revalidateResolvedModelSizesForTests();
+        releaseFetch.countDown();
+
+        assertBusy(() -> {
+            assertThat(service.getRequiredHeapBytes().heapBytes(), equalTo(0L));
+            assertThat(service.hasScheduledFetchesForTests(), is(false));
+        });
+        assertThat(revalidationFetches.get(), equalTo(2));
+    }
+
+    public void testStaleFetchCompletionAfterModelReAddedShouldBeIgnored() throws Exception {
+        List<ActionListener<TrainedModelConfig>> modelAListeners = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            modelAListeners.add(invocation.getArgument(3));
+            return null;
+        }).when(trainedModelProvider).getTrainedModel(eq("model-a"), eq(GetTrainedModelsAction.Includes.empty()), any(), any());
+        stubModelConfig("model-b", 0L);
+
+        ClusterState withA = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a")));
+        ClusterState withB = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-b")));
+        ClusterState withAAgain = masterClusterState(withIngestModels(Map.of(PROJECT_A, "model-a")));
+        service.clusterChanged(new ClusterChangedEvent("test", withA, masterClusterState(ClusterState.EMPTY_STATE.metadata())));
+        assertBusy(() -> assertThat(modelAListeners.size(), equalTo(1)));
+        service.clusterChanged(new ClusterChangedEvent("test", withB, withA));
+        assertBusy(() -> assertThat(service.getGlobalModelSizeForTests("model-b"), equalTo(OptionalLong.of(0L))));
+        service.clusterChanged(new ClusterChangedEvent("test", withAAgain, withB));
+        assertBusy(() -> assertThat(modelAListeners.size(), equalTo(2)));
+
+        modelAListeners.get(1).onResponse(configWithSize(200L));
+        // Completion of the fetch for the dropped model must not overwrite the entry of the re-added one.
+        modelAListeners.get(0).onResponse(configWithSize(100L));
+
+        assertThat(service.getGlobalModelSizeForTests("model-a"), equalTo(OptionalLong.of(200L)));
+        assertThat(service.getRequiredHeapBytes().heapBytes(), equalTo(200L));
+        assertThat(service.hasScheduledFetchesForTests(), is(false));
+    }
+
+    private static TrainedModelConfig configWithSize(long modelSize) {
+        TrainedModelConfig trainedModelConfig = mock(TrainedModelConfig.class);
+        when(trainedModelConfig.getModelSize()).thenReturn(modelSize);
+        when(trainedModelConfig.getModelType()).thenReturn(null);
+        return trainedModelConfig;
     }
 
     private void stubModelConfig(String modelId, long modelSize) {

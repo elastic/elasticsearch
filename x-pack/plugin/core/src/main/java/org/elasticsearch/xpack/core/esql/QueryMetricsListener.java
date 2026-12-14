@@ -122,6 +122,13 @@ public interface QueryMetricsListener {
     String BYTES_READ = "bytes_read";
 
     /**
+     * Present, with the value {@code 1}, only in the metrics of a query that was cancelled because it exceeded the cap on the CPU time
+     * of a single query ({@code esql.external.max_query_cpu_time}); such a query has the outcome {@link Outcome#CANCELLED}. A listener
+     * that does not know the key ignores it. Not billed, like any other query that did not succeed.
+     */
+    String QUOTA_TERMINATED = "quota_terminated";
+
+    /**
      * The quantity that is counted for a query, in nanoseconds: the sum of its four CPU components, {@link #PLANNING_CPU_NANOS},
      * {@link #SPLIT_DISCOVERY_CPU_NANOS}, {@link #CPU_NANOS} and {@link #READ_CPU_NANOS}. It is the single definition of that sum:
      * the metering code and the cost shown in the response profile both call it, so that they cannot diverge when a component is

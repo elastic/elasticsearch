@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -43,6 +44,52 @@ public class MapValueReadTests extends ESTestCase {
         assertThat(read(flattened("{}"), "port").fold(FoldContext.small()), nullValue());
     }
 
+    /**
+     * The value of a key is what the {@code flattened} field stores for it: a number or a boolean as a string, several values
+     * as a multivalue, and nothing for a key that only holds other keys.
+     */
+    public void testValuesOfAKey() {
+        String json = "{\"n\":1,\"b\":true,\"many\":[\"x\",\"y\"],\"nested\":{\"k\":\"v\"},\"none\":null}";
+        assertThat(read(flattened(json), "n").fold(FoldContext.small()), equalTo(new BytesRef("1")));
+        assertThat(read(flattened(json), "b").fold(FoldContext.small()), equalTo(new BytesRef("true")));
+        assertThat(read(flattened(json), "many").fold(FoldContext.small()), equalTo(List.of(new BytesRef("x"), new BytesRef("y"))));
+        assertThat(read(flattened(json), "nested").fold(FoldContext.small()), nullValue());
+        assertThat(read(flattened(json), "none").fold(FoldContext.small()), nullValue());
+    }
+
+    /**
+     * A value that is no object holds no key, without a warning.
+     */
+    public void testAValueThatIsNoObjectHasNoChildren() {
+        for (String json : List.of("\"abc\"", "42", "[1]")) {
+            assertThat(json, read(flattened(json), "host").fold(FoldContext.small()), nullValue());
+        }
+    }
+
+    public void testInvalidJsonIsNullWithAWarning() {
+        assertThat(read(flattened("{\"host\":"), "host").fold(FoldContext.small()), nullValue());
+        assertWarnings(
+            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
+            "Line -1:-1: java.lang.IllegalArgumentException: invalid JSON input"
+        );
+    }
+
+    /**
+     * A row with several maps has no single map to read from.
+     */
+    public void testSeveralMapsAreNullWithAWarning() {
+        Literal maps = new Literal(
+            Source.EMPTY,
+            List.of(new BytesRef("{\"host\":\"a\"}"), new BytesRef("{\"host\":\"b\"}")),
+            DataType.FLATTENED
+        );
+        assertThat(read(maps, "host").fold(FoldContext.small()), nullValue());
+        assertWarnings(
+            "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
+            "Line -1:-1: java.lang.IllegalArgumentException: single-value function encountered multi-value"
+        );
+    }
+
     public void testANullMapHasANullChild() {
         MapValueRead read = read(new Literal(Source.EMPTY, null, DataType.FLATTENED), "host");
         assertThat(read.fold(FoldContext.small()), nullValue());
@@ -52,6 +99,8 @@ public class MapValueReadTests extends ESTestCase {
     public void testOnlyAMapHasChildren() {
         assertThat(read(Literal.keyword(Source.EMPTY, "x"), "host").typeResolved().resolved(), equalTo(false));
         assertThat(read(flattened("{}"), "host").typeResolved().resolved(), equalTo(true));
+        // flattened has no child without a name
+        assertThat(read(flattened("{}"), "").typeResolved().resolved(), equalTo(false));
     }
 
     public void testReadsOfDifferentChildrenAreDifferent() {

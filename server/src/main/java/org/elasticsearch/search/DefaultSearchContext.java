@@ -878,7 +878,9 @@ final class DefaultSearchContext extends SearchContext {
             return;
         }
         // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
-        if (searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
+        // Looking up the type of a field that is not mapped fails, and most indices have no @timestamp.
+        if (searchExecutionContext.isFieldMapped(DataStream.TIMESTAMP_FIELD_NAME) == false
+            || searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
             return;
         }
         SortAndFormats sort = sort();

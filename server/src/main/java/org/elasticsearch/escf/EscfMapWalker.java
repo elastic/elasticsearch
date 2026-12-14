@@ -48,9 +48,10 @@ import java.util.Set;
  * </ul>
  * These are the types that {@code CollectionUtils#deepCopy} lets a document of an ingest pipeline hold, apart from
  * {@code Character}, which the builder does not write. The builder picks how to write a value by its exact class, so a
- * subclass of one of the classes above that can be extended is not walked either. Anything that is not walked throws
- * {@link UnsupportedValueException}, for the caller to serialize the map instead, which either writes the value in a
- * way that is not known here or fails as it always has.
+ * subclass of one of the classes above that can be extended is not walked either. Nor is a map with a key that has an
+ * unpaired surrogate, which the parsers take in a string but not in the name of a field. Anything that is not walked
+ * throws {@link UnsupportedValueException}, for the caller to serialize the map instead, which either writes the value
+ * in a way that is not known here or fails as it always has.
  *
  * <p>The numbers that have no token are spelled as Java renders them, which is also how the builder writes them.
  *
@@ -95,11 +96,30 @@ final class EscfMapWalker {
     private void members(Map<?, ?> map) {
         for (Map.Entry<?, ?> entry : map.entrySet()) {
             if (entry.getKey() instanceof String name) {
+                if (hasUnpairedSurrogate(name)) {
+                    // serialized as an escape, which no parser takes in the name of a field
+                    throw new UnsupportedValueException("the name of a field has an unpaired surrogate");
+                }
                 field(name, entry.getValue());
             } else {
                 throw new UnsupportedValueException("key [" + entry.getKey() + "] is not a string");
             }
         }
+    }
+
+    private static boolean hasUnpairedSurrogate(String name) {
+        final int length = name.length();
+        for (int i = 0; i < length; i++) {
+            final char c = name.charAt(i);
+            if (Character.isSurrogate(c)) {
+                if (Character.isHighSurrogate(c) && i + 1 < length && Character.isLowSurrogate(name.charAt(i + 1))) {
+                    i++;
+                } else {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void field(String name, @Nullable Object value) {

@@ -24,6 +24,7 @@ import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -441,6 +442,35 @@ public class EscfEncoderMapTests extends ESTestCase {
         assertSameAsSerialized(List.of(Map.of("a", 1), map, Map.of("l", List.of("s", 2)), map));
     }
 
+    /** A name with an unpaired surrogate is serialized as an escape that no parser takes, so such a document is not encoded. */
+    public void testFieldNameWithUnpairedSurrogate() throws IOException {
+        List<Map<String, Object>> maps = List.of(
+            Map.of("\uD800", 1),
+            Map.of("a\uDC00b", "v"),
+            Map.of("\uDBFFx", 1),
+            Map.of("\uDC00\uD800", 1),
+            Map.of("o", Map.of("\uD800", 1)),
+            Map.of("l", List.of(Map.of("\uD83D\uDE00\uD800", 1))),
+            Map.of("\uD800", Map.of()),
+            Map.of("\uD800", List.of()),
+            Map.of("set", Set.of(Map.of("\uD800", 1))),
+            Map.of("array", new Object[] { Map.of("\uD800", 1) })
+        );
+        for (Map<String, Object> map : maps) {
+            expectThrows(EscfMapWalker.UnsupportedValueException.class, () -> walk(map));
+            BytesReference bytes = serialized(map);
+            for (boolean allowSimd : new boolean[] { true, false }) {
+                try (EscfEncoder encoder = new EscfEncoder(newRecycler(), allowSimd)) {
+                    expectThrows(XContentParseException.class, () -> encoder.parseToScratch(bytes, XContentType.JSON));
+                    expectThrows(XContentParseException.class, () -> encoder.encodeToScratch(map));
+                }
+            }
+        }
+        // a pair is a character like any other
+        walk(Map.of("\uD83D\uDE00", 1));
+        assertSameAsSerialized(Map.of("\uD83D\uDE00", 1, "o", Map.of("a\uD83D\uDE00b", List.of(Map.of("\uD83D\uDE00", "v")))));
+    }
+
     /** The builder does not write a {@code Character}, so a document with one cannot be serialized, and is not encoded either. */
     public void testCharacterIsRejected() throws IOException {
         try (EscfEncoder encoder = new EscfEncoder(newRecycler(), false)) {
@@ -633,12 +663,16 @@ public class EscfEncoderMapTests extends ESTestCase {
     private static void assertSameAsSerialized(List<Map<String, Object>> maps) throws IOException {
         List<BytesReference> sources = new ArrayList<>(maps.size());
         for (Map<String, Object> map : maps) {
-            try (XContentBuilder builder = JsonXContent.contentBuilder()) {
-                builder.map(map, false);
-                sources.add(BytesReference.bytes(builder));
-            }
+            sources.add(serialized(map));
         }
         assertSameBatch(maps, sources);
+    }
+
+    private static BytesReference serialized(Map<String, Object> map) throws IOException {
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            builder.map(map, false);
+            return BytesReference.bytes(builder);
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -55,12 +55,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Observation of stranded lazy jobs through the production entry, with real tasks and node attributes.
- * Whatever the probe finds, the stats must equal the legacy stats.
+ * The stranded job floor on top of the legacy stats, with real tasks and node attributes.
+ * Without the flag the result equals the legacy stats. With the flag only {@code wantedMinNodes} differs.
  */
-public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
+public class StrandedJobFloorTests extends ESTestCase {
 
-    private static final String LOGGER = FragmentationAwareScaling.class.getCanonicalName();
+    private static final String LOGGER = StrandedJobFloorLog.class.getCanonicalName();
     private static final String MARKER = "[ml_autoscaling_fragmentation]";
 
     private final Map<String, Long> jobMemory = new HashMap<>();
@@ -70,6 +70,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
     private Settings clusterSettingValues = Settings.EMPTY;
     private int nodeCount = 2;
     private String machineMemoryAttr = String.valueOf(2L * 1024 * 1024 * 1024);
+    private final Map<String, String> machineMemoryAttrByNode = new HashMap<>();
 
     private DiscoveryNodes nodes() {
         DiscoveryNodes.Builder builder = DiscoveryNodes.builder();
@@ -80,7 +81,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
                     .attributes(
                         Map.of(
                             MachineLearning.MACHINE_MEMORY_NODE_ATTR,
-                            machineMemoryAttr,
+                            machineMemoryAttrByNode.getOrDefault("node-" + i, machineMemoryAttr),
                             MachineLearning.MAX_JVM_SIZE_NODE_ATTR,
                             "100000000",
                             MachineLearning.ALLOCATED_PROCESSORS_NODE_ATTR,
@@ -196,8 +197,8 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         shutdowns = new NodesShutdownMetadata(Map.of(nodeId, shutdown));
     }
 
-    private MlAutoscalingStats stats(FragmentationAwareScaling scaling, MlMemoryTracker tracker) {
-        ClusterState state = ClusterState.builder(new ClusterName("test"))
+    private ClusterState state() {
+        return ClusterState.builder(new ClusterName("test"))
             .nodes(nodes())
             .metadata(
                 Metadata.builder()
@@ -206,73 +207,105 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
                     .putCustom(TrainedModelAssignmentMetadata.NAME, trainedModels.build())
             )
             .build();
+    }
+
+    private MlAutoscalingStats legacyStats(MlMemoryTracker tracker) {
         PlainActionFuture<MlAutoscalingStats> future = new PlainActionFuture<>();
-        MlAutoscalingResourceTracker.getMlAutoscalingStats(state, clusterSettings(), tracker, Settings.EMPTY, scaling, future);
+        MlAutoscalingResourceTracker.getMlAutoscalingStats(state(), clusterSettings(), tracker, Settings.EMPTY, future);
         return future.actionGet();
     }
 
-    /** Runs the poll with the observation on and off. Returns the stats after checking that both are equal. */
-    private MlAutoscalingStats assertObservationLeavesStatsUnchanged(String expectedLog) {
-        MlMemoryTracker tracker = memoryTracker();
-        MlAutoscalingStats legacy = stats(FragmentationAwareScaling.NOOP, tracker);
-        FragmentationAwareScaling observing = new FragmentationAwareScaling(true, () -> 0L);
-        try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
-            mockLog.addExpectation(
-                expectedLog == null
-                    ? new MockLog.UnseenEventExpectation("no divergence", LOGGER, Level.INFO, MARKER + "*")
-                    : new MockLog.SeenEventExpectation("divergence", LOGGER, Level.INFO, MARKER + " * " + expectedLog + "*")
-            );
-            MlAutoscalingStats observed = stats(observing, tracker);
-            assertThat(observed, equalTo(legacy));
-            mockLog.assertAllExpectationsMatched();
-        }
-        return legacy;
+    private static MlAutoscalingStats withMinNodes(MlAutoscalingStats stats, int minNodes) {
+        return new MlAutoscalingStats(
+            stats.currentTotalNodes(),
+            stats.currentPerNodeMemoryBytes(),
+            stats.currentTotalModelMemoryBytes(),
+            stats.currentTotalProcessorsInUse(),
+            minNodes,
+            stats.wantedExtraPerNodeMemoryBytes(),
+            stats.wantedExtraPerNodeNodeProcessors(),
+            stats.wantedExtraModelMemoryBytes(),
+            stats.wantedExtraProcessors(),
+            stats.unwantedNodeMemoryBytesToRemove(),
+            stats.currentPerNodeMemoryOverheadBytes()
+        );
     }
 
-    public void testStrandedAnomalyDetectionJobShouldBeObservedAsOneExtraNode() {
+    /**
+     * Checks both modes. Without the flag the stats equal the legacy stats and the floor is logged.
+     * With the flag the stats equal the legacy stats, except for the minimum node count.
+     *
+     * @param expectedMinNodes the minimum node count with the floor, or null if the floor must change nothing
+     */
+    private void assertFloor(Integer expectedMinNodes) {
+        MlMemoryTracker tracker = memoryTracker();
+        MlAutoscalingStats legacy = legacyStats(tracker);
+        try (MockLog mockLog = MockLog.capture(StrandedJobFloorLog.class)) {
+            mockLog.addExpectation(
+                expectedMinNodes == null
+                    ? new MockLog.UnseenEventExpectation("no difference", LOGGER, Level.INFO, MARKER + "*")
+                    : new MockLog.SeenEventExpectation(
+                        "difference",
+                        LOGGER,
+                        Level.INFO,
+                        MARKER
+                            + " * The minimum is ["
+                            + expectedMinNodes
+                            + "] nodes with the floor and ["
+                            + legacy.wantedMinNodes()
+                            + "] nodes without it. The floor is not applied.*"
+                    )
+            );
+            var shadow = new StrandedJobFloor(false).apply(legacy, state(), clusterSettings(), tracker);
+            assertThat(shadow, equalTo(legacy));
+            mockLog.assertAllExpectationsMatched();
+        }
+        var active = new StrandedJobFloor(true).apply(legacy, state(), clusterSettings(), tracker);
+        assertThat(active, equalTo(expectedMinNodes == null ? legacy : withMinNodes(legacy, expectedMinNodes)));
+    }
+
+    public void testStrandedAnomalyDetectionJobShouldHaveAFloorAsOneExtraNode() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged(
-            "It would set minimum [3] nodes and no node removal. Legacy autoscaling sets minimum [1] nodes"
-        );
+        assertFloor(3);
     }
 
-    public void testStrandedDataFrameAnalyticsJobShouldBeObservedAsOneExtraNode() {
+    public void testStrandedDataFrameAnalyticsJobShouldHaveAFloorAsOneExtraNode() {
         long mem = nodeMlMemory();
         runningDataFrameAnalyticsJob("running-0", "node-0", mem * 6 / 10);
         runningDataFrameAnalyticsJob("running-1", "node-1", mem * 6 / 10);
         waitingDataFrameAnalyticsJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
+        assertFloor(3);
     }
 
-    public void testStrandedJobAmongFittingJobsShouldBeObservedAsOneExtraNode() {
+    public void testStrandedJobAmongFittingJobsShouldHaveAFloorAsOneExtraNode() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting-0", mem * 45 / 100);
         waitingDataFrameAnalyticsJob("waiting-1", mem / 20);
 
-        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
+        assertFloor(3);
     }
 
-    public void testJobThatFitsOnALiveNodeShouldNotBeObserved() {
+    public void testJobThatFitsOnALiveNodeShouldHaveNoFloor() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem / 10);
 
-        assertObservationLeavesStatsUnchanged(null);
+        assertFloor(null);
     }
 
-    public void testOpeningBurstShouldNotBeObserved() {
+    public void testOpeningBurstShouldHaveNoFloor() {
         // Both nodes are empty. The job waits only because of the transient opening throttle.
         waitingAnomalyDetectionJob("waiting", nodeMlMemory() / 2);
 
-        assertObservationLeavesStatsUnchanged(null);
+        assertFloor(null);
     }
 
     public void testSlotLimitShouldStrandAJobThatFitsByMemory() {
@@ -282,7 +315,7 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         runningAnomalyDetectionJob("running-1", "node-1", mem / 10);
         waitingAnomalyDetectionJob("waiting", mem / 10);
 
-        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
+        assertFloor(3);
     }
 
     public void testInferenceDeploymentOnEveryNodeShouldNotHideAStrandedJob() {
@@ -292,72 +325,81 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         inferenceDeploymentOnEveryNode(mem * 7 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 65 / 100);
 
-        assertObservationLeavesStatsUnchanged("It would set minimum [3] nodes");
+        assertFloor(3);
     }
 
-    public void testFullTierShouldNotBeObserved() {
+    public void testFullTierShouldHaveNoFloor() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 8 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 8 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged(null);
+        assertFloor(null);
     }
 
-    public void testOversizedJobShouldNotBeObserved() {
+    public void testOversizedJobShouldHaveNoFloor() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem / 10);
         waitingAnomalyDetectionJob("waiting", mem * 2);
 
-        assertObservationLeavesStatsUnchanged(null);
+        assertFloor(null);
     }
 
     public void testShuttingDownNodeShouldNotCountAsRoom() {
+        nodeCount = 3;
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
-        shutDown("node-1");
+        runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
+        shutDown("node-2");
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged("It would set minimum [2] nodes");
+        assertFloor(3);
     }
 
-    public void testUnknownNodeMemoryShouldNotBeObserved() {
+    public void testUnknownNodeMemoryShouldHaveNoFloor() {
         long mem = nodeMlMemory();
         machineMemoryAttr = "-1";
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
 
-        assertObservationLeavesStatsUnchanged(null);
+        assertFloor(null);
     }
 
-    public void testFailingProbeShouldNotChangeTheStats() {
+    public void testMixedNodeSizesShouldHaveNoFloor() {
+        long mem = nodeMlMemory();
+        runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
+        runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
+        waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
+        machineMemoryAttrByNode.put("node-1", String.valueOf(4L * 1024 * 1024 * 1024));
+
+        assertFloor(null);
+    }
+
+    public void testJobWithoutKnownMemoryShouldHaveNoFloor() {
+        long mem = nodeMlMemory();
+        runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
+        runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
+        waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
+        jobMemory.remove("waiting");
+
+        assertFloor(null);
+    }
+
+    public void testFailingFloorShouldReturnTheLegacyStats() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
         MlMemoryTracker failing = memoryTracker();
+        MlAutoscalingStats legacy = legacyStats(failing);
         when(failing.getJobMemoryRequirement(anyString(), anyString())).thenThrow(new IllegalStateException("test"));
 
-        MlAutoscalingStats legacy = stats(FragmentationAwareScaling.NOOP, failing);
-        try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
+        try (MockLog mockLog = MockLog.capture(StrandedJobFloorLog.class)) {
             mockLog.addExpectation(
-                new MockLog.SeenEventExpectation("failure", LOGGER, Level.WARN, MARKER + " Fragmentation-aware autoscaling failed*")
+                new MockLog.SeenEventExpectation("failure", LOGGER, Level.WARN, MARKER + " The stranded job floor failed*")
             );
-            assertThat(stats(new FragmentationAwareScaling(true, () -> 0L), failing), equalTo(legacy));
-            mockLog.assertAllExpectationsMatched();
-        }
-    }
-
-    public void testDisabledFlagShouldNotRunTheProbe() {
-        long mem = nodeMlMemory();
-        runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
-        runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
-        waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
-        MlMemoryTracker tracker = memoryTracker();
-        try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
-            mockLog.addExpectation(new MockLog.UnseenEventExpectation("silent", LOGGER, Level.INFO, MARKER + "*"));
-            assertThat(stats(new FragmentationAwareScaling(false, () -> 0L), tracker).wantedMinNodes(), equalTo(1));
+            assertThat(new StrandedJobFloor(true).apply(legacy, state(), clusterSettings(), failing), equalTo(legacy));
             mockLog.assertAllExpectationsMatched();
         }
     }

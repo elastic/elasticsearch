@@ -71,10 +71,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -99,10 +95,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -126,10 +118,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(memory / 2, 1),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -235,10 +223,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -306,10 +290,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -375,10 +355,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -406,10 +382,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(memory / 4, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -437,10 +409,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(memory / 4, 1),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -513,10 +481,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1279,10 +1243,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1306,10 +1266,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 1),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1334,10 +1290,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1433,10 +1385,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1540,10 +1488,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1640,10 +1584,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(perNodeAvailableModelMemoryInBytes, 1),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1748,10 +1688,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0L, 9),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1850,10 +1786,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(1024, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -1928,10 +1860,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {
@@ -2023,10 +1951,6 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
                 MachineLearning.DEFAULT_MAX_OPEN_JOBS_PER_NODE,
                 MlDummyAutoscalingEntity.of(0, 0),
                 1,
-                List.of(),
-                List.of(),
-                node -> null,
-                FragmentationAwareScaling.NOOP,
                 listener
             ),
             stats -> {

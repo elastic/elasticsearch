@@ -441,7 +441,6 @@ public class MlAutoscalingResourceTrackerParameterizedTests extends ESTestCase {
             testCase.clusterSettings,
             testCase.mlMemoryTracker,
             testCase.settings,
-            FragmentationAwareScaling.NOOP,
             executionVerificationListener
         );
 

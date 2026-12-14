@@ -19,22 +19,14 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
-import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
-import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
 import org.elasticsearch.xpack.core.ml.autoscaling.MlAutoscalingStats;
 import org.elasticsearch.xpack.core.ml.inference.assignment.Priority;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
-import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignmentMetadata;
 import org.elasticsearch.xpack.core.ml.utils.MemoryTrackedTaskState;
 import org.elasticsearch.xpack.ml.MachineLearning;
-import org.elasticsearch.xpack.ml.action.dataframe.TransportStartDataFrameAnalyticsAction;
-import org.elasticsearch.xpack.ml.autoscaling.FragmentationAwareScaling.Decision;
-import org.elasticsearch.xpack.ml.autoscaling.StrandedJobProbe.WaitingJob;
-import org.elasticsearch.xpack.ml.job.NodeLoad;
 import org.elasticsearch.xpack.ml.job.NodeLoadDetector;
-import org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutor;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 import org.elasticsearch.xpack.ml.utils.MlProcessors;
 import org.elasticsearch.xpack.ml.utils.NativeMemoryCalculator;
@@ -45,17 +37,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.PriorityQueue;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.core.Tuple.tuple;
-import static org.elasticsearch.xpack.core.ml.MachineLearningField.USE_AUTO_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_MEMORY;
 import static org.elasticsearch.xpack.ml.MachineLearning.DUMMY_ENTITY_PROCESSORS;
-import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERCENT;
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
 import static org.elasticsearch.xpack.ml.job.JobNodeSelector.AWAITING_LAZY_ASSIGNMENT;
 
@@ -94,7 +82,6 @@ public final class MlAutoscalingResourceTracker {
         ClusterSettings clusterSettings,
         MlMemoryTracker mlMemoryTracker,
         Settings settings,
-        FragmentationAwareScaling fragmentationAwareScaling,
         ActionListener<MlAutoscalingStats> listener
     ) {
         Map<String, Long> nodeSizeByMlNode = clusterState.nodes()
@@ -122,29 +109,6 @@ public final class MlAutoscalingResourceTracker {
         // Todo: MAX_LOW_PRIORITY_MODELS_PER_NODE not checked yet
         int maxOpenJobsPerNode = MAX_OPEN_JOBS_PER_NODE.get(settings);
 
-        // The probe inputs are built only with the feature flag on. With the flag off they stay unused.
-        Function<DiscoveryNode, NodeLoad> nodeLoadOf = node -> {
-            throw new IllegalStateException("node load is only available with the fragmentation feature flag");
-        };
-        List<DiscoveryNode> mlNodes = List.of();
-        List<DiscoveryNode> activeMlNodes = List.of();
-        if (fragmentationAwareScaling.isEnabled()) {
-            NodeLoadDetector nodeLoadDetector = new NodeLoadDetector(mlMemoryTracker);
-            var trainedModelAssignments = TrainedModelAssignmentMetadata.fromState(clusterState);
-            // The allocator reads the dynamic cluster settings, unlike the legacy downscale above, which reads node settings.
-            nodeLoadOf = node -> nodeLoadDetector.detectNodeLoad(
-                clusterState,
-                trainedModelAssignments,
-                node,
-                clusterSettings.get(MAX_OPEN_JOBS_PER_NODE),
-                clusterSettings.get(MAX_MACHINE_MEMORY_PERCENT),
-                clusterSettings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
-            );
-            var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
-            mlNodes = clusterState.nodes().stream().filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE)).toList();
-            activeMlNodes = mlNodes.stream().filter(node -> shuttingDownNodeIds.contains(node.getId()) == false).toList();
-        }
-
         getMemoryAndProcessors(
             new MlAutoscalingContext(clusterState),
             mlMemoryTracker,
@@ -154,10 +118,6 @@ public final class MlAutoscalingResourceTracker {
             maxOpenJobsPerNode,
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
-            activeMlNodes,
-            mlNodes,
-            nodeLoadOf,
-            fragmentationAwareScaling,
             listener
         );
     }
@@ -171,13 +131,8 @@ public final class MlAutoscalingResourceTracker {
         int maxOpenJobsPerNode,
         MlDummyAutoscalingEntity dummyAutoscalingEntity,
         int allocatedProcessorsScale,
-        List<DiscoveryNode> activeMlNodes,
-        List<DiscoveryNode> mlNodes,
-        Function<DiscoveryNode, NodeLoad> nodeLoadOf,
-        FragmentationAwareScaling fragmentationAwareScaling,
         ActionListener<MlAutoscalingStats> listener
     ) {
-        List<WaitingJob> waitingJobs = new ArrayList<>();
 
         Map<String, List<MlJobRequirements>> jobRequirementsByNode = new HashMap<>();
 
@@ -231,7 +186,6 @@ public final class MlAutoscalingResourceTracker {
                 // old autoscaling, too
                 extraPerNodeModelMemoryBytes = Math.max(extraPerNodeModelMemoryBytes, jobMemory);
                 extraModelMemoryInBytes += jobMemory;
-                waitingJobs.add(anomalyDetectionWaitingJob(task, jobMemory));
             } else {
                 logger.debug("job [{}] assigned to [{}], memory required [{}]", jobId, task.getAssignment(), jobMemory);
 
@@ -266,7 +220,6 @@ public final class MlAutoscalingResourceTracker {
                 // old autoscaling, too
                 extraPerNodeModelMemoryBytes = Math.max(extraPerNodeModelMemoryBytes, jobMemory);
                 extraModelMemoryInBytes += jobMemory;
-                waitingJobs.add(dataFrameAnalyticsWaitingJob(task, jobMemory));
             } else {
                 logger.debug("dfa job [{}] assigned to [{}], memory required [{}]", jobId, task.getAssignment(), jobMemory);
 
@@ -376,7 +329,7 @@ public final class MlAutoscalingResourceTracker {
         }
 
         // check for downscaling
-        boolean removeNode = false;
+        long removeNodeMemoryInBytes = 0;
 
         // only consider downscale if
         // - no scaling event is in progress
@@ -398,22 +351,8 @@ public final class MlAutoscalingResourceTracker {
                     maxOpenJobsPerNode,
                     dummyAutoscalingEntity
                 ))) {
-            removeNode = true;
+            removeNodeMemoryInBytes = perNodeMemoryInBytes;
         }
-
-        // Observation only: the legacy decision is returned whatever the probe finds.
-        if (fragmentationAwareScaling.isEnabled()) {
-            observeStrandedJobs(
-                fragmentationAwareScaling,
-                new Decision(minNodes, removeNode),
-                waitingJobs,
-                activeMlNodes,
-                mlNodes,
-                nodeLoadOf,
-                autoscalingContext.modelAssignments
-            );
-        }
-        long removeNodeMemoryInBytes = removeNode ? perNodeMemoryInBytes : 0;
 
         // if we need extra processors, we need to tell the elasticsearch-autoscaler that we need at least 1 processor per node
         assert extraProcessors == 0 || extraPerNodeProcessors > 0;
@@ -433,60 +372,6 @@ public final class MlAutoscalingResourceTracker {
                 MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes()
             )
         );
-    }
-
-    private static void observeStrandedJobs(
-        FragmentationAwareScaling fragmentationAwareScaling,
-        Decision legacy,
-        List<WaitingJob> waitingJobs,
-        List<DiscoveryNode> activeMlNodes,
-        List<DiscoveryNode> mlNodes,
-        Function<DiscoveryNode, NodeLoad> nodeLoadOf,
-        Map<String, TrainedModelAssignment> modelAssignments
-    ) {
-        try {
-            OptionalInt strandedMinNodes = StrandedJobProbe.minNodes(
-                waitingJobs,
-                activeMlNodes,
-                mlNodes,
-                nodeLoadOf,
-                inferenceMemoryChargedTwice(modelAssignments, mlNodes)
-            );
-            Decision observed = new Decision(Math.max(legacy.minNodes(), strandedMinNodes.orElse(0)), legacy.removeNode());
-            fragmentationAwareScaling.report(legacy, observed, waitingJobs.size(), activeMlNodes.size());
-        } catch (RuntimeException e) {
-            fragmentationAwareScaling.reportFailure(e);
-        }
-    }
-
-    /**
-     * The memory that the node loads charge for trained model deployments beyond the legacy count.
-     * The loads charge a deployment's estimated memory on every node it is routed to with a memory-consuming state;
-     * the legacy accounting above counts it once.
-     */
-    static long inferenceMemoryChargedTwice(Map<String, TrainedModelAssignment> modelAssignments, List<DiscoveryNode> mlNodes) {
-        long charged = 0;
-        for (TrainedModelAssignment assignment : modelAssignments.values()) {
-            long chargedNodes = mlNodes.stream()
-                .map(node -> assignment.getNodeRoutingTable().get(node.getId()))
-                .filter(route -> route != null && route.getState().consumesMemory())
-                .count();
-            if (chargedNodes > 1) {
-                charged += (chargedNodes - 1) * assignment.getTaskParams().estimateMemoryUsageBytes();
-            }
-        }
-        return charged;
-    }
-
-    private static WaitingJob anomalyDetectionWaitingJob(PersistentTasksCustomMetadata.PersistentTask<?> task, long jobMemory) {
-        var job = ((OpenJobAction.JobParams) task.getParams()).getJob();
-        // A task without a job config cannot be checked for compatibility, so it never counts as stranded.
-        return new WaitingJob(jobMemory, node -> job == null ? "unknown job" : OpenJobPersistentTasksExecutor.nodeFilter(node, job));
-    }
-
-    private static WaitingJob dataFrameAnalyticsWaitingJob(PersistentTasksCustomMetadata.PersistentTask<?> task, long jobMemory) {
-        var params = (StartDataFrameAnalyticsAction.TaskParams) task.getParams();
-        return new WaitingJob(jobMemory, node -> TransportStartDataFrameAnalyticsAction.TaskExecutor.nodeFilter(node, params));
     }
 
     private static int totalAssignedProcessors(MlAutoscalingContext autoscalingContext) {

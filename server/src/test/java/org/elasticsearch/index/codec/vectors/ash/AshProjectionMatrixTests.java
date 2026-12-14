@@ -58,6 +58,37 @@ public class AshProjectionMatrixTests extends ESTestCase {
         }
     }
 
+    public void testSeededProjectionMemoryIsSharedAcrossShards() throws IOException {
+        try (
+            Directory left = ShardCodecStateDirectory.wrap(newDirectory());
+            Directory right = ShardCodecStateDirectory.wrap(newDirectory())
+        ) {
+            var matrix = seeded(64, 32, randomLong());
+            var shared = AshProjectionMatrix.readQueryProjection(serialize(matrix));
+            long bytes = shared.ramBytesUsed();
+            long leftBase;
+            long rightBase;
+            try (var first = new AshQueryProjection.Tracker(left)) {
+                leftBase = ShardCodecStateDirectory.ramBytesUsed(left);
+                first.track(shared);
+                assertEquals(leftBase + bytes, ShardCodecStateDirectory.ramBytesUsed(left));
+                try (var second = new AshQueryProjection.Tracker(right)) {
+                    rightBase = ShardCodecStateDirectory.ramBytesUsed(right);
+                    assertSame(shared, second.track(AshProjectionMatrix.readQueryProjection(serialize(matrix))));
+                    try (var another = new AshQueryProjection.Tracker(left)) {
+                        another.track(shared);
+                        assertEquals(leftBase + bytes / 2, ShardCodecStateDirectory.ramBytesUsed(left));
+                        assertEquals(rightBase + bytes / 2, ShardCodecStateDirectory.ramBytesUsed(right));
+                    }
+                    assertEquals(leftBase + bytes / 2, ShardCodecStateDirectory.ramBytesUsed(left));
+                }
+                assertEquals(rightBase, ShardCodecStateDirectory.ramBytesUsed(right));
+                assertEquals(leftBase + bytes, ShardCodecStateDirectory.ramBytesUsed(left));
+            }
+            assertEquals(leftBase, ShardCodecStateDirectory.ramBytesUsed(left));
+        }
+    }
+
     public void testDimAccessors() {
         int originalDim = 768;
         int nDims = 384;

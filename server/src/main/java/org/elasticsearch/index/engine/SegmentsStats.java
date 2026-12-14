@@ -135,7 +135,10 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         return ByteSizeValue.ofBytes(bitsetMemoryInBytes);
     }
 
-    /** Heap retained by the shard's codec state and loaded query projections, in bytes. */
+    /**
+     * Estimated heap used by shard codec state and loaded query projections, in bytes. Shards sharing the same
+     * projection on a node each report an equal share of its size, rounded down to whole bytes.
+     */
     public long getCodecMemoryInBytes() {
         return codecMemoryInBytes;
     }

@@ -21,6 +21,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The part of an {@link AshProjectionMatrix} that searches need: W^T quantized to int8, each row (one projected dimension)
@@ -30,7 +31,7 @@ import java.util.UUID;
 public final class AshQueryProjection implements Accountable {
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshQueryProjection.class) + RamUsageEstimator
-        .shallowSizeOfInstance(UUID.class);
+        .shallowSizeOfInstance(UUID.class) + RamUsageEstimator.shallowSizeOfInstance(AtomicInteger.class);
 
     private final UUID id;
     private final int originalDim;
@@ -39,6 +40,8 @@ public final class AshQueryProjection implements Accountable {
     private final byte[] values;
     // the scale that maps each quantized row back to W^T
     private final float[] rowScales;
+    // SeededProjections shares a single object across the JVM. Count retaining shards, not readers or fields.
+    private final AtomicInteger retainingShards = new AtomicInteger();
 
     AshQueryProjection(UUID id, int originalDim, int nDims, byte[] values, float[] rowScales) {
         if (values.length != originalDim * nDims || rowScales.length != nDims) {
@@ -99,7 +102,9 @@ public final class AshQueryProjection implements Accountable {
         public AshQueryProjection track(AshQueryProjection projection) {
             synchronized (memory) {
                 loaded.add(projection);
-                memory.references.merge(projection, 1, Integer::sum);
+                if (memory.references.merge(projection, 1, Integer::sum) == 1) {
+                    projection.retainingShards.incrementAndGet();
+                }
             }
             return projection;
         }
@@ -108,7 +113,10 @@ public final class AshQueryProjection implements Accountable {
         public void close() {
             synchronized (memory) {
                 for (AshQueryProjection projection : loaded) {
-                    memory.references.computeIfPresent(projection, (key, count) -> count == 1 ? null : count - 1);
+                    if (memory.references.merge(projection, -1, Integer::sum) == 0) {
+                        memory.references.remove(projection);
+                        projection.retainingShards.decrementAndGet();
+                    }
                 }
                 loaded.clear();
             }
@@ -124,7 +132,9 @@ public final class AshQueryProjection implements Accountable {
         public synchronized long ramBytesUsed() {
             long bytes = 0;
             for (AshQueryProjection projection : references.keySet()) {
-                bytes += projection.ramBytesUsed();
+                // Holding this shard's lock keeps its reference live. Split the cost to avoid counting the
+                // same bytes once per shard when index and node stats sum their shard contributions.
+                bytes += projection.ramBytesUsed() / projection.retainingShards.get();
             }
             return bytes;
         }

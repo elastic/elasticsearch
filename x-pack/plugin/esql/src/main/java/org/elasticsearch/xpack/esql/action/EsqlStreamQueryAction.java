@@ -29,9 +29,10 @@ import java.util.function.Supplier;
  *
  * <p>The schema and publisher are delivered out-of-band through
  * {@link EsqlStreamQueryRequest#resultStreamListener()}, which the REST layer sets before dispatching.
- * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified:
+ * This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working unmodified with {@code store: none}:
  * its close-set entry for the task survives until {@link ActionResponse.Empty} is returned, so a
- * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly.
+ * client disconnect issues a task cancellation and {@code isCancelled()} flips correctly. With the other modes a
+ * disconnect cancels the query only when the client cannot resume the stream, see {@link RestEsqlStreamQueryAction}.
  */
 public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
 

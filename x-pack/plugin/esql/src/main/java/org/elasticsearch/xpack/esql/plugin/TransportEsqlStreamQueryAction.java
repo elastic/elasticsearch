@@ -102,10 +102,11 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
  * Transport action for streaming ES|QL execution on {@code POST /_query/stream}.
  * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and publisher out-of-band
  * (via {@link EsqlStreamQueryRequest#resultStreamListener()}) before compute finishes, so the
- * transport task stays registered for the full duration of the query. This keeps
- * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
- * remains in its close set until compute is done, so a client disconnect issues a cancellation
- * and {@code ((CancellableTask) task)::isCancelled} flips as expected.
+ * transport task stays registered for the full duration of the query. With {@code store: none} the REST layer runs it
+ * through {@link org.elasticsearch.rest.action.RestCancellableNodeClient}: the task remains in its close set until
+ * compute is done, so a client disconnect issues a cancellation and {@code ((CancellableTask) task)::isCancelled}
+ * flips as expected. With the other modes a disconnect cancels the query only when the client cannot resume the
+ * stream, see {@link org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction}.
  */
 public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQueryRequest, ActionResponse.Empty> {
 

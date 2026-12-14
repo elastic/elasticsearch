@@ -205,6 +205,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
     private volatile String streamId;
+    private volatile boolean streamIdEncoded;
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
@@ -275,8 +276,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     /**
      * Sets how the response ended, unless an outcome was already set. If the connection is already closed, the client went away
-     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. The query's cancellation, which the
-     * close requests, arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
+     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. A cancellation that the close causes
+     * arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
      * A close after this call does not change the outcome.
      */
     private void decideTermination(StreamMetrics.Termination outcome) {
@@ -505,12 +506,18 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     void onStoreFailure(Exception e) {
         logger.warn("Failed to store stream data", e);
         storeFailure = e;
+        boolean stop;
         if (limitReached()) {
             finishAtLimit();
-            Flow.Subscription subscription = subscriber.subscription;
-            if (subscription != null) {
-                subscription.cancel();
+            stop = true;
+        } else {
+            synchronized (continuationMonitor) {
+                stop = released;
             }
+        }
+        Flow.Subscription subscription = subscriber.subscription;
+        if (stop && subscription != null) {
+            subscription.cancel();
         }
     }
 
@@ -536,18 +543,25 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             nextBodyPartListener = null;
         }
         Flow.Subscription subscription = subscriber.subscription;
+        boolean keepStoring = writer != null
+            && streamIdEncoded
+            && storeFailure == null
+            && (options.store() == StreamOptions.Store.ALL || terminalEmitted.get());
         try {
-            if (subscription != null && writer == null) {
+            if (subscription != null && keepStoring == false) {
                 subscription.cancel();
+                if (writer != null) {
+                    writer.markCanceled((nanoTime.getAsLong() - startNanos) / 1_000_000L);
+                }
             }
         } finally {
             Page page = inFlightPage.getAndSet(null);
             if (page != null) {
-                if (writer != null) {
+                if (keepStoring) {
                     writer.appendPage(currentOffset, page);
                 }
                 page.releaseBlocks();
-                if (writer != null) {
+                if (keepStoring) {
                     requestNextPage();
                 }
             }
@@ -847,6 +861,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 });
                 out.write(NEWLINE);
                 encoded = true;
+                streamIdEncoded = streamId != null;
                 bytesWritten.addAndGet(out.size());
                 return out.moveToBytesReference();
             } catch (Exception e) {
@@ -938,6 +953,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 encoded = true; // part is dead; never re-enter it
                 IOUtils.closeWhileHandlingException(chunkStream);
                 releasePage();
+                if (writer != null) {
+                    publisher.failStream(e);
+                }
                 throw e;
             } finally {
                 if (encoded) {

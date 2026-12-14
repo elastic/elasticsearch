@@ -16,26 +16,35 @@ import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.BulkShardRequest;
+import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.FollowersChecker;
 import org.elasticsearch.cluster.coordination.LeaderChecker;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.component.Lifecycle;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.disruption.NetworkDisruption;
@@ -69,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -82,6 +92,10 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.assertStreamInvariants;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TASK;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
+import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -789,43 +803,188 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
     }
 
-    public void testClientAbortsMidStreamDoesNotCancelStoredStream() throws Exception {
+    public void testClientAbortsMidStreamDoesNotCancelStoreAllStream() throws Exception {
         assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
         try {
-            int abortAfterLines = between(2, 6);
             int resultSize = Math.min(1000, streamDocCount);
-            String store = randomFrom("all", "overflow");
-            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", store));
-            StreamOutcome outcome = stream(body, (lineIndex, line, control) -> {
-                if (lineIndex == abortAfterLines - 1) {
-                    control.abort();
-                }
-            });
-            assertServerFullyCleanedUp();
-            assertThat("status must be 200 — abort is a client decision after stream started", outcome.httpStatus(), equalTo(200));
-            assertThat("no terminal line expected after abort", outcome.terminal(), equalTo(Terminal.NONE));
-            assertTrue("clientAborted flag must be set", outcome.clientAborted());
-            assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
-
-            String streamId = (String) ((Map<?, ?>) outcome.lines().getFirst()).get("stream_id");
-            assertThat("a stored stream has an id", streamId, notNullValue());
+            StreamOutcome outcome = abortStoredStreamMidStream("all");
+            String streamId = streamId(outcome);
+            List<Object> received = outcome.lines().subList(1, outcome.lines().size());
             assertBusy(() -> {
-                Map<?, ?> footer = (Map<?, ?>) getStoredStream(streamId, resultSize).getLast();
-                assertThat(store, footer.get("complete"), equalTo(true));
-                assertThat(store, footer.get("next_offset"), equalTo(resultSize));
-                assertThat(store, footer.get("is_partial"), equalTo(false));
-                assertThat(store, footer, not(hasKey("error")));
+                List<Object> stored = getStoredStream(streamId, "offset", Integer.toString(received.size()));
+                Map<?, ?> footer = (Map<?, ?>) stored.getLast();
+                assertThat(footer.get("complete"), equalTo(true));
+                assertThat(footer.get("next_offset"), equalTo(resultSize));
+                assertThat(footer.get("is_partial"), equalTo(false));
+                assertThat(footer, not(hasKey("error")));
+                List<Object> rows = new ArrayList<>(received);
+                rows.addAll(stored.subList(1, stored.size() - 1));
+                assertThat(rows, hasSize(resultSize));
+                assertThat(new HashSet<>(rows), hasSize(resultSize));
             });
         } finally {
             updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
         }
     }
 
-    private List<Object> getStoredStream(String streamId, int offset) throws IOException {
+    public void testClientAbortsMidStreamCancelsOverflowStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+        try {
+            assertStoredStreamCanceled(streamId(abortStoredStreamMidStream("overflow")));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+    }
+
+    public void testClientDisconnectBeforeTheFirstPageCancelsStoredStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+        try {
+            List<CheckedRunnable<Exception>> parked = new ArrayList<>();
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node)
+                    .addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                        synchronized (parked) {
+                            parked.add(() -> handler.messageReceived(request, channel, task));
+                        }
+                    });
+            }
+            String store = randomFrom("all", "overflow");
+            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", store));
+            TaskId taskId;
+            try (ExecutorService executor = Executors.newSingleThreadExecutor(); RestClient client = createRestClient(coordinatingNode)) {
+                Future<StreamOutcome> future = executor.submit(() -> EsqlStreamTestUtils.stream(client, body, null));
+                taskId = streamTaskId();
+                assertBusy(() -> {
+                    synchronized (parked) {
+                        assertThat(parked, not(empty()));
+                    }
+                });
+                client.close();
+                try {
+                    future.get(1, TimeUnit.MINUTES);
+                } catch (ExecutionException ignored) {}
+            }
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+            List<CheckedRunnable<Exception>> toRelease;
+            synchronized (parked) {
+                toRelease = List.copyOf(parked);
+                parked.clear();
+            }
+            for (CheckedRunnable<Exception> fetch : toRelease) {
+                fetch.run();
+            }
+            assertServerFullyCleanedUp();
+            assertStoredStreamCanceled(storedStreamIdOf(taskId));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+    }
+
+    public void testStoreFailureAfterAClientAbortCancelsStoredStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+        try {
+            AtomicBoolean failing = new AtomicBoolean();
+            AtomicLong failedBulks = new AtomicLong();
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node)
+                    .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
+                        BulkShardRequest shardRequest = (BulkShardRequest) ((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                            .getRequest();
+                        if (failing.get() && shardRequest.shardId().getIndexName().equals(INDEX)) {
+                            failedBulks.incrementAndGet();
+                            channel.sendResponse(new EsRejectedExecutionException("injected store failure"));
+                            return;
+                        }
+                        handler.messageReceived(request, channel, task);
+                    });
+            }
+            int abortAfterLines = between(2, 6);
+            String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", "all"));
+            StreamOutcome outcome = stream(body, (lineIndex, line, control) -> {
+                if (lineIndex == abortAfterLines - 1) {
+                    control.abort();
+                    failing.set(true);
+                }
+            });
+            assertTrue("clientAborted flag must be set", outcome.clientAborted());
+            assertBusy(() -> {
+                ListTasksResponse tasks = clusterAdmin().prepareListTasks().setActions(EsqlStreamQueryAction.NAME).get();
+                assertThat("the store failure must stop the query: " + tasks.getTasks(), tasks.getTasks(), empty());
+            }, 60, TimeUnit.SECONDS);
+            assertThat("the store must have failed", failedBulks.get(), greaterThan(0L));
+            assertServerFullyCleanedUp();
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+    }
+
+    private TaskId streamTaskId() throws Exception {
+        AtomicReference<TaskId> taskId = new AtomicReference<>();
+        assertBusy(() -> {
+            ListTasksResponse tasks = clusterAdmin().prepareListTasks().setActions(EsqlStreamQueryAction.NAME).get();
+            assertThat(tasks.getTasks(), hasSize(1));
+            taskId.set(tasks.getTasks().getFirst().taskId());
+        });
+        return taskId.get();
+    }
+
+    private String storedStreamIdOf(TaskId taskId) throws Exception {
+        AtomicReference<String> streamId = new AtomicReference<>();
+        assertBusy(() -> {
+            SearchResponse response = createSystemIndexClient(client(), ProjectId.DEFAULT).prepareSearch(INDEX)
+                .setQuery(QueryBuilders.termQuery(STREAM_TASK, taskId.toString()))
+                .get();
+            try {
+                assertThat(response.getHits().getHits(), arrayWithSize(1));
+                streamId.set(response.getHits().getAt(0).getId());
+            } finally {
+                response.decRef();
+            }
+        });
+        return streamId.get();
+    }
+
+    private void assertStoredStreamCanceled(String streamId) throws Exception {
+        assertBusy(() -> {
+            Map<?, ?> footer = (Map<?, ?>) getStoredStream(streamId, "max_rows", "0").getLast();
+            assertThat(footer.get("complete"), equalTo(false));
+            assertThat(footer, hasKey("error"));
+            assertThat(((Map<?, ?>) footer.get("error")).get("type"), equalTo("task_cancelled_exception"));
+        });
+    }
+
+    private StreamOutcome abortStoredStreamMidStream(String store) throws Exception {
+        int abortAfterLines = between(2, 6);
+        String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2, Map.of("store", store));
+        StreamOutcome outcome = stream(body, (lineIndex, line, control) -> {
+            if (lineIndex == abortAfterLines - 1) {
+                control.abort();
+            }
+        });
+        assertServerFullyCleanedUp();
+        assertThat("status must be 200 — abort is a client decision after stream started", outcome.httpStatus(), equalTo(200));
+        assertThat("no terminal line expected after abort", outcome.terminal(), equalTo(Terminal.NONE));
+        assertTrue("clientAborted flag must be set", outcome.clientAborted());
+        assertThat("lines seen must equal the abort point", outcome.lines().size(), equalTo(abortAfterLines));
+        return outcome;
+    }
+
+    private static String streamId(StreamOutcome outcome) {
+        String streamId = (String) ((Map<?, ?>) outcome.lines().getFirst()).get("stream_id");
+        assertThat("a stored stream has an id", streamId, notNullValue());
+        return streamId;
+    }
+
+    private List<Object> getStoredStream(String streamId, String param, String value) throws IOException {
         try (RestClient client = createRestClient(coordinatingNode)) {
             Request request = new Request("GET", "/_query/stream/" + streamId);
-            request.addParameter("offset", Integer.toString(offset));
+            request.addParameter(param, value);
             return EsqlStreamTestUtils.parseNdjson(client.performRequest(request));
         } catch (ResponseException e) {
             throw new AssertionError("the stream is not readable yet", e);

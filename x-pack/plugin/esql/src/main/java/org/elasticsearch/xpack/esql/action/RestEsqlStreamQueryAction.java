@@ -60,8 +60,11 @@ import static org.elasticsearch.xpack.esql.formatter.TextFormat.URL_PARAM_HEADER
  * In the second, such as during a rolling upgrade, the request is accepted once all nodes support it.
  * {@code max_rows} must be a whole JSON number. {@code max_bytes} is either a whole JSON number, which is a count of bytes,
  * or a size string with a unit such as {@code "1mb"}. With {@code store} set to {@code none} the query runs only for as long
- * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes neither
- * a disconnect nor a response that ends at a limit cancels the query, which goes on to store the remaining pages.</p>
+ * as the response is open: a disconnect cancels it, and so does a response that ends at a limit. With the other modes a
+ * response that ends at a limit does not cancel the query, which goes on to store the remaining pages. With {@code all} a
+ * disconnect does not cancel it either, so the client can read the rest of the result by its {@code stream_id}. With
+ * {@code overflow} a disconnect before the response ends cancels the query, because the rows sent before it are not stored.
+ * In both modes a disconnect cancels the query if the client never got the {@code stream_id} or if storing failed.</p>
  */
 @ServerlessScope(Scope.PUBLIC)
 public class RestEsqlStreamQueryAction extends BaseRestHandler {

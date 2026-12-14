@@ -72,8 +72,11 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         return UnsupportedAttribute.ofUnsupportedType(Source.EMPTY, name, new UnsupportedEsField(name, List.of("flattened")));
     }
 
-    private static final String CONFLICT_WARNING = "Line -1:-1: [FILLNULL] the following fields have conflicting types and were left "
-        + "unchanged: [%s]; cast them to a single type to fill them";
+    private static String conflictWarning(String names) {
+        return "Line -1:-1: [FILLNULL] the following fields have conflicting types and were left unchanged: ["
+            + names
+            + "]; cast them to a single type to fill them";
+    }
 
     /** The same column, unfillable for the same reason, warns identically whether it was named or swept up by `*`. */
     public void testWarningDoesNotDependOnHowTheColumnWasSelected() {
@@ -160,10 +163,10 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         List<Attribute> output = List.of(getFieldAttribute("i", DataType.INTEGER), conflicting("c"));
 
         applyRule(fillNull(integer(0), output, List.of(), true));
-        assertWarnings(CONFLICT_WARNING.formatted("c"));
+        assertWarnings(conflictWarning("c"));
 
         applyRule(fillNull(null, output, List.of(), true));
-        assertWarnings(CONFLICT_WARNING.formatted("c"));
+        assertWarnings(conflictWarning("c"));
     }
 
     /** The remedies differ, so the columns the value does not fit and the columns with conflicting types are reported apart. */
@@ -174,13 +177,13 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         assertWarnings(
             "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left "
                 + "unchanged: [d]; provide an explicit value",
-            CONFLICT_WARNING.formatted("c")
+            conflictWarning("c")
         );
 
         applyRule(fillNull(integer(0), output, List.of(), true));
         assertWarnings(
             "Line -1:-1: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [d]",
-            CONFLICT_WARNING.formatted("c")
+            conflictWarning("c")
         );
     }
 
@@ -213,6 +216,6 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
             output.add(conflicting("c" + i));
         }
         applyRule(fillNull(integer(0), output, List.of(), true));
-        assertWarnings(CONFLICT_WARNING.formatted("c0, c1, c2, c3, c4, c5, c6, c7, c8, c9") + "; only the first 10 of 12 fields are shown");
+        assertWarnings(conflictWarning("c0, c1, c2, c3, c4, c5, c6, c7, c8, c9") + "; only the first 10 of 12 fields are shown");
     }
 }

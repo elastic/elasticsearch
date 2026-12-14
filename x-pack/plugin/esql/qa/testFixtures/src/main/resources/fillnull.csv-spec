@@ -1384,16 +1384,17 @@ required_capability: fillnull
 required_capability: fillnull_warns_on_conflicting_types
 required_capability: subquery_in_from_command
 
-FROM (FROM employees | WHERE emp_no == 10001 | EVAL x = 1 | KEEP emp_no, x),
-     (FROM employees | WHERE emp_no == 10002 | EVAL x = "a" | KEEP emp_no, x)
+// ROWs only: the multi-cluster tests put a subquery that reads an index on one line, which would move the position in the warning.
+FROM (ROW id = 1, x = 1),
+     (ROW id = 2, x = "a")
 | FILLNULL 0 ON *
-| SORT emp_no
+| SORT id
 ;
 warning:Line 3:3: [FILLNULL] the following fields have conflicting types and were left unchanged: [x]; cast them to a single type to fill them
 
-emp_no:integer | x:unsupported
-10001          | null
-10002          | null
+id:integer | x:unsupported
+1          | null
+2          | null
 ;
 
 fillNullExplicitValueForUnsignedLong

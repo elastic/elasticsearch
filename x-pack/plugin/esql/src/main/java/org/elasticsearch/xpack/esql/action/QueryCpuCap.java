@@ -17,6 +17,8 @@ import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.Scheduler;
@@ -40,6 +42,7 @@ import java.util.function.LongSupplier;
  * A query that failed that way is reported as cancelled, not as failed: see {@code PlanExecutor#outcomeOf}.
  */
 public final class QueryCpuCap {
+    private static final Logger logger = LogManager.getLogger(QueryCpuCap.class);
 
     /** The metadata of the exception of a query that exceeded the cap. Must start with {@code es.}. */
     public static final String METADATA_KEY = "es.esql.quota_terminated";
@@ -165,12 +168,19 @@ public final class QueryCpuCap {
         /**
          * Starts the periodic check, on the generic pool: it only reads statuses and never blocks. Drivers publish their CPU every
          * {@code statusInterval}, so that is as often as there is something new to see.
+         * <p>
+         * Never throws: the drivers are already running, and the pool refuses the check while the node shuts down. The cap is best
+         * effort, so a compute that cannot be watched is left to run, rather than failing a compute that has already started.
          */
         public void start(ThreadPool threadPool, TimeValue statusInterval) {
             synchronized (this) {
                 if (closed == false) {
                     TimeValue interval = statusInterval.nanos() > 0 ? statusInterval : TimeValue.timeValueSeconds(1);
-                    scheduled = threadPool.scheduleWithFixedDelay(this::check, interval, threadPool.generic());
+                    try {
+                        scheduled = threadPool.scheduleWithFixedDelay(this::check, interval, threadPool.generic());
+                    } catch (Exception e) {
+                        logger.debug("could not schedule the check of the CPU cap", e);
+                    }
                 }
             }
         }

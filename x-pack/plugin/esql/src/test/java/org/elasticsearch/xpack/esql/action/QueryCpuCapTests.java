@@ -11,15 +11,21 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.Scheduler;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.arrayContaining;
@@ -147,6 +153,27 @@ public class QueryCpuCapTests extends ESTestCase {
         second.set(10);
         secondPhase.close();
         assertThat(info.cpuBaselineNanos(), equalTo(16L));
+    }
+
+    /** The pool refuses the check while the node shuts down; the compute that is being watched has already started. */
+    public void testStartDoesNotThrowWhenThePoolRejectsTheCheck() {
+        ThreadPool rejecting = new TestThreadPool(getTestName()) {
+            @Override
+            public Scheduler.Cancellable scheduleWithFixedDelay(Runnable command, TimeValue interval, Executor executor) {
+                throw new EsRejectedExecutionException("scheduler already shut down", true);
+            }
+        };
+        try {
+            List<ElasticsearchStatusException> fired = new ArrayList<>();
+            QueryCpuCap.Watcher watcher = new QueryCpuCap.Watcher(1, () -> 0, () -> 0, fired::add);
+
+            watcher.start(rejecting, TimeValue.timeValueMillis(10));
+            watcher.close();
+
+            assertThat(fired, empty());
+        } finally {
+            terminate(rejecting);
+        }
     }
 
     public void testTheCpuOfAFinishedComputeThatIsNotAPhaseStaysInTheBaseline() {

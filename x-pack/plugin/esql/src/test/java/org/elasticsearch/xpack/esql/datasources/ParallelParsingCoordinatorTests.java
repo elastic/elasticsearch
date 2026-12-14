@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -47,6 +48,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RecordSplitter;
@@ -2789,6 +2791,90 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         assertEquals("one read, not one per segment", 1, reader.contexts.size());
         assertTrue(reader.contexts.get(0).firstSplit());
         assertEquals(200, rows);
+    }
+
+    /**
+     * Header names read here from the leader segment are kept for every segment until the read closes, so they stay
+     * charged to the breaker until then, whether the read is drained or closed early.
+     */
+    public void testLeaderHeaderColumnsStayChargedUntilTheReadCloses() throws Exception {
+        long charged = HeapEstimates.stringBytes("line-0000");
+        for (boolean drain : new boolean[] { true, false }) {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+            ExecutorService exec = Executors.newFixedThreadPool(4);
+            try {
+                try (CloseableIterator<Page> iter = readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)) {
+                    assertEquals(charged, breaker.getUsed());
+                    while (iter.hasNext()) {
+                        iter.next().releaseBlocks();
+                        assertEquals(charged, breaker.getUsed());
+                        if (drain == false) {
+                            break;
+                        }
+                    }
+                    if (drain) {
+                        assertThat("the fixture must drive the multi-segment path", reader.contexts.size(), Matchers.greaterThan(1));
+                    }
+                }
+                assertEquals(0L, breaker.getUsed());
+            } finally {
+                exec.shutdown();
+            }
+        }
+    }
+
+    /** Header names too large to keep under the breaker fail the read as a 429 and leave nothing charged. */
+    public void testLeaderHeaderColumnsTooLargeForTheBreakerFailTheRead() throws Exception {
+        long charged = HeapEstimates.stringBytes("line-0000");
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(charged - 1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.FIRST_LINE);
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            CircuitBreakingException e = expectThrows(
+                CircuitBreakingException.class,
+                () -> readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)
+            );
+            assertEquals(charged, e.getBytesWanted());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    private static CloseableIterator<Page> readWithHeaderBreaker(
+        HeaderReadingLineReader reader,
+        StorageObject obj,
+        Executor exec,
+        CircuitBreaker breaker
+    ) throws IOException {
+        return ParallelParsingCoordinator.parallelRead(
+            reader,
+            obj,
+            List.of("line"),
+            50,
+            4,
+            exec,
+            null,
+            true,
+            true,
+            SCHEMA,
+            0L,
+            ParallelParsingCoordinator.DEFAULT_MAX_CONCURRENT_OPEN_SEGMENTS,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            -1L,
+            StripeColumnScope.PROJECTED,
+            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
+            true,
+            ExternalSourceMetrics.NOOP,
+            null,
+            ExternalReadCounters.NOOP,
+            null,
+            null,
+            null,
+            breaker
+        );
     }
 
     /**

@@ -11,10 +11,12 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
@@ -61,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
@@ -118,6 +121,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
@@ -2852,6 +2856,154 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             p.releaseBlocks();
         }
         operator.close();
+    }
+
+    /**
+     * The header columns a producer keeps for the later splits of a file stay charged to the producer breaker while it
+     * reads that file, are refunded when the next file's columns replace them, and are refunded when the producer
+     * completes.
+     */
+    public void testKeptHeaderColumnsAreChargedWhileTheFileIsRead() throws Exception {
+        List<String> header = wideHeader(2_000);
+        long charged = headerBytes(header);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
+        List<Long> usedAtRead = new ArrayList<>();
+        HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(header) {
+            @Override
+            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+                usedAtRead.add(breaker.getUsed());
+                return super.read(object, context);
+            }
+        };
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = twoFilesOfTwoSplits(formatReader, breaker);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    pages.add(page);
+                }
+            }
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+
+        assertEquals("each file's header is read once", 2, formatReader.headerReads);
+        assertEquals(4, usedAtRead.size());
+        for (long used : usedAtRead) {
+            assertThat("one file's header is charged while it is read", used, greaterThanOrEqualTo(charged));
+            assertThat("the previous file's header is refunded when the next one's replaces it", used, lessThan(2 * charged));
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /** Header columns too large to keep under the breaker fail the read as a 429 and leave nothing charged. */
+    public void testKeptHeaderColumnsTooLargeForTheBreakerFailTheRead() throws Exception {
+        List<String> header = wideHeader(2_000);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(headerBytes(header) / 2));
+        HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(header);
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = twoFilesOfTwoSplits(formatReader, breaker);
+        try {
+            expectThrows(CircuitBreakingException.class, () -> {
+                while (operator.isFinished() == false) {
+                    Page page = operator.getOutput();
+                    if (page != null) {
+                        pages.add(page);
+                    }
+                }
+            });
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+        assertEquals("the read fails before any split is opened", 0, formatReader.capturedHeaderColumns.size());
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    private static List<String> wideHeader(int columns) {
+        List<String> names = new ArrayList<>(columns);
+        for (int c = 0; c < columns; c++) {
+            names.add("column_" + c);
+        }
+        return names;
+    }
+
+    private static long headerBytes(List<String> header) {
+        long bytes = 0;
+        for (String name : header) {
+            bytes += HeapEstimates.stringBytes(name);
+        }
+        return bytes;
+    }
+
+    /**
+     * An operator over two files of two splits each, pinned to one column, whose producer charges {@code breaker} with no
+     * local reserve, so the breaker's usage is exactly what the producer keeps.
+     */
+    private static SourceOperator twoFilesOfTwoSplits(FormatReader formatReader, CircuitBreaker breaker) {
+        List<Attribute> readSchema = List.of(
+            new FieldAttribute(
+                Source.EMPTY,
+                "value",
+                new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            )
+        );
+        List<DatasetField> splitSchema = ExternalSchema.fieldsOf(readSchema);
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (String file : List.of("s3://bucket/a.csv", "s3://bucket/b.csv")) {
+            StoragePath path = StoragePath.of(file);
+            splits.add(
+                FileSplit.withReadSchema(
+                    "test",
+                    path,
+                    0,
+                    1000,
+                    "csv",
+                    Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.RANGE_SPLIT_KEY, "true"),
+                    Map.of(),
+                    null,
+                    splitSchema
+                )
+            );
+            splits.add(
+                FileSplit.withReadSchema(
+                    "test",
+                    path,
+                    1000,
+                    500,
+                    "csv",
+                    Map.of(FileSplitProvider.LAST_SPLIT_KEY, "true"),
+                    Map.of(),
+                    null,
+                    splitSchema
+                )
+            );
+        }
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        DriverContext driverContext = mock(DriverContext.class);
+        when(driverContext.blockFactory()).thenReturn(blockFactory);
+        when(driverContext.localBreakerSettings()).thenReturn(new LocalCircuitBreaker.SizeSettings(0, 0));
+        doAnswer(inv -> null).when(driverContext).addAsyncAction();
+        doAnswer(inv -> null).when(driverContext).removeAsyncAction();
+
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            formatReader,
+            StoragePath.of("s3://bucket/a.csv"),
+            readSchema,
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).sliceQueue(new ExternalSliceQueue(splits)).build();
+        return factory.get(driverContext);
     }
 
     // ===== Parallel parsing tests =====

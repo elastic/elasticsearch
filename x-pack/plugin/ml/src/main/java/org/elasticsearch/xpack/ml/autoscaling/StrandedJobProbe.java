@@ -31,15 +31,26 @@ final class StrandedJobProbe {
 
     /**
      * Returns the node count to ask for when a waiting job fits an empty node of the current size
-     * but no compatible active node has a free slot and enough free memory for it.
+     * but no compatible active node has a free slot and enough free memory for it,
+     * while the free memory of all ML nodes covers every waiting job.
      * Returns empty if nothing is stranded or if the loads cannot be trusted.
      */
-    static OptionalInt minNodes(List<WaitingJob> waitingJobs, List<DiscoveryNode> activeNodes, Function<DiscoveryNode, NodeLoad> loadOf) {
+    static OptionalInt minNodes(
+        List<WaitingJob> waitingJobs,
+        List<DiscoveryNode> activeNodes,
+        List<DiscoveryNode> tierNodes,
+        Function<DiscoveryNode, NodeLoad> loadOf
+    ) {
         if (waitingJobs.isEmpty() || activeNodes.isEmpty()) {
             return OptionalInt.empty();
         }
         List<NodeLoad> loads = activeNodes.stream().map(loadOf).toList();
         if (loadsAreUsable(loads) == false) {
+            return OptionalInt.empty();
+        }
+        // Legacy autoscaling already adds capacity when the whole tier cannot hold the waiting jobs.
+        long tierFreeMemory = tierNodes.stream().mapToLong(n -> loadOf.apply(n).getFreeMemoryExcludingPerNodeOverhead()).sum();
+        if (tierFreeMemory < waitingJobs.stream().mapToLong(WaitingJob::memoryBytes).sum()) {
             return OptionalInt.empty();
         }
         long nodeMemory = loads.get(0).getMaxMlMemory();

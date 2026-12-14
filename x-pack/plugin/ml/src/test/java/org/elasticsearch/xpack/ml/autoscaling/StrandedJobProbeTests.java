@@ -39,13 +39,30 @@ public class StrandedJobProbeTests extends ESTestCase {
             .incAssignedAnomalyDetectorMemory(JOB_MEMORY);
     }
 
-    private static OptionalInt minNodes(Function<DiscoveryNode, String> filter, Map<DiscoveryNode, NodeLoad> loads) {
-        return StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, filter)), List.copyOf(loads.keySet()), n -> loads.get(n));
+    private static NodeLoad.Builder nearlyFullNode(DiscoveryNode node) {
+        return emptyNode(node, NODE_MEMORY).incNumAssignedAnomalyDetectorJobs()
+            .incAssignedNativeCodeOverheadMemory(OVERHEAD)
+            .incAssignedAnomalyDetectorMemory(NODE_MEMORY * 9 / 10);
     }
 
-    public void testJobThatFitsNowhereShouldRequestOneMoreNode() {
+    private static OptionalInt minNodes(Function<DiscoveryNode, String> filter, Map<DiscoveryNode, NodeLoad> loads) {
+        return StrandedJobProbe.minNodes(
+            List.of(new WaitingJob(JOB_MEMORY, filter)),
+            List.copyOf(loads.keySet()),
+            List.copyOf(loads.keySet()),
+            n -> loads.get(n)
+        );
+    }
+
+    public void testFragmentedTierShouldRequestOneMoreNode() {
         var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, fullNode(NODE_1).build());
         assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.of(3)));
+    }
+
+    public void testFullTierShouldGiveNoFloor() {
+        // Total free memory is below the job size, so legacy autoscaling already adds capacity.
+        var loads = Map.of(NODE_0, nearlyFullNode(NODE_0).build(), NODE_1, nearlyFullNode(NODE_1).build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.empty()));
     }
 
     public void testExactFitShouldNotBeStranded() {
@@ -89,7 +106,7 @@ public class StrandedJobProbeTests extends ESTestCase {
 
     public void testNoActiveNodeShouldGiveNoFloor() {
         assertThat(
-            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), n -> null),
+            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), List.of(), n -> null),
             equalTo(OptionalInt.empty())
         );
     }

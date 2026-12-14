@@ -125,6 +125,7 @@ public final class MlAutoscalingResourceTracker {
         // One load view of the active nodes per poll, built only when a lazy job asks for it.
         NodeLoadDetector nodeLoadDetector = new NodeLoadDetector(mlMemoryTracker);
         var trainedModelAssignments = TrainedModelAssignmentMetadata.fromState(clusterState);
+        // The allocator reads the dynamic cluster settings, unlike the legacy downscale above, which reads node settings.
         Function<DiscoveryNode, NodeLoad> nodeLoadOf = node -> nodeLoadDetector.detectNodeLoad(
             clusterState,
             trainedModelAssignments,
@@ -134,6 +135,10 @@ public final class MlAutoscalingResourceTracker {
             clusterSettings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
         );
         var shuttingDownNodeIds = clusterState.metadata().nodeShutdowns().getAllNodeIds();
+        List<DiscoveryNode> mlNodes = clusterState.nodes()
+            .stream()
+            .filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE))
+            .toList();
         List<DiscoveryNode> activeMlNodes = clusterState.nodes()
             .stream()
             .filter(node -> node.getRoles().contains(DiscoveryNodeRole.ML_ROLE) && shuttingDownNodeIds.contains(node.getId()) == false)
@@ -149,6 +154,7 @@ public final class MlAutoscalingResourceTracker {
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
             activeMlNodes,
+            mlNodes,
             nodeLoadOf,
             fragmentationAwareScaling,
             listener
@@ -165,6 +171,7 @@ public final class MlAutoscalingResourceTracker {
         MlDummyAutoscalingEntity dummyAutoscalingEntity,
         int allocatedProcessorsScale,
         List<DiscoveryNode> activeMlNodes,
+        List<DiscoveryNode> mlNodes,
         Function<DiscoveryNode, NodeLoad> nodeLoadOf,
         FragmentationAwareScaling fragmentationAwareScaling,
         ActionListener<MlAutoscalingStats> listener
@@ -395,7 +402,14 @@ public final class MlAutoscalingResourceTracker {
 
         // Observation only: the legacy decision is returned whatever the probe finds.
         if (fragmentationAwareScaling.isEnabled()) {
-            observeStrandedJobs(fragmentationAwareScaling, new Decision(minNodes, removeNode), waitingJobs, activeMlNodes, nodeLoadOf);
+            observeStrandedJobs(
+                fragmentationAwareScaling,
+                new Decision(minNodes, removeNode),
+                waitingJobs,
+                activeMlNodes,
+                mlNodes,
+                nodeLoadOf
+            );
         }
         long removeNodeMemoryInBytes = removeNode ? perNodeMemoryInBytes : 0;
 
@@ -424,10 +438,11 @@ public final class MlAutoscalingResourceTracker {
         Decision legacy,
         List<WaitingJob> waitingJobs,
         List<DiscoveryNode> activeMlNodes,
+        List<DiscoveryNode> mlNodes,
         Function<DiscoveryNode, NodeLoad> nodeLoadOf
     ) {
         try {
-            OptionalInt strandedMinNodes = StrandedJobProbe.minNodes(waitingJobs, activeMlNodes, nodeLoadOf);
+            OptionalInt strandedMinNodes = StrandedJobProbe.minNodes(waitingJobs, activeMlNodes, mlNodes, nodeLoadOf);
             Decision observed = new Decision(Math.max(legacy.minNodes(), strandedMinNodes.orElse(0)), legacy.removeNode());
             fragmentationAwareScaling.report(legacy, observed, waitingJobs.size(), activeMlNodes.size());
         } catch (RuntimeException e) {

@@ -217,13 +217,12 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         assertObservationLeavesStatsUnchanged("It would request [3] nodes");
     }
 
-    public void testSeveralStrandedJobsShouldBeObservedAsOneExtraNode() {
+    public void testStrandedJobAmongFittingJobsShouldBeObservedAsOneExtraNode() {
         long mem = nodeMlMemory();
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
-        waitingAnomalyDetectionJob("waiting-0", mem * 6 / 10);
-        waitingDataFrameAnalyticsJob("waiting-1", mem * 6 / 10);
-        waitingAnomalyDetectionJob("waiting-2", mem * 6 / 10);
+        waitingAnomalyDetectionJob("waiting-0", mem * 45 / 100);
+        waitingDataFrameAnalyticsJob("waiting-1", mem / 20);
 
         assertObservationLeavesStatsUnchanged("It would request [3] nodes");
     }
@@ -252,6 +251,15 @@ public class MlAutoscalingStrandedJobObservationTests extends ESTestCase {
         waitingAnomalyDetectionJob("waiting", mem / 10);
 
         assertObservationLeavesStatsUnchanged("It would request [3] nodes");
+    }
+
+    public void testFullTierShouldNotBeObserved() {
+        long mem = nodeMlMemory();
+        runningAnomalyDetectionJob("running-0", "node-0", mem * 8 / 10);
+        runningAnomalyDetectionJob("running-1", "node-1", mem * 8 / 10);
+        waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
+
+        assertObservationLeavesStatsUnchanged(null);
     }
 
     public void testOversizedJobShouldNotBeObserved() {

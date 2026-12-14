@@ -33,7 +33,7 @@ public final class FragmentationAwareScaling {
         }
     }
 
-    /** Never enabled and never logs at INFO. For tests that do not check the decision logging. */
+    /** Disabled instance: never runs the probe. */
     static final FragmentationAwareScaling NOOP = new FragmentationAwareScaling(false, () -> 0L);
 
     private static final Logger logger = LogManager.getLogger(FragmentationAwareScaling.class);

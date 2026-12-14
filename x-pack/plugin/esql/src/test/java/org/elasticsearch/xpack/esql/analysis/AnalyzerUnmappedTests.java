@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.hamcrest.Matcher;
@@ -432,6 +433,66 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         test().statement(setUnmappedLoad("FROM test | FORK (STATS c = COUNT(*)) (STATS d = AVG(salary))"));
     }
 
+    // The field that a grouping alias reads is an input field, even when the alias has the same name. The Aggregate also exports
+    // the alias, which is not a field to load.
+    public void testLoadModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoad("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testLoadAllModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testNullifyModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedNullify("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    // A bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
+    // the last one of the groupings with a name, and with a mapped field both orders are valid.
+    public void testLoadModeBareGroupingNamedLikeAnAliasedGrouping() {
+        for (String groupings : List.of(
+            "does_not_exist = TO_UPPER(first_name), does_not_exist",
+            "does_not_exist, does_not_exist = TO_UPPER(first_name)"
+        )) {
+            assertLoadsUnmappedField(setUnmappedLoad("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            assertLoadsUnmappedField(setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            // Nullify has nothing to load: the query must analyze, and not fail with an unknown column.
+            test().statement(setUnmappedNullify("FROM test | STATS c = COUNT(*) BY " + groupings)).collect(Aggregate.class);
+        }
+    }
+
+    // Only what an Aggregate exports for its own aliases is not a field to load. A reference of another node that has the name
+    // of such an alias is, as in a subquery whose STATS names an alias like an unmapped field that the outer query reads.
+    public void testLoadModeReferenceOutsideAnAggregateNamedLikeItsGroupingAlias() {
+        assertLoadsUnmappedField(
+            setUnmappedLoad(
+                "FROM test | WHERE does_not_exist IN (FROM test | STATS BY does_not_exist = TO_UPPER(first_name)) | KEEP does_not_exist"
+            ),
+            "does_not_exist"
+        );
+    }
+
+    private void assertLoadsUnmappedField(String query, String field) {
+        var relations = test().statement(query).collect(EsRelation.class);
+        assertThat(
+            "[" + field + "] is loaded from _source by the query: " + query,
+            relations.stream().anyMatch(r -> Expressions.names(r.output()).contains(field)),
+            is(true)
+        );
+    }
+
+    private void assertGroupingAliasReadsUnmappedFieldOfTheSameName(String query) {
+        var aggregates = test().statement(query).collect(Aggregate.class);
+        assertThat(aggregates, hasSize(1));
+        assertThat(Expressions.names(aggregates.get(0).output()), equalTo(List.of("c", "does_not_exist")));
+    }
+
     public void testLoadModeAllowsForkWithMultipleBranches() {
         test().statement(setUnmappedLoad("FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no < 100) (WHERE salary > 50000)"));
     }
@@ -582,6 +643,40 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                    (WHERE message == "Connected to 10.1.0.3!" | KEEP message, unmapped_message)
             | KEEP message, unmapped_message
             """);
+    }
+
+    public void testForkSkipsInSubqueryUnmappedField() {
+        for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+            );
+        }
+    }
+
+    public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                        | EVAL unmapped_message = "from_eval")
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+            );
+        }
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.

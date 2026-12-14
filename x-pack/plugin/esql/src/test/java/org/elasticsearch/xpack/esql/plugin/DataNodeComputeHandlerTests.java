@@ -11,18 +11,22 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeResponse;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -33,12 +37,20 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.NodeNotConnectedException;
+import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.transport.TransportSettings;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationResult;
+import org.elasticsearch.xpack.core.security.authc.CrossClusterAccessSubjectInfo;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptorsIntersection;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -60,6 +72,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -395,6 +408,26 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         return reported.get();
     }
 
+    /**
+     * A node-level reduction that fails finishes the sink of the node, and what it did is part of what its node did, so the peak
+     * memory it reached goes to the response of the failed request.
+     */
+    public void testFailedNodeReduceKeepsItsPeakMemory() {
+        AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
+        AtomicReference<Exception> sinkFailure = new AtomicReference<>();
+        PlainActionFuture<DriverCompletionInfo> future = new PlainActionFuture<>();
+        Exception failure = new IllegalStateException("the reduction failed");
+        try (var computeListener = new ComputeListener(() -> {}, future, usage::set)) {
+            var reduction = DataNodeComputeHandler.nodeReduceListener(computeListener.acquireCompute(), listener -> {
+                throw new AssertionError("no response is expected here");
+            }, sinkFailure::set);
+            ComputeService.failWithUsage(reduction, failure, List.of(), 0L, new QueryLoad(), 100L, false);
+        }
+        assertThat(expectThrows(IllegalStateException.class, future::actionGet), sameInstance(failure));
+        assertThat(sinkFailure.get(), sameInstance(failure));
+        assertThat(usage.get().peakMemoryBytes(), equalTo(100L));
+    }
+
     public void testIsIndependentFetchFailure() {
         DiscoveryNode node = DiscoveryNodeUtils.create("data-node");
         assertTrue(DataNodeComputeHandler.isIndependentFetchFailure(new RemoteTransportException("fetch", new IOException("io"))));
@@ -459,5 +492,57 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             0L,
             readerContextKeepAlive
         );
+    }
+
+    /**
+     * A request on the remote-cluster server port came in through it whatever its authentication: a linked serverless
+     * project calls in there as a user. On any other port, which includes the local channel a coordinator uses to send to
+     * itself, only a cross-cluster-access authentication, which only that port creates, says it did.
+     */
+    public void testViaRemoteClusterPort() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        String remotePort = RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE;
+        for (String local : List.of(TransportSettings.DEFAULT_PROFILE, TransportService.DIRECT_RESPONSE_PROFILE)) {
+            assertThat("no authentication, security off", DataNodeComputeHandler.viaRemoteClusterPort(local, threadContext), is(false));
+        }
+        assertThat(DataNodeComputeHandler.viaRemoteClusterPort(remotePort, threadContext), is(true));
+
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            Authentication.newRealmAuthentication(new User("alice", "reader"), new Authentication.RealmRef("file", "file", "node"))
+                .writeToContext(threadContext);
+            assertThat(DataNodeComputeHandler.viaRemoteClusterPort(TransportSettings.DEFAULT_PROFILE, threadContext), is(false));
+            assertThat(DataNodeComputeHandler.viaRemoteClusterPort(remotePort, threadContext), is(true));
+        }
+
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            crossClusterAccessAuthentication().writeToContext(threadContext);
+            assertThat(DataNodeComputeHandler.viaRemoteClusterPort(TransportSettings.DEFAULT_PROFILE, threadContext), is(true));
+            assertThat(DataNodeComputeHandler.viaRemoteClusterPort(remotePort, threadContext), is(true));
+        }
+    }
+
+    /** What a fulfilling cluster sees for a request a querying cluster sent with a cross-cluster API key. */
+    private static Authentication crossClusterAccessAuthentication() throws Exception {
+        Map<String, Object> apiKeyMetadata = Map.of(
+            AuthenticationField.API_KEY_ID_KEY,
+            "key-id",
+            AuthenticationField.API_KEY_NAME_KEY,
+            "key-name",
+            AuthenticationField.API_KEY_TYPE_KEY,
+            "cross_cluster",
+            AuthenticationField.API_KEY_ROLE_DESCRIPTORS_KEY,
+            new BytesArray("{}"),
+            AuthenticationField.API_KEY_LIMITED_ROLE_DESCRIPTORS_KEY,
+            new BytesArray("{}")
+        );
+        Authentication apiKey = Authentication.newApiKeyAuthentication(
+            AuthenticationResult.success(new User("api-key-user"), apiKeyMetadata),
+            "node"
+        );
+        Authentication querying = Authentication.newRealmAuthentication(
+            new User("alice", "reader"),
+            new Authentication.RealmRef("file", "file", "querying-node")
+        );
+        return apiKey.toCrossClusterAccess(new CrossClusterAccessSubjectInfo(querying, RoleDescriptorsIntersection.EMPTY));
     }
 }

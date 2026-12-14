@@ -14,17 +14,20 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
-import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
- * Base class for stateless formatters that serialize ES|QL {@link Block}s into Arrow IPC record-batch buffers.
+ * Base class for formatters that serialize ES|QL {@link Block}s into Arrow IPC record-batch buffers. A response has one
+ * formatter per column, which share an {@link ArrowResponseState}.
  * <p>
  * Formatters avoid Arrow off-heap allocation by pairing size-only dummy {@link ArrowBuf}s (used by Arrow's
  * {@code MessageSerializer} to compute IPC metadata offsets) with deferred {@link BufWriter} closures that stream
@@ -37,17 +40,35 @@ abstract class BlockArrowFormatter {
 
     private static final byte[] ZERO_BYTES = new byte[4096];
 
+    /**
+     * Arrow field types, which are immutable, by ES|QL type. A type is always formatted the same way, so formatters, which
+     * there is one of for every column of a response, share them instead of building one each.
+     */
+    private static final ConcurrentMap<DataType, FieldType> FIELD_TYPES = new ConcurrentHashMap<>();
+
+    /** Shared by the formatters of a response, see {@link ArrowResponseState}. */
+    protected final ArrowResponseState state;
     private final FieldType fieldType;
 
-    protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType) {
-        this(esqlType, minorType, Map.of());
+    protected BlockArrowFormatter(ArrowResponseState state, DataType esqlType, Types.MinorType minorType) {
+        this(state, esqlType, minorType, Map.of());
     }
 
-    protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
-        // Add the exact ESQL type as field metadata
-        var meta = new HashMap<>(extraMetadata);
-        meta.put(ESQL_TYPE_METADATA, esqlType.outputType());
-        this.fieldType = new FieldType(true, minorType.getType(), null, meta);
+    protected BlockArrowFormatter(
+        ArrowResponseState state,
+        DataType esqlType,
+        Types.MinorType minorType,
+        Map<String, String> extraMetadata
+    ) {
+        this.state = state;
+        this.fieldType = FIELD_TYPES.computeIfAbsent(esqlType, type -> {
+            // Add the exact ESQL type as field metadata
+            var meta = new HashMap<>(extraMetadata);
+            meta.put(ESQL_TYPE_METADATA, type.outputType());
+            return new FieldType(true, minorType.getType(), null, meta);
+        });
+        assert fieldType.getType().equals(minorType.getType()) && fieldType.getMetadata().entrySet().containsAll(extraMetadata.entrySet())
+            : "ES|QL type [" + esqlType + "] was formatted as Arrow type [" + fieldType.getType() + "] before, now as [" + minorType + "]";
     }
 
     public Field arrowField(String name) {
@@ -100,6 +121,12 @@ abstract class BlockArrowFormatter {
         return false;
     }
 
+    /** Creates the formatter of a column of a response. */
+    @FunctionalInterface
+    interface Factory {
+        BlockArrowFormatter create(ArrowResponseState state);
+    }
+
     public interface BufWriter {
         long write(RecyclerBytesStreamOutput out) throws IOException;
     }
@@ -143,30 +170,45 @@ abstract class BlockArrowFormatter {
         );
     }
 
+    /**
+     * The buffer of a validity bitmap that is left out because all values are valid. It never changes, so all columns of all
+     * responses share it.
+     */
+    private static final ArrowBuf EMPTY_BUFFER = dummyArrowBuf(0);
+
+    private static final BufWriter EMPTY_WRITER = out -> 0;
+
     protected static void addEmptyValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters) {
-        bufs.add(dummyArrowBuf(0));
-        bufWriters.add(out -> 0);
+        bufs.add(EMPTY_BUFFER);
+        bufWriters.add(EMPTY_WRITER);
     }
 
-    protected static void addNonNullableListBuffers(
+    /**
+     * Adds the buffers of a list of non-nullable items: validity (left out), offsets, and the validity and values of the items.
+     *
+     * @param offsets the end offset of every list, preceded by 0. The caller keeps it alive until the buffers are written, and
+     *                accounts for it, which is why it is a vector and not an array: it grows with the number of rows.
+     */
+    protected void addNonNullableListBuffers(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
-        int[] offsets,
+        IntVector offsets,
         int itemBytes,
         BufWriter valuesWriter
     ) {
         addEmptyValidity(bufs, bufWriters);
-        long offsetsBytes = (long) offsets.length * Integer.BYTES;
-        bufs.add(dummyArrowBuf(offsetsBytes));
+        int offsetCount = offsets.getPositionCount();
+        long offsetsBytes = (long) offsetCount * Integer.BYTES;
+        bufs.add(sizeHandle(offsetsBytes));
         bufWriters.add(out -> {
-            for (int offset : offsets) {
-                out.writeIntLE(offset);
+            for (int i = 0; i < offsetCount; i++) {
+                out.writeIntLE(offsets.getInt(i));
             }
             return offsetsBytes;
         });
         addEmptyValidity(bufs, bufWriters);
-        long valuesBytes = (long) offsets[offsets.length - 1] * itemBytes;
-        bufs.add(dummyArrowBuf(valuesBytes));
+        long valuesBytes = (long) offsets.getInt(offsetCount - 1) * itemBytes;
+        bufs.add(sizeHandle(valuesBytes));
         bufWriters.add(out -> {
             long written = valuesWriter.write(out);
             assert written == valuesBytes : "Expected " + valuesBytes + " bytes, wrote " + written;
@@ -174,29 +216,69 @@ abstract class BlockArrowFormatter {
         });
     }
 
-    /** Maps Arrow struct items to block value indexes, skipping null positions when a column is multivalued. */
-    protected static int[] itemIndexes(Block block, boolean asList) {
-        int positions = block.getPositionCount();
-        if (asList == false) {
-            int[] indexes = new int[positions];
-            for (int position = 0; position < positions; position++) {
-                indexes[position] = block.isNull(position) ? -1 : block.getFirstValueIndex(position);
-            }
-            return indexes;
+    /**
+     * Goes over the Arrow items of a block without keeping them: one per position, or one per value if the column is encoded
+     * as a list, for formatters of types that Arrow represents as a struct that has a row for each item.
+     * <p>
+     * {@link #valueIndex} is the index of the item's value in the block, or -1 for a null position.
+     */
+    protected static final class Items {
+        private final Block block;
+        private final boolean asList;
+        private final int positions;
+        private int position = -1;
+        private int first;
+        private int valueCount;
+        private int valueInPosition;
+        private int valueIndex;
+
+        protected Items(Block block, boolean asList) {
+            this.block = block;
+            this.asList = asList;
+            this.positions = block.getPositionCount();
         }
-        int[] indexes = new int[block.getTotalValueCount()];
-        int item = 0;
-        for (int position = 0; position < positions; position++) {
-            int first = block.getFirstValueIndex(position);
-            for (int i = 0; i < block.getValueCount(position); i++) {
-                indexes[item++] = first + i;
+
+        /** Moves to the next item, returns false when there are no more. */
+        protected boolean next() {
+            if (asList == false) {
+                position++;
+                if (position >= positions) {
+                    return false;
+                }
+                valueIndex = block.isNull(position) ? -1 : block.getFirstValueIndex(position);
+                return true;
             }
+            // Null positions have no value, so they have no item.
+            while (valueInPosition >= valueCount) {
+                position++;
+                if (position >= positions) {
+                    return false;
+                }
+                first = block.getFirstValueIndex(position);
+                valueCount = block.getValueCount(position);
+                valueInPosition = 0;
+            }
+            valueIndex = first + valueInPosition++;
+            return true;
         }
-        assert item == indexes.length;
-        return indexes;
+
+        protected int valueIndex() {
+            return valueIndex;
+        }
     }
 
-    // Create a dummy ArrowBuf used for size accounting purposes.
+    /**
+     * A size-only {@link ArrowBuf} taken from the response, see {@link ArrowResponseState#sizeHandle}. Use this where the
+     * formatter has a state, and {@link #dummyArrowBuf} elsewhere.
+     */
+    protected final ArrowBuf sizeHandle(long size) {
+        return state.sizeHandle(size);
+    }
+
+    /**
+     * Creates a size-only {@link ArrowBuf}, used for size accounting purposes. It must never be given memory: formatters
+     * don't allocate Arrow buffers, as Elasticsearch does not account for the off-heap memory they take.
+     */
     protected static ArrowBuf dummyArrowBuf(long size) {
         return new ArrowBuf(null, null, 0, 0).writerIndex(size);
     }
@@ -210,7 +292,7 @@ abstract class BlockArrowFormatter {
         return asList ? block.getTotalValueCount() : block.getPositionCount();
     }
 
-    protected static void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean asList) {
+    protected final void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean asList) {
         // For list encoding, validities are output in the parent Arrow List buffer. The values themselves do not contain nulls.
         if (asList || b.mayHaveNulls() == false) {
             // Arrow IPC allows a compact form for "all true" validities using an empty buffer.
@@ -219,7 +301,7 @@ abstract class BlockArrowFormatter {
         }
 
         int valueCount = b.getPositionCount();
-        bufs.add(dummyArrowBuf(bitSetLength(valueCount)));
+        bufs.add(sizeHandle(bitSetLength(valueCount)));
         bufWriters.add(out -> {
             if (b.areAllValuesNull()) {
                 return writeAllFalseValidity(out, valueCount);
@@ -235,26 +317,50 @@ abstract class BlockArrowFormatter {
 
     protected static long writeValidities(RecyclerBytesStreamOutput out, Block block) {
         int positionCount = block.getPositionCount();
-        BitSet bits = new BitSet(positionCount);
+        BitPacker bits = new BitPacker(out);
         for (int i = 0; i < positionCount; i++) {
             // isNull uses position indices, not value indices.
-            if (block.isNull(i) == false) {
-                bits.set(i);
-            }
+            bits.add(block.isNull(i) == false);
         }
-        return writeBitSet(out, bits, positionCount);
+        return bits.finish();
     }
 
-    protected static long writeBitSet(RecyclerBytesStreamOutput out, BitSet bits, int bitCount) {
-        byte[] bytes = bits.toByteArray();
-        out.writeBytes(bytes, 0, bytes.length);
+    /**
+     * Writes bits to an Arrow bitmap (least significant bit first) as they are produced, a byte at a time, instead of
+     * collecting them in a {@code BitSet} that has to be copied to a {@code byte[]} before it can be written.
+     */
+    protected static final class BitPacker {
+        private final RecyclerBytesStreamOutput out;
+        private int current;
+        private int bitsInCurrent;
+        private long bytesWritten;
 
-        // toByteArray will return bytes up to the last bit set. It may therefore
-        // have a length lower than what is needed to actually store bitCount bits.
-        int expectedLength = bitSetLength(bitCount);
-        writeZeroes(out, expectedLength - bytes.length);
+        protected BitPacker(RecyclerBytesStreamOutput out) {
+            this.out = out;
+        }
 
-        return expectedLength;
+        protected void add(boolean bit) {
+            if (bit) {
+                current |= 1 << bitsInCurrent;
+            }
+            if (++bitsInCurrent == Byte.SIZE) {
+                out.writeByte((byte) current);
+                bytesWritten++;
+                current = 0;
+                bitsInCurrent = 0;
+            }
+        }
+
+        /** Writes the last partial byte, if any, and returns the total number of bytes written. */
+        protected long finish() {
+            if (bitsInCurrent > 0) {
+                out.writeByte((byte) current);
+                bytesWritten++;
+                current = 0;
+                bitsInCurrent = 0;
+            }
+            return bytesWritten;
+        }
     }
 
     protected static long writeZeroes(RecyclerBytesStreamOutput out, long byteCount) {
@@ -267,14 +373,14 @@ abstract class BlockArrowFormatter {
         return byteCount;
     }
 
-    protected static void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
+    protected final void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
         // Add validity buffer
         accumulateVectorValidity(bufs, bufWriters, block, false);
 
         // Add offsets buffer
         long bufferLen = (long) Integer.BYTES * (block.getPositionCount() + 1L);
 
-        bufs.add(dummyArrowBuf(bufferLen));
+        bufs.add(sizeHandle(bufferLen));
         bufWriters.add(out -> {
             int offset = 0;
             out.writeIntLE(offset);

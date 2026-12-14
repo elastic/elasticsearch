@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.MapLike;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -41,8 +42,8 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  * <p>
  * Its result only depends on the value of the map, whatever produced that value: a field of an index, a {@code LOOKUP JOIN}, an
  * {@code ENRICH}, a {@code STATS}. A map that does not hold the child gives {@code null} without a warning, as a {@code null} map
- * does: a child that some rows lack is not an error. This is what sets it apart from {@code FIELD_EXTRACT}, where a missing key
- * is a warning.
+ * does: a child that some rows lack is not an error. This is what sets it apart from {@code FIELD_EXTRACT}, whose evaluator warns
+ * about a missing key.
  * <p>
  * A row that holds several maps, as after {@code STATS a = VALUES(attrs)}, gives {@code null} with the warning of a function
  * that takes a single value.
@@ -99,7 +100,7 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     public DataType dataType() {
         MapLike type = MapLike.of(map.dataType());
         DataType child = type == null ? null : type.childType(path);
-        // A map that is a null literal has the null type, and so has its child
+        // Only a map of the null type gets here once the type is resolved, and its child is of the null type, too
         return child == null ? DataType.NULL : child;
     }
 
@@ -110,7 +111,8 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
         }
         return isType(
             map,
-            t -> t == DataType.NULL || (MapLike.of(t) != null && MapLike.of(t).childType(path) != null),
+            // isType accepts the null type by itself
+            t -> MapLike.of(t) != null && MapLike.of(t).childType(path) != null,
             sourceText(),
             DEFAULT,
             "a map with a child [" + path + "]"
@@ -120,6 +122,14 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     @Override
     public boolean foldable() {
         return map.foldable();
+    }
+
+    /**
+     * A map that is never {@code null} can still lack the child.
+     */
+    @Override
+    public Nullability nullable() {
+        return Nullability.TRUE;
     }
 
     @Override
@@ -135,9 +145,9 @@ public class MapValueRead extends EsqlScalarFunction implements AnyNullIsNull {
     }
 
     /**
-     * A {@code flattened} value is a JSON object with the keys of the field: a key with dots is one key, and the value of a key is
-     * a string, or an array of strings for a key with several values. A value that is no object holds no key. The value is read up
-     * to the key, and JSON that cannot be parsed on the way there is a failure.
+     * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that is no
+     * object holds no key. The value is read up to the key, and JSON that cannot be parsed on the way there is a failure. See
+     * {@link FieldExtract#appendTopLevelKey} for what the value of a key is read as.
      */
     @Evaluator(extraName = "Flattened", warnExceptions = IllegalArgumentException.class)
     static void processFlattened(BytesRefBlock.Builder builder, BytesRef map, @Fixed String path) {

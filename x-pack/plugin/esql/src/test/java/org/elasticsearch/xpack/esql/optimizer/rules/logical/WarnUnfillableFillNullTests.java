@@ -81,6 +81,12 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
             + "]";
     }
 
+    private static String noDefaultWarning(String names) {
+        return "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: ["
+            + names
+            + "]; provide an explicit value";
+    }
+
     /** The same column, unfillable for the same reason, warns identically whether it was named or swept up by `*`. */
     public void testWarningDoesNotDependOnHowTheColumnWasSelected() {
         Attribute k = getFieldAttribute("first_name", DataType.KEYWORD);
@@ -169,28 +175,18 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         assertWarnings(notAppliedWarning("u"));
 
         applyRule(fillNull(null, output, List.of(), true));
-        assertWarnings(notAppliedWarning("u"));
+        assertWarnings(noDefaultWarning("u"));
     }
 
-    /** With a value, an unsupported column joins the one summary of columns the value could not be applied to. */
+    /** An unsupported column joins the one summary of the other columns left unchanged, whatever the value. */
     public void testUnsupportedColumnIsInTheSameSummaryAsOtherUnfillableColumns() {
         List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
+
         applyRule(fillNull(integer(0), output, List.of(), true));
         assertWarnings(notAppliedWarning("d, u"));
-    }
 
-    /**
-     * Under DEFAULT, the advice to provide an explicit value holds for a type without a default, but no value fills an unsupported
-     * column, so it is listed apart, as a column the fill value could not be applied to.
-     */
-    public void testUnsupportedColumnIsListedApartFromTypesWithoutDefaultUnderDefault() {
-        List<Attribute> output = List.of(getFieldAttribute("d", DataType.DATETIME), mayHoldValues("u"));
         applyRule(fillNull(null, output, List.of(), true));
-        assertWarnings(
-            "Line -1:-1: [FILLNULL] the following fields have no default fill value for their type and were left "
-                + "unchanged: [d]; provide an explicit value",
-            notAppliedWarning("u")
-        );
+        assertWarnings(noDefaultWarning("d, u"));
     }
 
     /** An always-null unsupported column holds nothing that a fill would replace, so leaving it is not reported. */
@@ -216,12 +212,12 @@ public class WarnUnfillableFillNullTests extends ESTestCase {
         ensureNoWarnings();
     }
 
-    public void testMoreThanTenUnsupportedColumnsAreCappedUnderDefault() {
+    public void testMoreThanTenUnsupportedColumnsAreCapped() {
         List<Attribute> output = new ArrayList<>();
         for (int i = 0; i < 12; i++) {
             output.add(mayHoldValues("u" + i));
         }
-        applyRule(fillNull(null, output, List.of(), true));
+        applyRule(fillNull(integer(0), output, List.of(), true));
         assertWarnings(notAppliedWarning("u0, u1, u2, u3, u4, u5, u6, u7, u8, u9") + "; only the first 10 of 12 fields are shown");
     }
 }

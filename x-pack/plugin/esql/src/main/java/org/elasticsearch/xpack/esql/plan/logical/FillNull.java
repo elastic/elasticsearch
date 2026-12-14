@@ -64,11 +64,6 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * uses a type-appropriate default and is represented as a {@code null} fill value; an explicit {@code NULL} means "do
  * not fill" and is the one form that reports nothing.
  * <p>
- * An {@link UnsupportedAttribute} column has no type to fill it as. A {@code *} leaves it alone, and reports it like any other
- * column the value could not be applied to, unless it is {@link UnsupportedAttribute#isAlwaysNull() always null}: then nothing is
- * lost and it is skipped silently. Naming such a column, or matching it with a pattern, is the one way to select a column that
- * fails, as reading it does in other commands.
- * <p>
  * A column's type is never changed, only its null positions - which is why {@link #fillExpression} wraps a {@code text}
  * column's {@link Coalesce} in {@code TO_TEXT}: {@code Coalesce} normalizes its own type to {@code keyword}.
  */
@@ -267,7 +262,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             // such as _index and _score) and synthetic attributes such as the `$$<field>$converted_to$<type>` union-type
             // columns. Naming one explicitly still fills it, even alongside a `*` - what a column does must not depend on
             // whether a `*` happens to be in the same list.
-            if (leftAloneByAllFields(field, namedTargets)) {
+            if (leftAloneByAllFields(field) && namedTargets.contains(field.name()) == false) {
                 continue;
             }
             if (fillNames == null || fillNames.contains(field.name())) {
@@ -281,14 +276,13 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     }
 
     /**
-     * Whether a {@code *} leaves the column alone and no target names it, so it is not in scope at all. A {@code *} leaves alone the
-     * internal columns, and every column whose name starts with an underscore. By convention those are metadata columns such as
-     * {@code _index} and {@code _score}, and a union or a {@code FORK} turns a metadata column into a plain reference column, so the
-     * attribute alone cannot tell it from a column that the query made. A column named in {@code namedTargets} is still in scope,
-     * even alongside a {@code *}, see {@link #fillAliases}.
+     * Whether a {@code *} leaves the column alone: the internal columns, and every column whose name starts with an underscore.
+     * By convention those are metadata columns such as {@code _index} and {@code _score}, and a union or a {@code FORK} turns a
+     * metadata column into a plain reference column, so the attribute alone cannot tell it from a column that the query made.
+     * A column that is named is still filled, see {@link #fillAliases}.
      */
-    private static boolean leftAloneByAllFields(Attribute attribute, Set<String> namedTargets) {
-        return (attribute.isInternal() || attribute.name().startsWith("_")) && namedTargets.contains(attribute.name()) == false;
+    private static boolean leftAloneByAllFields(Attribute attribute) {
+        return attribute.isInternal() || attribute.name().startsWith("_");
     }
 
     public boolean fills(Attribute attribute) {
@@ -550,11 +544,10 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     /**
      * The targeted columns that were left unchanged - whatever the reason: the type has no default under
      * {@code DEFAULT}, the value's type is incompatible, the value is out of range for the column, a string could not be
-     * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up.
-     * {@code FILLNULL} never fails over any of these; they are all reported by {@code WarnUnfillableFillNull}, so this list is what it
-     * warns about. An unsupported column that is {@link UnsupportedAttribute#isAlwaysNull() always null} is not in it: nothing was
-     * left unfilled. Naming an unsupported column, or matching it with a pattern, fails verification before this is asked. Only
-     * meaningful once the node is resolved.
+     * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up and that is
+     * not {@link UnsupportedAttribute#isAlwaysNull() always null}. {@code FILLNULL} never fails over any of these; they are all
+     * reported by {@code WarnUnfillableFillNull}, so this list is what it warns about. Only meaningful once the node is
+     * resolved.
      */
     public List<Attribute> unfillableTargets() {
         Set<String> filled = new HashSet<>();
@@ -567,7 +560,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
             for (Attribute attr : child().output()) {
                 // `*` never sweeps up the internals, so they were never in scope and are not "left unchanged". Naming
                 // one explicitly does put it in scope, so it is reported like any other target. Mirrors fillAliases.
-                if (leftAloneByAllFields(attr, namedTargets)) {
+                if (leftAloneByAllFields(attr) && namedTargets.contains(attr.name()) == false) {
                     continue;
                 }
                 // An unsupported column that is always null holds nothing a fill would replace, so nothing was left unfilled.

@@ -8,13 +8,11 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.StringJoiner;
 
@@ -29,14 +27,9 @@ import static org.elasticsearch.common.logging.HeaderWarning.addWarning;
  * it with a pattern and sweeping it up with {@code *} all leave it unchanged and warn. The column keeps whatever it had,
  * null or not.
  * <p>
- * A {@code *} also sweeps up {@link UnsupportedAttribute} columns, which no value can fill. They are reported as columns the fill
- * value could not be applied to, unless they are {@link UnsupportedAttribute#isAlwaysNull() always null}; see
- * {@link FillNull#unfillableTargets}.
- * <p>
- * A <em>single</em> summary warning listing the columns, whatever the target form, so the response headers stay bounded and the
- * shape is predictable. The one exception is {@code DEFAULT}: its advice to provide an explicit value does not hold for an
- * unsupported column, so those columns are listed in a second warning. Each lists at most {@link #MAX_FIELDS_IN_WARNING} names and
- * then reports how many of how many are shown.
+ * Always a <em>single</em> summary warning listing the columns, whatever the target form, so the response headers stay
+ * bounded and the shape is predictable. It lists at most {@link #MAX_FIELDS_IN_WARNING} names and then reports how many
+ * of how many are shown.
  * <p>
  * The one silent form is an explicit {@code NULL} value, which means "do not fill": nothing is unexpectedly left
  * unchanged, so there is nothing to report.
@@ -80,49 +73,33 @@ public final class WarnUnfillableFillNull extends Rule<LogicalPlan, LogicalPlan>
         if (unfillable.isEmpty()) {
             return;
         }
-        List<Attribute> withoutDefault = new ArrayList<>();
-        List<Attribute> notApplied = new ArrayList<>();
-        for (Attribute attr : unfillable) {
-            // DEFAULT: a type without a default calls for an explicit value, which does not help an unsupported column.
-            if (fillNull.fillValue() == null && attr instanceof UnsupportedAttribute == false) {
-                withoutDefault.add(attr);
-            } else {
-                notApplied.add(attr);
-            }
+        int shown = Math.min(unfillable.size(), MAX_FIELDS_IN_WARNING);
+        StringJoiner names = new StringJoiner(", ");
+        for (int i = 0; i < shown; i++) {
+            names.add(unfillable.get(i).name());
         }
-        if (withoutDefault.isEmpty() == false) {
+        String suffix = unfillable.size() > MAX_FIELDS_IN_WARNING
+            ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + unfillable.size() + " fields are shown"
+            : "";
+        if (fillNull.fillValue() == null) {
+            // DEFAULT: the type simply has no default, so the actionable advice is to pass a value.
             addWarning(
                 "Line {}:{}: [FILLNULL] the following fields have no default fill value for their type and were left "
                     + "unchanged: [{}]; provide an explicit value{}",
                 line,
                 column,
-                names(withoutDefault),
-                shownSuffix(withoutDefault)
+                names.toString(),
+                suffix
             );
-        }
-        if (notApplied.isEmpty() == false) {
+        } else {
             addWarning(
                 "Line {}:{}: [FILLNULL] the fill value could not be applied to the following fields, which were left "
                     + "unchanged: [{}]{}",
                 line,
                 column,
-                names(notApplied),
-                shownSuffix(notApplied)
+                names.toString(),
+                suffix
             );
         }
-    }
-
-    private static String names(List<? extends Attribute> columns) {
-        StringJoiner names = new StringJoiner(", ");
-        for (int i = 0; i < Math.min(columns.size(), MAX_FIELDS_IN_WARNING); i++) {
-            names.add(columns.get(i).name());
-        }
-        return names.toString();
-    }
-
-    private static String shownSuffix(List<? extends Attribute> columns) {
-        return columns.size() > MAX_FIELDS_IN_WARNING
-            ? "; only the first " + MAX_FIELDS_IN_WARNING + " of " + columns.size() + " fields are shown"
-            : "";
     }
 }

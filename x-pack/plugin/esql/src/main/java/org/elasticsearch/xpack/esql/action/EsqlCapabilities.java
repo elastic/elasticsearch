@@ -4688,8 +4688,8 @@ public class EsqlCapabilities {
 
         /**
          * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
-         * subqueries, among the columns the fill value could not be applied to. One that is always null, such as a field of a type
-         * ES|QL does not support, is still skipped without a warning.
+         * subqueries, in its warning about the columns it left unchanged. One that is always null, such as a field of a type ES|QL
+         * does not support, is still skipped without a warning.
          * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
          */
         FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),

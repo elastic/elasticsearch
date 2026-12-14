@@ -129,6 +129,15 @@ public class StrandedJobProbeTests extends ESTestCase {
         assertThat(minNodes(n -> null, loads, deployment), equalTo(OptionalInt.of(3)));
     }
 
+    public void testDeploymentLargerThanANodeShouldNotCreateTierHeadroom() {
+        // A 1.5 GB deployment on two 1 GB nodes overcommits both. Counted once, 1.5 GB of the 2 GB tier is used,
+        // so the 0.6 GB job does not fit and legacy autoscaling adds capacity. Clamping each node to zero before the correction
+        // would add the duplicate charge back to a total of zero and report room.
+        long deployment = NODE_MEMORY * 15 / 10;
+        var loads = Map.of(NODE_0, inferenceNode(NODE_0, deployment).build(), NODE_1, inferenceNode(NODE_1, deployment).build());
+        assertThat(minNodes(n -> null, loads, deployment), equalTo(OptionalInt.empty()));
+    }
+
     private static NodeLoad.Builder inferenceNode(DiscoveryNode node, long deploymentMemory) {
         return emptyNode(node, NODE_MEMORY).incAssignedNativeCodeOverheadMemory(OVERHEAD)
             .incNumAssignedNativeInferenceModels()

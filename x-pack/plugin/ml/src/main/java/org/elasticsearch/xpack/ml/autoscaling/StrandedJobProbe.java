@@ -53,8 +53,13 @@ final class StrandedJobProbe {
             return OptionalInt.empty();
         }
         // Legacy autoscaling already adds capacity when the whole tier cannot hold the waiting jobs.
-        long tierFreeMemory = tierNodes.stream().mapToLong(n -> loadOf.apply(n).getFreeMemoryExcludingPerNodeOverhead()).sum()
-            + inferenceMemoryChargedTwice;
+        // Sum the unclamped values: clamping each node to zero before the correction would add headroom that is not there.
+        long overhead = MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes();
+        long tierFreeMemory = inferenceMemoryChargedTwice;
+        for (DiscoveryNode node : tierNodes) {
+            NodeLoad load = loadOf.apply(node);
+            tierFreeMemory += load.getMaxMlMemory() - load.getAssignedJobMemoryExcludingPerNodeOverhead() - overhead;
+        }
         if (tierFreeMemory < waitingJobs.stream().mapToLong(WaitingJob::memoryBytes).sum()) {
             return OptionalInt.empty();
         }

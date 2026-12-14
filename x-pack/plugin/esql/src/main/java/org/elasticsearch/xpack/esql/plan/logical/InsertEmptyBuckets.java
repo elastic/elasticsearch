@@ -49,6 +49,7 @@ public class InsertEmptyBuckets extends UnaryPlan implements ExecutesOn.Coordina
 
     /**
      * The non-bucket grouping attributes (as they appear in the final output) the empty buckets are cross-produced against.
+     * Includes NULL-typed {@code BUCKET}s, which can't hold bucket values.
      */
     public AttributeSet groups() {
         return groups;

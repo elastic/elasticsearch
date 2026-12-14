@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
@@ -60,7 +61,8 @@ public final class InsertEmptyBucketsAfterAggregate extends OptimizerRules.Optim
         for (Expression grouping : aggregate.groupings()) {
             Attribute attribute = Expressions.attribute(grouping);
             Expression expression = aliases.resolve(attribute);
-            if (expression instanceof Bucket bucket && bucket.includeEmptyBuckets()) {
+            // A NULL-typed field (e.g. unmapped, or EVAL x = null) yields a NULL-typed column that can't hold bucket values.
+            if (expression instanceof Bucket bucket && bucket.includeEmptyBuckets() && bucket.dataType() != DataType.NULL) {
                 bucketsBuilder.put(attribute, bucket);
             } else {
                 groupsBuilder.add(attribute);

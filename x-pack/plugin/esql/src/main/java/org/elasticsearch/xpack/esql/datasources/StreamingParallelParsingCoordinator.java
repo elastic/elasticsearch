@@ -1512,8 +1512,11 @@ public final class StreamingParallelParsingCoordinator {
          * header and ignores what is captured here.
          * <p>
          * Runs on the segmentator thread before any chunk is dispatched, so every parser sees a fully
-         * populated value. Failure is not fatal: chunks 1..N then find no names and fail loudly rather than
-         * binding by position, which would shift every column silently.
+         * populated value. A breaker trip and every client error (a 400 the user must fix, of which a header wider
+         * than can be read is one) fail the read here, deliberately for any client error and not only that one: each
+         * is the real answer, which later chunks would otherwise replace with "no header columns". Any other failure
+         * is not fatal here: chunks 1..N then find no names and fail loudly rather than binding by position, which
+         * would shift every column silently, and the cause is logged.
          */
         private void captureFileHeaderColumns(byte[] buffer, int length) {
             if (fileHeaderColumns != null) {
@@ -1533,9 +1536,9 @@ public final class StreamingParallelParsingCoordinator {
                     fileHeaderColumns = columns;
                 }
             } catch (CircuitBreakingException | ExternalClientException e) {
-                // A breaker trip (429) or a file the user must fix (400, such as a header wider than can be read) is
-                // the real answer; swallowing it would turn it into every later chunk failing with "no header columns",
-                // and logging it would warn the operator about something only the user can act on.
+                // A breaker trip (429) or any client error (400, a too-wide header being one) is the real answer;
+                // swallowing it would turn it into every later chunk failing with "no header columns", and logging it
+                // would warn the operator about something only the user can act on.
                 throw e;
             } catch (IOException | RuntimeException e) {
                 // Every later chunk will now fail with "no header columns", which says nothing about why they

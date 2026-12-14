@@ -199,6 +199,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile long firstRow;
     private volatile SystemIndexStreamWriter writer;
     private volatile Exception storeFailure;
+    private volatile StreamFooter preStartFooter;
     private volatile String streamId;
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
@@ -537,7 +538,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             logger.debug("transport failure after stream started; delivering the error via the publisher", e);
             return;
         }
-        failBeforeStart(null, e);
+        failBeforeStart(preStartFooter, e);
     }
 
     private void failBeforeStart(@Nullable StreamFooter footer, Exception e) {
@@ -714,7 +715,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     public void onError(@Nullable StreamFooter footer, Throwable throwable) {
         Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
         if (subscribed == false) {
-            failBeforeStart(footer, e);
+            preStartFooter = footer;
             return;
         }
         markStoreFailed(e);

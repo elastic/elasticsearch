@@ -1890,6 +1890,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         RuntimeException cause = new RuntimeException("injected");
         StreamFooter footer = new StreamFooter(500, 12345L, false, List.of("warning from sub-plan"), null, null, cause, null, false, 0L);
         listener.onError(footer, new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
+        assertNull("the response must wait for the failure of the action", channel.capturedResponse());
         listener.onFailure(new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
 
         RestResponse restResponse = channel.capturedResponse();

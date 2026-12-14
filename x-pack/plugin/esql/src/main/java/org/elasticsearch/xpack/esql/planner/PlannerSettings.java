@@ -53,11 +53,21 @@ public class PlannerSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Values loading checks the jumbo size before reading each doc, so a non-positive size would read nothing and never finish.
+     */
+    private static final Setting.Validator<ByteSizeValue> VALUES_LOADING_JUMBO_SIZE_VALIDATOR = size -> {
+        if (size.getBytes() <= 0) {
+            throw new IllegalArgumentException("[esql.values_loading_jumbo_size] must be greater than zero");
+        }
+    };
+
     public static final Setting<ByteSizeValue> VALUES_LOADING_JUMBO_SIZE = new Setting<>("esql.values_loading_jumbo_size", settings -> {
         long proportional = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 1024;
         return ByteSizeValue.ofBytes(Math.max(proportional, ByteSizeValue.ofMb(1).getBytes())).getStringRep();
     },
         s -> MemorySizeValue.parseBytesSizeValueOrHeapRatio(s, "esql.values_loading_jumbo_size"),
+        VALUES_LOADING_JUMBO_SIZE_VALIDATOR,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );

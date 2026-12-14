@@ -88,7 +88,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Predicate;
 
 import static fixture.gcs.TestUtils.createServiceAccount;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -297,15 +296,6 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
             Objects.requireNonNullElse(blobContainerPath, randomBoolean() ? BlobPath.EMPTY : BlobPath.EMPTY.add("foo")),
             blobStore
         );
-    }
-
-    @Override
-    protected Predicate<Throwable> suppressedExceptionsFilter() {
-        // In tests that don't send a full response like `testReadBlobWithReadTimeouts`
-        // we'll attempt to close the connection when we close the response input stream (since we didn't receive a full response).
-        // But since the connection is closed already, we get an additional raw "Socket closed" exception
-        // that is added to suppressed exceptions list and tests don't expect that.
-        return t -> t instanceof StorageException;
     }
 
     @Override

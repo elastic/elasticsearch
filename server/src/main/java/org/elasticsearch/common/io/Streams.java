@@ -188,8 +188,15 @@ public abstract class Streams {
      * Reads all bytes from the given {@link InputStream} and closes it afterwards.
      */
     public static BytesReference readFully(InputStream in) throws IOException {
+        return readFully(in, true);
+    }
+
+    /**
+     * Reads all bytes from the given {@link InputStream} and closes it if requested.
+     */
+    public static BytesReference readFully(InputStream in, boolean close) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
-        org.elasticsearch.core.Streams.copy(in, out);
+        org.elasticsearch.core.Streams.copy(in, out, close);
         return out.bytes();
     }
 

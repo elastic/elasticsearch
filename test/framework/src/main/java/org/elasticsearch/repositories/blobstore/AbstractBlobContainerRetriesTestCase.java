@@ -46,7 +46,6 @@ import java.util.OptionalInt;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Predicate;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomFiniteRetryingPurpose;
 import static org.elasticsearch.repositories.blobstore.BlobStoreTestUtil.randomPurpose;
@@ -177,7 +176,7 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
                 readLimit = bytes.length;
                 wrappedStream = inputStream;
             }
-            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream));
+            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream, false));
             logger.info("maxRetries={}, readLimit={}, byteSize={}, bytesRead={}", maxRetries, readLimit, bytes.length, bytesRead.length);
             assertArrayEquals(Arrays.copyOfRange(bytes, 0, readLimit), bytesRead);
             if (readLimit < bytes.length) {
@@ -185,6 +184,13 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
             } else {
                 assertTrue(countDown.isCountedDown());
             }
+        } catch (IOException closeException) {
+            // We get this if partial response was sent because some implementations will attempt to read
+            // the outstanding bytes to attempt to "save" this connection for reuse.
+            assertThat(
+                closeException.getMessage().toLowerCase(Locale.ROOT),
+                containsString("premature end of content-length delimited message body")
+            );
         }
     }
 
@@ -247,7 +253,7 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
                 readLimit = length;
                 wrappedStream = inputStream;
             }
-            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream));
+            final byte[] bytesRead = BytesReference.toBytes(Streams.readFully(wrappedStream, false));
             logger.info(
                 "maxRetries={}, position={}, length={}, readLimit={}, byteSize={}, bytesRead={}",
                 maxRetries,
@@ -263,6 +269,13 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
             } else {
                 assertTrue(countDown.isCountedDown());
             }
+        } catch (IOException closeException) {
+            // We get this if partial response was sent because some implementations will attempt to read
+            // the outstanding bytes to attempt to "save" this connection for reuse.
+            assertThat(
+                closeException.getMessage().toLowerCase(Locale.ROOT),
+                containsString("premature end of content-length delimited message body")
+            );
         }
     }
 
@@ -306,27 +319,40 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
         final int position = randomIntBetween(0, bytes.length - 1);
         final int length = randomIntBetween(1, randomBoolean() ? bytes.length : Integer.MAX_VALUE);
         final AtomicLong meaningfulProgressSize = new AtomicLong(Long.MAX_VALUE);
-        exception = expectThrows(Exception.class, () -> {
-            try (
-                InputStream stream = randomBoolean()
-                    ? blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete")
-                    : blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete", position, length)
-            ) {
+        try (
+            InputStream stream = randomBoolean()
+                ? blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete")
+                : blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete", position, length)
+        ) {
+            exception = expectThrows(Exception.class, () -> {
                 meaningfulProgressSize.set(extractMeaningfulProgressSize(stream));
-                Streams.readFully(stream);
-            }
-        });
-        assertThat(exception, readTimeoutExceptionMatcher());
-        assertThat(
-            exception.getMessage().toLowerCase(Locale.ROOT),
-            anyOf(
-                containsString("read timed out"),
-                containsString("premature end of chunk coded message body: closing chunk expected"),
-                containsString("Read timed out"),
-                containsString("unexpected end of file from server")
-            )
-        );
-        assertExpectedNumberOfSuppressedExceptions(retryContentSizes, meaningfulProgressSize.get(), maxRetries, exception);
+                Streams.readFully(stream, false);
+            });
+            assertThat(exception, readTimeoutExceptionMatcher());
+            assertThat(
+                exception.getMessage().toLowerCase(Locale.ROOT),
+                anyOf(
+                    containsString("read timed out"),
+                    containsString("premature end of chunk coded message body: closing chunk expected"),
+                    containsString("Read timed out"),
+                    containsString("unexpected end of file from server")
+                )
+            );
+            assertExpectedNumberOfSuppressedExceptions(retryContentSizes, meaningfulProgressSize.get(), maxRetries, exception);
+        } catch (IOException closeException) {
+            // We've sent an incomplete response and some implementations will attempt to read the outstanding bytes
+            // when closing the stream to attempt to "save" this connection for reuse.
+            assertThat(
+                closeException.getMessage().toLowerCase(Locale.ROOT),
+                anyOf(
+                    containsString("read timed out"),
+                    containsString("premature end of chunk coded message body: closing chunk expected"),
+                    containsString("Read timed out"),
+                    containsString("unexpected end of file from server"),
+                    containsString("socket closed")
+                )
+            );
+        }
     }
 
     public void testReadBlobWithNoHttpResponse() {
@@ -371,17 +397,26 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
             exchange.close();
         }, bytes));
 
-        final AtomicLong meaningfulProgressSize = new AtomicLong(Long.MAX_VALUE);
-        final Exception exception = expectThrows(Exception.class, () -> {
-            try (
-                InputStream stream = randomBoolean()
-                    ? blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete", 0, 1)
-                    : blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete")
-            ) {
+        try (
+            InputStream stream = randomBoolean()
+                ? blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete", 0, 1)
+                : blobContainer.readBlob(randomFiniteRetryingPurpose(), "read_blob_incomplete")
+        ) {
+            final AtomicLong meaningfulProgressSize = new AtomicLong(Long.MAX_VALUE);
+            final Exception exception = expectThrows(Exception.class, () -> {
                 meaningfulProgressSize.set(extractMeaningfulProgressSize(stream));
-                Streams.readFully(stream);
-            }
-        });
+                Streams.readFully(stream, false);
+            });
+            asserIncompleteResponse(exception, alwaysFlushBody);
+            assertExpectedNumberOfSuppressedExceptions(retryContentSizes, meaningfulProgressSize.get(), maxRetries, exception);
+        } catch (IOException closeException) {
+            // We've sent an incomplete response and some implementations will attempt to read the outstanding bytes
+            // when closing the stream to attempt to "save" this connection for reuse.
+            asserIncompleteResponse(closeException, alwaysFlushBody);
+        }
+    }
+
+    private static void asserIncompleteResponse(Exception exception, boolean expectNoHeaders) {
         assertThat(
             exception.getMessage().toLowerCase(Locale.ROOT),
             anyOf(
@@ -392,14 +427,9 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
                 containsString("premature eof"),
                 containsString("connection prematurely closed during response"),
                 // if we didn't call exchange.getResponseBody().flush() then we might not even have sent the response headers:
-                alwaysFlushBody ? never() : containsString("the target server failed to respond")
+                expectNoHeaders ? never() : containsString("the target server failed to respond")
             )
         );
-        assertExpectedNumberOfSuppressedExceptions(retryContentSizes, meaningfulProgressSize.get(), maxRetries, exception);
-    }
-
-    protected Predicate<Throwable> suppressedExceptionsFilter() {
-        return null;
     }
 
     /**
@@ -411,7 +441,7 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
      * @param maxRetries The configured retry limit
      * @param exception The exception that was thrown
      */
-    private void assertExpectedNumberOfSuppressedExceptions(
+    private static void assertExpectedNumberOfSuppressedExceptions(
         List<Long> sentContentSizes,
         long meaningfulProgressSize,
         int maxRetries,
@@ -426,16 +456,7 @@ public abstract class AbstractBlobContainerRetriesTestCase extends ESTestCase {
         final int maximumSuppressed = Math.min(10, maxRetries + meaningfulProgressRetries);
         final int minimumSuppressed = Math.min(10, maxRetries);
 
-        var filter = suppressedExceptionsFilter();
-        if (filter != null) {
-            var filteredCount = Arrays.stream(exception.getSuppressed()).filter(filter).count();
-            assertThat((int) filteredCount, allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed)));
-        } else {
-            assertThat(
-                exception.getSuppressed().length,
-                allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed))
-            );
-        }
+        assertThat(exception.getSuppressed().length, allOf(greaterThanOrEqualTo(minimumSuppressed), lessThanOrEqualTo(maximumSuppressed)));
     }
 
     private long extractMeaningfulProgressSize(InputStream stream) {

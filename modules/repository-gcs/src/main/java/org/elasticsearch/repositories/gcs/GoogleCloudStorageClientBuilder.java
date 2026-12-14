@@ -13,6 +13,8 @@ import com.google.api.client.googleapis.GoogleUtils;
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.apache.v5.Apache5HttpTransport;
+import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.api.client.util.SecurityUtils;
 import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
@@ -37,6 +39,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -55,6 +58,7 @@ import java.net.URI;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.util.Map;
 
 import javax.net.ssl.SSLContext;
@@ -65,7 +69,65 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public class GoogleCloudStorageClientBuilder {
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageClientBuilder.class);
 
+    private static final FeatureFlag GCP_REPOSITORY_APACHE_HTTP_CLIENT = new FeatureFlag("gcp_repository_apache_http_client");
+
     public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+        return createHttpTransport(gcsClientSettings, GCP_REPOSITORY_APACHE_HTTP_CLIENT.isEnabled());
+    }
+
+    // test only
+    HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings, boolean useApacheClient) throws IOException {
+        if (useApacheClient) {
+            return createApacheHttpTransport(gcsClientSettings);
+        } else {
+            return createJavaNetHttpTransport(gcsClientSettings);
+        }
+    }
+
+    /**
+     * Creates a client that can be used to manage Google Cloud Storage objects. The client is thread-safe.
+     *
+     * @param gcsClientSettings client settings to use, including secure settings
+     * @return a new client storage instance that can be used to manage objects
+     *         (blobs)
+     */
+    public MeteredStorage createClient(
+        HttpTransport httpTransport,
+        GoogleCloudStorageClientSettings gcsClientSettings,
+        GcsRepositoryStatsCollector statsCollector
+    ) {
+        try {
+            final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
+                HttpTransportOptions.newBuilder()
+                    .setConnectTimeout(toTimeout(gcsClientSettings.getConnectTimeout()))
+                    .setReadTimeout(toTimeout(gcsClientSettings.getReadTimeout()))
+                    .setHttpTransportFactory(() -> httpTransport)
+            ) {
+
+                @Override
+                public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
+                    HttpRequestInitializer requestInitializer = super.getHttpRequestInitializer(serviceOptions);
+
+                    return (httpRequest) -> {
+                        if (requestInitializer != null) requestInitializer.initialize(httpRequest);
+                        httpRequest.setResponseInterceptor(GcsRepositoryStatsCollector.METERING_INTERCEPTOR);
+                    };
+                }
+            };
+
+            final StorageOptions storageOptions = createStorageOptions(gcsClientSettings, httpTransportOptions);
+            return new MeteredStorage(storageOptions.getService(), statsCollector);
+        } catch (RuntimeException e) {
+            try {
+                httpTransport.shutdown();
+            } catch (IOException shutdownException) {
+                e.addSuppressed(shutdownException);
+            }
+            throw e;
+        }
+    }
+
+    private HttpTransport createApacheHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
         /*
          * Pin the TLS trust certificates.
          * We manually load the key store from jks instead of using GoogleUtils.getCertificateTrustStore() because that uses a .p12
@@ -135,47 +197,30 @@ public class GoogleCloudStorageClientBuilder {
             : new HttpHost("http", address.getAddress(), address.getHostString(), address.getPort());
     }
 
-    /**
-     * Creates a client that can be used to manage Google Cloud Storage objects. The client is thread-safe.
-     *
-     * @param gcsClientSettings client settings to use, including secure settings
-     * @return a new client storage instance that can be used to manage objects
-     *         (blobs)
-     */
-    public MeteredStorage createClient(
-        HttpTransport httpTransport,
-        GoogleCloudStorageClientSettings gcsClientSettings,
-        GcsRepositoryStatsCollector statsCollector
-    ) {
+    private HttpTransport createJavaNetHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+        final NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
+        // requires java.lang.RuntimePermission "setFactory"
+        // Pin the TLS trust certificates.
+        // We manually load the key store from jks instead of using GoogleUtils.getCertificateTrustStore() because that uses a .p12
+        // store format not compatible with FIPS mode.
+        final HttpTransport httpTransport;
         try {
-            final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
-                HttpTransportOptions.newBuilder()
-                    .setConnectTimeout(toTimeout(gcsClientSettings.getConnectTimeout()))
-                    .setReadTimeout(toTimeout(gcsClientSettings.getReadTimeout()))
-                    .setHttpTransportFactory(() -> httpTransport)
-            ) {
-
-                @Override
-                public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
-                    HttpRequestInitializer requestInitializer = super.getHttpRequestInitializer(serviceOptions);
-
-                    return (httpRequest) -> {
-                        if (requestInitializer != null) requestInitializer.initialize(httpRequest);
-                        httpRequest.setResponseInterceptor(GcsRepositoryStatsCollector.METERING_INTERCEPTOR);
-                    };
-                }
-            };
-
-            final StorageOptions storageOptions = createStorageOptions(gcsClientSettings, httpTransportOptions);
-            return new MeteredStorage(storageOptions.getService(), statsCollector);
-        } catch (RuntimeException e) {
-            try {
-                httpTransport.shutdown();
-            } catch (IOException shutdownException) {
-                e.addSuppressed(shutdownException);
+            final KeyStore certTrustStore = SecurityUtils.getJavaKeyStore();
+            try (InputStream keyStoreStream = GoogleUtils.class.getResourceAsStream("google.jks")) {
+                SecurityUtils.loadKeyStore(certTrustStore, keyStoreStream, "notasecret");
             }
+            builder.trustCertificates(certTrustStore);
+            Proxy proxy = gcsClientSettings.getProxy();
+            if (proxy != null) {
+                builder.setProxy(proxy);
+            }
+            httpTransport = builder.build();
+        } catch (RuntimeException | IOException e) {
             throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
+        return httpTransport;
     }
 
     /**

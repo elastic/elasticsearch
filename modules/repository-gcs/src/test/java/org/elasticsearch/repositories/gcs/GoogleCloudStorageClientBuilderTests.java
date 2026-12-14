@@ -10,6 +10,7 @@
 package org.elasticsearch.repositories.gcs;
 
 import com.google.api.client.http.apache.v5.Apache5HttpTransport;
+import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.StorageException;
@@ -55,6 +56,14 @@ import static org.hamcrest.Matchers.instanceOf;
 @SuppressForbidden(reason = "use a http server")
 public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
     public void testClientConstruction() throws Exception {
+        testClientConstruction(true);
+    }
+
+    public void testLegacyClientConstruction() throws Exception {
+        testClientConstruction(false);
+    }
+
+    private void testClientConstruction(boolean useApacheClient) throws Exception {
         final String clientName = randomAlphaOfLength(randomIntBetween(1, 10)).toLowerCase(Locale.ROOT);
         final TimeValue connectTimeValue = randomTimeout();
         final TimeValue readTimeValue = randomTimeout();
@@ -93,8 +102,12 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
 
         var builder = new GoogleCloudStorageClientBuilder();
 
-        var transport = builder.createHttpTransport(clientSettings);
-        assertThat(transport, instanceOf(Apache5HttpTransport.class));
+        var transport = builder.createHttpTransport(clientSettings, useApacheClient);
+        if (useApacheClient) {
+            assertThat(transport, instanceOf(Apache5HttpTransport.class));
+        } else {
+            assertThat(transport, instanceOf(NetHttpTransport.class));
+        }
 
         var storage = builder.createClient(transport, clientSettings, new GcsRepositoryStatsCollector());
 

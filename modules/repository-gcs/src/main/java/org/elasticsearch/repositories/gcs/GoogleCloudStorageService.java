@@ -79,9 +79,4 @@ public class GoogleCloudStorageService {
     void closeRepositoryClients(@Nullable final ProjectId projectId, String repositoryName) {
         clientsManager.closeRepositoryClients(projectId, repositoryName);
     }
-
-    // package-private for tests
-    GoogleCloudStorageClientsManager getClientsManager() {
-        return clientsManager;
-    }
 }

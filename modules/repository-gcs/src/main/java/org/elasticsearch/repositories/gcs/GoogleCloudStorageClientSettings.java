@@ -356,9 +356,9 @@ public class GoogleCloudStorageClientSettings {
      * Loads the service account file corresponding to a given client name. If no
      * file is defined for the client, a {@code null} credential is returned.
      * <p>
-     * The returned credentials carry the SDK default HTTP transport. {@link GoogleCloudStorageService} replaces it with the
-     * client's own transport (trust store, proxy and connection pool) when it builds the storage client, so that access token
-     * refreshes share the same configuration as the storage requests.
+     * Note that returned credentials are configured with the SDK default HTTP transport.
+     * We override the transport later when we have access to it in {@link GoogleCloudStorageClientBuilder#createClient}.
+     * This is important since credential refresh should use the same proxy as "normal" requests.
      *
      * @param settings
      *            the {@link Settings}

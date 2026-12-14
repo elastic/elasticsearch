@@ -280,8 +280,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
             attachmentMetrics.get().recordRawBytesReceived(rawBytes);
         }
         checkMaxAttachmentFieldSize(rawBytes);
-        // a byte[] value is used as is, a base64 string is decoded. The JDK first copies the string into a temporary byte[] of its length;
-        // that is deliberately not charged, it is short-lived and smaller than the peaks charged later while the text is extracted.
+        // a byte[] value is used as is; a base64 string is decoded and charged accordingly
         final long decodedBytes = fieldValue instanceof String base64 ? base64DecodedLength(base64) : 0;
         reservation.charge(decodedBytes);
         byte[] input = asBytes(field, fieldValue);

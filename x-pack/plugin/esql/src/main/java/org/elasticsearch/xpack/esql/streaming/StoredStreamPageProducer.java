@@ -442,6 +442,6 @@ public class StoredStreamPageProducer {
         Exception error,
         boolean complete
     ) {
-        return new StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null, complete);
+        return new StreamFooter(status, tookMillis, partial, metadata.warnings(), null, null, error, null, complete, 0L);
     }
 }

@@ -166,7 +166,7 @@ public class PageStreamPublisher implements Flow.Publisher<Page> {
     }
 
     public void completeWithFooter(long tookMillis, List<String> warnings, boolean isPartial) {
-        completeWithFooter(new StreamFooter(200, tookMillis, isPartial, warnings, null, null, null, null, true));
+        completeWithFooter(new StreamFooter(200, tookMillis, isPartial, warnings, null, null, null, null, true, 0L));
     }
 
     public synchronized StreamFooter footer() {

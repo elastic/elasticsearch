@@ -29,11 +29,17 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
 
     private final StreamListenerSubscriber streamSubscriber;
     private final boolean dropNullColumns;
+    private final boolean unlimitedResults;
 
     EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns) {
+        this(source, streamListener, dropNullColumns, false);
+    }
+
+    EsqlStreamQueryRequest(EsqlQueryRequest source, EsqlStreamListener streamListener, boolean dropNullColumns, boolean unlimitedResults) {
         super(source);
         this.streamSubscriber = new StreamListenerSubscriber(streamListener);
         this.dropNullColumns = dropNullColumns;
+        this.unlimitedResults = unlimitedResults;
     }
 
     public StreamListenerSubscriber streamSubscriber() {
@@ -42,6 +48,15 @@ public class EsqlStreamQueryRequest extends EsqlQueryRequest {
 
     public boolean dropNullColumns() {
         return dropNullColumns;
+    }
+
+    /**
+     * Whether the stream keeps no pages ({@code store} {@code none}), so the rows go to the client as they are produced and the
+     * stream's own {@code max_rows} and {@code max_bytes} are the only bounds on them.
+     */
+    @Override
+    public boolean unlimitedResults() {
+        return unlimitedResults;
     }
 
     @Override

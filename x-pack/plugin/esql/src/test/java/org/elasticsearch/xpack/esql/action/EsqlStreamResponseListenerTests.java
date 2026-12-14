@@ -538,17 +538,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Subscribed s = subscribe(simpleColumns(), null);
 
         // Build a minimal profile stub: a ChunkedToXContent that renders {"profile":{"k":"v"}}.
-        StreamFooter footer = new StreamFooter(
-            200,
-            10L,
-            false,
-            List.of(),
-            null,
-            null,
-            null,
-            params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator(),
-            true
-        );
+        StreamFooter footer = new StreamFooter(200, 10L, false, List.of(), null, null, null, params -> List.<ToXContent>of((b, p) -> b.startObject("profile").field("k", "v").endObject()).iterator(), true, 0L);
 
         // The response is only sent once the footer arrives, so complete the publisher first and then drain.
         s.producer().finish();
@@ -579,22 +569,22 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         // Build a profile stub that produces many small chunks.
         final int chunkCount = 100;
         StreamFooter footer = new StreamFooter(200, 0L, false, List.of(), null, null, null, params -> new Iterator<ToXContent>() {
-            private int remaining = chunkCount;
+                    private int remaining = chunkCount;
 
-            @Override
-            public boolean hasNext() {
-                return remaining > 0;
-            }
+                    @Override
+                    public boolean hasNext() {
+                        return remaining > 0;
+                    }
 
-            @Override
-            public ToXContent next() {
-                if (remaining-- <= 0) {
-                    throw new java.util.NoSuchElementException();
-                }
-                final int idx = chunkCount - remaining;
-                return (b, p) -> b.field("f" + idx, idx);
-            }
-        }, true);
+                    @Override
+                    public ToXContent next() {
+                        if (remaining-- <= 0) {
+                            throw new java.util.NoSuchElementException();
+                        }
+                        final int idx = chunkCount - remaining;
+                        return (b, p) -> b.field("f" + idx, idx);
+                    }
+                }, true, 0L);
 
         Subscribed s = subscribe(simpleColumns(), null);
         // The response is only sent once the footer arrives, so complete the publisher first.
@@ -741,6 +731,24 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertErrorLine(errorPart, 500, "runtime_exception", "compute failed", 1);
         assertTrue("error part should be the last part", errorPart.isLastPart());
+    }
+
+    /**
+     * The last line of a failed stream reports the peak memory of the query, without the other stats.
+     */
+    public void testFailStreamReportsThePeakMemory() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "first"));
+        encodeBodyPart(pagePart);
+        RuntimeException failure = new RuntimeException("compute failed");
+        long peakMemoryBytes = randomLongBetween(1, Integer.MAX_VALUE);
+        StreamFooter footer = new StreamFooter(500, 1, false, List.of(), null, null, failure, null, false, peakMemoryBytes);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(failure, footer));
+
+        Map<String, Object> line = decodeLine(errorPart);
+        assertThat(line, hasKey("error"));
+        assertThat(((Number) line.get("search_peak_memory_bytes")).longValue(), equalTo(peakMemoryBytes));
+        assertThat(line, not(hasKey("documents_found")));
     }
 
     public void testFailStreamMidStreamReportsTheRowsAlreadyWritten() throws IOException {
@@ -1320,7 +1328,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     public void testFailStreamBeforeFirstPageUsesTransportFooter() throws IOException {
         Subscribed s = subscribe(simpleColumns(), null);
         ElasticsearchStatusException e = new ElasticsearchStatusException("too many", RestStatus.TOO_MANY_REQUESTS);
-        s.publisher().failStream(e, new StreamFooter(429, 17L, false, List.of("w1"), null, null, e, null, false));
+        s.publisher().failStream(e, new StreamFooter(429, 17L, false, List.of("w1"), null, null, e, null, false, 0L));
         RestResponse response = s.response();
         assertThat(response.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
         Map<String, Object> line = decodeLine(response.chunkedContent());
@@ -1363,7 +1371,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         Subscribed s = subscribe(simpleColumns(), null);
         s.producer().finish();
-        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, clusters, null, null, true));
+        s.publisher().completeWithFooter(new StreamFooter(200, 50L, false, List.of(), null, clusters, null, null, true, 0L));
         ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
         encodeBodyPart(columnsPart);
 
@@ -1869,7 +1877,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         EsqlStreamResponseListener listener = newResponseListener(channel);
 
         RuntimeException cause = new RuntimeException("injected");
-        StreamFooter footer = new StreamFooter(500, 12345L, false, List.of("warning from sub-plan"), null, null, cause, null, false);
+        StreamFooter footer = new StreamFooter(500, 12345L, false, List.of("warning from sub-plan"), null, null, cause, null, false, 0L);
         listener.onError(footer, new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
         listener.onFailure(new ElasticsearchStatusException("other", RestStatus.BAD_REQUEST));
 
@@ -2004,7 +2012,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     public void testStoredStreamWithoutRowsReportsTheFirstRowAsNextOffset() throws IOException {
         Subscribed s = subscribeStored(StreamOptions.NONE, 7);
         s.producer().finish();
-        s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, false));
+        s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, false, 0L));
         ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
         decodeLine(columnsPart);
         Map<String, Object> footer = decodeLine(nextPart(columnsPart, () -> {}));
@@ -2042,7 +2050,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         decodeRows(pagePart);
         ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
             s.producer().finish();
-            s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, complete));
+            s.publisher().completeWithFooter(new StreamFooter(200, 5L, false, List.of(), null, null, null, null, complete, 0L));
         });
         assertThat(decodeLine(footerPart).get("complete"), equalTo(complete));
         s.response().close();

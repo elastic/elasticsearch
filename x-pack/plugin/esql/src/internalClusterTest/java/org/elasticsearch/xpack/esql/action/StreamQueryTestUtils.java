@@ -137,7 +137,11 @@ public final class StreamQueryTestUtils {
                 listener.onError(footer, throwable);
             }
         };
-        queryClient.execute(EsqlStreamQueryAction.INSTANCE, new EsqlStreamQueryRequest(queryRequest, streamListener, false), listener);
+        queryClient.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(queryRequest, streamListener, false, options.store() == StreamOptions.Store.NONE),
+            listener
+        );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             return drain(response);
         }

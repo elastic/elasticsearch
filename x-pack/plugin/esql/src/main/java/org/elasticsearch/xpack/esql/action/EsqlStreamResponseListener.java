@@ -327,17 +327,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
         LongSupplier took = tookMillis;
-        StreamFooter footer = new StreamFooter(
-            RestStatus.OK.getStatus(),
-            took != null ? took.getAsLong() : (nanoTime.getAsLong() - startNanos) / 1_000_000L,
-            isPartial.getAsBoolean(),
-            storedRead ? List.copyOf(completedWarnings.get()) : queryWarnings(),
-            null,
-            null,
-            null,
-            null,
-            false
-        );
+        StreamFooter footer = new StreamFooter(RestStatus.OK.getStatus(), took != null ? took.getAsLong() : (nanoTime.getAsLong() - startNanos) / 1_000_000L, isPartial.getAsBoolean(), storedRead ? List.copyOf(completedWarnings.get()) : queryWarnings(), null, null, null, null, false, 0L);
         return new NdjsonFooterBodyPart(footer, false);
     }
 
@@ -389,17 +379,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     private StreamFooter fallbackFailureFooter(Exception e) {
         long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
-        return new StreamFooter(
-            ExceptionsHelper.status(e).getStatus(),
-            elapsedMillis,
-            isPartial.getAsBoolean(),
-            queryWarnings(),
-            null,
-            null,
-            e,
-            null,
-            false
-        );
+        return new StreamFooter(ExceptionsHelper.status(e).getStatus(), elapsedMillis, isPartial.getAsBoolean(), queryWarnings(), null, null, e, null, false, 0L);
     }
 
     /**
@@ -433,7 +413,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             footer.clusters(),
             e,
             footer.profile(),
-            false
+            false,
+            footer.failedPeakMemoryBytes()
         );
     }
 
@@ -995,6 +976,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                             b.field("search_load_nanos", ci.searchLoad().loadNanos());
                             b.field("search_cpu_nanos", ci.searchLoad().cpuNanos());
                             b.field("search_waiting_nanos", ci.searchLoad().waitingNanos());
+                            b.field("search_peak_memory_bytes", ci.peakMemoryBytes());
+                        } else if (footer.failedPeakMemoryBytes() > 0) {
+                            // a failed query reports no stats, but how much memory it held
+                            b.field("search_peak_memory_bytes", footer.failedPeakMemoryBytes());
                         }
                         if (footer.clusters() != null) {
                             b.field("_clusters");

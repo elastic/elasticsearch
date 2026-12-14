@@ -17,7 +17,6 @@ import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.logging.Logger;
-import org.gradle.api.logging.Logging;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
@@ -46,7 +45,7 @@ import java.util.Set;
  *       {@link SmartRetryExtension#getPruneIndividualTests()}</li>
  *   <li>Runs everything else normally</li>
  * </ul>
- * If no history file exists, or it is too large to load, all tests run normally.
+ * If no history file exists, all tests run normally.
  */
 public abstract class InternalTestRerunPlugin implements Plugin<Project> {
 
@@ -184,20 +183,14 @@ public abstract class InternalTestRerunPlugin implements Plugin<Project> {
 
         public RetryTestsBuildService() {
             File failedTestsJsonFile = new File(getParameters().getInfoPath().getAsFile().get(), FAILED_TEST_HISTORY_FILENAME);
-            // A retry must never test less than the first attempt did, so a history that is too large to load is ignored and
-            // every test runs, rather than failing the whole build.
-            if (failedTestsJsonFile.exists() && failedTestsJsonFile.length() > MAX_JSON_FILE_SIZE) {
-                Logging.getLogger(InternalTestRerunPlugin.class)
-                    .warn(
-                        "Smart retry: Failed test history file too large: {} bytes (max: {} bytes), running all tests",
-                        failedTestsJsonFile.length(),
-                        MAX_JSON_FILE_SIZE
+            if (failedTestsJsonFile.exists()) {
+                long fileSize = failedTestsJsonFile.length();
+                if (fileSize > MAX_JSON_FILE_SIZE) {
+                    throw new RuntimeException(
+                        String.format("Failed test history file too large: %d bytes (max: %d bytes)", fileSize, MAX_JSON_FILE_SIZE)
                     );
-                this.report = null;
-                this.successfulTasks = Set.of();
-                this.successfulSuites = Map.of();
-                this.successfulTests = Map.of();
-            } else if (failedTestsJsonFile.exists()) {
+                }
+
                 try {
                     ObjectMapper objectMapper = new ObjectMapper();
                     objectMapper.configure(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES, true);

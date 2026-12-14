@@ -477,6 +477,44 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
             .addEnrichPolicy(Enrich.Mode.COORDINATOR, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
     }
 
+    /**
+     * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
+     */
+    public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+              | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """));
+        assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
+    }
+
+    /**
+     * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
+     * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
+     */
+    public void testFullTextAfterLimitWithUnionAllInInSubquery() {
+        var err = error(fullTextAnalyzer().query("""
+            FROM test
+            | LIMIT 5
+            | WHERE id IN (FROM test, (FROM test) | KEEP id)
+            | WHERE match(title, "Meditation")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
+        assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        var err = error(analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
     public void testFullTextInStatsFilterAfterFork() {
         String fork = "FROM test | FORK (WHERE id > 0) (WHERE id > 1) | STATS c = COUNT(*) WHERE ";
         for (String ftf : List.of("kql(\"title: Meditation\")", "qstr(\"title: Meditation\")")) {
@@ -1375,17 +1413,25 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("5:3: ENRICH with remote policy can't be executed after [STATS c = COUNT(*) BY languages]@2:3"));
     }
 
-    public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
-        String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
-            EQL eql_test "process where true"
-            | EVAL language_code = TO_INT(pid / 100)
-            | WHERE language_code IN (FROM test,remote:test | KEEP languages)
+    /**
+     * A remote index in the query a LOOKUP JOIN reads its rows from makes the join remote, in an IN subquery as in the main query,
+     * so the join can't follow STATS.
+     */
+    public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
+        String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
+        assertThat(error(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test,remote:test | STATS c = COUNT(*) BY languages | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP languages)
+            """)), containsString(expected));
+        assertThat(error(testAnalyzer.query("""
+            FROM test,remote:test
+            | WHERE languages IN (FROM test | KEEP languages)
+            | STATS c = COUNT(*) BY languages
+            | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
-            """));
-        assertThat(
-            err,
-            containsString("4:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
-        );
+            """)), containsString(expected));
     }
 
     private TestAnalyzer eqlAnalyzer() {

@@ -102,6 +102,8 @@ FROM vpc_flow_text
 
 All-digit folder names are inferred as numbers, so an account ID with a leading zero is stored without it. Filter on the inferred integer. See [Limitations](#known-limits).
 
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To keep the leading zero, declare the column as `keyword` with [`partition_types`](esql-data-federation-dataset-settings.md#partition-types).
+
 ## CloudTrail [cloudtrail]
 
 Convert native CloudTrail files before you register this dataset. Default [CloudTrail trail files](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html) are gzip JSON documents of the form `{"Records": [ {...}, ... ]}`. That is not [NDJSON](esql-data-federation-file-formats.md). {{esql}} Data Federation does not unwrap `Records`. After you have one JSON event per line (no `Records` wrapper), gzipped, use the example below. Point `resource` at the converted objects, not at the original trail files. Bind [`eventTime`](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html) and include lag: the folder date is still the [delivery date](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-examples.html).
@@ -206,7 +208,8 @@ For heap and cores once the files are listed, refer to [Amazon S3 sizing](esql-d
 ## Limitations [known-limits]
 
 - Lag keeps the next day or hour folder in full. On a daily gzip layout, a one-day window can list roughly twice the in-window bytes. On an hourly layout, 20-minute lag adds one folder. {{es}} does not auto-narrow that folder from `@timestamp`. A `_file.name` LIKE can drop files whose names fall on the next calendar day while still containing in-window rows. See [Account for delivery lag](#delivery-lag).
-- Account IDs lose leading zeros. All-digit folder names are inferred as integers, so `AWSLogs/012345678901/...` becomes `account` / `aws-account-id` = `12345678901`. Declaring that partition column as `keyword` is rejected because partition columns are path-derived. Filter on the inferred integer so pruning still runs. After that filter, format a 12-digit string if you need the padded ID for display or a join. Declaring a type or format for a partition column is not supported.
+- Account IDs lose leading zeros. All-digit folder names are inferred as integers, so `AWSLogs/012345678901/...` becomes `account` / `aws-account-id` = `12345678901`. Filter on the inferred integer so pruning still runs.
+- {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` To keep the ID as written, set [`partition_types`](esql-data-federation-dataset-settings.md#partition-types) to `aws-account-id:keyword` for the Hive layout or `account:keyword` for the `{account}` layouts, then filter on it as a string. Pruning still runs. Declare it in `partition_types`, not in `mappings`, which rejects partition columns.
 - `_file.*` LIKE does not prune `max_listed_objects`. It does drop non-matching files before `max_discovered_files`.
 - A wraparound such as `hour >= 22 OR hour <= 1` does not narrow the listing. For the rest of the listing-cost table, refer to [Filters that narrow the listing](esql-data-federation-querying.md#filters-that-narrow-the-listing).
 - {applies_to}`stack: preview =9.6` An OR of partition equalities does not narrow the listing. Rewrite it as `IN`.

@@ -48,7 +48,7 @@ public class SearchRecoveryTimeoutCalculationService {
     /// When true, drain-path search recovery warming timeouts may use the shard warming info fetched from the shutting-down source node.
     public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING = Setting.boolSetting(
         SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_source_warming_info.enabled",
-        false,
+        true,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );

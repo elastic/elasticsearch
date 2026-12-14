@@ -105,7 +105,7 @@ If you’re unsure which to use, you can use a [multi-field](/reference/elastics
 The following parameters are accepted by numeric types:
 
 [`coerce`](/reference/elasticsearch/mapping-reference/coerce.md)
-:   Try to convert strings to numbers and truncate fractions for integers. Accepts `true` (default) and `false`. Not applicable for `unsigned_long`. Note that this cannot be set if the `script` parameter is used.
+:   Try to convert strings to numbers and truncate fractions for integers. Accepts `true` (default) and `false`. When `true`, an empty string is indexed as a missing value, or as the `null_value` if one is set. Not applicable for `unsigned_long`. Note that this cannot be set if the `script` parameter is used.
 
 [`doc_values`](/reference/elasticsearch/mapping-reference/doc-values.md)
 :   Should the field be stored on disk in a column-stride fashion, so that it can later be used for sorting, aggregations, or scripting? Accepts `true` (default) or `false`.
@@ -223,7 +223,7 @@ This can lead to unexpected results with [range queries](/reference/query-langua
 
 ## Synthetic `_source` [numeric-synthetic-source]
 
-All numeric fields support [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source) in their default configuration. Synthetic `_source` cannot be used together with [`copy_to`](/reference/elasticsearch/mapping-reference/copy-to.md), or with [`doc_values`](/reference/elasticsearch/mapping-reference/doc-values.md) disabled.
+All numeric fields support [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source) in their default configuration. If a numeric field uses [`copy_to`](/reference/elasticsearch/mapping-reference/copy-to.md) or has [`doc_values`](/reference/elasticsearch/mapping-reference/doc-values.md) disabled, Elasticsearch stores the original value and returns it as is, instead of rebuilding it from doc values. For more information, refer to [Supported fields](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-fields).
 
 Synthetic source may sort numeric field values. For example:
 

@@ -256,9 +256,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = newSink(crankyFactory.breaker());
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
+        var crankySink = newSink(breaker);
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
         int written = 0;
         boolean tripped = false;
         for (int i = 0; i < 1000; i++) {
@@ -273,9 +273,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
             client.answer(CREATED);
             written += actions;
         }
-        assertTrue(tripped);
+        assertTrue("cranky breaker did not trip", tripped);
         assertThat(client.bulks, empty());
-        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 

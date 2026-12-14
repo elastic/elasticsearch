@@ -42,6 +42,65 @@ public class HivePartitionDetectorTests extends ESTestCase {
         assertEquals(1, file1Partitions.get("month"));
     }
 
+    /** A declared type replaces inference for its column only: the account keeps its leading zero, the year stays a number. */
+    public void testDeclaredTypeReplacesInference() {
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/aws-account-id=012345678901/year=2024/a.parquet"),
+            entry("s3://bucket/logs/aws-account-id=123456789012/year=2025/b.parquet")
+        );
+
+        PartitionMetadata result = HivePartitionDetector.of(Map.of("aws-account-id", DataType.KEYWORD)).detect(files, WarningSinks.FAILING);
+
+        assertEquals(Map.of("aws-account-id", DataType.KEYWORD, "year", DataType.INTEGER), result.partitionColumns());
+        assertEquals("012345678901", result.getValue(0, "aws-account-id"));
+        assertEquals(2024, result.getValue(0, "year"));
+        assertSame(HivePartitionDetector.INSTANCE, HivePartitionDetector.of(Map.of()));
+    }
+
+    /** A folder its declared type cannot hold reads null, like the NULL partition, but says so once per column. */
+    public void testValueThatDoesNotFitItsDeclaredTypeIsNullWithANotice() {
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/data/year=2024/n=1/a.parquet"),
+            entry("s3://bucket/data/year=unknown/n=1.5/b.parquet"),
+            entry("s3://bucket/data/year=n%2Fa/n=-1/c.parquet"),
+            entry("s3://bucket/data/year=__HIVE_DEFAULT_PARTITION__/n=2/d.parquet")
+        );
+        List<String> notices = new ArrayList<>();
+
+        PartitionMetadata result = HivePartitionDetector.of(Map.of("year", DataType.INTEGER, "n", DataType.LONG))
+            .detect(files, notices::add);
+
+        assertEquals(Map.of("year", DataType.INTEGER, "n", DataType.LONG), result.partitionColumns());
+        assertEquals(Arrays.asList(2024, null, null, null), column(result, "year", files.size()));
+        assertEquals(Arrays.asList(1L, null, -1L, 2L), column(result, "n", files.size()));
+        assertEquals(
+            List.of(
+                "partition column [year] is declared [integer] in [partition_types] but folder values such as [unknown] do not fit it; "
+                    + "they read as null",
+                "partition column [n] is declared [long] in [partition_types] but folder values such as [1.5] do not fit it; "
+                    + "they read as null"
+            ),
+            notices
+        );
+    }
+
+    /** What inference would not have typed as a declarable type does not cast to it either. */
+    public void testCastValueRejectsWhatItsTypeCannotHold() {
+        expectThrows(RuntimeException.class, () -> HivePartitionDetector.castValue("NaN", DataType.DOUBLE));
+        expectThrows(RuntimeException.class, () -> HivePartitionDetector.castValue("Infinity", DataType.DOUBLE));
+        expectThrows(RuntimeException.class, () -> HivePartitionDetector.castValue("2.0", DataType.INTEGER));
+        expectThrows(RuntimeException.class, () -> HivePartitionDetector.castValue("yes", DataType.BOOLEAN));
+        assertEquals(1.1, HivePartitionDetector.castValue("1.10", DataType.DOUBLE));
+    }
+
+    private static List<Object> column(PartitionMetadata result, String column, int files) {
+        List<Object> values = new ArrayList<>();
+        for (int i = 0; i < files; i++) {
+            values.add(result.getValue(i, column));
+        }
+        return values;
+    }
+
     public void testTypeInferenceInteger() {
         assertEquals(DataType.INTEGER, HivePartitionDetector.inferType(List.of("1", "2", "42")));
     }

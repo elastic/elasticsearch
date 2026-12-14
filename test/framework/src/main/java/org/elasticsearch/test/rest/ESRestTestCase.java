@@ -295,10 +295,24 @@ public abstract class ESRestTestCase extends ESTestCase {
     static boolean clusterUnavailable;
 
     /**
+     * Whether {@code test-clusters} is on the classpath. It is missing in Gradle-based tests.
+     */
+    private static final boolean TEST_CLUSTERS_AVAILABLE = isTestClustersAvailable();
+
+    /**
      * The clusters this suite runs against, gathered from its {@code @ClassRule} fields before any test runs. Used by
      * {@link #clusterDeadRule} to check whether a node has died after a test failure.
      */
-    static List<ElasticsearchCluster> testClusters = List.of();
+    static List<?> testClusters = List.of();
+
+    private static boolean isTestClustersAvailable() {
+        try {
+            Class.forName("org.elasticsearch.test.cluster.ElasticsearchCluster", false, ESRestTestCase.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
 
     /**
      * Gathers the suite's {@link ElasticsearchCluster} instances so {@link #clusterDeadRule} can check them for dead nodes.
@@ -307,7 +321,7 @@ public abstract class ESRestTestCase extends ESTestCase {
     public static final TestRule gatherClustersRule = (base, description) -> new Statement() {
         @Override
         public void evaluate() throws Throwable {
-            testClusters = gatherClusters(description.getTestClass());
+            testClusters = TEST_CLUSTERS_AVAILABLE ? gatherClusters(description.getTestClass()) : List.of();
             try {
                 base.evaluate();
             } finally {
@@ -508,9 +522,9 @@ public abstract class ESRestTestCase extends ESTestCase {
                 throw e;
             } catch (Throwable originalFailure) {
                 // check the node processes first, since a dead node gives a far more precise diagnosis than a failed request
-                for (ElasticsearchCluster cluster : testClusters) {
+                for (Object cluster : testClusters) {
                     try {
-                        cluster.checkHealth();
+                        ((ElasticsearchCluster) cluster).checkHealth();
                     } catch (IOException e) {
                         throw markClusterUnavailable(e, originalFailure);
                     }
@@ -3137,6 +3151,8 @@ public abstract class ESRestTestCase extends ESTestCase {
             .entry("inference_resolution", instanceOf(Map.class))
             .entry("analysis", instanceOf(Map.class))
             .entry("planning_cpu_nanos", IntOrLongMatcher.isIntOrLong())
+            .entry("split_discovery_nanos", IntOrLongMatcher.isIntOrLong())
+            .entry("split_discovery_cpu_nanos", IntOrLongMatcher.isIntOrLong())
             .entry("field_caps_calls", instanceOf(Integer.class))
             .entry("unmapped_fields", instanceOf(String.class))
             .entry("drivers", instanceOf(List.class))
@@ -3172,6 +3188,28 @@ public abstract class ESRestTestCase extends ESTestCase {
         boolean includeDriverNanos,
         boolean includeSearchLoad
     ) {
+        return getResultMatcher(
+            includePartial,
+            includeDocumentsFound,
+            includeTimestamps,
+            includeRollupMetrics,
+            includeReadCpuNanos,
+            includeDriverNanos,
+            includeSearchLoad,
+            false
+        );
+    }
+
+    protected static MapMatcher getResultMatcher(
+        boolean includePartial,
+        boolean includeDocumentsFound,
+        boolean includeTimestamps,
+        boolean includeRollupMetrics,
+        boolean includeReadCpuNanos,
+        boolean includeDriverNanos,
+        boolean includeSearchLoad,
+        boolean includeSearchPeakMemory
+    ) {
         MapMatcher mapMatcher = matchesMap();
         if (includeDocumentsFound) {
             // Older versions may not return documents_found and values_loaded.
@@ -3198,6 +3236,10 @@ public abstract class ESRestTestCase extends ESTestCase {
                 mapMatcher = mapMatcher.entry("search_load_nanos", IntOrLongMatcher.isIntOrLong());
                 mapMatcher = mapMatcher.entry("search_cpu_nanos", IntOrLongMatcher.isIntOrLong());
                 mapMatcher = mapMatcher.entry("search_waiting_nanos", IntOrLongMatcher.isIntOrLong());
+            }
+            if (includeSearchPeakMemory) {
+                // Added with the search_peak_memory TV. Older nodes don't emit it.
+                mapMatcher = mapMatcher.entry("search_peak_memory_bytes", IntOrLongMatcher.isIntOrLong());
             }
         }
         if (includeTimestamps) {
@@ -3241,7 +3283,8 @@ public abstract class ESRestTestCase extends ESTestCase {
             result.containsKey("rows_emitted"),
             result.containsKey("read_cpu_nanos"),
             result.containsKey("driver_nanos"),
-            result.containsKey("search_load_nanos")
+            result.containsKey("search_load_nanos"),
+            result.containsKey("search_peak_memory_bytes")
         );
     }
 

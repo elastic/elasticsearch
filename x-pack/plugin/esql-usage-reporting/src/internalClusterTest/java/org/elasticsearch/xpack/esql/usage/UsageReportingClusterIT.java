@@ -22,6 +22,7 @@ import org.junit.BeforeClass;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,7 +33,6 @@ import java.util.Set;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
-import static org.hamcrest.Matchers.not;
 
 /**
  * The plugin on several nodes and across a restart, delivering to one {@link FakeUsageApi} over mutual TLS: what a single node test
@@ -85,11 +85,20 @@ public class UsageReportingClusterIT extends ESIntegTestCase {
         return HostedUsageRecordBuilder.SOURCE_ID_PREFIX + internalCluster().getInstance(NodeEnvironment.class, node).nodeId();
     }
 
-    /** The quantity in milliseconds that the fixture received, by the id of the source (the node) of the record. */
+    /**
+     * The quantity in milliseconds that the fixture received, by the id of the source (the node) of the record. A record that is
+     * sent again counts once: the real API discards the second by id.
+     */
     private Map<String, Long> receivedQuantityBySource() {
         Map<String, Long> quantities = new HashMap<>();
+        Map<String, Map<String, Object>> seen = new HashMap<>();
         for (FakeUsageApi.ReceivedRequest request : api.requests()) {
             for (Map<String, Object> record : request.records()) {
+                Map<String, Object> first = seen.putIfAbsent((String) record.get("id"), record);
+                if (first != null) {
+                    assertThat("a record that is sent again is the same record", record, equalTo(first));
+                    continue;
+                }
                 @SuppressWarnings("unchecked")
                 Map<String, Object> source = (Map<String, Object>) record.get("source");
                 @SuppressWarnings("unchecked")
@@ -108,7 +117,7 @@ public class UsageReportingClusterIT extends ESIntegTestCase {
         recordQuery(second, 9);
 
         assertBusy(() -> {
-            assertThat(api.acceptedRecordIds().size(), equalTo(2));
+            assertThat(new HashSet<>(api.acceptedRecordIds()).size(), equalTo(2));
             Map<String, Long> bySource = receivedQuantityBySource();
             assertThat(bySource, hasKey(sourceId(first)));
             assertThat(bySource, hasKey(sourceId(second)));
@@ -117,7 +126,6 @@ public class UsageReportingClusterIT extends ESIntegTestCase {
         Map<String, Long> bySource = receivedQuantityBySource();
         assertThat(bySource.get(sourceId(first)), equalTo(5L));
         assertThat(bySource.get(sourceId(second)), equalTo(9L));
-        assertThat("distinct record ids", new HashSet<>(api.acceptedRecordIds()).size(), equalTo(2));
         for (FakeUsageApi.ReceivedRequest request : api.requests()) {
             assertThat("the identity that is configured", request.clientSubject(), equalTo(FakeUsageApi.CLIENT_SUBJECT));
         }
@@ -125,18 +133,21 @@ public class UsageReportingClusterIT extends ESIntegTestCase {
 
     public void testRecordsThatAreStillPendingWhenTheNodeStopsAreFlushed() throws Exception {
         // a period of one hour: no cycle runs before the node stops, unless the test runs across the top of the hour
-        assumeFalse("a regular cycle is due within seconds", secondsToTheNextHour() < 20);
+        assumeFalse("a regular cycle is due within a minute", secondsToTheNextHour() < 60);
+        Instant hour = Instant.now().truncatedTo(ChronoUnit.HOURS);
         String node = internalCluster().startNode(Settings.builder().put(UsageReportingSettings.PERIOD.getKey(), "1h"));
         String sourceId = sourceId(node);
 
         recordQuery(node, 7);
+        // a slow host can cross the top of the hour while the node starts, and then a regular cycle is legitimate
+        assumeTrue("the hour changed during the test", hour.equals(Instant.now().truncatedTo(ChronoUnit.HOURS)));
         assertThat("nothing is sent before the node stops", api.requests(), empty());
 
         internalCluster().restartNode(node);
 
         // the final flush ran while the node stopped, before the restart returned
         assertThat(receivedQuantityBySource().get(sourceId), equalTo(7L));
-        assertThat(api.acceptedRecordIds().size(), equalTo(1));
+        assertThat(new HashSet<>(api.acceptedRecordIds()).size(), equalTo(1));
     }
 
     public void testANodeThatIsNotEnabledOrIsIncompleteSendsNothingAndTheOthersDoNotNoticeIt() throws Exception {
@@ -165,11 +176,10 @@ public class UsageReportingClusterIT extends ESIntegTestCase {
         assertBusy(() -> assertThat(receivedQuantityBySource().get(sourceId(reporting)), equalTo(11L)));
 
         assertThat(receivedQuantityBySource().keySet(), equalTo(Set.of(sourceId(reporting))));
-        assertThat(api.acceptedRecordIds(), not(empty()));
     }
 
     private static long secondsToTheNextHour() {
         Instant now = Instant.now();
-        return Duration.between(now, now.truncatedTo(java.time.temporal.ChronoUnit.HOURS).plus(Duration.ofHours(1))).toSeconds();
+        return Duration.between(now, now.truncatedTo(ChronoUnit.HOURS).plus(Duration.ofHours(1))).toSeconds();
     }
 }

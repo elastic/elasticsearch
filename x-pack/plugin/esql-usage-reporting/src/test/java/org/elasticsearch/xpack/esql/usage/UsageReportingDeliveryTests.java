@@ -15,6 +15,7 @@ import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.Behavior;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -24,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -59,6 +61,31 @@ public class UsageReportingDeliveryTests extends ESSingleNodeTestCase {
     @Before
     public void resetApi() {
         api.reset();
+    }
+
+    /**
+     * The node is shared by the methods of the class and {@code reset()} clears only the fixture, not the pending records of the
+     * reporter: a record that a failed test left pending would be delivered during the next one and break its assertions on ids.
+     * So the fixture accepts, and the next test starts when the reporter has been quiet for more than two periods.
+     */
+    @After
+    public void waitUntilTheReporterIsQuiet() throws Exception {
+        // accept from now on and forget one-shot behaviors that a failed test left queued
+        api.reset();
+        int[] seen = { -1 };
+        long[] since = { System.nanoTime() };
+        assertBusy(() -> {
+            int now = api.requests().size();
+            if (now != seen[0]) {
+                seen[0] = now;
+                since[0] = System.nanoTime();
+            }
+            assertThat(
+                "a request arrived recently",
+                System.nanoTime() - since[0],
+                greaterThanOrEqualTo(TimeValue.timeValueMillis(2500).nanos())
+            );
+        }, 30, TimeUnit.SECONDS);
     }
 
     @Override
@@ -150,7 +177,7 @@ public class UsageReportingDeliveryTests extends ESSingleNodeTestCase {
         recordQuery(5);
 
         // one request for the slow answer that the client gave up, one for the retry; the slow one stores its batch late
-        assertBusy(() -> assertThat(api.acceptedRecordIds().size(), greaterThanOrEqualTo(2)), 30, java.util.concurrent.TimeUnit.SECONDS);
+        assertBusy(() -> assertThat(api.acceptedRecordIds().size(), greaterThanOrEqualTo(2)), 30, TimeUnit.SECONDS);
 
         assertThat("the retry has the id of the request that timed out", distinct(api.receivedRecordIds()).size(), equalTo(1));
         assertThat(api.receivedRecordIds().size(), greaterThanOrEqualTo(2));

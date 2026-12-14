@@ -81,7 +81,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     }
 
     public static NestedExpand analyzedExpand(String query) {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedExpand> found = new ArrayList<>();
         nestedAnalyzer(NestedExpand.VERSION).query(query).forEachDown(NestedExpand.class, found::add);
         return found.getFirst();

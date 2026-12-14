@@ -35,7 +35,7 @@ public interface DocValuesScriptFieldFactory extends ScriptFieldFactory {
      * this to account for the buffer this reader retains while it is live in a circuit breaker. The default is {@code -1};
      * factories backed by a buffering binary doc-values reader override it.
      */
-    default long maxDecodeBytes() {
+    default long bytesToCharge() {
         return -1L;
     }
 }

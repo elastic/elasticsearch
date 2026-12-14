@@ -12,6 +12,7 @@ package org.elasticsearch.snapshots;
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.cluster.repositories.delete.DeleteRepositoryRequest;
+import org.elasticsearch.action.admin.cluster.repositories.put.PutRepositoryRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.create.TransportCreateSnapshotAction;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -252,6 +253,46 @@ public class SnapshotsServiceIT extends AbstractSnapshotIntegTestCase {
                     + "*}]]"
             )
         );
+    }
+
+    public void testCreateSnapshotRetriesAfterRepositoryReplacement() {
+        final var repositoryName = randomIdentifier();
+        final var repositoryRoot = randomRepoPath();
+        createRepository(repositoryName, "fs", repositoryRoot.resolve("original"));
+        // Initialize the old repository so that the create request can read its data from cache.
+        getRepositoryData(repositoryName);
+
+        final var clusterService = internalCluster().getCurrentMasterNodeInstance(ClusterService.class);
+        final var snapshotFuture = new SubscribableListener<SnapshotInfo>();
+
+        clusterService.submitUnbatchedStateUpdateTask("replace snapshot repository", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                final var updatedState = new RepositoriesService.RegisterRepositoryTask(
+                    internalCluster().getInstance(RepositoriesService.class, clusterService.localNode().getName()),
+                    ProjectId.DEFAULT,
+                    new PutRepositoryRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, repositoryName).type("fs")
+                        .settings(Settings.builder().put("location", repositoryRoot.resolve("replacement")))
+                ).execute(currentState);
+
+                // Submit from execute() before the replacement is applied so the request reads from the old repository.
+                // The queued create task runs after the replacement is applied and must retry against the new repository.
+                internalCluster().getInstance(SnapshotsService.class, clusterService.localNode().getName())
+                    .createSnapshot(
+                        ProjectId.DEFAULT,
+                        new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repositoryName, "snapshot").waitForCompletion(true),
+                        snapshotFuture
+                    );
+                return updatedState;
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                snapshotFuture.onFailure(e);
+            }
+        });
+
+        assertEquals(SnapshotState.SUCCESS, safeAwait(snapshotFuture).state());
     }
 
     public void testCreateSnapshotAfterRepositoryRemoval() {

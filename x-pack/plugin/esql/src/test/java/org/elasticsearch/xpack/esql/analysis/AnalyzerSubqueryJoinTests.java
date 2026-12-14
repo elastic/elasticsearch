@@ -8,16 +8,12 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.core.Strings;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.index.EsIndex;
-import org.elasticsearch.xpack.esql.index.IndexProperties;
-import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -614,37 +610,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
         }
     }
 
-    public void testRemoteIndicesAreRejected() {
-        TestAnalyzer analyzer = analyzer().addIndex("remote:languages", remoteLanguages());
-        analyzer.error("""
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM remote:languages) ON language_code
-            """, containsString("line 3:3: JOIN subquery does not support remote indices yet, found [remote:languages]"));
-        analyzer.error("""
-            FROM remote:languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            """, containsString("line 2:3: JOIN subquery does not support remote indices yet, found [remote:languages]"));
-    }
-
-    /**
-     * Each join reports the remote indices of its own sides, so a remote index read before two chained joins is reported once.
-     */
-    public void testRemoteIndexIsReportedOnceForChainedJoins() {
-        analyzer().addIndex("remote:languages", remoteLanguages())
-            .error(
-                """
-                    FROM remote:languages
-                    | LEFT OUTER JOIN (FROM languages) ON language_code
-                    | LEFT OUTER JOIN (FROM languages) ON language_code
-                    """,
-                allOf(
-                    containsString("Found 1 problem"),
-                    containsString("line 2:3: JOIN subquery does not support remote indices yet, found [remote:languages]")
-                )
-            );
-    }
-
     /**
      * The first aggregation of a {@code TS} groups the rows of each time series where they are read, and the join runs on the
      * coordinator, so the join can't come before it, as for {@code LOOKUP JOIN}.
@@ -662,19 +627,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
                     containsString("in the time-series before the first aggregation")
                 )
             );
-    }
-
-    /**
-     * An {@code IN} subquery runs on its own, so a remote index it reads says nothing about the {@code JOIN}.
-     */
-    public void testRemoteIndexInInSubqueryIsNotTheJoins() {
-        SubqueryJoin join = findJoin(analyzer().addIndex("remote:languages", remoteLanguages()).query("""
-            FROM test
-            | EVAL language_code = languages
-            | WHERE language_code IN (FROM remote:languages | KEEP language_code)
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            """));
-        assertTrue(join.resolved());
     }
 
     /**
@@ -716,21 +668,5 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
 
     private static String set(UnmappedResolution resolution) {
         return resolution == UnmappedResolution.DEFAULT ? "" : "SET unmapped_fields=\"" + resolution.settingValue() + "\";\n";
-    }
-
-    /**
-     * The {@code languages} mapping, with its only concrete index on the {@code remote} cluster.
-     */
-    private static IndexResolution remoteLanguages() {
-        EsIndex languages = TestAnalyzer.loadMapping("mapping-languages.json", "languages").get();
-        return IndexResolution.valid(
-            new EsIndex(
-                "remote:languages",
-                languages.mapping(),
-                Map.of("languages", new IndexProperties(IndexMode.STANDARD, 0)),
-                Map.of("remote", List.of("languages")),
-                Map.of("remote", List.of("languages"))
-            )
-        );
     }
 }

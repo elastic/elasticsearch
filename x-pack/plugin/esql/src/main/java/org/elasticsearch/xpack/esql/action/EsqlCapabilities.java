@@ -5432,6 +5432,13 @@ public class EsqlCapabilities {
          */
         DESCRIBE_DATASET_FIELD_SEMANTICS,
 
+        /**
+         * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
+         * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
+         * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
+         */
+        TSID_ONLY_RETURNED,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

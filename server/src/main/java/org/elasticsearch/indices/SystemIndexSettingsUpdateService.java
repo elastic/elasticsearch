@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.MetadataUpdateSettingsService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
@@ -156,13 +157,25 @@ public class SystemIndexSettingsUpdateService implements ClusterStateListener {
         if (settingsToReset.isEmpty() == false) {
             for (DataStream ds : projectMetadata.dataStreams().values()) {
                 SystemDataStreamDescriptor dsDescriptor = systemIndices.findMatchingDataStreamDescriptor(ds.getName());
-                if (dsDescriptor == null || dsDescriptor.isAutomaticallyManaged() == false) {
+                if (dsDescriptor == null) {
                     continue;
                 }
                 Settings dsSettings = Settings.EMPTY;
-                Template template = dsDescriptor.getComposableIndexTemplate().template();
-                if (template != null && template.settings() != null) {
-                    dsSettings = template.settings();
+                if (dsDescriptor.isAutomaticallyManaged()) {
+                    Template template = dsDescriptor.getComposableIndexTemplate().template();
+                    if (template != null && template.settings() != null) {
+                        dsSettings = template.settings();
+                    }
+                } else {
+                    String templateName = MetadataIndexTemplateService.findV2Template(
+                        projectMetadata,
+                        ds.getName(),
+                        ds.isHidden(),
+                        systemIndices
+                    );
+                    if (templateName != null) {
+                        dsSettings = MetadataIndexTemplateService.resolveSettings(projectMetadata, templateName);
+                    }
                 }
                 for (Index idx : ds.getIndices()) {
                     backingIndexToDescriptorSettings.put(idx.getName(), dsSettings);
@@ -228,7 +241,7 @@ public class SystemIndexSettingsUpdateService implements ClusterStateListener {
      * descriptor-level value exists, causing callers to fall back to the setting's generic default.
      */
     private Settings descriptorSettings(String indexName, Map<String, Settings> backingIndexToDescriptorSettings) {
-        // null means the index is not a backing index of a managed system data stream.
+        // null means the index is not a backing index of any system data stream.
         Settings backing = backingIndexToDescriptorSettings.get(indexName);
         if (backing != null) {
             return backing;

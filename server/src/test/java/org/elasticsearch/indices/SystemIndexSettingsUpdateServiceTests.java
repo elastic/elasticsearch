@@ -15,11 +15,13 @@ import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.MetadataUpdateSettingsService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
@@ -301,7 +303,7 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
         assertThat(captor.getValue().settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS), equalTo("0-1"));
     }
 
-    public void testDynamicClusterSettingRemovalResetsUnmanagedSystemDataStreamToDefault() {
+    public void testDynamicClusterSettingRemovalUsesTemplateValueForUnmanagedSystemDataStream() {
         String dataStreamName = ".test-unmanaged";
         SystemDataStreamDescriptor descriptor = new SystemDataStreamDescriptor(
             dataStreamName,
@@ -326,20 +328,31 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
             .numberOfReplicas(0)
             .system(true)
             .build();
-        Metadata metadata = Metadata.builder()
-            .put(
-                ProjectMetadata.builder(Metadata.DEFAULT_PROJECT_ID)
-                    .put(backingIndex, false)
-                    .put(DataStream.builder(dataStreamName, List.of(backingIndex.getIndex())).setSystem(true).setHidden(true).build())
-            )
-            .build();
+        ProjectMetadata.Builder project = ProjectMetadata.builder(Metadata.DEFAULT_PROJECT_ID)
+            .put(backingIndex, false)
+            .put(DataStream.builder(dataStreamName, List.of(backingIndex.getIndex())).setSystem(true).setHidden(true).build());
+        boolean hasTemplate = randomBoolean();
+        if (hasTemplate) {
+            project.put(
+                "unmanaged",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of(dataStreamName))
+                    .template(
+                        Template.builder()
+                            .settings(Settings.builder().put(IndexMetadata.INDEX_AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-1"))
+                    )
+                    .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                    .build()
+            );
+        }
+        Metadata metadata = Metadata.builder().put(project).build();
 
         Settings clusterWithAutoExpand = Settings.builder().put(SystemIndices.AUTO_EXPAND_REPLICAS_SETTING.getKey(), "0-2").build();
         ClusterState withSetting = masterState(Metadata.builder(metadata).persistentSettings(clusterWithAutoExpand).build());
         service.clusterChanged(event(withSetting, withSetting)); // prime: marks flag true
         verifyNoInteractions(updateService);
 
-        // Cluster API removes the setting → no descriptor template to read from, so the generic default "false" is used
+        // Cluster API removes the setting → the value of the template for the data stream name is used, or the generic default "false"
         ClusterState withoutSetting = masterState(Metadata.builder(metadata).persistentSettings(Settings.EMPTY).build());
         service.clusterChanged(event(withoutSetting, withSetting));
 
@@ -347,7 +360,7 @@ public class SystemIndexSettingsUpdateServiceTests extends ESTestCase {
             UpdateSettingsClusterStateUpdateRequest.class
         );
         verify(updateService).updateSettings(captor.capture(), any());
-        assertThat(captor.getValue().settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS), equalTo("false"));
+        assertThat(captor.getValue().settings().get(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS), equalTo(hasTemplate ? "0-1" : "false"));
     }
 
     public void testNoUpdateWhenNoSystemIndicesExist() {

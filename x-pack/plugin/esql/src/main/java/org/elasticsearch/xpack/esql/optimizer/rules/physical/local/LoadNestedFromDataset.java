@@ -23,11 +23,20 @@ import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.BinaryExec;
+import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
+import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
-import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
@@ -40,10 +49,10 @@ import java.util.List;
  * to the {@link ExternalSourceExec} and stamps the scan with an {@link ElementRead} of the expanded fields.
  * <p>
  * Between the scan and the expand the column holds the packed elements, not values, and after the expand it is all null,
- * which reads as "no elements". So any node in between that uses the column other than to pass it on or rename it, a sort
- * in between, which cannot carry the packed block, a node in between that defines the column, whose value no scan reads, and
- * a second expand of the same column are refused, as are a format that cannot pack elements and a declared rename of the
- * column, which the element read cannot follow yet.
+ * which reads as "no elements". So any node in between that uses the column other than to pass it on or rename it, a node
+ * in between whose operator is not known to carry the packed block ({@link #carriesPackedBlock}), a node in between that
+ * defines the column, whose value no scan reads, and a second expand of the same column are refused, as are a format that
+ * cannot pack elements and a declared rename of the column, which the element read cannot follow yet.
  */
 public final class LoadNestedFromDataset extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     NestedExpandExec,
@@ -112,7 +121,7 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
 
     /**
      * Follows {@code tracked} from {@code node} down to the dataset scan that reads it and rebuilds the plan with the scan
-     * {@code atScan} returns. Refuses any node on the way that uses the column, defines it, or cannot carry the packed block.
+     * {@code atScan} returns. Refuses any node on the way that uses the column, defines it, or does not carry the packed block.
      */
     private static PhysicalPlan walk(PhysicalPlan node, Attribute tracked, String column, AtScan atScan) {
         if (node instanceof ExternalSourceExec scan) {
@@ -128,12 +137,15 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
         if (node instanceof NestedExpandExec other && other.collection() != null && other.collection().id().equals(tracked.id())) {
             throw new VerificationException("NESTED_EXPAND cannot expand [{}] twice", column);
         }
-        if (node instanceof TopNExec || node.references().contains(tracked)) {
+        if (node.references().contains(tracked)) {
             throw refusal(node, column);
         }
         if (node instanceof UnaryExec unary) {
             if (unary.child().outputSet().contains(tracked) == false) {
                 throw definedBy(node, column);
+            }
+            if (carriesPackedBlock(node) == false) {
+                throw between(node, column);
             }
             return unary.replaceChild(walk(unary.child(), tracked, column, atScan));
         }
@@ -141,9 +153,31 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
             if (binary.left().outputSet().contains(tracked) == false) {
                 throw definedBy(node, column);
             }
+            if (carriesPackedBlock(node) == false) {
+                throw between(node, column);
+            }
             return binary.replaceChildren(List.of(walk(binary.left(), tracked, column, atScan), binary.right()));
         }
         throw new IllegalStateException("NESTED_EXPAND of [" + column + "] found no dataset scan for it below [" + node.nodeName() + "]");
+    }
+
+    /**
+     * Whether the operator planned for {@code node} passes on a column it does not use as the same block: filtered, sliced,
+     * or with blocks appended. Any other operator may read or copy every column by its planned type, which the packed block
+     * is not.
+     */
+    private static boolean carriesPackedBlock(PhysicalPlan node) {
+        return node instanceof FilterExec
+            || node instanceof LimitExec
+            || node instanceof SampleExec
+            || node instanceof EvalExec
+            || node instanceof RegexExtractExec
+            || node instanceof CompoundOutputEvalExec
+            || node instanceof EnrichExec
+            || node instanceof MvExpandExec
+            || node instanceof LimitByExec
+            || node instanceof LookupJoinExec
+            || (node instanceof NestedExpandExec expand && expand.collection() != null);
     }
 
     /**
@@ -235,6 +269,18 @@ public final class LoadNestedFromDataset extends PhysicalOptimizerRules.Paramete
             return new VerificationException("a command before NESTED_EXPAND cannot use [{}], which NESTED_EXPAND reads", column);
         }
         return new VerificationException("[{}] cannot use [{}], which NESTED_EXPAND reads", node.sourceText(), column);
+    }
+
+    /** Refuses a node that does not use the column but whose operator is not known to carry its packed elements. */
+    private static VerificationException between(Node<?> node, String column) {
+        if (Strings.isEmpty(node.sourceText())) {
+            return new VerificationException("a command cannot run between reading [{}] and expanding it with NESTED_EXPAND", column);
+        }
+        return new VerificationException(
+            "[{}] cannot run between reading [{}] and expanding it with NESTED_EXPAND",
+            node.sourceText(),
+            column
+        );
     }
 
     /** Refuses a node that produces the column, whose elements then come from no dataset scan. */

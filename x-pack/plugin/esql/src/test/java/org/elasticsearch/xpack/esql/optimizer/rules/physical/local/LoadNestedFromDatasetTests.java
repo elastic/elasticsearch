@@ -7,9 +7,33 @@
 
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.CompositeBlock;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.ColumnExtractOperator;
+import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.EvalOperator;
+import org.elasticsearch.compute.operator.FilterOperator;
+import org.elasticsearch.compute.operator.GroupedLimitOperator;
+import org.elasticsearch.compute.operator.LimitOperator;
+import org.elasticsearch.compute.operator.Limiter;
+import org.elasticsearch.compute.operator.MvExpandOperator;
+import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.operator.SampleOperator;
+import org.elasticsearch.compute.operator.StringExtractOperator;
+import org.elasticsearch.compute.operator.lookup.RightChunkedLeftJoin;
+import org.elasticsearch.compute.test.TestBlockFactory;
+import org.elasticsearch.dissect.DissectParser;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -30,6 +54,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ElementRead;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedElements;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -40,11 +65,17 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.plan.logical.Dissect;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
+import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
+import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
@@ -52,13 +83,19 @@ import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
+import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
+import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.startsWith;
 
@@ -73,6 +110,8 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
     private static final Attribute TAGS = attribute("tags", DataType.UNSUPPORTED);
     private static final Attribute SKU = attribute("items.sku", DataType.KEYWORD);
     private static final Attribute QTY = attribute("items.qty", DataType.INTEGER);
+    private static final BlockFactory BLOCKS = TestBlockFactory.getNonBreakingInstance();
+    private static final int ROWS = 20;
     /** The request {@link #expandItems} stamps: its children in the order of its paths. */
     private static final ElementRead ITEMS_READ = new ElementRead(
         "items",
@@ -135,7 +174,115 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
     public void testTopNBetweenIsRefused() {
         Order order = new Order(Source.EMPTY, ID, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
         TopNExec topN = new TopNExec(source("SORT id"), scan(), List.of(order), literal(100), null);
-        assertRefused(expandItems(topN, ITEMS), "[SORT id] cannot use [items], which NESTED_EXPAND reads");
+        assertRefused(expandItems(topN, ITEMS), "[SORT id] cannot run between reading [items] and expanding it with NESTED_EXPAND");
+    }
+
+    /** A grouped top-N copies every column by its planned type, which the packed elements are not. */
+    public void testGroupedTopNBetweenIsRefused() {
+        Order order = new Order(Source.EMPTY, ID, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        TopNByExec topNBy = new TopNByExec(source("SORT id | LIMIT 1 BY name"), scan(), List.of(order), literal(1), List.of(NAME), null);
+        assertRefused(
+            expandItems(topNBy, ITEMS),
+            "[SORT id | LIMIT 1 BY name] cannot run between reading [items] and expanding it with NESTED_EXPAND"
+        );
+        expectRefusedReadingTheStamp(expandItems(topNBy, ITEMS), "[SORT id | LIMIT 1 BY name] cannot run between");
+    }
+
+    /** A node whose operator is not known to carry the packed elements is refused, even though it does not use the column. */
+    public void testNodeNotKnownToCarryTheElementsIsRefused() {
+        DistinctByExec distinct = new DistinctByExec(Source.EMPTY, scan(), ID, false);
+        assertRefused(expandItems(distinct, ITEMS), "a command cannot run between reading [items] and expanding it with NESTED_EXPAND");
+    }
+
+    /** Each node type whose operator carries the packed elements, between the scan and the expand: the scan is stamped. */
+    public void testNodesThatCarryTheElementsAreAllowed() {
+        Attribute word = attribute("word", DataType.KEYWORD);
+        Dissect.Parser parser = new Dissect.Parser("%{word}", "", new DissectParser("%{word}", ""));
+        ExternalSourceExec lookup = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://b/l.parquet",
+            "parquet",
+            List.of(NAME),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        List<Function<PhysicalPlan, PhysicalPlan>> between = List.of(
+            child -> new FilterExec(Source.EMPTY, child, new IsNotNull(Source.EMPTY, NAME)),
+            child -> new LimitExec(Source.EMPTY, child, literal(3), null),
+            child -> new SampleExec(Source.EMPTY, child, new Literal(Source.EMPTY, 0.5, DataType.DOUBLE)),
+            child -> new EvalExec(Source.EMPTY, child, List.of(new Alias(Source.EMPTY, "copy", ID))),
+            child -> new DissectExec(Source.EMPTY, child, NAME, parser, List.of(word)),
+            child -> new UriPartsExec(Source.EMPTY, child, NAME, List.of("scheme"), List.of(attribute("scheme", DataType.KEYWORD))),
+            child -> new EnrichExec(
+                Source.EMPTY,
+                child,
+                Enrich.Mode.ANY,
+                "match",
+                NAME,
+                "policy",
+                "name",
+                Map.of("", "enrich-index"),
+                List.of(attribute("city", DataType.KEYWORD))
+            ),
+            child -> new MvExpandExec(Source.EMPTY, child, NAME, attribute("name", DataType.KEYWORD)),
+            child -> new LimitByExec(Source.EMPTY, child, literal(1), List.of(NAME), null),
+            child -> new LookupJoinExec(Source.EMPTY, child, lookup, List.of(NAME), List.of(NAME), List.of(), null),
+            child -> new NestedExpandExec(Source.EMPTY, child, "tags", List.of(), List.of(), TAGS, null)
+        );
+        for (Function<PhysicalPlan, PhysicalPlan> node : between) {
+            PhysicalPlan plan = node.apply(scan());
+            NestedExpandExec expanded = (NestedExpandExec) apply(expandItems(plan, ITEMS));
+            assertThat(expanded.child().getClass(), equalTo(plan.getClass()));
+            assertEquals(plan.nodeName(), ITEMS_READ, LoadNestedFromDataset.stampedRead(expanded));
+        }
+    }
+
+    /**
+     * The operators the nodes the rule lets between plan to, run on a page whose second channel holds packed elements they do
+     * not use: each row they give keeps the elements of the row it came from, still packed.
+     */
+    public void testOperatorsBetweenCarryTheElements() {
+        DriverContext context = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, BLOCKS, null);
+        assertCarried(new FilterOperator(evaluator(page -> {
+            IntBlock ids = page.getBlock(0);
+            try (BooleanBlock.Builder even = BLOCKS.newBooleanBlockBuilder(ids.getPositionCount())) {
+                for (int p = 0; p < ids.getPositionCount(); p++) {
+                    even.appendBoolean(ids.getInt(p) % 2 == 0);
+                }
+                return even.build();
+            }
+        })));
+        assertCarried(new LimitOperator(new Limiter(7)));
+        assertCarried(new SampleOperator.Factory(0.5).get(context));
+        assertCarried(new EvalOperator(context, constant()));
+        assertCarried(new StringExtractOperator(new String[] { "k" }, constant(), input -> Map.of("k", input), context));
+        assertCarried(
+            new ColumnExtractOperator(
+                new ElementType[] { ElementType.BYTES_REF },
+                constant(),
+                (input, row, target, spare) -> ((BytesRefBlock.Builder) target[0]).appendBytesRef(input.getBytesRef(0, spare)),
+                context
+            )
+        );
+        assertCarried(new MvExpandOperator(3, 5));
+        List<ElementType> types = List.of(ElementType.INT, ElementType.BYTES_REF, ElementType.INT, ElementType.INT);
+        assertCarried(new GroupedLimitOperator(1, new int[] { 2 }, types, BLOCKS));
+
+        List<Page> joined = new ArrayList<>();
+        try (RightChunkedLeftJoin join = new RightChunkedLeftJoin(packedPage(), 1)) {
+            Page right = new Page(BLOCKS.newIntArrayVector(new int[] { 0, 0, 2, 5 }, 4).asBlock(), BLOCKS.newConstantNullBlock(4));
+            try {
+                joined.add(join.join(right));
+            } finally {
+                right.releaseBlocks();
+            }
+            join.noMoreRightHandPages().ifPresent(joined::add);
+        }
+        assertCarried(joined);
+
+        // ENRICH appends the looked-up page to its input with this call.
+        assertCarried(List.of(packedPage().appendPage(new Page(BLOCKS.newConstantNullBlock(ROWS)))));
     }
 
     /** A node between that defines the expanded column holds no elements the scan could read: refused, not a failed plan. */
@@ -342,6 +489,116 @@ public class LoadNestedFromDatasetTests extends ESTestCase {
 
         AggregateExec overExpand = count(apply(expandItems(withStats, ITEMS)));
         assertSame(overExpand, new PushStatsToExternalSource().apply(overExpand, context()));
+    }
+
+    private static void assertCarried(Operator operator) {
+        List<Page> output = new ArrayList<>();
+        try (operator) {
+            operator.addInput(packedPage());
+            operator.finish();
+            for (int i = 0; i < 100 && operator.isFinished() == false; i++) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    output.add(page);
+                }
+            }
+            assertTrue(operator + " did not finish", operator.isFinished());
+        }
+        assertCarried(output);
+    }
+
+    /** Each page's elements are those of the rows of {@link #packedPage} its first channel names. */
+    private static void assertCarried(List<Page> output) {
+        Page reference = packedPage();
+        CompositeBlock elements = reference.getBlock(1);
+        int rows = 0;
+        for (Page page : output) {
+            try {
+                IntBlock ids = page.getBlock(0);
+                int[] positions = new int[ids.getPositionCount()];
+                for (int p = 0; p < positions.length; p++) {
+                    positions[p] = ids.getInt(ids.getFirstValueIndex(p));
+                }
+                assertThat(page.getBlock(1), instanceOf(CompositeBlock.class));
+                try (CompositeBlock expected = elements.filter(true, positions)) {
+                    assertEquals(expected, page.getBlock(1));
+                }
+                rows += positions.length;
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        reference.releaseBlocks();
+        assertThat(rows, greaterThan(0));
+    }
+
+    /**
+     * {@link #ROWS} rows: channel 0 the row's position, 1 its packed elements ({@code p % 3} of them, with one field), 2 a group
+     * of three, 3 one value for an even row and two for an odd one.
+     */
+    private static Page packedPage() {
+        int[] ids = new int[ROWS];
+        int[] groups = new int[ROWS];
+        try (
+            IntBlock.Builder counts = BLOCKS.newIntBlockBuilder(ROWS);
+            BytesRefBlock.Builder skus = BLOCKS.newBytesRefBlockBuilder(ROWS);
+            IntBlock.Builder multi = BLOCKS.newIntBlockBuilder(ROWS)
+        ) {
+            for (int p = 0; p < ROWS; p++) {
+                ids[p] = p;
+                groups[p] = p % 3;
+                int count = p % 3;
+                counts.appendInt(count);
+                if (count == 0) {
+                    skus.appendNull();
+                } else {
+                    skus.beginPositionEntry();
+                    for (int e = 0; e < count; e++) {
+                        skus.appendBytesRef(new BytesRef("s" + p + "_" + e));
+                    }
+                    skus.endPositionEntry();
+                }
+                multi.beginPositionEntry();
+                multi.appendInt(p);
+                if (p % 2 == 1) {
+                    multi.appendInt(-p);
+                }
+                multi.endPositionEntry();
+            }
+            Block packed = NestedElements.pack(
+                counts.build(),
+                new Block[] { skus.build() },
+                new Block[] { BLOCKS.newConstantNullBlock(ROWS) }
+            );
+            return new Page(
+                BLOCKS.newIntArrayVector(ids, ROWS).asBlock(),
+                packed,
+                BLOCKS.newIntArrayVector(groups, ROWS).asBlock(),
+                multi.build()
+            );
+        }
+    }
+
+    /** {@code k=v} in every row. */
+    private static ExpressionEvaluator constant() {
+        return evaluator(page -> BLOCKS.newConstantBytesRefBlockWith(new BytesRef("k=v"), page.getPositionCount()));
+    }
+
+    private static ExpressionEvaluator evaluator(Function<Page, Block> eval) {
+        return new ExpressionEvaluator() {
+            @Override
+            public Block eval(Page page) {
+                return eval.apply(page);
+            }
+
+            @Override
+            public long baseRamBytesUsed() {
+                return 0;
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     private static void expectRefusedReadingTheStamp(NestedExpandExec expand, String messagePrefix) {

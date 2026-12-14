@@ -1529,7 +1529,7 @@ public class SnapshotsWithReshardingIT extends AbstractStatelessPluginIntegTestC
                 sharedBlobCacheWarmingService,
                 refreshManagerService,
                 reshardIndexService,
-                statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+                statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
                 documentParsingProvider,
                 engineMetrics,
                 indexEngineDynamicSettings,

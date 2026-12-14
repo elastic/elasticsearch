@@ -81,7 +81,8 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
         assertSettingDeprecationsAndWarnings(
             new Setting<?>[] { GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING.getConcreteSettingForNamespace(clientName) }
         );
-        final var storage = clientBuilder.createClient(clientSettings, new GcsRepositoryStatsCollector());
+        final var transport = clientBuilder.createHttpTransport(clientSettings);
+        final var storage = clientBuilder.createClient(transport, clientSettings, new GcsRepositoryStatsCollector());
         assertThat(storage.getOptions().getApplicationName(), Matchers.containsString(applicationName));
         assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
         assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));
@@ -96,6 +97,8 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
             Matchers.is(GoogleCloudStorageClientBuilder.toTimeout(readTimeValue))
         );
         assertThat(proxy.get().toString(), equalTo("HTTP @ /192.168.52.15:8080"));
+
+        transport.shutdown();
     }
 
     private static TimeValue randomTimeout() {

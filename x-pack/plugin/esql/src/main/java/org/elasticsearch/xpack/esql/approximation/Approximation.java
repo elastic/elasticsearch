@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.approximation;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -23,11 +24,14 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.IgnoreNullMetrics;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
@@ -35,6 +39,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Result;
 
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * Generates subplans to obtain a good sample probability for approximation
@@ -61,6 +66,10 @@ import java.util.List;
  * small, the probability is increased until a good probability is reached. This
  * final probability is used to compute the probability using for approximating
  * the original query.
+ * <p>
+ * In a time-series query ({@code TS ... | STATS ...}), the rows are counted up to the
+ * time-series aggregate, which aggregates each time series, because whole time series
+ * are sampled before it (see {@link ApproximationPlan}).
  */
 public class Approximation implements ApproximationDriver {
 
@@ -167,12 +176,12 @@ public class Approximation implements ApproximationDriver {
     }
 
     @Override
-    public LogicalPlan newMainPlan(LogicalPlan mainPlan, Result result) {
+    public UnaryOperator<LogicalPlan> processResult(Result result) {
         Double p = processResult(rowCount(result));
         if (p == null) {
-            return mainPlan;
+            return UnaryOperator.identity();
         }
-        return ApproximationPlan.substituteSampleProbability(mainPlan, p);
+        return plan -> SampleProbability.substitute(plan, p);
     }
 
     /**
@@ -203,6 +212,7 @@ public class Approximation implements ApproximationDriver {
             List.of(),
             List.of(new Alias(Source.EMPTY, Attribute.rawTemporaryName("source_count"), COUNT_ALL_ROWS_EXACT))
         );
+        sourceCountPlan = withStandardIndexMode(sourceCountPlan);
         sourceCountPlan.setOptimized();
         return sourceCountPlan;
     }
@@ -271,15 +281,21 @@ public class Approximation implements ApproximationDriver {
                 if (plan instanceof Aggregate aggregate) {
                     // The STATS function should be replaced by a STATS COUNT(*).
                     encounteredStats.set(true);
+                    // The rows without any metric value don't reach a time-series aggregate, because they're
+                    // filtered out on the data nodes (see IgnoreNullMetrics). That rule doesn't apply to the
+                    // count, which replaces the time-series aggregate, so the rows are filtered out here.
+                    LogicalPlan input = aggregate instanceof TimeSeriesAggregate timeSeriesAggregate
+                        ? IgnoreNullMetrics.filteredInput(timeSeriesAggregate)
+                        : aggregate.child();
                     String aggName = Attribute.rawTemporaryName("count");
                     if (sampleProbability == 1.0) {
                         List<NamedExpression> aggregations = List.of(new Alias(Source.EMPTY, aggName, COUNT_ALL_ROWS_EXACT));
-                        plan = new Aggregate(Source.EMPTY, aggregate.child(), List.of(), aggregations);
+                        plan = new Aggregate(Source.EMPTY, input, List.of(), aggregations);
                     } else {
                         List<NamedExpression> aggregations = List.of(new Alias(Source.EMPTY, aggName, COUNT_ALL_ROWS_APPROXIMATE));
                         plan = new SampledAggregate(
                             Source.EMPTY,
-                            aggregate.child(),
+                            input,
                             List.of(),
                             aggregations,
                             aggregations,
@@ -293,6 +309,7 @@ public class Approximation implements ApproximationDriver {
             }
             return plan;
         });
+        countPlan = withStandardIndexMode(countPlan);
         countPlan.setOptimized();
         return countPlan;
     }
@@ -387,5 +404,16 @@ public class Approximation implements ApproximationDriver {
         };
         countResult.pages().getFirst().close();
         return rowCount;
+    }
+
+    /**
+     * Switches time-series indices to the standard index mode, which is cheaper: count plans
+     * only count rows, so they don't need the docs in {@code _tsid} and {@code @timestamp} order.
+     */
+    private static LogicalPlan withStandardIndexMode(LogicalPlan plan) {
+        return plan.transformUp(
+            EsRelation.class,
+            relation -> relation.indexMode() == IndexMode.TIME_SERIES ? relation.withIndexMode(IndexMode.STANDARD) : relation
+        );
     }
 }

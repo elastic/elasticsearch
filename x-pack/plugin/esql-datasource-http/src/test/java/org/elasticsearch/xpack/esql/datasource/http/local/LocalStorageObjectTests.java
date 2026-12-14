@@ -95,4 +95,17 @@ public class LocalStorageObjectTests extends ESTestCase {
         assertFalse("canonical location must not contain backslashes: " + location, location.contains("\\"));
         assertTrue("canonical location must use the three-slash file:/// form: " + location, location.startsWith("file:///"));
     }
+
+    /** A ranged open learns the file size, so a range past the end is a short body and not an unknown length. */
+    public void testRangedOpenPublishesKnownLength() throws IOException {
+        byte[] data = "abc".getBytes(StandardCharsets.UTF_8);
+        Path file = createTempFile();
+        Files.write(file, data);
+        LocalStorageObject obj = new LocalStorageObject(file);
+        assertEquals(StorageObject.READ_TO_END, obj.knownLength());
+        try (InputStream in = obj.newStream(0, 1024)) {
+            assertEquals(3, in.readAllBytes().length);
+        }
+        assertEquals(data.length, obj.knownLength());
+    }
 }

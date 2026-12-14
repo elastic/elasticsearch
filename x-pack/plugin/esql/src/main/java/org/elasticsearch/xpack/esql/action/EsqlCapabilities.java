@@ -12,7 +12,6 @@ import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -20,7 +19,6 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 
 import java.util.HashSet;
@@ -1246,6 +1244,19 @@ public class EsqlCapabilities {
          * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
          */
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
+         * The short forms of a JOIN on a subquery: {@code LEFT JOIN} for {@code LEFT OUTER JOIN}, {@code JOIN} for {@code INNER JOIN},
+         * and a bare name for a subquery that only reads it, as in {@code FROM a | JOIN b ON key} for
+         * {@code FROM a | INNER JOIN (FROM b) ON key}. The name can be an index, view, dataset or named subquery, as in {@code FROM}.
+         */
+        JOIN_ON_SUBQUERY_SHORT_FORMS(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
@@ -3857,6 +3868,13 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_FORK_DROP_MATERIALIZES_SIBLINGS,
 
         /**
+         * {@code FORK} unmapped-field alignment skips the right side of an {@code IndependentSubqueryJoin}, so unmapped fields mentioned
+         * or dropped only inside an IN subquery (or a {@code JOIN} on a subquery) do not leak into the {@code FORK} output or into
+         * sibling branches.
+         */
+        OPTIONAL_FIELDS_FORK_SKIP_SUBQUERY_SCOPE,
+
+        /**
          * _source and synthetic source with LOAD_ALL
          * Also, proper column ordering after loading all unmapped fields. This covers KEEP, DROP and EVAL generated columns.
          * See https://github.com/elastic/elasticsearch/issues/156381 and https://github.com/elastic/elasticsearch/issues/156433
@@ -4282,13 +4300,13 @@ public class EsqlCapabilities {
          * Enables {@code FROM index METADATA _slice}, {@code KEEP _slice}, and pushable
          * {@code WHERE _slice ==} / {@code LIKE} / {@code RLIKE} filters.
          */
-        METADATA_SLICE(SliceIndexing.SLICE_FEATURE_FLAG),
+        METADATA_SLICE,
 
         /**
          * A source reads the slices selected by a {@code _slice == <literal>} or {@code _slice IN (<literals>)} condition that
          * filters it before any {@code LIMIT} or {@code STATS}. A knn function fails on a slice-enabled index without one.
          */
-        SLICE_SELECTION_FROM_FILTER(SliceIndexing.SLICE_FEATURE_FLAG),
+        SLICE_SELECTION_FROM_FILTER,
 
         /**
          * Support for the {@code _class} and {@code _name} metadata fields: {@code _class} is the kind
@@ -4994,6 +5012,13 @@ public class EsqlCapabilities {
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
 
         /**
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
+         */
+        DEDUP_REJECTS_UNION_TYPE_COLUMNS,
+
+        /**
          * Warning, emitted before optimization, when an explicit NULL literal is misused: either the
          * expression always evaluates to NULL, or a NULL in an IN list never matches.
          */
@@ -5200,9 +5225,21 @@ public class EsqlCapabilities {
 
         /**
          * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
-         * Snapshot-only until the command is advertised.
+         * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
-        NESTED_EXPAND(Build.current().isSnapshot()),
+        NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
@@ -5268,9 +5305,9 @@ public class EsqlCapabilities {
         /**
          * The fetch phase for {@code TopN}: with the {@code fetch_phase} pragma or the {@code esql.query.fetch_phase.enabled}
          * setting, a query loads the columns it only needs after its {@code TopN} for the rows that survive it. The setting
-         * is on by default in builds with the feature flag.
+         * is on by default.
          */
-        FETCH_PHASE(EsqlFlags.FETCH_PHASE_FEATURE_FLAG),
+        FETCH_PHASE,
 
         /**
          * A time-series {@code STATS} grouped by the same dimension twice (e.g. {@code BY cluster, c2 = cluster}) reads
@@ -5335,6 +5372,14 @@ public class EsqlCapabilities {
         USAGE_SOURCE_COMMANDS,
 
         /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
+
+        /**
          * The usage information for ESQL reports the size of the files found by external-source listing as
          * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
          * suggested bytes read: nothing is read to list files, and what a query reads is
@@ -5375,6 +5420,36 @@ public class EsqlCapabilities {
          * https://github.com/elastic/elasticsearch/issues/161123
          */
         FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
+
+        /**
+         * Query approximation for time-series queries ({@code TS ... | STATS ...}), by sampling whole time series.
+         */
+        APPROXIMATION_TIME_SERIES(Build.current().isSnapshot()),
+
+        /**
+         * Stops folding a constant collected below a LEFT hash join or a union into the plan above it, where the column takes
+         * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
+         */
+        FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
+
+        /**
+         * A {@code _tsid} loaded with {@code METADATA _tsid} can only be returned. Passing it to a function or operator, such as
+         * {@code COUNT_DISTINCT(_tsid)}, or grouping a {@code STATS} by it fails verification. Before, some of these uses worked and
+         * others failed to plan, for example {@code VALUES(_tsid)} with "illegal data type [_tsid]".
+         */
+        TSID_ONLY_RETURNED,
+
+        /**
+         * A scored {@code AND} or {@code OR} adds nothing for a side that has no score for a row, such as a runtime
+         * {@code KNN} on a vector whose dimensions differ from the query vector's, instead of failing the query.
+         */
+        FIX_SCORE_AND_OR_NULL_SIDE,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

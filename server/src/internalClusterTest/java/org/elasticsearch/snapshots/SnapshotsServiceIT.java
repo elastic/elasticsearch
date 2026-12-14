@@ -11,17 +11,24 @@ package org.elasticsearch.snapshots;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.admin.cluster.repositories.delete.DeleteRepositoryRequest;
+import org.elasticsearch.action.admin.cluster.repositories.put.PutRepositoryRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
 import org.elasticsearch.action.admin.cluster.snapshots.create.TransportCreateSnapshotAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.ClusterStateUpdateTask;
 import org.elasticsearch.cluster.SnapshotDeletionsInProgress;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.repositories.RepositoriesService;
+import org.elasticsearch.repositories.RepositoryMissingException;
 import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.MockLog;
@@ -246,6 +253,82 @@ public class SnapshotsServiceIT extends AbstractSnapshotIntegTestCase {
                     + "*}]]"
             )
         );
+    }
+
+    public void testCreateSnapshotRetriesAfterRepositoryReplacement() {
+        final var repositoryName = randomIdentifier();
+        final var repositoryRoot = randomRepoPath();
+        createRepository(repositoryName, "fs", repositoryRoot.resolve("original"));
+        // Initialize the old repository so that the create request can read its data from cache.
+        getRepositoryData(repositoryName);
+
+        final var clusterService = internalCluster().getCurrentMasterNodeInstance(ClusterService.class);
+        final var snapshotFuture = new SubscribableListener<SnapshotInfo>();
+
+        clusterService.submitUnbatchedStateUpdateTask("replace snapshot repository", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                final var updatedState = new RepositoriesService.RegisterRepositoryTask(
+                    internalCluster().getInstance(RepositoriesService.class, clusterService.localNode().getName()),
+                    ProjectId.DEFAULT,
+                    new PutRepositoryRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, repositoryName).type("fs")
+                        .settings(Settings.builder().put("location", repositoryRoot.resolve("replacement")))
+                ).execute(currentState);
+
+                // Submit from execute() before the replacement is applied so the request reads from the old repository.
+                // The queued create task runs after the replacement is applied and must retry against the new repository.
+                internalCluster().getInstance(SnapshotsService.class, clusterService.localNode().getName())
+                    .createSnapshot(
+                        ProjectId.DEFAULT,
+                        new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repositoryName, "snapshot").waitForCompletion(true),
+                        snapshotFuture
+                    );
+                return updatedState;
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                snapshotFuture.onFailure(e);
+            }
+        });
+
+        assertEquals(SnapshotState.SUCCESS, safeAwait(snapshotFuture).state());
+    }
+
+    public void testCreateSnapshotAfterRepositoryRemoval() {
+        final var repositoryName = randomIdentifier();
+        createRepository(repositoryName, "fs");
+        createFullSnapshot(repositoryName, randomIdentifier());
+
+        final var clusterService = internalCluster().getCurrentMasterNodeInstance(ClusterService.class);
+        final var repositoriesService = internalCluster().getCurrentMasterNodeInstance(RepositoriesService.class);
+        final var snapshotsService = internalCluster().getCurrentMasterNodeInstance(SnapshotsService.class);
+        final var snapshotFuture = new SubscribableListener<SnapshotInfo>();
+        final var unregisterFuture = new SubscribableListener<AcknowledgedResponse>();
+        final var snapshotRequest = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, repositoryName, randomIdentifier());
+
+        clusterService.submitUnbatchedStateUpdateTask("queue repository removal and snapshot creation", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                // Queue removal first, then start a snapshot while the repository is still registered.
+                repositoriesService.unregisterRepository(
+                    ProjectId.DEFAULT,
+                    new DeleteRepositoryRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, repositoryName),
+                    unregisterFuture
+                );
+                snapshotsService.createSnapshot(ProjectId.DEFAULT, snapshotRequest, snapshotFuture);
+                return currentState;
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                snapshotFuture.onFailure(e);
+            }
+        });
+
+        assertTrue(safeAwait(unregisterFuture).isAcknowledged());
+        final var exception = asInstanceOf(RepositoryMissingException.class, safeAwaitFailure(snapshotFuture));
+        assertEquals("[" + repositoryName + "] missing", exception.getMessage());
     }
 
     public void testEncryptedDataRejectedWithoutTransformer() {

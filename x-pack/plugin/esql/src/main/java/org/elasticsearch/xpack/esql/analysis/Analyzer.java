@@ -2086,33 +2086,31 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return resolveExpressions(expand, childrenOutput);
             }
             NestedField scope = NestedField.of(root);
+            String path = scope.path();
+            // A dataset's elements are read from its visible list column; an index's through the parent _doc
+            NameId columnId = scope instanceof DatasetNestedField dataset ? dataset.column() : null;
+            Attribute column = null;
+            if (columnId != null) {
+                column = childrenOutput.stream().filter(a -> a.id().equals(columnId)).findFirst().orElse(null);
+                if (column == null && replacesTheCollection(childrenOutput, path, columnId) == false) {
+                    // The list column was dropped or renamed: the name is left unresolved, an unknown column as for an index
+                    return resolveExpressions(expand, childrenOutput);
+                }
+            }
             if (scope.conflict() != null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
-            // A dataset's elements are read from its visible list column; an index's through the parent _doc
-            NameId columnId = scope instanceof DatasetNestedField dataset ? dataset.column() : null;
             if (columnId != null && NestedExpand.supportsCollection(context.minimumVersion()) == false) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
-            String path = scope.path();
             if (NestedRowChecks.fromLookupIndex(expand.child(), root.id())) {
                 throw nestedExpandError(
                     target,
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            // A dataset's own list column has the collection's name and is not a replacement
-            if (childrenOutput.stream()
-                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && a.id().equals(columnId) == false)) {
+            if (replacesTheCollection(childrenOutput, path, columnId)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
-            }
-            Attribute column = null;
-            if (columnId != null) {
-                column = childrenOutput.stream().filter(a -> a.id().equals(columnId)).findFirst().orElse(null);
-                if (column == null) {
-                    // The list column was dropped or renamed: the name is left unresolved, an unknown column as for an index
-                    return resolveExpressions(expand, childrenOutput);
-                }
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
@@ -2166,6 +2164,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, column);
+        }
+
+        /**
+         * Whether a column of {@code output} named like the collection at {@code path} replaces it. A dataset's own list column,
+         * {@code columnId}, has that name and is not a replacement; an index has no such column, so {@code columnId} is null.
+         */
+        private static boolean replacesTheCollection(List<Attribute> output, String path, @Nullable NameId columnId) {
+            return output.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path) && a.id().equals(columnId) == false);
         }
 
         /**

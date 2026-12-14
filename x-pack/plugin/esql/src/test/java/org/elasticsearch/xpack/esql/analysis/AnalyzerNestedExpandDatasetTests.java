@@ -137,7 +137,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(names(kept.output()), equalTo(names(plan.output())));
     }
 
-    /** A projection before the expansion, the scan's metadata and an INLINE STATS leave the list column, so it still binds. */
+    /** A projection before the expansion and the scan's metadata leave the list column, so it still binds. */
     public void testBindsAfterProjections() {
         for (String query : List.of(
             "FROM ds | KEEP * | NESTED_EXPAND items",
@@ -170,6 +170,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "INLINE STATS c = COUNT(*) BY id | NESTED_EXPAND items",
             "NESTED_EXPAND items | NESTED_EXPAND items",
             "NESTED_EXPAND missing",
+            "NESTED_EXPAND items.sku",
             "KEEP items.sku",
             "WHERE items.sku == \"a\" | NESTED_EXPAND items"
         )) {
@@ -222,6 +223,20 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         }
     }
 
+    /**
+     * The list column is gone, so its name is unknown before anything else is said about it: that its elements are not described,
+     * that the files name it otherwise, or that an older node cannot read it.
+     */
+    public void testDroppedCollectionIsUnknownFirst() {
+        assertError("FROM ds | DROP blob | NESTED_EXPAND blob", "1:37: Unknown column [blob]");
+        assertError("FROM ds_renamed | DROP items | NESTED_EXPAND items", "1:46: Unknown column [items]");
+        TransportVersion beforeCollection = TransportVersionUtils.getPreviousVersion(COLLECTION);
+        assumeTrue("the collection column is newer than the expansion", beforeCollection.supports(NestedExpand.VERSION));
+        TestAnalyzer older = AnalyzerNestedExpandTests.nestedAnalyzer(beforeCollection)
+            .externalSourceResolution(new ExternalSourceResolution(sources()));
+        assertError(older, "FROM ds | DROP items | NESTED_EXPAND items", containsString("1:38: Unknown column [items]"));
+    }
+
     /** A rename makes another column of the list, which is not the one the scope describes: neither name expands. */
     public void testRenamedCollectionIsNotExpanded() {
         assertError("FROM ds | RENAME items AS i | NESTED_EXPAND items", "1:45: Unknown column [items]");
@@ -268,14 +283,15 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     /**
      * A list inside the element is an unsupported column after the expansion, not a second nesting level: it cannot be expanded,
-     * and like any unsupported column it reads as null when kept.
+     * and like any unsupported column it reads as null when kept. An unsupported field of the elements need not be a list, so
+     * alone it is refused as any field of the elements is, as an index refuses one that is not nested.
      */
     public void testListInsideTheElementIsNotExpanded() {
         assertError(
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts",
             "1:47: NESTED_EXPAND requires a mapped nested field, not [items.parts]"
         );
-        assertError("FROM ds | NESTED_EXPAND items.parts", "1:25: Unknown column [items.parts]");
+        assertError("FROM ds | NESTED_EXPAND items.parts", "1:25: NESTED_EXPAND requires a mapped nested field, not [items.parts]");
         LogicalPlan plan = analyze(datasetAnalyzer(), "FROM ds | NESTED_EXPAND items | KEEP id, items.parts");
         assertThat(names(plan.output()), contains("id", "items.parts"));
         assertThat(types(plan.output()), contains(KEYWORD, UNSUPPORTED));

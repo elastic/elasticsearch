@@ -24,7 +24,6 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.IOUtils;
@@ -301,7 +300,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     /**
      * How a merged column's vocabulary is settled, without reading a value where that is possible.
      *
-     * <p>With deletions in any input, the values: the records of the inputs still name deleted values.
+     * <p>With deletions in any input that holds values for the field, the values: the records of the inputs still
+     * name deleted values.
      * Otherwise, tried in order: the union of the segments' own dictionaries, which names every value between them;
      * what the segments summarised, whose summed counts can prove a dictionary worth keeping and whose best
      * coverage can prove none is, and which decides the layout either way while it was allowed the
@@ -317,26 +317,49 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (dictionaryPolicy.enabled() == false) {
             return SURVEYED;
         }
-        final List<StringColumnReader> inputColumns = inputColumns(field, mergeState);
-        if (inputColumns == null) {
+        final List<MergeInput> inputs = mergeInputs(field, mergeState);
+        if (inputs == null) {
             return SURVEYED;
         }
-        return vocabularyFrom(inputColumns, hasDeletions(mergeState), dictionaryPolicy, summaryPolicy);
+        return vocabularyFrom(inputs, dictionaryPolicy, summaryPolicy);
     }
 
     /**
-     * The same decision over columns already opened, so which way it went can be established without a merge
-     * in flight.
+     * One input segment's part in a merge of a field.
      *
-     * @param inputColumns the columns the merge reads, each one this codec wrote
-     * @param hasDeletions whether any input still carries deleted documents, which sends the merge to the live values
+     * @param column       the segment's column for the field, or null when the segment holds none
+     * @param hasDeletions whether the segment carries deleted documents
      */
-    static MergedVocabulary vocabularyFrom(
-        List<StringColumnReader> inputColumns,
-        boolean hasDeletions,
-        DictionaryPolicy dictionaryPolicy,
-        SummaryPolicy summaryPolicy
-    ) throws IOException {
+    record MergeInput(StringColumnReader column, boolean hasDeletions) {
+        /**
+         * Whether the segment holds values for the field. One that does not has nothing to contribute and nothing to
+         * disagree with, so it must not decide the shape of the merged column, and its deletions cannot have removed one
+         * of the field's terms.
+         */
+        boolean contributes() {
+            return column != null && column.numValues() > 0;
+        }
+    }
+
+    /**
+     * The same decision over inputs already opened, so which way it went can be established without a merge in
+     * flight. Only inputs that hold values for the field take part, whether they are read or have deletions.
+     *
+     * @param inputs each input segment of the merge, each column in them one this codec wrote
+     */
+    static MergedVocabulary vocabularyFrom(List<MergeInput> inputs, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
+        throws IOException {
+        final List<StringColumnReader> inputColumns = new ArrayList<>(inputs.size());
+        boolean hasDeletions = false;
+        for (MergeInput input : inputs) {
+            if (input.contributes()) {
+                inputColumns.add(input.column());
+                // NOTE: only an input holding values for the field can have deleted one of its terms. In an index
+                // that updates documents nearly every merge has a deletion somewhere, and counting those would send
+                // every string column to the values.
+                hasDeletions |= input.hasDeletions();
+            }
+        }
         // NOTE: asked before anything is read from the inputs. A deleted value is still named by its segment's
         // dictionary and counted in its summary, so neither could be used as it stands: a term whose last document
         // was deleted would survive every merge, and the terms enum API would keep suggesting it. Surveying the
@@ -358,32 +381,26 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     /**
-     * The columns the inputs hold for {@code field}, skipping segments the field never appeared in, or null
-     * where any input is not a column this codec wrote and so describes nothing a merge can reuse.
+     * Each input's column for {@code field}, a segment the field never appeared in having none, or null where any
+     * input holds a binary column this codec did not write and so describes nothing a merge can reuse.
      */
-    private static List<StringColumnReader> inputColumns(FieldInfo field, MergeState mergeState) throws IOException {
-        final List<StringColumnReader> columns = new ArrayList<>(mergeState.docValuesProducers.length);
+    private static List<MergeInput> mergeInputs(FieldInfo field, MergeState mergeState) throws IOException {
+        final List<MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
         for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
+            final boolean hasDeletions = mergeState.liveDocs[i] != null;
             final DocValuesProducer producer = mergeState.docValuesProducers[i];
-            if (producer == null) {
-                continue;
-            }
-            final FieldInfo readerField = mergeState.fieldInfos[i].fieldInfo(field.name);
+            final FieldInfo readerField = producer == null ? null : mergeState.fieldInfos[i].fieldInfo(field.name);
             if (readerField == null || readerField.getDocValuesType() != DocValuesType.BINARY) {
+                inputs.add(new MergeInput(null, hasDeletions));
                 continue;
             }
             final BinaryDocValues binary = producer.getBinary(readerField);
             if ((binary instanceof ColumnarStringBinaryDocValues) == false) {
                 return null;
             }
-            final StringColumnReader reader = ((ColumnarStringBinaryDocValues) binary).reader();
-            // A segment the field never appeared in has nothing to contribute and nothing to disagree with;
-            // it must not decide the shape of the merged column.
-            if (reader.numValues() > 0) {
-                columns.add(reader);
-            }
+            inputs.add(new MergeInput(((ColumnarStringBinaryDocValues) binary).reader(), hasDeletions));
         }
-        return columns;
+        return inputs;
     }
 
     /**
@@ -434,15 +451,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             BestCoverage.of(numValues, numValues, dictionaryPolicy.maxBytes()),
             null
         );
-    }
-
-    private static boolean hasDeletions(MergeState mergeState) {
-        for (Bits liveDocs : mergeState.liveDocs) {
-            if (liveDocs != null) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static SummaryMerger readSummaries(

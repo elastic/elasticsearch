@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.Column;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
+import org.elasticsearch.xpack.esql.analysis.rules.AttachDatasetNestedScope;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
@@ -149,7 +150,6 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.expression.function.vector.VectorFunction;
@@ -274,6 +274,7 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -338,6 +339,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveExternalRelations(),
                 new ResolveEqlRelation(),
                 new PruneEmptyUnionAllBranch(),
+                // After the prune, so a pruned branch's NESTED_EXPAND does not give the remaining relations a nested scope
+                new AttachDatasetNestedScope(),
                 new ResolveEnrich(),
                 new ResolveIpLocation(),
                 new ResolveLookupTables(),
@@ -1064,27 +1067,31 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
      * Every node that lists them above the relation loses them too, or it would reference attributes its child no longer
      * outputs: a {@code Project} that a {@code RENAME} or {@code DROP} placed there, and the output of a {@code FORK} or other
-     * merge, which holds them as synthetic reference attributes of the same name.
+     * merge, which holds them as synthetic reference attributes of the same name. It runs whenever a relation holds the schema,
+     * not only when a nested command is left: the schema cannot be serialized, and pruning a union branch can remove the
+     * only command that asked for it.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
-                return plan;
-            }
             Set<String> hidden = new HashSet<>();
-            plan.forEachUp(EsRelation.class, relation -> {
+            Consumer<LogicalPlan> collect = relation -> {
                 for (Attribute attribute : relation.output()) {
                     if (NestedField.of(attribute) != null) {
                         hidden.add(attribute.name());
                     }
                 }
-            });
+            };
+            plan.forEachUp(EsRelation.class, collect::accept);
+            plan.forEachUp(ExternalRelation.class, collect::accept);
             if (hidden.isEmpty()) {
                 return plan;
             }
-            Predicate<NamedExpression> visible = e -> (e instanceof Attribute a && a.synthetic() && hidden.contains(a.name())) == false;
+            Predicate<NamedExpression> visible = e -> (e.synthetic() && hidden.contains(e.name())) == false;
             return plan.transformUp(EsRelation.class, relation -> {
+                List<Attribute> output = relation.output().stream().filter(visible).toList();
+                return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
+            }).transformUp(ExternalRelation.class, relation -> {
                 List<Attribute> output = relation.output().stream().filter(visible).toList();
                 return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
             }).transformUp(Project.class, project -> {
@@ -1093,6 +1100,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }).transformUp(MergePlan.class, merge -> {
                 List<Attribute> output = merge.output().stream().filter(visible).toList();
                 return output.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), output);
+            }).transformUp(Eval.class, eval -> {
+                // A union branch fills a column of no common type, such as an unsupported child, with a synthetic null alias
+                List<Alias> fields = eval.fields().stream().filter(visible).toList();
+                if (fields.size() == eval.fields().size()) {
+                    return eval;
+                }
+                return fields.isEmpty() ? eval.child() : new Eval(eval.source(), eval.child(), fields);
             });
         }
     }
@@ -2071,6 +2085,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             NestedField scope = NestedField.of(root);
             if (scope.conflict() != null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
+            }
+            // Only an index's nested field is carried by a FieldAttribute; reading a dataset's list column is not built yet
+            if (root instanceof FieldAttribute == false) {
+                throw nestedExpandError(
+                    target,
+                    "NESTED_EXPAND cannot read [" + name + "]: nested fields of a dataset are not supported yet"
+                );
             }
             String path = scope.path();
             if (NestedRowChecks.fromLookupIndex(expand.child(), root.id())) {
@@ -6821,7 +6842,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // Return a null KEYWORD alias for the child output (so child plans work correctly).
                 // The UnsupportedAttribute is already stored in the side-channel map above
                 // for rebuildUnionAllOutput to use in the UnionAll output, preserving original_types metadata.
-                Alias nullAlias = new Alias(oldAttr.source(), oldAttr.name(), new Literal(oldAttr.source(), null, KEYWORD));
+                // A synthetic column stays synthetic, as a branch's null fill does, so it is still removed by name.
+                Alias nullAlias = new Alias(
+                    oldAttr.source(),
+                    oldAttr.name(),
+                    new Literal(oldAttr.source(), null, KEYWORD),
+                    null,
+                    oldAttr.synthetic()
+                );
                 newAliases.add(nullAlias);
                 return nullAlias.toAttribute();
             }

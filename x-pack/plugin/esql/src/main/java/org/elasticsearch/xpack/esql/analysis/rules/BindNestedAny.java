@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -339,6 +340,18 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
         String scopedName = NestedScopeField.PREFIX + attribute.name();
+        // Binding builds index fields from the scope, so a scope another source describes is refused rather than read as one
+        for (Attribute candidate : output) {
+            NestedField scope = NestedField.of(candidate);
+            if (scope != null
+                && candidate instanceof FieldAttribute == false
+                && (candidate.name().equals(scopedName) || scope.path().equals(attribute.name()))) {
+                throw error(
+                    attribute,
+                    "NESTED_ANY cannot read [" + attribute.name() + "]: nested fields of a dataset are not supported yet"
+                );
+            }
+        }
         for (Attribute candidate : output) {
             if (candidate instanceof FieldAttribute field
                 && field.name().equals(scopedName)

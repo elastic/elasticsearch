@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.core.type;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NestedScopeAttribute;
 
 /**
  * A field of a collection of objects, or the collection itself, as the nested commands see it, whatever the source describes it
@@ -41,6 +42,9 @@ public interface NestedField {
     /** The nested field {@code attribute} carries, or {@code null} if it carries none. */
     @Nullable
     static NestedField of(Attribute attribute) {
-        return attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope ? scope : null;
+        if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField scope) {
+            return scope;
+        }
+        return attribute instanceof NestedScopeAttribute scope ? scope.field() : null;
     }
 }

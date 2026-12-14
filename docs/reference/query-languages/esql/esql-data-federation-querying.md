@@ -162,7 +162,7 @@ SET wildcards_match_datasets = true;
 FROM speedtest*
 ```
 
-You can also send it in the `_query` request body as `"settings": {"wildcards_match_datasets": true}`, or change the cluster-wide default with [`esql.query.settings.wildcards_match_datasets`](esql-data-federation-cluster-settings.md#query-defaults). A value set in the query overrides the request body, which overrides the cluster default.
+You can also send it in the `_query` request body as `"settings": {"wildcards_match_datasets": true}`, or change the cluster-wide default with [`esql.query.settings.wildcards_match_datasets`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-settings-wildcards-match-datasets). A value set in the query overrides the request body, which overrides the cluster default.
 :::
 
 :::{applies-item} stack: experimental =9.5

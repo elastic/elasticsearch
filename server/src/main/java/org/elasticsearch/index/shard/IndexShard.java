@@ -2142,32 +2142,24 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     ///
     /// Note that `RESHARD_SPLIT` recoveries are currently not supported (support will be added via elasticsearch-team#2801).
     ///
-    /// The first request also notifies [IndexEventListener#onRecoveryCancellationRequested], without holding the shard mutex, so that
-    /// anything waiting on behalf of the recovery can stop early. Repeated requests do not notify again.
+    /// Every accepted request also notifies [IndexEventListener#onRecoveryCancellationRequested]
     ///
     /// @throws IndexShardNotRecoveringException if the shard is not in `CREATED` or `RECOVERING` state
     /// @throws IllegalStateException if the ongoing recovery is not of a supported type
     public void requestRecoveryCancellation() {
-        final boolean newlyRequested;
         synchronized (mutex) {
             if (state != IndexShardState.CREATED && state != IndexShardState.RECOVERING) {
                 throw new IndexShardNotRecoveringException(shardId, state);
             }
             final RecoverySource.Type recoveryType = recoveryState.getRecoverySource().getType();
-            newlyRequested = switch (recoveryType) {
-                case LOCAL_SHARDS, SNAPSHOT, EXISTING_STORE, EMPTY_STORE, PEER -> {
-                    final boolean alreadyRequested = recoveryCancellationRequested;
-                    recoveryCancellationRequested = true;
-                    yield alreadyRequested == false;
-                }
+            switch (recoveryType) {
+                case LOCAL_SHARDS, SNAPSHOT, EXISTING_STORE, EMPTY_STORE, PEER -> recoveryCancellationRequested = true;
                 case RESHARD_SPLIT -> throw new IllegalStateException(
                     "requestRecoveryCancellation is currently unsupported for RESHARD_SPLIT recoveries, shardId: " + shardId
                 );
-            };
+            }
         }
-        if (newlyRequested) {
-            indexEventListener.onRecoveryCancellationRequested(this);
-        }
+        indexEventListener.onRecoveryCancellationRequested(this);
     }
 
     /// Returns whether a cancellation has been requested via [#requestRecoveryCancellation].

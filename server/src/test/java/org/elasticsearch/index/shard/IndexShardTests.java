@@ -4222,9 +4222,9 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(primary, replica);
     }
 
-    /// The cancellation can arrive before the recovery has marked the shard as recovering. The listener is notified once, and the later
-    /// requests, before and after that point, do not notify it again.
-    public void testRequestRecoveryCancellationNotifiesListenerOnceWhenRequestedBeforeRecoveryStarts() throws Exception {
+    /// The cancellation can arrive before the recovery has marked the shard as recovering. The listener is notified of every request,
+    /// before and after that point.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestBeforeRecoveryStarts() throws Exception {
         final var notifications = new AtomicInteger();
         final var cancellationVisible = new AtomicBoolean();
         final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
@@ -4241,14 +4241,13 @@ public class IndexShardTests extends IndexShardTestCase {
         shard.markAsRecovering("store");
         shard.requestRecoveryCancellation();
 
-        assertThat(notifications.get(), equalTo(1));
+        assertThat(notifications.get(), equalTo(3));
         assertThat(cancellationVisible.get(), is(true));
         closeShards(shard);
     }
 
-    /// The cancellation arrives while the shard is recovering. The listener is notified once, and the second request does not notify it
-    /// again.
-    public void testRequestRecoveryCancellationNotifiesListenerOnceWhenRequestedWhileRecovering() throws Exception {
+    /// The cancellation arrives while the shard is recovering. The listener is notified of every request.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestWhileRecovering() throws Exception {
         final var notifications = new AtomicInteger();
         final var cancellationVisible = new AtomicBoolean();
         final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
@@ -4264,7 +4263,7 @@ public class IndexShardTests extends IndexShardTestCase {
         shard.requestRecoveryCancellation();
         shard.requestRecoveryCancellation();
 
-        assertThat(notifications.get(), equalTo(1));
+        assertThat(notifications.get(), equalTo(2));
         assertThat(cancellationVisible.get(), is(true));
         closeShards(shard);
     }

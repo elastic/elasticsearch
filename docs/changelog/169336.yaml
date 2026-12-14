@@ -5,16 +5,18 @@ type: bug
 issues: []
 breaking:
   area: ES|QL
-  title: The external schema width limit applies only to a schema the query has to infer
+  title: The external schema width limit no longer applies to a file read with columns that are already fixed
   details: >-
-    `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit only the schema
-    a query has to infer from a file. When the first file fixes the columns under `first_file_wins`,
-    each later file is matched against them, and a file wider than `schema_max_fields` is no longer
-    refused for its width, up to 100,000 columns or fields. Header columns and NDJSON fields the
-    schema doesn't name are skipped. A row of a headerless CSV or TSV file with more fields than the
-    schema is a malformed row, which `error_mode` handles. A dataset that declares its columns in `mappings` with `dynamic: false`
-    already read files wider than `schema_max_fields`, and still does, except where a header
-    row or a sample parsed in parallel is wider than 100,000.
+    `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit the schema a
+    query infers from a file and the number of columns a dataset declares, but not the width of a
+    file read with columns that are already fixed. When the first file fixes the columns under
+    `first_file_wins`, each later file is matched against them, and a file wider than
+    `schema_max_fields` is no longer refused for its width, up to 100,000 columns or fields. Header
+    columns and NDJSON fields the schema doesn't name are skipped. A row of a headerless CSV or TSV
+    file with more fields than the schema is a malformed row, which `error_mode` handles. A dataset
+    that declares its columns in `mappings` with `dynamic: false` already read files wider than
+    `schema_max_fields`, and still does, except where a header row or a sample parsed in parallel is
+    wider than 100,000.
   impact: >-
     A dataset that declares its columns with `dynamic: false` is now refused over a file wider than
     100,000 columns or fields, where it was read before: a CSV or TSV file whose header row is that

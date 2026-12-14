@@ -4893,7 +4893,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private List<DatasetField> convertParquetSchemaToAttributes(MessageType schema) {
         // The attributes are charged to the breaker in batches as they are built, and released on return, so a footer
         // too wide for the breaker trips it part-way through. Separately, collectAttributes refuses the schema with
-        // schemaTooWide once the count of attributes reaches schemaMaxFields.
+        // schemaTooWide when one more attribute would exceed schemaMaxFields.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
             List<DatasetField> attributes = new ArrayList<>();
             for (Type field : schema.getFields()) {

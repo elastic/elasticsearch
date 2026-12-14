@@ -34,7 +34,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
@@ -141,14 +140,7 @@ public class ResolveHighlightIndexKey extends ParameterizedRule<LogicalPlan, Log
      */
     static @Nullable LogicalPlan rowSourceOf(LogicalPlan plan, Expression read) {
         LogicalPlan source = rowSource(plan);
-        return source != null && (source.outputSet().contains(read) || expandsColumn(plan, read)) ? source : null;
-    }
-
-    /** Whether a NESTED_EXPAND on the path to the row source outputs {@code read}: each expanded row still has one source index. */
-    private static boolean expandsColumn(LogicalPlan plan, Expression read) {
-        boolean[] found = new boolean[1];
-        plan.forEachDown(NestedExpand.class, expand -> found[0] |= expand.expanded().contains(read));
-        return found[0];
+        return source != null && source.outputSet().contains(read) ? source : null;
     }
 
     /**

@@ -26,7 +26,6 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.highlight.HighlightAnalyzers;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
@@ -45,9 +44,9 @@ import static org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexK
 
 /**
  * Gives HIGHLIGHT back the mapping of text ON columns that {@code RENAME}, a plain {@code EVAL} copy, a
- * {@code STATS BY} alias, an unchanged {@code FORK} or {@code UNION ALL}, {@code FUSE}, or {@code NESTED_EXPAND}
- * turned into a {@link ReferenceAttribute}. A copy keeps the field's mapping, so it is analyzed the same way as the
- * field. A merged column gets one of these mappings:
+ * {@code STATS BY} alias, an unchanged {@code FORK} or {@code UNION ALL}, or {@code FUSE} turned into a
+ * {@link ReferenceAttribute}. A copy keeps the field's mapping, so it is analyzed the same way as the field. A merged
+ * column gets one of these mappings:
  * <ul>
  *     <li>the mapping every branch agrees on;</li>
  *     <li>a mapping that names each index's analyzer, when branches over different indices disagree;</li>
@@ -209,20 +208,7 @@ public class ResolveHighlightFieldMappings extends ParameterizedRule<LogicalPlan
 
         /** Bindings for {@code plan}. A branch has to use its own, or a column can resolve into another branch. */
         AttributeMap<Expression> aliases(LogicalPlan plan) {
-            return aliasesByPlan.computeIfAbsent(plan, Lineage::bindings);
-        }
-
-        /** {@link ResolveHighlightIndexKey#aliases}, plus each NESTED_EXPAND column bound to the mapped field it reads. */
-        private static AttributeMap<Expression> bindings(LogicalPlan plan) {
-            AttributeMap.Builder<Expression> expanded = AttributeMap.builder();
-            plan.forEachDown(NestedExpand.class, expand -> {
-                for (int i = 0; i < expand.expanded().size(); i++) {
-                    if (expand.expanded().get(i) != expand.sources().get(i)) {
-                        expanded.put(expand.expanded().get(i), expand.sources().get(i));
-                    }
-                }
-            });
-            return ResolveHighlightIndexKey.aliases(plan).combine(expanded.build());
+            return aliasesByPlan.computeIfAbsent(plan, ResolveHighlightIndexKey::aliases);
         }
 
         /** One map per branch of {@code merge}, in branch order, without the columns the branch fills with nulls. */

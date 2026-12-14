@@ -27,13 +27,11 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
-import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergeBranchAlignment;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -45,11 +43,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.soleHighlight;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.mergedResolution;
-import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.notReportedFallbackWarning;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -390,45 +385,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         Attribute legacy = expandedColumn(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | KEEP items.legacy"), "items.legacy");
         assertThat(legacy, instanceOf(ReferenceAttribute.class));
         assertThat(AnalyzedTextExpression.valuesAnalyzerOf(legacy), nullValue());
-    }
-
-    public void testHighlightOnTextExpandedChildKeepsItsMappedAnalyzerAndPositionGap() {
-        assumeHighlightImplicitQueryAndFieldsEnabled();
-        Highlight highlight = soleHighlight(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.note"));
-        TextEsField mapping = highlight.fieldMappings().get("items.note");
-        assertThat(mapping.analyzerName(), equalTo("standard"));
-        assertThat(mapping.positionIncrementGap(), equalTo(100));
-        assertThat(mapping.unknownAnalyzer(), equalTo(TextEsField.UnknownAnalyzer.NONE));
-    }
-
-    public void testHighlightOnRenamedTextExpandedChildKeepsItsMappedAnalyzerAndPositionGap() {
-        assumeHighlightImplicitQueryAndFieldsEnabled();
-        for (String copy : List.of("RENAME items.note AS s", "EVAL s = items.note")) {
-            Highlight highlight = soleHighlight(
-                nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | " + copy + " | HIGHLIGHT \"a\" ON s")
-            );
-            TextEsField mapping = highlight.fieldMappings().get("s");
-            assertThat(copy, mapping.analyzerName(), equalTo("standard"));
-            assertThat(copy, mapping.positionIncrementGap(), equalTo(100));
-        }
-    }
-
-    public void testHighlightOnTextExpandedChildWithUnreportedAnalyzerHasNoKnownAnalyzer() {
-        assumeHighlightImplicitQueryAndFieldsEnabled();
-        Highlight highlight = soleHighlight(nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.legacy"));
-        TextEsField mapping = highlight.fieldMappings().get("items.legacy");
-        assertThat(mapping.analyzerName(), nullValue());
-        assertThat(mapping.unknownAnalyzer(), equalTo(TextEsField.UnknownAnalyzer.NOT_REPORTED));
-        assertWarnings(notReportedFallbackWarning("items.legacy"));
-    }
-
-    public void testHighlightOnTextExpandedChildWithPerIndexAnalyzersRoutesByIndex() {
-        assumeHighlightImplicitQueryAndFieldsEnabled();
-        Highlight highlight = soleHighlight(
-            nestedAnalyzer().query("FROM ne_analyzers | NESTED_EXPAND items | HIGHLIGHT \"a\" ON items.note")
-        );
-        assertThat(highlight.fieldMappings().get("items.note").analyzerGroups(), hasSize(2));
-        assertNotNull(highlight.indexKey());
     }
 
     public void testNonNativeAggregationOnAnAggregateMetricDoubleChildReadsItsDefaultMetric() {
@@ -959,7 +915,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             )
             .addIndex("ne_text", resolution("ne_text", textIndex()))
-            .addIndex("ne_analyzers", resolution("ne_analyzers", noteIndex("ne_std", "standard"), noteIndex("ne_ws", "whitespace")))
             .addIndex(
                 "ne_metric",
                 resolution(
@@ -1031,16 +986,6 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 .indexAnalyzerPositionIncrementGap(100)
                 .build(),
             field("items.legacy", "text")
-        );
-    }
-
-    private static FieldCapabilitiesIndexResponse noteIndex(String name, String analyzer) {
-        return index(
-            name,
-            IndexMode.STANDARD,
-            field("id", "keyword"),
-            field("items", "nested"),
-            new IndexFieldCapabilitiesBuilder("items.note", "text").indexAnalyzer(analyzer).indexAnalyzerPositionIncrementGap(100).build()
         );
     }
 

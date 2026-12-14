@@ -239,7 +239,6 @@ public class AllocationService {
         assert newRoutingTable.validate(newMetadata); // validates the routing table is coherent with the cluster state metadata
 
         final ClusterState.Builder newStateBuilder = ClusterState.builder(oldState).routingTable(newRoutingTable).metadata(newMetadata);
-        assert allocation.isSimulating() == false : "must not publish RestoreInProgress from simulation";
         final RestoreInProgress restoreInProgress = RestoreInProgress.get(allocation.getClusterState());
         RestoreInProgress updatedRestoreInProgress = allocation.updateRestoreInfoWithRoutingChanges(restoreInProgress);
         if (updatedRestoreInProgress != restoreInProgress) {

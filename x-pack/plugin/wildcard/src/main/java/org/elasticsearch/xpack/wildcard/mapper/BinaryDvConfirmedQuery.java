@@ -386,7 +386,7 @@ abstract class BinaryDvConfirmedQuery extends Query {
         }
     }
 
-    private static class BinaryDvConfirmedTermsQuery extends BinaryDvConfirmedQuery {
+    private static class BinaryDvConfirmedTermsQuery extends BinaryDvConfirmedQuery implements Accountable {
 
         private final BytesRef[] terms;
 
@@ -394,6 +394,16 @@ abstract class BinaryDvConfirmedQuery extends Query {
             super(approximation, field, arrayOrder);
             // terms must already be sorted
             this.terms = terms;
+        }
+
+        /** The approximation is not counted: the query visitor reaches it separately. */
+        @Override
+        public long ramBytesUsed() {
+            long bytes = RamUsageEstimator.shallowSizeOf(this) + RamUsageEstimator.shallowSizeOf(terms);
+            for (final BytesRef term : terms) {
+                bytes += RamUsageEstimator.shallowSizeOf(term) + RamUsageEstimator.sizeOf(term.bytes);
+            }
+            return bytes;
         }
 
         @Override

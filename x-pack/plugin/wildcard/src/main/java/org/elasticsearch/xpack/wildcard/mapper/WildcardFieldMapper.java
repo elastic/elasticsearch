@@ -37,6 +37,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IntsRef;
@@ -47,6 +48,7 @@ import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -1362,7 +1364,17 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
                 aproxQuery = new TermInSetQuery(name(), tokenList);
             }
-            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), arrayOrderBinaryDocValues, terms);
+            final Query confirmed = BinaryDvConfirmedQuery.fromTerms(
+                new ConstantScoreQuery(aproxQuery),
+                name(),
+                arrayOrderBinaryDocValues,
+                terms
+            );
+            if (context != null && confirmed instanceof Accountable accountable) {
+                context.addCircuitBreakerMemory(accountable.ramBytesUsed(), ChildMemoryCircuitBreaker.CATEGORY_TERMS);
+                context.markQueryMemoryPreCharged(confirmed);
+            }
+            return confirmed;
         }
 
         private static BytesRef getMiddleToken(Set<String> tokens) {

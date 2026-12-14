@@ -277,4 +277,16 @@ public class BinaryDvConfirmedQueryTests extends ESTestCase {
             }
         };
     }
+
+    public void testTermsQueryMemoryGrowsWithItsTerms() {
+        final BytesRef[] few = { new BytesRef("a") };
+        final BytesRef[] many = new BytesRef[1_000];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = new BytesRef("a-term-of-some-length-" + i);
+        }
+        final long one = ((Accountable) BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, few)).ramBytesUsed();
+        final long thousand = ((Accountable) BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, "field", false, many))
+            .ramBytesUsed();
+        assertThat(thousand, greaterThan(one + many.length * 30L));
+    }
 }

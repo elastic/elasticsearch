@@ -19,6 +19,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
@@ -145,6 +146,33 @@ public final class StreamQueryTestUtils {
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             return drain(response);
         }
+    }
+
+    /**
+     * Runs a stream query that is expected to fail, and returns the failure the action ends with. Nobody reads the stream.
+     * Public so that tests of other packages can run a stream query, whose request is not.
+     */
+    public static Exception executeStreamExpectingFailure(Client client, EsqlQueryRequest queryRequest) {
+        var unreadStream = new EsqlStreamListener() {
+            @Override
+            public void onStart(StreamHeader header, Flow.Subscription subscription) {}
+
+            @Override
+            public void onNext(Page page) {
+                page.releaseBlocks();
+            }
+
+            @Override
+            public void onComplete(StreamFooter footer) {}
+
+            @Override
+            public void onError(@Nullable StreamFooter footer, Throwable throwable) {}
+        };
+        ActionFuture<ActionResponse.Empty> future = client.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(queryRequest, unreadStream, false)
+        );
+        return ESTestCase.expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
     }
 
     /**

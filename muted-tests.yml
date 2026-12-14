@@ -371,11 +371,6 @@ tests:
   - :x-pack:plugin:snapshot-repo-test-kit:qa:s3:javaRestTest
   method: testRepositoryAnalysis
   issue: https://github.com/elastic/elasticsearch/issues/169911
-- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
-  tasks:
-  - :x-pack:plugin:esql:qa:testFixtures:test
-  method: testCsvTestsDataLoaderExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169903
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestTest

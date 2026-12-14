@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169606
+summary: Run a subquery used in several joins once
+type: enhancement

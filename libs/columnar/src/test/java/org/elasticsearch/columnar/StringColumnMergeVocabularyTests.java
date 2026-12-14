@@ -1108,8 +1108,10 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
     }
 
     /**
-     * Which way the merge settles its vocabulary for the segments flushed so far, through the decision a merge itself makes.
-     * A segment the field never appeared in is given no column, as a merge gives it none.
+     * Which way the merge settles its vocabulary for the segments flushed so far, through the same {@code vocabularyFrom}
+     * decision a merge makes. The inputs are built here rather than by the merge, which needs a real {@code MergeState}: a
+     * segment the field never appeared in is given no column, as a merge gives it none, but a change to how the merge builds
+     * its inputs is not seen by this helper.
      */
     private static MergedVocabulary.Source settledBy(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
         throws IOException {

@@ -73,13 +73,10 @@ final class StreamMetadataDocument {
             .field(STREAM_WARNINGS, Strings.toString(jsonBuilder().value(metadata.warnings())));
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         if (completion != null) {
-            source.field(STREAM_PARTIAL, completion.partial()).field(STREAM_TOOK, completion.tookMillis());
-            if (completion.pages() != null) {
-                source.field(STREAM_TOTAL_PAGES, completion.pages());
-            }
-            if (completion.rows() != null) {
-                source.field(STREAM_TOTAL_ROWS, completion.rows());
-            }
+            source.field(STREAM_PARTIAL, completion.partial())
+                .field(STREAM_TOOK, completion.tookMillis())
+                .field(STREAM_TOTAL_PAGES, completion.pages())
+                .field(STREAM_TOTAL_ROWS, completion.rows());
             if (completion.failure() != null) {
                 source.field(STREAM_FAILURE, failureToJson(completion.failure()));
             }
@@ -97,8 +94,8 @@ final class StreamMetadataDocument {
             completion = new StreamMetadata.StreamCompletionInfo(
                 (Boolean) source.get(STREAM_PARTIAL),
                 ((Number) source.get(STREAM_TOOK)).longValue(),
-                source.get(STREAM_TOTAL_PAGES) instanceof Number pages ? pages.longValue() : null,
-                source.get(STREAM_TOTAL_ROWS) instanceof Number rows ? rows.longValue() : null,
+                ((Number) source.get(STREAM_TOTAL_PAGES)).longValue(),
+                ((Number) source.get(STREAM_TOTAL_ROWS)).longValue(),
                 source.get(STREAM_FAILURE) instanceof String failure ? failureFromJson(failure) : null
             );
         }

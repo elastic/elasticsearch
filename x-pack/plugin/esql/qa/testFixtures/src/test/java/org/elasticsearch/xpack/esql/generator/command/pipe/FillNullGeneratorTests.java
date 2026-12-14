@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
+import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.ValidationResult;
 
@@ -19,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.generator.command.CommandGenerator.EMPTY_DESCRIPTION;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -38,6 +40,7 @@ import static org.hamcrest.Matchers.startsWith;
 public class FillNullGeneratorTests extends ESTestCase {
 
     private static final List<Column> SCHEMA = List.of(column("a", "integer"), column("b", "keyword"));
+    private static final GenerationContext ALL_CAPABILITIES = GenerationContext.root(Set.of(), capability -> true);
 
     private static final String UNMAPPED_FIELDS = "_unmapped_fields";
 
@@ -123,7 +126,7 @@ public class FillNullGeneratorTests extends ESTestCase {
         int valueTargeted = 0;
         int defaultTargeted = 0;
         for (int iter = 0; iter < 2000; iter++) {
-            CommandDescription command = FillNullGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, null);
+            CommandDescription command = FillNullGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, ALL_CAPABILITIES);
             if (command == EMPTY_DESCRIPTION) {
                 continue;
             }
@@ -173,7 +176,7 @@ public class FillNullGeneratorTests extends ESTestCase {
         int namedEligible = 0;
         int patternEmitted = 0;
         for (int iter = 0; iter < 2000; iter++) {
-            CommandDescription command = FillNullGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, null);
+            CommandDescription command = FillNullGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, ALL_CAPABILITIES);
             if (command == EMPTY_DESCRIPTION) {
                 continue;
             }

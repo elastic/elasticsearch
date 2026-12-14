@@ -375,7 +375,7 @@ public class EqlGeneratorTests extends ESTestCase {
 
     private static CommandDescription generate(QueryExecutor executor) {
         QuerySchema schema = new QuerySchema(List.of(INDEX), List.of(), List.of(), Set.of());
-        return EqlGenerator.INSTANCE.generate(List.of(), List.of(), schema, executor, GenerationContext.root(Set.of()));
+        return EqlGenerator.INSTANCE.generate(List.of(), List.of(), schema, executor, GenerationContext.root(Set.of(), capability -> true));
     }
 
     private static QueryExecutor executor(List<Column> columns, List<List<Object>> rows, Map<String, Integer> mvCounts) {

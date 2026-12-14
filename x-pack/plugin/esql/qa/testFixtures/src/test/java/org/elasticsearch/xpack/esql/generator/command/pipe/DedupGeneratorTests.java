@@ -10,9 +10,11 @@ package org.elasticsearch.xpack.esql.generator.command.pipe;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 
 import java.util.List;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.generator.command.CommandGenerator.EMPTY_DESCRIPTION;
 import static org.hamcrest.Matchers.is;
@@ -52,6 +54,12 @@ public class DedupGeneratorTests extends ESTestCase {
     }
 
     private static CommandDescription generate(List<Column> previousOutput) {
-        return DedupGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, null);
+        return DedupGenerator.INSTANCE.generate(
+            List.of(),
+            previousOutput,
+            null,
+            null,
+            GenerationContext.root(Set.of(), capability -> true)
+        );
     }
 }

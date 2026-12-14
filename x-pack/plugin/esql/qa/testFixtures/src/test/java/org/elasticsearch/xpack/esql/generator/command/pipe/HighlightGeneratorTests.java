@@ -9,11 +9,13 @@ package org.elasticsearch.xpack.esql.generator.command.pipe;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.generator.command.CommandGenerator.EMPTY_DESCRIPTION;
 import static org.hamcrest.Matchers.containsString;
@@ -87,6 +89,12 @@ public class HighlightGeneratorTests extends ESTestCase {
     }
 
     private static CommandDescription generate(List<CommandDescription> previousCommands) {
-        return HighlightGenerator.INSTANCE.generate(previousCommands, COLUMNS, null, null, null);
+        return HighlightGenerator.INSTANCE.generate(
+            previousCommands,
+            COLUMNS,
+            null,
+            null,
+            GenerationContext.root(Set.of(), capability -> true)
+        );
     }
 }

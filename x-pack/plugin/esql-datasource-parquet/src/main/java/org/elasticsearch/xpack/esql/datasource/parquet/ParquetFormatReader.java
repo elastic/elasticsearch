@@ -1622,7 +1622,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
-        Map<String, Map<String, DataType>> nestedSchemas = nestedSchemasOf(parquetSchema);
+        Map<String, Map<String, DataType>> nestedSchemas;
+        try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
+            nestedSchemas = nestedSchemasOf(parquetSchema, budget);
+        }
         Map<String, Object> sourceMetadata = nestedSchemas.isEmpty()
             ? Map.of()
             : Map.of(SourceMetadata.NESTED_SCHEMAS_KEY, SourceMetadata.stampNestedSchemas(nestedSchemas));
@@ -4745,23 +4748,28 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * to the element. A query is to read them only through {@code NESTED_ANY}, so they are described apart from
      * the columns of {@link #collectAttributes}.
      */
-    static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema) {
+    static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema, SchemaBudget budget) {
         Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
         for (Type field : schema.getFields()) {
-            collectNestedSchemas(field, field.getName(), collections);
+            collectNestedSchemas(field, field.getName(), collections, budget);
         }
         return collections;
     }
 
-    private static void collectNestedSchemas(Type field, String dottedPath, Map<String, Map<String, DataType>> out) {
+    private static void collectNestedSchemas(Type field, String dottedPath, Map<String, Map<String, DataType>> out, SchemaBudget budget) {
         if (field.isPrimitive()) {
             return;
         }
+        budget.add(dottedPath);
         GroupType group = field.asGroupType();
         LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
-            if (isCollectionOfStructs(group)) {
-                out.put(dottedPath, elementLeaves(listElementStruct(group)));
+            GroupType element = listElementStruct(group);
+            if (element != null) {
+                Map<String, DataType> leaves = elementLeaves(element, budget);
+                if (leaves.isEmpty() == false) {
+                    out.put(dottedPath, leaves);
+                }
             }
             return;
         }
@@ -4770,34 +4778,30 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return;
         }
         for (Type child : group.getFields()) {
-            collectNestedSchemas(child, dottedPath + "." + child.getName(), out);
+            collectNestedSchemas(child, dottedPath + "." + child.getName(), out, budget);
         }
     }
 
-    private static boolean isCollectionOfStructs(GroupType list) {
-        GroupType element = listElementStruct(list);
-        return element != null && elementLeaves(element).isEmpty() == false;
-    }
-
-    private static Map<String, DataType> elementLeaves(GroupType element) {
+    private static Map<String, DataType> elementLeaves(GroupType element, SchemaBudget budget) {
         Map<String, DataType> leaves = new LinkedHashMap<>();
-        collectElementLeaves(element, "", leaves);
+        collectElementLeaves(element, "", leaves, budget);
         return leaves;
     }
 
-    private static void collectElementLeaves(GroupType struct, String prefix, Map<String, DataType> leaves) {
+    private static void collectElementLeaves(GroupType struct, String prefix, Map<String, DataType> leaves, SchemaBudget budget) {
         for (Type child : struct.getFields()) {
             if (child.isRepetition(Type.Repetition.REPEATED)) {
                 continue;
             }
             String name = prefix + child.getName();
+            budget.add(name);
             if (child.isPrimitive()) {
                 DataType type = convertParquetTypeToEsql(child);
                 if (type != DataType.UNSUPPORTED && type != DataType.NULL) {
                     leaves.put(name, type);
                 }
             } else if (child.getLogicalTypeAnnotation() == null) {
-                collectElementLeaves(child.asGroupType(), name + ".", leaves);
+                collectElementLeaves(child.asGroupType(), name + ".", leaves, budget);
             }
         }
     }

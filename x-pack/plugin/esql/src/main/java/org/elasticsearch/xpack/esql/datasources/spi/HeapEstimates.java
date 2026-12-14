@@ -71,21 +71,19 @@ public final class HeapEstimates {
 
     /**
      * Shape charge (~100B per entry) plus payload for {@link String} / {@link BytesRef} values. Fixed-size
-     * values (numbers, booleans) stay on the flat constant alone. Nested maps recurse one level for
-     * per-stripe statistics; deeper nesting is not expected in this metadata map.
+     * values (numbers, booleans) stay on the flat constant alone. Nested maps are charged at every depth, for
+     * per-stripe statistics and for the schemas of nested collections.
      */
     public static long mapBytes(@Nullable Map<String, Object> map) {
-        if (map == null) {
-            return 0L;
-        }
+        return map == null ? 0L : entriesBytes(map);
+    }
+
+    private static long entriesBytes(Map<?, ?> map) {
         long bytes = mapShapeBytes(map);
         for (Object value : map.values()) {
             bytes += valuePayloadBytes(value);
             if (value instanceof Map<?, ?> nested) {
-                bytes += mapShapeBytes(nested);
-                for (Object nestedValue : nested.values()) {
-                    bytes += valuePayloadBytes(nestedValue);
-                }
+                bytes += entriesBytes(nested);
             }
         }
         return bytes;

@@ -571,6 +571,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(OptionalLong.of(0L), cols.get("s.a").nullCount());
     }
 
+    private static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema) {
+        try (ParquetFormatReader.SchemaBudget budget = new ParquetFormatReader.SchemaBudget(new NoopCircuitBreaker("test"))) {
+            return ParquetFormatReader.nestedSchemasOf(schema, budget);
+        }
+    }
+
     public void testNestedSchemasOfListOfStructs() {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message test_schema {
@@ -595,7 +601,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 "answers",
                 Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG, "origin.host", DataType.KEYWORD, "origin.port", DataType.INTEGER)
             ),
-            ParquetFormatReader.nestedSchemasOf(schema)
+            nestedSchemasOf(schema)
         );
     }
 
@@ -614,7 +620,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
 
-        assertEquals(Map.of("dns.answers", Map.of("type", DataType.KEYWORD)), ParquetFormatReader.nestedSchemasOf(schema));
+        assertEquals(Map.of("dns.answers", Map.of("type", DataType.KEYWORD)), nestedSchemasOf(schema));
     }
 
     public void testNestedSchemasOfLegacyTwoLevelList() {
@@ -629,10 +635,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
 
-        assertEquals(
-            Map.of("answers", Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)),
-            ParquetFormatReader.nestedSchemasOf(schema)
-        );
+        assertEquals(Map.of("answers", Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)), nestedSchemasOf(schema));
     }
 
     public void testNestedSchemasOfSeveralLists() {
@@ -656,7 +659,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
 
-        Map<String, Map<String, DataType>> described = ParquetFormatReader.nestedSchemasOf(schema);
+        Map<String, Map<String, DataType>> described = nestedSchemasOf(schema);
         assertThat(described.keySet(), contains("answers", "tags"));
         assertEquals(Map.of("type", DataType.KEYWORD), described.get("answers"));
         assertEquals(Map.of("key", DataType.KEYWORD, "value", DataType.KEYWORD), described.get("tags"));
@@ -703,7 +706,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
 
-        assertThat(ParquetFormatReader.nestedSchemasOf(schema).keySet(), empty());
+        assertThat(nestedSchemasOf(schema).keySet(), empty());
     }
 
     public void testMetadataDescribesListsOfStructs() throws Exception {
@@ -737,6 +740,61 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
         assertEquals(Map.of("answers", Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)), metadata.nestedSchemas());
         assertTrue(metadata.sourceMetadata().containsKey(SourceMetadata.NESTED_SCHEMAS_KEY));
+    }
+
+    public void testNestedSchemaLeavesAreChargedAndReleased() throws Exception {
+        StringBuilder leaves = new StringBuilder();
+        for (int i = 0; i < 1_000; i++) {
+            leaves.append("optional int64 leaf_with_a_long_enough_name_to_cross_a_charge_batch_").append(i).append(";\n");
+        }
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+            %s
+                  }
+                }
+              }
+            }
+            """.formatted(leaves));
+        byte[] data = createParquetFile(schema, factory -> {
+            Group g = factory.newGroup();
+            g.add("id", 1L);
+            return List.of(g);
+        });
+
+        AtomicBoolean charged = new AtomicBoolean();
+        LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    charged.set(true);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays()));
+        reader.clearFooterCachesForTests();
+        assertEquals(1_000, reader.metadata(createStorageObject(data)).nestedSchemas().get("answers").size());
+        assertTrue("the nested leaves must be charged", charged.get());
+        assertEquals(0, roomy.getUsed());
+
+        LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader tight = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays()));
+        tight.clearFooterCachesForTests();
+        CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> tight.metadata(createStorageObject(data)));
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());
+        assertEquals(0, refusing.getUsed());
     }
 
     public void testMetadataWithoutListsOfStructsStampsNothing() throws Exception {

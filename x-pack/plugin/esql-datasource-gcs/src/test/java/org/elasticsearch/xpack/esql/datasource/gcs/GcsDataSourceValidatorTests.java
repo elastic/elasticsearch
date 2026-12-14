@@ -69,12 +69,29 @@ public class GcsDataSourceValidatorTests extends AbstractDataSourceValidatorTest
         assertFalse(result.get("project_id").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return GcsConfiguration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of("bucket", "x")));
     }
 
     public void testValidateDatasourceRejectsInvalidAuth() {
         expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of("auth", "oauth2")));
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenCredentialsCarriedForward() {
+        assertTrue(validator.validateDatasource(Map.of(), Set.of("credentials")).isEmpty());
+        assertTrue(validator.validateDatasource(Map.of(), Set.of("access_token")).isEmpty());
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
+        assertFalse(result.get("auth").secret());
     }
 
     public void testValidateDatasourceAnonymousConflict() {

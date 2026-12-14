@@ -28,6 +28,17 @@ public interface XContentGenerator extends Closeable, Flushable {
 
     boolean isPrettyPrint();
 
+    /**
+     * Whether what is written next would be dropped by the {@code filter_path} filter, because the generator is inside a part of the
+     * document that the filter excludes. A caller can use it to skip the work of producing a value that is dropped anyway.
+     * <p>
+     * It is {@code false} when there is no filter, and when the generator cannot tell, so a caller that skips on {@code true}
+     * writes the same document as one that never asks.
+     */
+    default boolean isFilteredOut() {
+        return false;
+    }
+
     void usePrintLineFeedAtEnd();
 
     void writeStartObject() throws IOException;

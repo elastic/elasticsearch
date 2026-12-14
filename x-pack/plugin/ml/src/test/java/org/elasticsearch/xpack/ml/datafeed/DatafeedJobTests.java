@@ -538,7 +538,9 @@ public class DatafeedJobTests extends ESTestCase {
 
     public void testExtractionProblemWhenProjectRoutingMatchesNoProjectShouldIncludeActionableMessage() throws Exception {
         when(dataExtractor.hasNext()).thenReturn(true);
-        when(dataExtractor.next()).thenThrow(new NoMatchingProjectException("_alias:missing-*"));
+        when(dataExtractor.next()).thenThrow(
+            new NoMatchingProjectException("no matching project after applying project routing [_alias:missing-*]")
+        );
 
         DatafeedJob datafeedJob = createDatafeedJob(
             1000,
@@ -549,15 +551,16 @@ public class DatafeedJobTests extends ESTestCase {
             DELAYED_DATA_CHECK_FREQ.get(Settings.EMPTY).millis(),
             new CrossClusterSearchStats(() -> Instant.ofEpochMilli(currentTime)),
             "my-datafeed",
-            "_alias:missing-*"
+            null
         );
         DatafeedJob.ExtractionProblemException extractionProblem = expectThrows(
             DatafeedJob.ExtractionProblemException.class,
             () -> datafeedJob.runLookBack(0L, 1000L)
         );
         assertThat(extractionProblem.getCause().getMessage(), containsString("my-datafeed"));
-        assertThat(extractionProblem.getCause().getMessage(), containsString("_alias:missing-*"));
-        assertThat(extractionProblem.getCause().getMessage(), containsString("matched no linked projects at run time"));
+        assertThat(extractionProblem.getCause().getMessage(), containsString("project routing [_alias:missing-*]"));
+        assertThat(extractionProblem.getCause().getMessage(), containsString("No project matches the search scope"));
+        assertThat(extractionProblem.getCause().getMessage(), containsString("Correct the project routing that the search uses."));
     }
 
     public void testExtractionProblem() throws Exception {
@@ -884,19 +887,17 @@ public class DatafeedJobTests extends ESTestCase {
                     "truncated chunk logged at WARN",
                     DatafeedJob.class.getCanonicalName(),
                     Level.WARN,
-                    ".*\\[" + jobId + "\\].*reached its row limit.*"
+                    ".*\\[" + jobId + "\\].*which is its row limit.*"
                 )
             );
             datafeedJob.runLookBack(0L, 1000L);
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
-            + "reached its row limit of "
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed query returned "
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
-            + " rows. The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
-            + "To avoid this in later windows, recreate the datafeed with a different query. "
-            + "Add a WHERE filter to reduce the rows per chunk. "
+            + " rows, which is its row limit. Rows beyond the limit were not retrieved. "
+            + "Add a WHERE filter to reduce the rows per window. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
             + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
         verify(auditor).warning(jobId, expectedMessage);
@@ -2076,7 +2077,6 @@ public class DatafeedJobTests extends ESTestCase {
         Supplier<Long> currentTimeSupplier = () -> currentTime;
         return new DatafeedJob(
             "datafeed-" + jobId,
-            null,
             jobId,
             null,
             dataDescription.build(),
@@ -2158,7 +2158,6 @@ public class DatafeedJobTests extends ESTestCase {
             delayedDataFreq,
             crossClusterSearchStats,
             "test-datafeed",
-            null,
             null
         );
     }
@@ -2182,7 +2181,6 @@ public class DatafeedJobTests extends ESTestCase {
             delayedDataFreq,
             crossClusterSearchStats,
             "datafeed-" + jobId,
-            null,
             cloudCredentialId
         );
     }
@@ -2196,38 +2194,11 @@ public class DatafeedJobTests extends ESTestCase {
         long delayedDataFreq,
         CrossClusterSearchStats crossClusterSearchStats,
         String datafeedId,
-        String projectRouting
-    ) {
-        return createDatafeedJob(
-            frequencyMs,
-            queryDelayMs,
-            latestFinalBucketEndTimeMs,
-            latestRecordTimeMs,
-            haveSeenDataPreviously,
-            delayedDataFreq,
-            crossClusterSearchStats,
-            datafeedId,
-            projectRouting,
-            null
-        );
-    }
-
-    private DatafeedJob createDatafeedJob(
-        long frequencyMs,
-        long queryDelayMs,
-        long latestFinalBucketEndTimeMs,
-        long latestRecordTimeMs,
-        boolean haveSeenDataPreviously,
-        long delayedDataFreq,
-        CrossClusterSearchStats crossClusterSearchStats,
-        String datafeedId,
-        String projectRouting,
         String cloudCredentialId
     ) {
         Supplier<Long> currentTimeSupplier = () -> currentTime;
         return new DatafeedJob(
             datafeedId,
-            projectRouting,
             jobId,
             cloudCredentialId,
             dataDescription.build(),

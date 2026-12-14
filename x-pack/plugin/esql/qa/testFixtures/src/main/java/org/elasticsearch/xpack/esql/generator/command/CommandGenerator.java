@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.generator.command;
 
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.LoadAllFromLoad;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
@@ -134,7 +135,7 @@ public interface CommandGenerator {
      * columns drops the placeholder, so it is not one of the previous columns the appended ones follow.
      */
     static List<Column> withoutNoFieldsColumn(List<Column> columns) {
-        return columns.stream().filter(c -> "<no-fields>".equals(c.name()) == false).toList();
+        return columns.stream().filter(c -> Analyzer.NO_FIELDS_NAME.equals(c.name()) == false).toList();
     }
 
     /**

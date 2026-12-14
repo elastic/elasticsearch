@@ -756,11 +756,12 @@ public final class ParallelParsingCoordinator {
 
     /**
      * Charges {@code columns} to {@code breaker} for as long as the read keeps them, as the streaming coordinator charges
-     * the header names it captures from chunk 0. Returns the release, or {@code null} when there is no breaker.
+     * the header names it captures from chunk 0. Returns the release, or {@code null} when there is no breaker or no
+     * columns.
      */
     @Nullable
-    private static Releasable chargeRetainedHeaderColumns(@Nullable CircuitBreaker breaker, List<String> columns) {
-        if (breaker == null) {
+    private static Releasable chargeRetainedHeaderColumns(@Nullable CircuitBreaker breaker, @Nullable List<String> columns) {
+        if (breaker == null || columns == null) {
             return null;
         }
         long bytes = 0;

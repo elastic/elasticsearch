@@ -2842,6 +2842,28 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
+    /** A leader segment that yields no header names charges nothing and the read goes on without them. */
+    public void testNoLeaderHeaderColumnsChargeNothing() throws Exception {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        HeaderReadingLineReader reader = new HeaderReadingLineReader(blockFactory(), HeaderAnswer.NULL);
+        ExecutorService exec = Executors.newFixedThreadPool(4);
+        try {
+            int rows = 0;
+            try (CloseableIterator<Page> iter = readWithHeaderBreaker(reader, new InMemoryStorageObject(lines(200)), exec, breaker)) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                    assertEquals(0L, breaker.getUsed());
+                }
+            }
+            assertEquals(200, rows);
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            exec.shutdown();
+        }
+    }
+
     private static CloseableIterator<Page> readWithHeaderBreaker(
         HeaderReadingLineReader reader,
         StorageObject obj,
@@ -2996,7 +3018,9 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
         /** Drains the stream, as a reader cut off by the end of a range does. */
         READ_TO_END,
         /** Finds no header line. */
-        NONE
+        NONE,
+        /** Answers {@code null}, as a reader that reads no header does. */
+        NULL
     }
 
     /**
@@ -3030,6 +3054,7 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                         yield List.of(new String(first, StandardCharsets.UTF_8));
                     }
                     case NONE -> List.of();
+                    case NULL -> null;
                 };
             } finally {
                 file.abortStream(stream);

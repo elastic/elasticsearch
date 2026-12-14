@@ -58,6 +58,18 @@ public abstract class AbstractEstimatedHeapAllocationDecider extends AllocationD
         Setting.Property.NodeScope
     );
 
+    /**
+     * Rate-limits how often an {@link EstimatedHeapUsageMonitor} retries a reroute for nodes still above the high watermark.
+     * A node newly crossing the high watermark always reroutes immediately and is never subject to this interval.
+     */
+    public static final Setting<TimeValue> CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL = Setting.timeSetting(
+        "cluster.routing.allocation.estimated_heap.reroute_interval",
+        TimeValue.timeValueSeconds(15),
+        TimeValue.ZERO,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     private final Logger logger;
     private final String name;
     private final String deciderDescription;

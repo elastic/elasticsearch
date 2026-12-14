@@ -287,7 +287,8 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         try {
             // without a node-level reduction, nothing else on the data node holds the query
             var request = syncEsqlQueryRequest("FROM fail-to-open | LIMIT 100").allowPartialResults(allowPartialResults)
-                .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false).build()));
+                .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.NODE_LEVEL_REDUCTION.getKey(), false).build()))
+                .acceptedPragmaRisks(true);
             Exception e = expectThrows(
                 Exception.class,
                 () -> internalCluster().client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet(TEST_REQUEST_TIMEOUT)

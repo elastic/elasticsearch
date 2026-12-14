@@ -22,6 +22,9 @@ import java.time.Instant;
  * several relations is reduced to the one range that covers them all. A view that redefines {@code @timestamp} after filtering
  * on it is not accounted for.
  * <p>
+ * The range holds at least one date: a query whose conditions on {@code @timestamp} leave none, such as a request filter on one
+ * month and a {@code WHERE} on another, has no requested time range.
+ * <p>
  * A bound is exclusive when the query leaves out that very millisecond, as {@code WHERE @timestamp > "2026-01-01T00:00:00Z"}
  * and a {@code gt} of the request filter do, so that the range can be reported the way a {@code date_range} holds it, with
  * {@code gt} or {@code gte}. A bound is inclusive wherever that cannot be told.

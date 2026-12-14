@@ -158,7 +158,23 @@ final class QueryTimeRangeExtractor {
             return from == null && to == null;
         }
 
-        /** The range that both ranges allow. An end that both share is exclusive if either leaves it out. */
+        /**
+         * Whether no date is within the range: it ends before it starts, as the range of two conditions that do not overlap
+         * does, or it starts and ends on a millisecond that it leaves out.
+         * <p>
+         * An empty range keeps its ends, so that {@link #toQuery} is a filter that no index matches.
+         */
+        boolean isEmpty() {
+            if (from == null || to == null) {
+                return false;
+            }
+            return from > to || (from.equals(to) && (fromExclusive || toExclusive));
+        }
+
+        /**
+         * The range that both ranges allow, which {@link #isEmpty is empty} when they do not overlap. An end that both share is
+         * exclusive if either leaves it out.
+         */
         TimeRange intersect(TimeRange other) {
             boolean sameFrom = from != null && from.equals(other.from);
             boolean otherFrom = from == null || (other.from != null && other.from > from);
@@ -172,8 +188,19 @@ final class QueryTimeRangeExtractor {
             );
         }
 
-        /** The smallest range that covers both ranges. An end that both share is exclusive only if both leave it out. */
+        /**
+         * The smallest range that covers both ranges. An end that both share is exclusive only if both leave it out.
+         * <p>
+         * An {@link #isEmpty empty} range has nothing to cover, so the other range is the result. Its ends are not dates that
+         * the query asks for, and covering them would widen the result to dates that neither range holds.
+         */
         TimeRange cover(TimeRange other) {
+            if (isEmpty()) {
+                return other;
+            }
+            if (other.isEmpty()) {
+                return this;
+            }
             boolean openFrom = from == null || other.from == null;
             boolean sameFrom = openFrom == false && from.equals(other.from);
             boolean otherFrom = openFrom == false && other.from < from;
@@ -228,6 +255,9 @@ final class QueryTimeRangeExtractor {
      * The {@code @timestamp} range the query asks for, for observability: the bounds of the request filter, narrowed by the range the
      * query itself restricts its relations to, the widest one if it reads several. {@code null} if neither bounds {@code @timestamp}.
      * <p>
+     * Also {@code null} if the two leave no date at all, as a request filter on one month and a {@code WHERE} on another do:
+     * such a range has a lower bound that is after its upper bound, which is not a range that can be reported.
+     * <p>
      * The range of a {@code PROMQL} command is the one it reads, so it includes the lookback before its {@code start}.
      */
     @Nullable
@@ -244,7 +274,7 @@ final class QueryTimeRangeExtractor {
         if (filterBounds != null) {
             range = range.intersect(TimeRange.of(filterBounds));
         }
-        if (range.isUnbounded()) {
+        if (range.isUnbounded() || range.isEmpty()) {
             return null;
         }
         // The millisecond now that date math and NOW() were resolved against, rather than the configuration's finer-grained now().

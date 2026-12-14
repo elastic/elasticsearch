@@ -139,6 +139,48 @@ public class RequestedTimeRangeIT extends AbstractEsqlIntegTestCase {
         assertThat(range, equalTo(new RequestedTimeRange(FROM, TO, range.now(), false, true)));
     }
 
+    public void testEmptyRange() {
+        // The request filter and the query ask for times that do not overlap: no rows, and no range with its bounds swapped.
+        var apart = syncEsqlQueryRequest("FROM logs | WHERE @timestamp >= \"2026-02-01T00:00:00Z\"").filter(
+            new RangeQueryBuilder("@timestamp").gte(FROM.toString()).lte(TO.toString())
+        );
+        try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, apart).actionGet()) {
+            assertThat(getValuesList(response).size(), equalTo(0));
+        }
+        assertThat(apart.requestedTimeRange(), nullValue());
+
+        // So do two conditions of the query, also when all that they share is a millisecond that one of them leaves out.
+        String[] conditions = {
+            "@timestamp >= \"2026-01-01T00:45:00Z\" AND @timestamp <= \"2026-01-01T00:15:00Z\"",
+            "@timestamp > \"2026-01-01T00:30:00Z\" AND @timestamp <= \"2026-01-01T00:30:00Z\"" };
+        for (String condition : conditions) {
+            var request = syncEsqlQueryRequest("FROM logs | WHERE " + condition);
+            try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet()) {
+                assertThat(getValuesList(response).size(), equalTo(0));
+            }
+            assertThat(condition, request.requestedTimeRange(), nullValue());
+        }
+
+        // The millisecond that both keep is a range, and the document on it is read.
+        var single = syncEsqlQueryRequest(
+            "FROM logs | WHERE @timestamp >= \"2026-01-01T00:30:00Z\" AND @timestamp <= \"2026-01-01T00:30:00Z\""
+        );
+        try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, single).actionGet()) {
+            assertThat(getValuesList(response).size(), equalTo(1));
+        }
+        Instant halfPast = Instant.parse("2026-01-01T00:30:00Z");
+        RequestedTimeRange range = single.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(halfPast, halfPast, range.now())));
+
+        // An empty side of a disjunction does not stretch the range of the other side.
+        var either = syncEsqlQueryRequest(
+            "FROM logs | WHERE (" + conditions[0] + ") OR (@timestamp >= \"" + FROM + "\" AND @timestamp <= \"2026-01-01T00:10:00Z\")"
+        );
+        client().execute(EsqlQueryAction.INSTANCE, either).actionGet().close();
+        range = either.requestedTimeRange();
+        assertThat(range, equalTo(new RequestedTimeRange(FROM, Instant.parse("2026-01-01T00:10:00Z"), range.now())));
+    }
+
     public void testFailureBeforeAnalysis() {
         // The range is only extracted once the query's now is fixed, after parsing, so that it does not need a now of its own.
         var request = syncEsqlQueryRequest("FROM logs | NOT_A_COMMAND").filter(

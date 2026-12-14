@@ -122,7 +122,12 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertRange(gte1 + " OR " + gt2, T1, null);
         assertRange(lt1 + " OR " + lte2, null, T2);
         assertRange(lte1 + " OR " + lt2, TimeRange.to(T2, true));
-        assertRange("(" + gt1 + " AND " + lt1 + ") OR (" + gte2 + " AND " + lte2 + ")", new TimeRange(T1, T2, true, false));
+        assertRange(
+            "(" + gt1 + " AND @timestamp < \"2024-05-01T12:00:00Z\") OR (" + gte2 + " AND " + lte2 + ")",
+            new TimeRange(T1, T2, true, false)
+        );
+        // A side that no date is within adds nothing, see testEmptyRanges.
+        assertRange("(" + gt1 + " AND " + lt1 + ") OR (" + gte2 + " AND " + lte2 + ")", T2, T2);
         // An end that a disjunction leaves open is not exclusive either.
         assertRange(gt1 + " OR " + lt2, null, null);
         assertThat(new TimeRange(null, null, true, true), equalTo(TimeRange.UNBOUNDED));
@@ -340,6 +345,50 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertRange("(TRANGE(15 minutes) OR " + from + ") AND " + to, Math.min(T1, NOW - MINUTES_15), T2);
         // Ranges that do not overlap leave an empty range, which no index matches.
         assertRange("@timestamp >= \"2024-05-02T00:00:00Z\" AND @timestamp <= \"2024-05-01T00:00:00Z\"", T2, T1);
+    }
+
+    /** A range that no date is within has nothing for a disjunction, or for another read of the pattern, to cover. */
+    public void testEmptyRanges() {
+        String from = "@timestamp >= \"2024-05-01T00:00:00Z\"";
+        String to = "@timestamp <= \"2024-05-02T00:00:00Z\"";
+        String before = "@timestamp < \"2024-05-02T00:00:00Z\"";
+        // Its ends are later than the other range, which covering them would stretch to the 4th.
+        String inverted = "@timestamp >= \"2024-05-05T00:00:00Z\" AND @timestamp <= \"2024-05-04T00:00:00Z\"";
+        // A single millisecond that is left out, which covering would put back as the end of the other range.
+        String leftOut = "@timestamp > \"2024-05-02T00:00:00Z\" AND @timestamp <= \"2024-05-02T00:00:00Z\"";
+
+        long day = T2 - T1;
+        TimeRange invertedRange = new TimeRange(T2 + 3 * day, T2 + 2 * day);
+        assertTrue(invertedRange.isEmpty());
+        assertRange(inverted, invertedRange);
+        TimeRange leftOutRange = new TimeRange(T2, T2, true, false);
+        assertTrue(leftOutRange.isEmpty());
+        assertRange(leftOut, leftOutRange);
+        assertTrue(new TimeRange(T2, T2, false, true).isEmpty());
+        assertRange("@timestamp >= \"2024-05-02T00:00:00Z\" AND " + before, new TimeRange(T2, T2, false, true));
+
+        // A single millisecond, an open end and an exclusive end with time ahead of it are not empty.
+        assertFalse(new TimeRange(T2, T2).isEmpty());
+        assertFalse(new TimeRange(T1, T2, true, true).isEmpty());
+        assertFalse(TimeRange.from(T2, true).isEmpty());
+        assertFalse(TimeRange.to(T1, true).isEmpty());
+        assertFalse(TimeRange.UNBOUNDED.isEmpty());
+
+        assertRange("(" + inverted + ") OR (" + from + " AND " + to + ")", T1, T2);
+        assertRange("(" + from + " AND " + to + ") OR (" + inverted + ")", T1, T2);
+        assertRange("(" + leftOut + ") OR (" + from + " AND " + before + ")", new TimeRange(T1, T2, false, true));
+        // Empty on both sides stays empty, and narrowing an empty range does too.
+        assertTrue(invertedRange.cover(leftOutRange).isEmpty());
+        assertTrue(leftOutRange.cover(invertedRange).isEmpty());
+        assertTrue(invertedRange.intersect(new TimeRange(T1, null)).isEmpty());
+        // What is not known to be empty still widens the range.
+        assertRange("(" + inverted + ") OR level == \"error\"", null, null);
+
+        // A pattern that is read twice is resolved with the range of the read that can have rows.
+        assertRanges(
+            "FROM (FROM logs | WHERE " + inverted + "), (FROM logs | WHERE " + from + " AND " + to + ")",
+            Map.of("logs", new TimeRange(T1, T2))
+        );
     }
 
     public void testFiltersAcrossCommands() {
@@ -630,6 +679,25 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
             new RequestedTimeRange(t1, t2, now)
         );
         assertRequestedTimeRange("FROM (" + bounded + "), metrics", null, null);
+        // A range that no date is within is not reported: its lower bound would be after its upper bound.
+        String inverted = "@timestamp >= \"2024-05-05T00:00:00Z\" AND @timestamp <= \"2024-05-04T00:00:00Z\"";
+        assertRequestedTimeRange("FROM logs | WHERE " + inverted, null, null);
+        assertRequestedTimeRange("FROM logs | WHERE @timestamp >= \"2024-06-01T00:00:00Z\"", filter, null);
+        assertRequestedTimeRange("FROM logs | WHERE @timestamp <= \"2024-04-01T00:00:00Z\"", filter, null);
+        // The query starts on the millisecond that the filter ends on: a range of that millisecond, unless either leaves it out.
+        assertRequestedTimeRange("FROM logs | WHERE @timestamp >= \"2024-05-02T00:00:00Z\"", filter, new RequestedTimeRange(t2, t2, now));
+        assertRequestedTimeRange("FROM logs | WHERE @timestamp > \"2024-05-02T00:00:00Z\"", filter, null);
+        assertRequestedTimeRange(
+            "FROM logs | WHERE @timestamp >= \"2024-05-02T00:00:00Z\"",
+            new TimestampBounds(t1, t2, false, true),
+            null
+        );
+        // A relation with an empty range does not widen the range of the ones that can have rows.
+        assertRequestedTimeRange(
+            "FROM (" + bounded + "), (FROM metrics | WHERE " + inverted + ")",
+            null,
+            new RequestedTimeRange(t1, noon, now)
+        );
         // A request filter beyond the epoch millisecond range does not fail the query.
         assertRequestedTimeRange(
             "ROW a = 1",
@@ -726,13 +794,24 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
             TimeRange both = a.intersect(b);
             TimeRange either = a.cover(b);
             assertThat(b.intersect(a), equalTo(both));
-            assertThat(b.cover(a), equalTo(either));
+            if (a.isEmpty() && b.isEmpty()) {
+                // Either of the two is as good a range of nothing
+                assertTrue(either.isEmpty());
+                assertTrue(b.cover(a).isEmpty());
+            } else {
+                assertThat(b.cover(a), equalTo(either));
+            }
+            if (a.isEmpty() || b.isEmpty()) {
+                assertTrue(both.isEmpty());
+                assertThat(either, equalTo(a.isEmpty() ? b : a));
+            }
             boolean aAny = false;
             boolean bAny = false;
             for (long date = -2; date <= 8; date++) {
                 aAny |= holds(a, date);
                 bAny |= holds(b, date);
             }
+            assertFalse(a.toString(), a.isEmpty() && aAny);
             for (long date = -2; date <= 8; date++) {
                 String reason = a + " and " + b + " at " + date;
                 assertThat(reason, holds(both, date), equalTo(holds(a, date) && holds(b, date)));

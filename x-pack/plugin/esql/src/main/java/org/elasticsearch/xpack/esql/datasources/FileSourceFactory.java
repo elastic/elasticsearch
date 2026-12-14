@@ -20,6 +20,8 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -29,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
@@ -44,6 +47,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
 import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
+import org.elasticsearch.xpack.esql.datasources.spi.RelatedFileReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
@@ -63,11 +67,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -81,6 +87,7 @@ import java.util.function.Supplier;
  */
 final class FileSourceFactory implements ExternalSourceFactory {
 
+    private static final Logger logger = LogManager.getLogger(FileSourceFactory.class);
     private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(FileSourceFactory.class);
 
     static final String CONFIG_FORMAT = "format";
@@ -703,6 +710,19 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     onClose = lease == null ? budgeted : () -> IOUtils.close(budgeted, lease);
                 }
 
+                if (format instanceof RelatedFileReader related) {
+                    StorageProvider readStorage = storage;
+                    format = related.withRelatedObjects((child, knownLength) -> {
+                        localFileAccess.check(child);
+                        if (isWithinResource(child, path) == false) {
+                            throw new IOException("Related object is outside the dataset resource");
+                        }
+                        StorageObject object = knownLength >= 0 ? readStorage.newObject(child, knownLength) : readStorage.newObject(child);
+                        attachStorageMetrics(object);
+                        return object;
+                    });
+                }
+
                 // Read/parse pool: the dedicated esql_external_io pool (blocking opens + parser workers), falling back to
                 // the compute pool when no distinct file-read pool is wired. The producer/drain loop runs on the compute
                 // pool (context.executor(), esql_worker) instead — see AsyncExternalSourceOperatorFactory — so a full
@@ -981,6 +1001,52 @@ final class FileSourceFactory implements ExternalSourceFactory {
     /** Metadata/config for one listed object: dataset reader plus this object's wrap. */
     private FormatReader readerForListedObject(String location, String objectName, Map<String, Object> config) {
         return formatRegistry.readerForListedObject(location, objectName, config);
+    }
+
+    private void attachStorageMetrics(StorageObject object) {
+        try {
+            object.attachMetrics(externalSourceMetrics, object.path().scheme());
+        } catch (Exception e) {
+            logger.trace(() -> "telemetry: attachMetrics failed for " + object, e);
+        }
+    }
+
+    /** Lexical containment check ensuring a resolved snapshot or related data file stays within the dataset resource. */
+    static boolean isWithinResource(StoragePath path, StoragePath resource) {
+        if (path.scheme().equalsIgnoreCase(resource.scheme()) == false
+            || Objects.equals(lowerHost(path.host()), lowerHost(resource.host())) == false
+            || path.port() != resource.port()
+            || Objects.equals(path.userInfo(), resource.userInfo()) == false
+            || hasParentSegment(path.path())) {
+            return false;
+        }
+        if (resource.isPattern()) {
+            StoragePath prefix = resource.patternPrefix();
+            if (path.path().startsWith(prefix.path()) == false) {
+                return false;
+            }
+            Predicate<String> globMatcher = GlobExpander.compileGlobMatcher(resource.globPart());
+            return globMatcher != null && globMatcher.test(path.path().substring(prefix.path().length()));
+        }
+        if (resource.scheme().equalsIgnoreCase("http") || resource.scheme().equalsIgnoreCase("https")) {
+            return path.toString().equals(resource.toString());
+        }
+        String resourcePath = resource.path();
+        return resourcePath.endsWith("/") ? path.path().startsWith(resourcePath) : path.path().equals(resourcePath);
+    }
+
+    private static boolean hasParentSegment(String path) {
+        for (String segment : path.split("/")) {
+            if (segment.equals("..")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private static String lowerHost(@Nullable String host) {
+        return host == null ? null : host.toLowerCase(Locale.ROOT);
     }
 
     private static String datasetResource(SourceOperatorContext context) {

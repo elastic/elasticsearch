@@ -47,6 +47,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
      */
     private static final Set<String> IMMUTABLE_OR_CONFIG_FIELDS = Set.of(
         "parsedFooters",
+        "splitRanges",
         "footerBytes",
         "maxFooterReadBytes",
         "schemaMaxFields",
@@ -196,6 +197,11 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
                             "parsed footer cache stays the node instance",
                             fieldOf(receiver, "parsedFooters"),
                             fieldOf(product, "parsedFooters")
+                        );
+                        assertSame(
+                            "split range cache stays the node instance",
+                            fieldOf(receiver, "splitRanges"),
+                            fieldOf(product, "splitRanges")
                         );
                         assertSame(
                             "I/O watermark stays the node instance",

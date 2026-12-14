@@ -38,6 +38,8 @@ import org.elasticsearch.search.AllocatingQueryPlugin;
 import org.elasticsearch.search.AllocatingQueryPlugin.AllocatingQueryBuilder;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.query.SlowRunningQueryBuilder;
 import org.elasticsearch.search.query.ThrowingQueryBuilder;
@@ -302,6 +304,44 @@ public class CrossClusterSearchIT extends AbstractCrossClusterSearchTestCase {
         assertNull(itemFailure.get());
         assertThat(bufferedHits.get(), greaterThan(0));
         assertBusy(() -> assertThat(searchService.queryScheduler().queries(), equalTo(0)));
+    }
+
+    /**
+     * A multi-search child that targets local and remote indices with minimize_roundtrips runs the local part as its own search, which
+     * inherits the multi-search buffering. That local search hands its reduced aggregations charge to its response, which is merged with
+     * the remote one and never reaches the multi-search. The charge must still be released once the multi-search response is.
+     */
+    public void testMultiSearchMinimizeRoundtripsReleasesTheLocalAggregationsCharge() throws Exception {
+        Map<String, Object> testClusterInfo = setupTwoClusters();
+        String localIndex = (String) testClusterInfo.get("local.index");
+        String remoteIndex = (String) testClusterInfo.get("remote.index");
+        String coordinator = coordinatorWithRequestBreaker();
+        CircuitBreaker breaker = requestBreaker(coordinator);
+
+        SearchRequest searchRequest = new SearchRequest(localIndex, REMOTE_CLUSTER + ":" + remoteIndex);
+        searchRequest.setCcsMinimizeRoundtrips(true);
+        searchRequest.source(
+            new SearchSourceBuilder().query(new MatchAllQueryBuilder())
+                .size(0)
+                .aggregation(
+                    AggregationBuilders.dateHistogram("histo")
+                        .field("@timestamp")
+                        .fixedInterval(DateHistogramInterval.seconds(1))
+                        .subAggregation(AggregationBuilders.max("max").field("@timestamp"))
+                )
+        );
+        MultiSearchResponse response = cluster(LOCAL_CLUSTER).client(coordinator)
+            .execute(TransportMultiSearchAction.TYPE, new MultiSearchRequest().add(searchRequest))
+            .actionGet();
+        try {
+            MultiSearchResponse.Item item = response.getResponses()[0];
+            assertNull(item.getFailure());
+            assertThat(item.getResponse().getClusters().getClusterStateCount(Cluster.Status.SUCCESSFUL), equalTo(2));
+            assertNotNull(item.getResponse().getAggregations().get("histo"));
+        } finally {
+            response.decRef();
+        }
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
     }
 
     private String coordinatorWithRequestBreaker() {

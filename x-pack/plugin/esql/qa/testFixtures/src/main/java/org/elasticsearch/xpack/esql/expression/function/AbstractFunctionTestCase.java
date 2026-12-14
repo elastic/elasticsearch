@@ -109,14 +109,17 @@ public abstract class AbstractFunctionTestCase extends ESTestCase {
     protected TestCaseSupplier.TestCase testCase;
 
     /**
-     * TEMPORARY, DO NOT MERGE: fails about one test in ten on the first
-     * Buildkite attempt so that a retry has to exclude many passed tests.
+     * TEMPORARY, DO NOT MERGE: in about one class in twenty, fails about one
+     * test in fifty on the first Buildkite attempt, so that a retry has to
+     * exclude thousands of passed tests from those classes one by one.
      * Every test passes on a retry, and outside Buildkite.
      */
     @Before
     @SuppressForbidden(reason = "temporary smart retry exercise reads BUILDKITE_RETRY_COUNT")
     public void failOnFirstBuildkiteAttempt() {
-        if ("0".equals(System.getenv("BUILDKITE_RETRY_COUNT")) && Math.floorMod(getTestName().hashCode(), 10) == 0) {
+        if ("0".equals(System.getenv("BUILDKITE_RETRY_COUNT"))
+            && Math.floorMod(getClass().getName().hashCode(), 20) == 0
+            && Math.floorMod(getTestName().hashCode(), 50) == 0) {
             fail("temporary failure on the first Buildkite attempt; passes on retry");
         }
     }

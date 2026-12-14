@@ -399,9 +399,6 @@ tests:
   issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
   issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
-  method: testSignificantTermsBackgroundFilters
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -671,18 +668,3 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
-- class: org.elasticsearch.xpack.esql.parser.GrammarInDevelopmentParsingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testNestedExpandParsesOnAReleaseParserWhenNestedIsEnabled
-  issue: https://github.com/elastic/elasticsearch/issues/170220
-- class: org.elasticsearch.xpack.esql.NestedFeatureFlagMismatchIT
-  tasks:
-  - :x-pack:plugin:esql:qa:security:javaRestTest
-  method: testNestedRunsOnTheNodeWithTheFlagOnAndIsRejectedOnTheNodeWithTheFlagOff
-  issue: https://github.com/elastic/elasticsearch/issues/170224
-- class: org.elasticsearch.xpack.esql.parser.GrammarInDevelopmentParsingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testDevelopmentLookup
-  issue: https://github.com/elastic/elasticsearch/issues/170221

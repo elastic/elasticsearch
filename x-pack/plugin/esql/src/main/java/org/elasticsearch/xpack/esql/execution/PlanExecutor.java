@@ -20,6 +20,7 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
@@ -58,7 +60,7 @@ import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
-import org.elasticsearch.xpack.esql.telemetry.QueryMetric;
+import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.List;
@@ -307,8 +309,7 @@ public class PlanExecutor {
      *                               {@code snapshot_meta} shape, capped at 100): footer reads are async (the pool
      *                               thread is released across the network round-trip), so the bound caps concurrent
      *                               in-flight reads rather than pinning that many threads.
-     * @param cancellation consulted before each per-file footer read so a wide-glob discovery aborts promptly when
-     *                               the originating query is cancelled.
+     * @param queryTask the originating query task, used to cancel planning work such as external source discovery.
      * @param planningBreaker the breaker the query's external planning charges: the query's own breaker on this node,
      *                               so planning memory counts towards the query like the memory of its computes.
      */
@@ -326,7 +327,7 @@ public class PlanExecutor {
         TransportActionServices services,
         Executor externalSourceExecutor,
         int externalSourceConcurrency,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
         CircuitBreaker planningBreaker,
         ActionListener<Versioned<Result>> listener
     ) {
@@ -335,6 +336,7 @@ public class PlanExecutor {
         // query (success, failure, cancellation) is attributed to the same client.
         final ThreadContext threadContext = services.transportService().getThreadPool().getThreadContext();
         final String client = clientOf(threadContext);
+        final RestOrigin restOrigin = RestOrigin.of(threadContext);
         // Resolution (glob expansion, footer reads, schema reconciliation) runs on the caller-supplied
         // executor rather than the SEARCH pool, so a wildcard external query cannot starve regular ES
         // searches or other ES|QL queries. The per-query multi-file metadata fan-out is bounded by
@@ -350,7 +352,7 @@ public class PlanExecutor {
             dataSourceModule,
             services.clusterService().getSettings(),
             cacheService,
-            cancellation,
+            queryTask::isCancelled,
             externalSourceConcurrency,
             threadContext,
             maxDiscoveredFiles,
@@ -390,8 +392,7 @@ public class PlanExecutor {
         ActionListener<Versioned<Result>> executeListener = releasingListener;
 
         if (request.analyzeOnly() == false) {
-            QueryMetric clientId = QueryMetric.fromString("rest");
-            metrics.total(clientId);
+            metrics.total(restOrigin);
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -400,7 +401,7 @@ public class PlanExecutor {
                     session.planSnapshot().settings(),
                     releasingListener,
                     ex,
-                    clientId,
+                    restOrigin,
                     planTelemetry,
                     executionInfo,
                     begin,
@@ -412,7 +413,7 @@ public class PlanExecutor {
 
         // Wrap it in a listener so that if we have any exceptions during execution, the listener picks it up
         // and all the metrics are properly updated
-        ActionListener.run(executeListener, l -> session.execute(request, executionInfo, planRunner, cancellation, l));
+        ActionListener.run(executeListener, l -> session.execute(request, executionInfo, planRunner, queryTask, l));
     }
 
     /**
@@ -453,6 +454,7 @@ public class PlanExecutor {
         long begin,
         String client
     ) {
+        metrics.incSourceCommandSucceeded(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, true);
         recordQuery(request, planTelemetry, executionInfo, QueryMetricsListener.Outcome.SUCCESS);
         boolean partial = result != null && result.inner().completionInfo().partial();
@@ -480,17 +482,18 @@ public class PlanExecutor {
         ResolvedSettings settings,
         ActionListener<Versioned<Result>> listener,
         Exception ex,
-        QueryMetric clientId,
+        RestOrigin restOrigin,
         PlanTelemetry planTelemetry,
         EsqlExecutionInfo executionInfo,
         long begin,
         String client,
         ExternalSourceResolver externalSourceResolver
     ) {
-        // The general ES|QL counters (metrics.total / metrics.failed, keyed by QueryMetric) deliberately stay on "rest": changing
+        // The general ES|QL counters (metrics.total / metrics.failed) deliberately keep counting every query as "rest": changing
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
-        // X-elastic-product-origin header instead (see clientOf), so the two families can differ for the same query.
-        metrics.failed(clientId);
+        // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
+        metrics.failed(restOrigin);
+        metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
         recordExternalSourceQuery(
@@ -531,13 +534,15 @@ public class PlanExecutor {
     /**
      * How a query ended, from the exception it ended with, which is {@code null} for a query that succeeded: a
      * {@link TaskCancelledException} anywhere in the cause chain means it was cancelled, whatever cancelled it (the user, the task
-     * management API, the expiry of an async query), and any other exception that it failed.
+     * management API, the expiry of an async query), and any other exception that it failed. A query that was cut because it exceeded
+     * the cap on its CPU time ({@link QueryCpuCap}) is cancelled as well, although its failure is not a cancellation: it did not
+     * deliver its results and is not billed.
      */
     public static QueryMetricsListener.Outcome outcomeOf(@Nullable Throwable failure) {
         if (failure == null) {
             return QueryMetricsListener.Outcome.SUCCESS;
         }
-        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null
+        return ExceptionsHelper.unwrap(failure, TaskCancelledException.class) != null || QueryCpuCap.isExceeded(failure)
             ? QueryMetricsListener.Outcome.CANCELLED
             : QueryMetricsListener.Outcome.FAILED;
     }

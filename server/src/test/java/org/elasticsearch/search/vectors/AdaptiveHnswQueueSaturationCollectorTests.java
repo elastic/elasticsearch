@@ -19,6 +19,7 @@ import org.junit.runner.RunWith;
 
 import java.util.Random;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class AdaptiveHnswQueueSaturationCollectorTests extends LuceneTestCase {
 

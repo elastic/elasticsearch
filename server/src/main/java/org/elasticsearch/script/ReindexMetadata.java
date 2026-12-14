@@ -31,21 +31,7 @@ import java.util.Set;
  */
 public class ReindexMetadata extends Metadata {
     private static final String SLICE = SliceIndexing.FIELD_NAME;
-    private static final Map<String, FieldProperty<?>> PROPERTIES_WITHOUT_SLICE = Map.of(
-        INDEX,
-        ObjectField.withWritable(),
-        ID,
-        ObjectField.withWritable().withNullable(),
-        VERSION,
-        LongField.withWritable().withNullable(),
-        ROUTING,
-        StringField.withWritable().withNullable(),
-        OP,
-        StringField.withWritable().withValidation(stringSetValidator(Set.of("noop", "index", "delete"))),
-        NOW,
-        LongField
-    );
-    private static final Map<String, FieldProperty<?>> PROPERTIES_WITH_SLICE = Map.of(
+    static final Map<String, FieldProperty<?>> PROPERTIES = Map.of(
         INDEX,
         ObjectField.withWritable(),
         ID,
@@ -62,22 +48,26 @@ public class ReindexMetadata extends Metadata {
         LongField
     );
 
-    static final Map<String, FieldProperty<?>> PROPERTIES = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
-        ? PROPERTIES_WITH_SLICE
-        : PROPERTIES_WITHOUT_SLICE;
-
     protected final String index;
     protected final String id;
     protected final Long version;
     protected final String routing;
+    private final boolean requestRoutingFromSlice;
     private boolean routingFromSlice;
 
-    public ReindexMetadata(String index, String id, Long version, String routing, String op, long timestamp) {
+    /**
+     * @param routing the hit's routing, which the script sees as {@code _routing} and {@code _slice}
+     * @param routingFromSlice whether the request is slice-routed; the script cannot see this, so it is the baseline for
+     *                         {@link #routingChangedWithSlice()} rather than something derived from the hit
+     */
+    public ReindexMetadata(String index, String id, Long version, String routing, boolean routingFromSlice, String op, long timestamp) {
         super(metadataMap(index, id, version, routing, op, timestamp), PROPERTIES);
         this.index = index;
         this.id = id;
         this.version = version;
         this.routing = routing;
+        this.requestRoutingFromSlice = routingFromSlice;
+        this.routingFromSlice = routingFromSlice;
     }
 
     /**
@@ -89,9 +79,7 @@ public class ReindexMetadata extends Metadata {
         metadata.put(ID, id);
         metadata.put(VERSION, version);
         metadata.put(ROUTING, routing);
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
-            metadata.put(SLICE, routing);
-        }
+        metadata.put(SLICE, routing);
         metadata.put(OP, op);
         metadata.put(NOW, timestamp);
         return metadata;
@@ -99,10 +87,11 @@ public class ReindexMetadata extends Metadata {
 
     @Override
     public Object put(String key, Object value) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && (ROUTING.equals(key) || SLICE.equals(key))) {
+        if (ROUTING.equals(key) || SLICE.equals(key)) {
             final Object previous = super.put(ROUTING, value);
             super.put(SLICE, value);
-            routingFromSlice = SLICE.equals(key);
+            // A null value clears the routing whichever alias it is written through; no routing is never slice routing.
+            routingFromSlice = SLICE.equals(key) && value != null;
             return previous;
         }
         return super.put(key, value);
@@ -110,7 +99,7 @@ public class ReindexMetadata extends Metadata {
 
     @Override
     public Object remove(String key) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && (ROUTING.equals(key) || SLICE.equals(key))) {
+        if (ROUTING.equals(key) || SLICE.equals(key)) {
             final Object previous = super.remove(ROUTING);
             super.remove(SLICE);
             routingFromSlice = false;
@@ -121,7 +110,7 @@ public class ReindexMetadata extends Metadata {
 
     @Override
     public Object get(String key) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && SLICE.equals(key)) {
+        if (SLICE.equals(key)) {
             return super.get(ROUTING);
         }
         return super.get(key);
@@ -179,8 +168,11 @@ public class ReindexMetadata extends Metadata {
         return Objects.equals(routing, getString(ROUTING)) == false;
     }
 
-    public boolean routingChangedWithSlice(boolean previousRoutingFromSlice) {
-        return Objects.equals(routing, getString(ROUTING)) == false || routingFromSlice != previousRoutingFromSlice;
+    /**
+     * Whether the script changed the routing value, compared against the hit, or its slice provenance, compared against the request.
+     */
+    public boolean routingChangedWithSlice() {
+        return routingChanged() || routingFromSlice != requestRoutingFromSlice;
     }
 
     public boolean isRoutingFromSlice() {

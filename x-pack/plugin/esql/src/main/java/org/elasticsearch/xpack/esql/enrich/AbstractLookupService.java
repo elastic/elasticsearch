@@ -592,6 +592,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
                         List.of(driver),
                         0L,
                         new QueryLoad(),
+                        0L,
                         false
                     );
                     List<Page> out = collectedPages;
@@ -678,7 +679,7 @@ public abstract class AbstractLookupService<R extends AbstractLookupService.Requ
      * Returns a {@link LongSupplier} for the current thread's store directory bytes read counter.
      */
     protected static LongSupplier directoryBytesReadSupplier(IndicesService indicesService) {
-        return indicesService::currentStoreBytesRead;
+        return indicesService.storeBytesReadSupplier();
     }
 
     public CircuitBreaker getBreaker() {

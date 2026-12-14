@@ -9,10 +9,11 @@
 
 package org.elasticsearch.repositories.gcs;
 
-import com.google.api.client.http.apache.v5.Apache5HttpTransport;
+import com.google.api.client.http.HttpTransport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -27,9 +28,10 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
-import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -43,7 +45,8 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
     private final Settings nodeGcsSettings;
     private final ClusterService clusterService;
     private final GoogleCloudStorageClientBuilder clientBuilder;
-    private final boolean supportsMultipleProjects;
+    private final Executor closeExecutor;
+
     // A map of projectId to clients holder. Adding to and removing from the map happen only in the applier thread.
     private final Map<ProjectId, PerProjectClientsHolder> perProjectClientsHolders;
     private final ClusterClientsHolder clusterClientsHolder;
@@ -51,17 +54,18 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
     public GoogleCloudStorageClientsManager(
         ClusterService clusterService,
         GoogleCloudStorageClientBuilder clientBuilder,
+        Executor closeExecutor,
         boolean supportsMultipleProjects
     ) {
-        Settings nodeSettings = clusterService.getSettings();
+        final Settings nodeSettings = clusterService.getSettings();
         this.nodeGcsSettings = Settings.builder()
             .put(nodeSettings.getByPrefix(GCS_SETTING_PREFIX), false) // not rely on any cluster scoped secrets
             .normalizePrefix(GCS_SETTING_PREFIX)
             .build();
+
         this.clusterService = clusterService;
         this.clientBuilder = clientBuilder;
-        this.supportsMultipleProjects = supportsMultipleProjects;
-
+        this.closeExecutor = closeExecutor;
         if (supportsMultipleProjects) {
             this.perProjectClientsHolders = ConcurrentCollections.newConcurrentMap();
         } else {
@@ -76,6 +80,8 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
         final Map<ProjectId, ProjectMetadata> currentProjects = event.state().metadata().projects();
 
         final var updatedPerProjectClients = new HashMap<ProjectId, PerProjectClientsHolder>();
+        final var toClose = new ArrayList<PerProjectClientsHolder>();
+
         for (var project : currentProjects.values()) {
             // Skip the default project, it is tracked separately with clusterClientsHolder and
             // updated differently with the ReloadablePlugin interface
@@ -88,7 +94,7 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
                 // Most likely there won't be any existing client, but attempt to remove it anyway just in case
                 var removed = perProjectClientsHolders.remove(project.id());
                 if (removed != null) {
-                    removed.close();
+                    toClose.add(removed);
                 }
                 continue;
             }
@@ -129,18 +135,26 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
         // Updated projects
         for (var projectId : updatedPerProjectClients.keySet()) {
             assert ProjectId.DEFAULT.equals(projectId) == false;
-            var removed = perProjectClientsHolders.remove(projectId);
-            if (removed != null) {
-                removed.close();
+            var old = perProjectClientsHolders.put(projectId, updatedPerProjectClients.get(projectId));
+            if (old != null) {
+                toClose.add(old);
             }
-            perProjectClientsHolders.put(projectId, updatedPerProjectClients.get(projectId));
         }
         // Removed projects
         for (var projectId : perProjectClientsHolders.keySet()) {
             if (currentProjects.containsKey(projectId) == false) {
                 assert ProjectId.DEFAULT.equals(projectId) == false;
-                perProjectClientsHolders.remove(projectId).close();
+                toClose.add(perProjectClientsHolders.remove(projectId));
             }
+        }
+
+        // Close outside the cluster applier thread to not block it.
+        if (toClose.isEmpty() == false) {
+            closeExecutor.execute(() -> {
+                for (var holder : toClose) {
+                    holder.close();
+                }
+            });
         }
     }
 
@@ -209,7 +223,7 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
 
     @Override
     protected void doStart() {
-        if (supportsMultipleProjects) {
+        if (perProjectClientsHolders != null) {
             clusterService.addHighPriorityApplier(this);
         }
     }
@@ -228,11 +242,13 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
     }
 
     abstract class ClientsHolder implements Releasable {
+
         /**
          * Dictionary of client instances. Client instances are built lazily from the
          * latest settings. Clients are cached by a composite repositoryName key.
          */
         protected volatile Map<String, RefCountedStorage> clientCache = emptyMap();
+        private boolean closed = false;
 
         /**
          * Get the current client settings for all clients in this holder.
@@ -248,8 +264,8 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
          *
          * @param clientName name of the client settings used to create the client
          * @param repositoryName name of the repository that would use the client
-         * @return a cached client storage instance that can be used to manage objects
-         *         (blobs)
+         * @return a reference that can be used to obtain an instance of the client.
+         *         Callers are responsible for releasing this reference after performing an operation using `close()`.
          */
         StorageReference client(final String clientName, final String repositoryName, final GcsRepositoryStatsCollector statsCollector) {
             {
@@ -271,13 +287,18 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
                     return reference;
                 }
 
+                if (closed) {
+                    // Not adding a new client once the clients holder is closed since there won't be anything to close it.
+                    throw new AlreadyClosedException("This clients holder is closed");
+                }
+
                 final GoogleCloudStorageClientSettings settings = clientSettings(clientName);
 
                 logger.debug(() -> format("creating GCS client with client_name [%s], endpoint [%s]", clientName, settings.getHost()));
-                final Apache5HttpTransport httpTransport;
+                final HttpTransport httpTransport;
                 try {
                     httpTransport = clientBuilder.createHttpTransport(settings);
-                } catch (GeneralSecurityException | IOException e) {
+                } catch (IOException e) {
                     throw new RuntimeException(e);
                 }
                 final MeteredStorage storage = clientBuilder.createClient(httpTransport, settings, statsCollector);
@@ -300,16 +321,11 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
         }
 
         synchronized void closeRepositoryClients(String repositoryName) {
-            var updatedCache = new HashMap<String, RefCountedStorage>();
-            for (var entry : clientCache.entrySet()) {
-                if (entry.getKey().equals(repositoryName)) {
-                    entry.getValue().close();
-                } else {
-                    updatedCache.put(entry.getKey(), entry.getValue());
-                }
+            var toClose = clientCache.get(repositoryName);
+            clientCache = Maps.copyMapWithRemovedEntry(clientCache, repositoryName);
+            if (toClose != null) {
+                toClose.close();
             }
-
-            clientCache = Map.copyOf(updatedCache);
         }
 
         // package private for tests
@@ -319,8 +335,11 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
 
         @Override
         public synchronized void close() {
-            for (var entry : clientCache.entrySet()) {
-                entry.getValue().close();
+            var toClose = clientCache;
+            clientCache = emptyMap();
+            closed = true;
+            for (var storage : toClose.values()) {
+                storage.close();
             }
         }
     }
@@ -342,9 +361,9 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
          * @param clientsSettings the new settings used for building clients for subsequent requests
          */
         synchronized void refreshAndClearCache(Map<String, GoogleCloudStorageClientSettings> clientsSettings) {
-            var current = this.clientCache;
-            this.clientCache = emptyMap();
-            this.clientSettings = Maps.ofEntries(clientsSettings.entrySet());
+            var current = clientCache;
+            clientCache = emptyMap();
+            clientSettings = Maps.ofEntries(clientsSettings.entrySet());
 
             for (var refCountedStorage : current.values()) {
                 refCountedStorage.close();

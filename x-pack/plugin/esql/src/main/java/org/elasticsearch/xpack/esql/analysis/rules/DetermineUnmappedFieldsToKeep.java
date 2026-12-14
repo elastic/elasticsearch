@@ -37,12 +37,10 @@ import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.core.expression.Expressions.keepExistingUnsupportedAttributes;
+import static org.elasticsearch.xpack.esql.expression.NamedExpressions.appendUnshadowedExpressions;
 
 /**
  * When {@code SET unmapped_fields="LOAD_ALL"} is in effect, annotates
@@ -281,11 +279,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
         if (unmapped.isEmpty()) {
             return noStaleFields;
         }
-        Set<String> names = new HashSet<>(Expressions.names(noStaleFields.projections()));
-        List<UnmappedFieldsAttribute> missing = unmapped.stream()
-            .filter(attr -> names.contains(attr.name()) == false)
-            .collect(Collectors.toList());
-        return noStaleFields.withAdditionalProjections(missing);
+        return noStaleFields.withProjections(appendUnshadowedExpressions(noStaleFields.projections(), unmapped));
     }
 
     /** Drop {@code <no-fields>} from a KEEP * once the relation has real columns. */

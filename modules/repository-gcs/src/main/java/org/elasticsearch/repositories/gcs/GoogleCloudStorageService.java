@@ -17,12 +17,14 @@ import org.elasticsearch.core.Nullable;
 import java.util.Map;
 
 public class GoogleCloudStorageService {
+
     private final GoogleCloudStorageClientsManager clientsManager;
+
     private final boolean isServerless;
 
     public GoogleCloudStorageService(Settings nodeSettings, GoogleCloudStorageClientsManager clientsManager) {
-        this.clientsManager = clientsManager;
         this.isServerless = DiscoveryNode.isStateless(nodeSettings);
+        this.clientsManager = clientsManager;
     }
 
     public boolean isServerless() {

@@ -1,0 +1,40 @@
+/*
+ * Shared Gradle snippet that generates the compressed variants (.gz, .zst, .zstd, .bz2, .bz) of the
+ * .csv/.ndjson/.tsv fixtures under iceberg-fixtures/ and adds them to the javaRestTest and csvSpecTest
+ * resources, so the LOCAL storage backend finds them next to their source fixtures.
+ *
+ * The variants used to be written by each test JVM into the processed resource directory. Every test
+ * task of a source set shares that directory (csvSpecTests and all v*#esqlDataSourceBwc*Coordinator
+ * tasks), and with the configuration cache those tasks run in parallel: one task rewriting a variant
+ * while another task's cluster reads it fails the read with external_object_changed_exception.
+ *
+ * Required ext properties (must be set before applying):
+ *   - serverProject: reference to the esql:qa:server project
+ *   - compressedFixtureInputRoots: resource roots that contain an iceberg-fixtures/ directory
+ *   - compressedFixtureInputTasks: tasks that generate those roots
+ */
+
+def serverProj = ext.serverProject
+def inputRoots = ext.compressedFixtureInputRoots
+def inputTasks = ext.compressedFixtureInputTasks
+def outputRoot = layout.buildDirectory.dir('compressed-text-fixtures')
+
+def generateCompressedTextFixtures = tasks.register('generateCompressedTextFixtures', JavaExec) {
+  dependsOn inputTasks
+  dependsOn serverProj.tasks.named('compileCompressedFixtureGeneratorJava')
+  classpath = serverProj.configurations.compressedFixtureGenerator + serverProj.sourceSets.compressedFixtureGenerator.output
+  mainClass = 'org.elasticsearch.xpack.esql.datasources.CompressedFixtureGenerator'
+  args = [outputRoot.get().asFile.path] + inputRoots.collect { it.path }
+  inputs.files(inputRoots).withPathSensitivity(PathSensitivity.RELATIVE)
+  outputs.dir(outputRoot)
+}
+
+// Registering the task (not just its directory) as a source dir makes every consumer of the
+// resources, such as processResources and the precommit checks, depend on it.
+['javaRestTest', 'csvSpecTest'].each { sourceSetName ->
+  sourceSets.named(sourceSetName).configure { resources.srcDir(generateCompressedTextFixtures) }
+}
+
+tasks.named('forbiddenPatterns').configure {
+  exclude '**/*.zst', '**/*.zstd', '**/*.bz2', '**/*.bz'
+}

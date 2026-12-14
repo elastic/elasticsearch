@@ -14,6 +14,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
@@ -33,6 +34,7 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
         clientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             new GoogleCloudStorageClientBuilder(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
         );
         storageService = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);

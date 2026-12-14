@@ -9,13 +9,13 @@ package org.elasticsearch.xpack.stateless.objectstore;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.cloud.storage.Storage;
 import com.sun.net.httpserver.HttpHandler;
 
 import org.elasticsearch.cluster.metadata.ProjectId;
-import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.blobstore.BlobStoreActionStats;
 import org.elasticsearch.common.blobstore.OperationPurpose;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -26,9 +26,9 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.repositories.RepositoryStats;
 import org.elasticsearch.repositories.gcs.GcsRepositoryStatsCollector;
-import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientBuilder;
 import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientsManager;
 import org.elasticsearch.repositories.gcs.GoogleCloudStoragePlugin;
+import org.elasticsearch.repositories.gcs.GoogleCloudStorageService;
 import org.elasticsearch.repositories.gcs.MeteredStorage;
 import org.elasticsearch.repositories.gcs.StorageReference;
 import org.elasticsearch.tasks.CancellableTask;
@@ -60,7 +60,7 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
 
     @Override
     protected Map<String, HttpHandler> createHttpHandlers() {
-        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket"), "/token", new FakeOAuth2HttpHandler());
+        return Map.of("/", new GoogleCloudStorageHttpHandler("bucket", ListFieldsMode.REQUIRED), "/token", new FakeOAuth2HttpHandler());
     }
 
     @Override
@@ -203,62 +203,49 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
         }
 
         @Override
-        protected GoogleCloudStorageClientsManager createClientsManager(
+        protected GoogleCloudStorageService createStorageService(Settings nodeSettings, GoogleCloudStorageClientsManager clientsManager) {
+            return new TestGoogleCloudStorageService(nodeSettings, clientsManager, shouldInjectErrorRef);
+        }
+    }
+
+    public static class TestGoogleCloudStorageService extends GoogleCloudStorageService {
+        private final AtomicReference<BooleanSupplier> shouldInjectErrorRef;
+
+        public TestGoogleCloudStorageService(
             Settings nodeSettings,
-            GoogleCloudStorageClientBuilder clientBuilder,
-            ClusterService clusterService,
-            boolean supportsMultipleProjects
+            GoogleCloudStorageClientsManager clientsManager,
+            AtomicReference<BooleanSupplier> shouldInjectErrorRef
         ) {
-            return new TestGoogleCloudStorageClientsManager(
-                nodeSettings,
-                clientBuilder,
-                clusterService,
-                supportsMultipleProjects,
-                shouldInjectErrorRef
-            );
+            super(nodeSettings, clientsManager);
+            this.shouldInjectErrorRef = shouldInjectErrorRef;
         }
 
-        public static class TestGoogleCloudStorageClientsManager extends GoogleCloudStorageClientsManager {
-            private final AtomicReference<BooleanSupplier> shouldInjectErrorRef;
+        @Override
+        public StorageReference client(
+            ProjectId projectId,
+            String clientName,
+            String repositoryName,
+            GcsRepositoryStatsCollector statsCollector
+        ) {
+            final StorageReference original = super.client(projectId, clientName, repositoryName, statsCollector);
 
-            public TestGoogleCloudStorageClientsManager(
-                Settings nodeSettings,
-                GoogleCloudStorageClientBuilder clientBuilder,
-                ClusterService clusterService,
-                boolean supportsMultipleProjects,
-                AtomicReference<BooleanSupplier> shouldInjectErrorRef
-            ) {
-                super(nodeSettings, clientBuilder, clusterService, supportsMultipleProjects);
-                this.shouldInjectErrorRef = shouldInjectErrorRef;
-            }
-
-            @Override
-            public StorageReference client(
-                ProjectId projectId,
-                String clientName,
-                String repositoryName,
-                GcsRepositoryStatsCollector statsCollector
-            ) {
-                final StorageReference original = super.client(projectId, clientName, repositoryName, statsCollector);
-
-                final var shouldInjectError = shouldInjectErrorRef.get();
-                if (shouldInjectError != null && shouldInjectError.getAsBoolean()) {
-                    final MeteredStorage spied = Mockito.spy(original.storage());
-                    try {
-                        doAnswer(invocation -> {
-                            final OperationPurpose purpose = invocation.getArgument(0);
-                            if (purpose == OperationPurpose.INDICES) {
-                                throw new UnknownHostException("simulated");
-                            }
-                            return invocation.callRealMethod();
-                        }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
-                    }
-                    return new StorageReference(spied, original::close);
-                } else {
-                    return original;
+            final var shouldInjectError = shouldInjectErrorRef.get();
+            if (shouldInjectError != null && shouldInjectError.getAsBoolean()) {
+                final MeteredStorage spied = Mockito.spy(original.storage());
+                try {
+                    doAnswer(invocation -> {
+                        final OperationPurpose purpose = invocation.getArgument(0);
+                        if (purpose == OperationPurpose.INDICES) {
+                            throw new UnknownHostException("simulated");
+                        }
+                        return invocation.callRealMethod();
+                    }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
                 }
+                return new StorageReference(spied, original::close);
+            } else {
+                return original;
             }
         }
     }

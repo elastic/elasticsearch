@@ -18,6 +18,9 @@ import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
 
+/// Wrapper that implements ref counting for the http transport used to access GCP.
+/// This is needed because the HTTP transport holds resources like a thread pool and thread pool
+/// management thread(s) that need to be properly closed once there are no ongoing operations.
 public class RefCountedStorage implements Releasable {
     private static final Logger logger = LogManager.getLogger(RefCountedStorage.class);
 

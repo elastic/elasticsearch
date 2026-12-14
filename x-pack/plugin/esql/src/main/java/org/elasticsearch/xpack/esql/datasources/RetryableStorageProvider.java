@@ -129,6 +129,15 @@ class RetryableStorageProvider extends DelegatingStorageProvider {
         return new RetryableStorageIterator(iterator, policy, prefix);
     }
 
+    /**
+     * One LIST, fully materialized by the delegate, so the whole call retries as one unit. Unlike
+     * {@link #listObjects}, there is no iterator whose later pages need a wrapper.
+     */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        return policyFor(dir).execute(() -> delegate.listObjectsPage(dir, namePrefix, recursive, token), "listObjectsPage", dir);
+    }
+
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
         // Fully materialized by the delegate, so the whole call retries as one unit — no iterator to wrap.

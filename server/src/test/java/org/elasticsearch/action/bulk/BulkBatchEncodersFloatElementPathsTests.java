@@ -9,14 +9,19 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /** The coordinating node reads the float vector paths of an index from its mapping in the cluster state. */
@@ -112,5 +117,22 @@ public class BulkBatchEncodersFloatElementPathsTests extends ESTestCase {
             .settings(indexSettings(IndexVersion.current(), 1, 0).put(settings))
             .putMapping(mapping)
             .build();
+    }
+
+    /** The encoders keep float vector elements in 4-byte children only once every node in the cluster reads them. */
+    public void testFloatArrayColumnsNeedEveryNode() {
+        TransportVersion supported = BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN;
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(supported);
+        assertTrue(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(TransportVersion.current(), supported)));
+        assertFalse(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(TransportVersion.current(), older)));
+        assertFalse(BulkBatchEncoders.supportsFloatArrayColumns(stateWithNodes(older)));
+    }
+
+    private static ClusterState stateWithNodes(TransportVersion... versions) {
+        ClusterState.Builder builder = ClusterState.builder(ClusterName.DEFAULT);
+        for (int i = 0; i < versions.length; i++) {
+            builder.putCompatibilityVersions("node" + i, versions[i], Map.of());
+        }
+        return builder.build();
     }
 }

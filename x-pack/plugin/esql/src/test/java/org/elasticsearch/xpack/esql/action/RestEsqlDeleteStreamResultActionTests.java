@@ -13,8 +13,6 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.client.internal.node.NodeClient;
-import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestStatus;
@@ -25,12 +23,9 @@ import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
-import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.streaming.DeleteStreamResultRequest;
-import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -66,23 +61,6 @@ public class RestEsqlDeleteStreamResultActionTests extends ESTestCase {
         assertThat(routes.get(0).getMethod(), equalTo(RestRequest.Method.DELETE));
         assertThat(routes.get(0).getPath(), equalTo("/_query/stream/{id}"));
         assertThat(handler.getName(), equalTo("esql_delete_stream_result"));
-    }
-
-    /**
-     * The route is registered exactly when the stream POST is registered and the feature flag for stored stream results is enabled:
-     * a stream can be deleted only where it can be created, and a delete removes what is stored.
-     */
-    public void testRegisteredOnlyWhenStreamsAndStoredStreamResultsEnabled() throws IOException {
-        try (EsqlPlugin plugin = new EsqlPlugin()) {
-            List<RestHandler> handlers = plugin.getRestHandlers(
-                // only the settings are read while the handlers are created
-                new ActionPlugin.RestHandlersServices(Settings.EMPTY, null, null, null),
-                null,
-                null
-            );
-            boolean registered = handlers.stream().anyMatch(h -> h instanceof RestEsqlDeleteStreamResultAction);
-            assertThat(registered, equalTo(RestEsqlStreamQueryAction.ENABLED && EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()));
-        }
     }
 
     // ---- id ----

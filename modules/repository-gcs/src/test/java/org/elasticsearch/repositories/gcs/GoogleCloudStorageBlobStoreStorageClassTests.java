@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 
 import com.google.cloud.storage.StorageClass;
 import com.sun.net.httpserver.HttpServer;
@@ -30,6 +31,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.mocksocket.MockHttpServer;
@@ -77,7 +79,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
 
     @Before
     public void configureHandler() {
-        handler = new GoogleCloudStorageHttpHandler(BUCKET);
+        handler = new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED);
         httpServer.createContext("/", handler);
         httpServer.createContext("/token", new FakeOAuth2HttpHandler());
     }
@@ -111,6 +113,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         var clientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             new GoogleCloudStorageClientBuilder(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
         );
         final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);

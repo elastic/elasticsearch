@@ -32,6 +32,7 @@ import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -157,6 +158,7 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
                 var clientsManager = new GoogleCloudStorageClientsManager(
                     clusterService,
                     new GoogleCloudStorageClientBuilder(),
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE,
                     TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
                 )
             ) {
@@ -205,7 +207,7 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
     }
 
     public void testRetryStrategyRetriesTlsHandshakeFailures() {
-        var clientBuilder = new GoogleCloudStorageClientBuilder();
+        final var clientBuilder = new GoogleCloudStorageClientBuilder();
         final var handler = clientBuilder.getRetryStrategy().getIdempotentHandler();
         assertTrue(handler.shouldRetry(new SSLException("(internal_error) Unhandled exception"), null));
         assertTrue(handler.shouldRetry(new RuntimeException(new SSLException("(internal_error) Unhandled exception")), null));
@@ -214,7 +216,7 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
     }
 
     public void testRetryStrategyRetriesReadTimeouts() {
-        var clientBuilder = new GoogleCloudStorageClientBuilder();
+        final var clientBuilder = new GoogleCloudStorageClientBuilder();
         final var handler = clientBuilder.getRetryStrategy().getIdempotentHandler();
         assertTrue(handler.shouldRetry(new SocketTimeoutException("Read timed out"), null));
         assertTrue(handler.shouldRetry(resumableUploadReadTimeout(), null));
@@ -224,7 +226,7 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
     /// The SDK's default strategy retries read timeouts wrapped by the resumable upload path.
     /// ES pins the legacy strategy, so this pins parity with the default and fails if an SDK bump changes the classification.
     public void testRetryStrategyMatchesSdkDefaultForReadTimeouts() {
-        var clientBuilder = new GoogleCloudStorageClientBuilder();
+        final var clientBuilder = new GoogleCloudStorageClientBuilder();
         final StorageException e = resumableUploadReadTimeout();
         assertTrue(StorageRetryStrategy.getDefaultStorageRetryStrategy().getIdempotentHandler().shouldRetry(e, null));
         assertTrue(clientBuilder.getRetryStrategy().getIdempotentHandler().shouldRetry(e, null));

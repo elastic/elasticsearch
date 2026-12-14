@@ -119,6 +119,7 @@ public class CrossClusterTsidPrefixHistogramIT extends AbstractCrossClusterTestC
                 concreteIndices,
                 originalIndices,
                 List.of("cpu"),
+                null,
                 Long.MIN_VALUE,
                 Long.MAX_VALUE,
                 0,

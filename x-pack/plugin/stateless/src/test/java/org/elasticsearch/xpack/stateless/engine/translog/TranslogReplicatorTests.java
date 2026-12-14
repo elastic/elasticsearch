@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.engine.translog;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchTimeoutException;
@@ -47,6 +48,8 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.DefaultBuiltInExecutorBuilders;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -168,6 +171,38 @@ public class TranslogReplicatorTests extends ESTestCase {
         );
     }
 
+    /// A shard registers with the translog replicator when its recovery starts, so a shard closed before that (e.g.
+    /// while its recovery is queued) unregisters without ever having registered.
+    public void testUnregisterShardThatNeverRegistered() throws IOException {
+        final var shardId = new ShardId(new Index("name", "uuid"), 0);
+        final long primaryTerm = randomLongBetween(0, 10);
+
+        final var translogReplicator = new TranslogReplicator(
+            threadPool,
+            getSettings(),
+            mockObjectStoreService(new ArrayList<>()),
+            mockConsistencyService(),
+            false,
+            (sId) -> primaryTerm
+        );
+        translogReplicator.doStart();
+
+        assertFalse(translogReplicator.isRegistered(shardId));
+        translogReplicator.unregister(shardId);
+        assertFalse(translogReplicator.isRegistered(shardId));
+
+        // The shard can still register and unregister afterwards
+        translogReplicator.register(shardId, primaryTerm, seqNo -> {});
+        assertTrue(translogReplicator.isRegistered(shardId));
+        translogReplicator.unregister(shardId);
+        assertFalse(translogReplicator.isRegistered(shardId));
+        expectThrows(AlreadyClosedException.class, () -> translogReplicator.isSyncNeeded(shardId));
+    }
+
+    @TestLogging(
+        reason = "verify the recovery summary logged at INFO",
+        value = "org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicatorReader:INFO"
+    )
     public void testTranslogReplicatorReaderMinMaxSeqNo() throws IOException {
         ShardId shardId = new ShardId(new Index("name", "uuid"), 0);
         long primaryTerm = randomLongBetween(0, 10);
@@ -215,20 +250,31 @@ public class TranslogReplicatorTests extends ESTestCase {
 
         assertThat(compoundFiles.size(), equalTo(Math.toIntExact(translogReplicator.getMaxUploadedFile() + 1)));
 
-        assertTranslogContains(
-            objectStoreService.getTranslogBlobContainer(),
-            shardId,
-            0,
-            5,
-            0,
-            () -> false,
-            operations[0],
-            operations[1],
-            operations[3],
-            operations[5],
-            operations[2],
-            operations[4]
-        );
+        try (MockLog mockLog = MockLog.capture(TranslogReplicatorReader.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "recovery summary",
+                    TranslogReplicatorReader.class.getCanonicalName(),
+                    Level.INFO,
+                    "[" + shardId + "] stateless translog recovery took [*] [fromSeqNo=0, toSeqNo=5, translogRecoveryStartFile=0,*"
+                )
+            );
+            assertTranslogContains(
+                objectStoreService.getTranslogBlobContainer(),
+                shardId,
+                0,
+                5,
+                0,
+                () -> false,
+                operations[0],
+                operations[1],
+                operations[3],
+                operations[5],
+                operations[2],
+                operations[4]
+            );
+            mockLog.assertAllExpectationsMatched();
+        }
 
         assertTranslogContains(objectStoreService.getTranslogBlobContainer(), shardId, 1, 1, 0, () -> false, operations[1]);
         assertTranslogContains(

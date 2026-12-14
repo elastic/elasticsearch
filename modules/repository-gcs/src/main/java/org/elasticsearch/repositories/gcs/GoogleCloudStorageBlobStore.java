@@ -286,6 +286,15 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     }
 
     /**
+     * Every listing in this class reads only the name and size of each listed object, so it asks GCS for just those fields.
+     * Otherwise GCS sends all of each object's metadata, about 1 KB per object, and all of it has to be downloaded and parsed.
+     * This matters most for snapshot deletions, which list every affected shard folder on the master. The client always adds
+     * the bucket and name, the page token and the directory prefixes to the mask, so paging and directory listings still
+     * work. If a listing ever reads another field of a listed {@link Blob}, add that field here, or it will be null.
+     */
+    private static final BlobListOption LIST_FIELDS = BlobListOption.fields(Storage.BlobField.NAME, Storage.BlobField.SIZE);
+
+    /**
      * List all blobs in the specific bucket with names prefixed
      *
      * @param purpose the operation purpose
@@ -300,7 +309,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         final Map<String, BlobMetadata> mapBuilder = new HashMap<>();
         try (var storageRef = client()) {
             storageRef.storage()
-                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix))
+                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix), LIST_FIELDS)
                 .iterateAll()
                 .forEach(blob -> {
                     assert blob.getName().startsWith(path);
@@ -318,7 +327,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         final Map<String, BlobContainer> mapBuilder = new HashMap<>();
         try (var storageRef = client()) {
             storageRef.storage()
-                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr))
+                .meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr), LIST_FIELDS)
                 .iterateAll()
                 .forEach(blob -> {
                     if (blob.isDirectory()) {
@@ -472,94 +481,88 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         StorageException storageException = null;
 
-        try (var storageRef = client()) {
-            for (int retry = 0; retry < 3; ++retry) {
-                // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload,
-                // flush
-                // the buffer to it and keep writing to the resumable upload. If we never exceed the large blob threshold we just write the
-                // buffer via a standard blob write
-                try (ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
-                    final AtomicReference<WriteChannel> channelRef = new AtomicReference<>();
-                    writer.accept(new OutputStream() {
+        for (int retry = 0; retry < 3; ++retry) {
+            // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload,
+            // flush the buffer to it and keep writing to the resumable upload.
+            // If we never exceed the large blob threshold we just write the buffer via a standard blob write.
+            try (var storageRef = client(); ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
+                final AtomicReference<WriteChannel> channelRef = new AtomicReference<>();
+                writer.accept(new OutputStream() {
 
-                        private OutputStream resumableStream;
+                    private OutputStream resumableStream;
 
-                        @Override
-                        public void write(int b) throws IOException {
-                            if (resumableStream != null) {
+                    @Override
+                    public void write(int b) throws IOException {
+                        if (resumableStream != null) {
+                            resumableStream.write(b);
+                        } else {
+                            if (buffer.size() + 1 > getLargeBlobThresholdInBytes()) {
+                                initResumableStream();
                                 resumableStream.write(b);
                             } else {
-                                if (buffer.size() + 1 > getLargeBlobThresholdInBytes()) {
-                                    initResumableStream();
-                                    resumableStream.write(b);
-                                } else {
-                                    buffer.write(b);
-                                }
+                                buffer.write(b);
                             }
                         }
+                    }
 
-                        @Override
-                        public void write(byte[] b, int off, int len) throws IOException {
-                            if (resumableStream != null) {
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (resumableStream != null) {
+                            resumableStream.write(b, off, len);
+                        } else {
+                            if (buffer.size() + len > getLargeBlobThresholdInBytes()) {
+                                initResumableStream();
                                 resumableStream.write(b, off, len);
                             } else {
-                                if (buffer.size() + len > getLargeBlobThresholdInBytes()) {
-                                    initResumableStream();
-                                    resumableStream.write(b, off, len);
-                                } else {
-                                    buffer.write(b, off, len);
-                                }
+                                buffer.write(b, off, len);
                             }
                         }
+                    }
 
-                        private void initResumableStream() throws IOException {
-                            final OptionalInt resumableWriteBufferSize = getResumableWriteBufferSize();
-                            final var writeChannel = storageRef.storage()
-                                .meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
-                            channelRef.set(writeChannel);
-                            resumableStream = new FilterOutputStream(Channels.newOutputStream(new WritableBlobChannel(writeChannel))) {
-                                @Override
-                                public void write(byte[] b, int off, int len) throws IOException {
-                                    int written = 0;
-                                    while (written < len) {
-                                        final int toWrite = Math.min(
-                                            len - written,
-                                            resumableWriteBufferSize.orElse(SDK_DEFAULT_CHUNK_SIZE)
-                                        );
-                                        out.write(b, off + written, toWrite);
-                                        written += toWrite;
-                                    }
+                    private void initResumableStream() throws IOException {
+                        final OptionalInt resumableWriteBufferSize = getResumableWriteBufferSize();
+                        final var writeChannel = storageRef.storage()
+                            .meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
+                        channelRef.set(writeChannel);
+                        resumableStream = new FilterOutputStream(Channels.newOutputStream(new WritableBlobChannel(writeChannel))) {
+                            @Override
+                            public void write(byte[] b, int off, int len) throws IOException {
+                                int written = 0;
+                                while (written < len) {
+                                    final int toWrite = Math.min(len - written, resumableWriteBufferSize.orElse(SDK_DEFAULT_CHUNK_SIZE));
+                                    out.write(b, off + written, toWrite);
+                                    written += toWrite;
                                 }
-                            };
-                            buffer.bytes().writeTo(resumableStream);
-                            buffer.close();
-                        }
-                    });
-                    final WritableByteChannel writeChannel = channelRef.get();
-                    if (writeChannel != null) {
-                        writeChannel.close();
-                    } else {
-                        writeBlob(purpose, blobName, buffer.bytes(), failIfAlreadyExists);
+                            }
+                        };
+                        buffer.bytes().writeTo(resumableStream);
+                        buffer.close();
                     }
-                    return;
-                } catch (final StorageException se) {
-                    final int errorCode = se.getCode();
-                    if (errorCode == HTTP_GONE) {
-                        logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
-                        storageException = ExceptionsHelper.useOrSuppress(storageException, se);
-                        continue;
-                    } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
-                        throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
-                    }
-                    if (storageException != null) {
-                        se.addSuppressed(storageException);
-                    }
-                    throw se;
+                });
+                final WritableByteChannel writeChannel = channelRef.get();
+                if (writeChannel != null) {
+                    writeChannel.close();
+                } else {
+                    writeBlob(purpose, blobName, buffer.bytes(), failIfAlreadyExists);
                 }
+                return;
+            } catch (final StorageException se) {
+                final int errorCode = se.getCode();
+                if (errorCode == HTTP_GONE) {
+                    logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
+                    storageException = ExceptionsHelper.useOrSuppress(storageException, se);
+                    continue;
+                } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
+                    throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
+                }
+                if (storageException != null) {
+                    se.addSuppressed(storageException);
+                }
+                throw se;
             }
-            assert storageException != null;
-            throw storageException;
         }
+        assert storageException != null;
+        throw storageException;
     }
 
     /**
@@ -593,47 +596,43 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             // md5 value is set so we use it by enabling checksum validation
             writeOptions = failIfAlreadyExists ? NO_OVERWRITE_CHECK_MD5 : OVERWRITE_CHECK_MD5;
         }
-        try (var storageRef = client()) {
-            for (int retry = 0; retry < 3; ++retry) {
-                try {
-                    final WriteChannel writeChannel = storageRef.storage()
-                        .meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
-                    /*
-                     * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because Streams#copy
-                     * is in the stacktrace and is not granted the permissions needed to close and write the channel.
-                     */
-                    org.elasticsearch.core.Streams.copy(
-                        inputStream,
-                        Channels.newOutputStream(new WritableBlobChannel(writeChannel)),
-                        buffer
-                    );
-                    writeChannel.close();
-                    return;
-                } catch (final StorageException se) {
-                    final int errorCode = se.getCode();
-                    if (errorCode == HTTP_GONE) {
-                        logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
-                        storageException = ExceptionsHelper.useOrSuppress(storageException, se);
-                        inputStream.reset();
-                        continue;
-                    } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
-                        throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
-                    }
-                    if (storageException != null) {
-                        se.addSuppressed(storageException);
-                    }
-                    throw se;
+        for (int retry = 0; retry < 3; ++retry) {
+            try (var storageRef = client()) {
+                final WriteChannel writeChannel = storageRef.storage()
+                    .meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
+                /*
+                 * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because
+                 * Streams#copy is in the stacktrace and is not granted the permissions needed to close and write the channel.
+                 */
+                org.elasticsearch.core.Streams.copy(inputStream, Channels.newOutputStream(new WritableBlobChannel(writeChannel)), buffer);
+                writeChannel.close();
+                return;
+            } catch (final StorageException se) {
+                final int errorCode = se.getCode();
+                if (errorCode == HTTP_GONE) {
+                    logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
+                    storageException = ExceptionsHelper.useOrSuppress(storageException, se);
+                    inputStream.reset();
+                    continue;
+                } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
+                    throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
                 }
+                if (storageException != null) {
+                    se.addSuppressed(storageException);
+                }
+                throw se;
             }
-            assert storageException != null;
-            throw storageException;
         }
+        assert storageException != null;
+        throw storageException;
     }
 
     /**
      * Uploads a blob using the "multipart upload" method (a single
-     * 'multipart/related' request containing both data and metadata. The request is
-     * gziped), see:
+     * 'multipart/related' request containing both data and metadata). The client gzips the
+     * request body by default. We turn that off because blob contents are mostly Lucene index
+     * data, which is dense, so gzipping every upload is not worth the CPU it uses. GCS still
+     * verifies the CRC32C checksum that the client sends with the metadata. See:
      * https://cloud.google.com/storage/docs/json_api/v1/how-tos/multipart-upload
      * @param purpose the operation purpose
      * @param blobInfo the info for the blob to be uploaded
@@ -653,8 +652,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         assert blobSize <= getLargeBlobThresholdInBytes() : "large blob uploads should use the resumable upload method";
         try (var storageRef = client()) {
             final Storage.BlobTargetOption[] targetOptions = failIfAlreadyExists
-                ? new Storage.BlobTargetOption[] { Storage.BlobTargetOption.doesNotExist() }
-                : new Storage.BlobTargetOption[0];
+                ? new Storage.BlobTargetOption[] { Storage.BlobTargetOption.doesNotExist(), Storage.BlobTargetOption.disableGzipContent() }
+                : new Storage.BlobTargetOption[] { Storage.BlobTargetOption.disableGzipContent() };
             storageRef.storage().meteredCreate(purpose, blobInfo, buffer, offset, blobSize, targetOptions);
         } catch (final StorageException se) {
             if (failIfAlreadyExists && se.getCode() == HTTP_PRECON_FAILED) {
@@ -698,32 +697,34 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             createRequestBuilder.storageClass(storageClass);
         }
 
+        final String uploadId;
         try (var storageRef = client()) {
-            final String uploadId = storageRef.storage().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+            uploadId = storageRef.storage().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+        }
 
-            boolean succeeded = false;
-            try {
-                final CompletedPart[] completedParts = new CompletedPart[nbParts];
-                ConcurrentMultipartHelper.runConcurrentParts(
-                    blobSize,
-                    multipartUploadChunkSize,
-                    executor,
-                    (partNum, offset, partSize, lastPart) -> {
-                        final var partRequest = UploadPartRequest.builder()
-                            .bucket(bucketName)
-                            .key(blobName)
-                            .uploadId(uploadId)
-                            .partNumber(partNum + 1)
-                            .build();
-                        try (var stream = provider.apply(offset, partSize)) {
-                            final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
-                            final var partResponse = storageRef.storage()
-                                .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
-                            completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
-                        }
+        boolean succeeded = false;
+        try {
+            final CompletedPart[] completedParts = new CompletedPart[nbParts];
+            ConcurrentMultipartHelper.runConcurrentParts(
+                blobSize,
+                multipartUploadChunkSize,
+                executor,
+                (partNum, offset, partSize, lastPart) -> {
+                    final var partRequest = UploadPartRequest.builder()
+                        .bucket(bucketName)
+                        .key(blobName)
+                        .uploadId(uploadId)
+                        .partNumber(partNum + 1)
+                        .build();
+                    try (var stream = provider.apply(offset, partSize); var storageRef = client()) {
+                        final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
+                        final var partResponse = storageRef.storage()
+                            .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
+                        completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
                     }
-                );
-
+                }
+            );
+            try (var storageRef = client()) {
                 storageRef.storage()
                     .meteredCompleteMultipartUpload(
                         purpose,
@@ -734,18 +735,18 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                             .multipartUpload(CompletedMultipartUpload.builder().parts(List.of(completedParts)).build())
                             .build()
                     );
-                succeeded = true;
-            } finally {
-                if (succeeded == false) {
-                    try {
-                        storageRef.storage()
-                            .meteredAbortMultipartUpload(
-                                purpose,
-                                AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
-                            );
-                    } catch (Exception e) {
-                        logger.warn(() -> format("Failed to abort multipart upload [%s] for blob [%s]", uploadId, blobName), e);
-                    }
+            }
+            succeeded = true;
+        } finally {
+            if (succeeded == false) {
+                try (var storageRef = client()) {
+                    storageRef.storage()
+                        .meteredAbortMultipartUpload(
+                            purpose,
+                            AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
+                        );
+                } catch (Exception e) {
+                    logger.warn(() -> format("Failed to abort multipart upload [%s] for blob [%s]", uploadId, blobName), e);
                 }
             }
         }
@@ -761,7 +762,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         DeleteResult deleteResult = DeleteResult.ZERO;
         try (var storageRef = client()) {
             MeteredStorage.MeteredBlobPage meteredPage = storageRef.storage()
-                .meteredList(purpose, bucketName, BlobListOption.prefix(pathStr));
+                .meteredList(purpose, bucketName, BlobListOption.prefix(pathStr), LIST_FIELDS);
             do {
                 final AtomicLong blobsDeleted = new AtomicLong(0L);
                 final AtomicLong bytesDeleted = new AtomicLong(0L);
@@ -834,22 +835,21 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
     OptionalBytesReference getRegister(OperationPurpose purpose, String blobName, String container, String key) throws IOException {
         final var blobId = BlobId.of(bucketName, blobName);
-        try (var storageRef = client()) {
-            try (
-                var meteredReadChannel = storageRef.storage().meteredReader(purpose, blobId);
-                var stream = Channels.newInputStream(meteredReadChannel)
-            ) {
-                return OptionalBytesReference.of(BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key));
-            } catch (Exception e) {
-                final var serviceException = unwrapServiceException(e);
-                if (serviceException != null) {
-                    final var statusCode = serviceException.getCode();
-                    if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
-                        return OptionalBytesReference.EMPTY;
-                    }
+        try (
+            var storageRef = client();
+            var meteredReadChannel = storageRef.storage().meteredReader(purpose, blobId);
+            var stream = Channels.newInputStream(meteredReadChannel)
+        ) {
+            return OptionalBytesReference.of(BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key));
+        } catch (Exception e) {
+            final var serviceException = unwrapServiceException(e);
+            if (serviceException != null) {
+                final var statusCode = serviceException.getCode();
+                if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
+                    return OptionalBytesReference.EMPTY;
                 }
-                throw e;
             }
+            throw e;
         }
     }
 
@@ -861,9 +861,9 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         BytesReference expected,
         BytesReference updated
     ) throws IOException {
-        try (var storageRef = client()) {
-            BlobContainerUtils.ensureValidRegisterContent(updated);
+        BlobContainerUtils.ensureValidRegisterContent(updated);
 
+        try (var storageRef = client()) {
             final var blobId = BlobId.of(bucketName, blobName);
             final var blob = storageRef.storage().meteredGet(purpose, blobId);
             final long generation;
@@ -916,7 +916,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                             bytesRef.bytes,
                             bytesRef.offset,
                             bytesRef.length,
-                            Storage.BlobTargetOption.generationMatch()
+                            Storage.BlobTargetOption.generationMatch(),
+                            Storage.BlobTargetOption.disableGzipContent()
                         );
                     return OptionalBytesReference.of(expected);
                 } catch (Exception e) {
@@ -988,9 +989,9 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         final var batchResults = new ArrayList<DeleteResult>(MAX_DELETES_PER_BATCH);
         final var batchFailures = new ArrayList<DeleteFailure>(MAX_DELETES_PER_BATCH);
-        try (var storageRef = client()) {
-            while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
 
+        while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
+            try (var storageRef = client()) {
                 // create a new batch from failed and new items, failed first
                 final var batch = storageRef.storage().batch();
                 for (var failure : batchFailures) {

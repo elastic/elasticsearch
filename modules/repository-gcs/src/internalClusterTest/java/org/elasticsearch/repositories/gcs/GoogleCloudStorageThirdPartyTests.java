@@ -10,6 +10,7 @@
 package org.elasticsearch.repositories.gcs;
 
 import fixture.gcs.GoogleCloudStorageHttpFixture;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.google.cloud.storage.BlobId;
@@ -59,7 +60,12 @@ public class GoogleCloudStorageThirdPartyTests extends AbstractThirdPartyReposit
     private static final boolean USE_FIXTURE = Booleans.parseBoolean(System.getProperty("test.google.fixture", "true"));
 
     @ClassRule
-    public static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(USE_FIXTURE, "bucket", "o/oauth2/token");
+    public static GoogleCloudStorageHttpFixture fixture = new GoogleCloudStorageHttpFixture(
+        USE_FIXTURE,
+        "bucket",
+        "o/oauth2/token",
+        ListFieldsMode.REQUIRED
+    );
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {

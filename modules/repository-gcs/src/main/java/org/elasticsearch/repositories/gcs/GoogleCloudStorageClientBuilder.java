@@ -65,18 +65,22 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public class GoogleCloudStorageClientBuilder {
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageClientBuilder.class);
 
-    public Apache5HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException,
-        GeneralSecurityException {
+    public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
         /*
          * Pin the TLS trust certificates.
          * We manually load the key store from jks instead of using GoogleUtils.getCertificateTrustStore() because that uses a .p12
          * store format not compatible with FIPS mode.
          * See https://github.com/apache/httpcomponents-client/blob/5.6.x/httpclient5/src/test/java/org/apache/hc/client5/http/examples/ClientCustomSSL.java
          */
-        final SSLContext sslContext = SSLContexts.custom()
-            .setKeyStoreType("JKS")
-            .loadTrustMaterial(GoogleUtils.class.getResource("google.jks"), "notasecret".toCharArray())
-            .build();
+        final SSLContext sslContext;
+        try {
+            sslContext = SSLContexts.custom()
+                .setKeyStoreType("JKS")
+                .loadTrustMaterial(GoogleUtils.class.getResource("google.jks"), "notasecret".toCharArray())
+                .build();
+        } catch (GeneralSecurityException e) {
+            throw new IOException(e);
+        }
         final TlsSocketStrategy tlsSocketStrategy = new DefaultClientTlsStrategy(sslContext);
 
         final Proxy proxy = gcsClientSettings.getProxy();

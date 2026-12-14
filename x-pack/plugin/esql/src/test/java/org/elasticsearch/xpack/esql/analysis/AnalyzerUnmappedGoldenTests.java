@@ -398,7 +398,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is referenced only in the outer KEEP and is unmapped in every branch source: it is loaded from _source in all
     // branches (#142033, "referenced after subqueries"), exactly as "FROM idx1, idx2 | KEEP missing" loads it from every index.
     public void testSubqueryKeepUnmapped() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees, (FROM languages | KEEP language_code)
             | KEEP emp_no, language_code, does_not_exist
@@ -408,7 +407,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is referenced inside the sample_data subquery (STATS grouping): LOAD null-fills it in employees (Decision A);
     // LOAD_ALL copies the mention onto employees like FORK.
     public void testSubqueryWithStats() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees, (FROM sample_data | STATS max_ts = MAX(@timestamp) BY does_not_exist)
             | KEEP emp_no, max_ts, does_not_exist
@@ -418,7 +416,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // unmapped1/unmapped2 are referenced inside the languages subquery (KEEP): LOAD null-fills them in employees (Decision A);
     // LOAD_ALL copies the mention onto employees like FORK.
     public void testSubqueryKeepMultipleUnmapped() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages | KEEP language_code, unmapped1, unmapped2)
@@ -724,7 +721,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // Single subquery without a main index is merged during analysis (no UnionAll), so does_not_exist is loaded into the merged
     // source - the linear/FORK path, unchanged by Step 2.
     public void testSubqueryOnly() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM languages
@@ -735,10 +731,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist1 is referenced inside both branches: under load it is loaded into each branch's own source (Decision A); the
     // differing casts apply to the WHERE predicate only, so both branches still surface a keyword and there is no type conflict.
     public void testDoubleSubqueryOnly() throws Exception {
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM languages
@@ -751,10 +743,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist1 is referenced inside each branch, so it is loaded into each branch's own source (in-branch scope); does_not_exist2
     // is referenced only in the outer WHERE and is unmapped in every branch, so it is loaded from _source in all branches (#142033).
     public void testDoubleSubqueryOnlyWithTopFilterAndNoMain() throws Exception {
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM languages
@@ -768,10 +756,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist1 is in-branch (loaded only in the languages branch, null-filled in employees); does_not_exist2 is outer-only and
     // unmapped everywhere, so loaded from _source in all branches. #142033
     public void testSubqueryAndMainQuery() throws Exception {
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages
@@ -783,8 +767,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // Outer-only reference over a union of an index branch and a ROW branch: does_not_exist loads from _source into the employees
     // EsRelation, while the ROW branch (can't load) is null-filled by resolveMergePlan alignment. #142033
     public void testSubqueryWithRowBranchOuterReference() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Requires ROW source subqueries", EsqlCapabilities.Cap.SUBQUERY_WITH_ROW.isEnabled());
         runInNullifyAndLoadModes("""
             FROM employees, (ROW synthetic = 1)
             | KEEP emp_no, synthetic, does_not_exist
@@ -793,7 +775,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
 
     // Single subquery merged during analysis (no UnionAll): emp_no_foo is loaded into the merged source (linear path).
     public void testSubqueryMix() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM employees
@@ -806,7 +787,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
 
     // Single subquery merged during analysis (no UnionAll): emp_no_foo is loaded into the merged source (linear path).
     public void testSubqueryMixWithDropPattern() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM employees
@@ -819,7 +799,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
 
     // Single subquery merged during analysis (no UnionAll): does_not_exist is loaded into the merged source (linear path).
     public void testSubqueryAfterUnionAllOfStats() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM
                 (FROM employees
@@ -831,7 +810,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is outer-only and unmapped everywhere, so loaded in all branches (#142033): the main branch surfaces it; the STATS
     // branch loads it but STATS drops it, so it null-fills at the union.
     public void testSubqueryAfterUnionAllOfStatsAndMain() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM employees | STATS c = count(*))
@@ -842,10 +820,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist1 is referenced inside both language branches (loaded there, in-branch scope) and again in the outer WHERE (resolves
     // via the merge output); does_not_exist2 is outer-only and unmapped everywhere, so it is loaded from _source in all branches (#142033).
     public void testSubquerysWithMainAndSameOptional() throws Exception {
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages
@@ -857,7 +831,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     }
 
     public void testSubquerysMixAndLookupJoinNullify() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         nullify("""
             FROM employees,
                 (FROM languages
@@ -878,7 +851,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // Nullify-only: under load, salary loads as KEYWORD inside AVG(salary), which AVG rejects (numeric required) - a legitimate
     // load-mode semantic unrelated to the subquery scoping under test.
     public void testSubquerysWithMainAndStatsOnly() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         nullify("""
             FROM employees, // adding a "main" index/pattern makes does_not_exist2 & 3 resolved (compared to the same query above, w/o it)
                 (FROM languages
@@ -1342,7 +1314,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     }
 
     public void testSingleSubquery() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // A single subquery without a main index is merged into the main query during analysis,
         // so there is no Subquery node in the plan and no branching — this is allowed in load.
         runInNullifyLoadAndLoadAllModes("FROM (FROM languages | WHERE language_code > 1)");
@@ -1428,7 +1399,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is referenced inside the languages subquery (WHERE + KEEP): LOAD null-fills it in employees (Decision A);
     // LOAD_ALL copies the mention onto employees like FORK.
     public void testSubqueryLoadsUnmappedFieldReferencedInOneBranch() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages | WHERE does_not_exist::LONG > 1 | KEEP language_code, does_not_exist)
@@ -1439,7 +1409,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // Outer reference: the languages branch DROPs does_not_exist so it doesn't surface there (null-filled), while employees materializes
     // it from _source - the in-branch DROP no longer suppresses the broadcast to the sibling. #142033
     public void testSubqueryDropInBranchMaterializesSibling() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages | DROP does_not_exist)
@@ -1450,7 +1419,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // The languages branch RENAMEs does_not_exist away; an outer reference to the original name still materializes it in the employees
     // branch (#142033), while the languages branch surfaces the value under the new name and null-fills the original name at the union.
     public void testSubqueryRenameInBranchOuterReferencesOriginalName() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees,
                 (FROM languages | RENAME does_not_exist AS renamed)
@@ -1511,7 +1479,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is in-branch (loaded in the languages branch; LOAD null-fills it in employees, LOAD_ALL copies the mention);
     // emp_no/language_code each exist in one branch and null-fill in the other through the union output.
     public void testSubquery() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         runInNullifyLoadAndLoadAllModes("""
             FROM employees, (FROM languages | WHERE does_not_exist::LONG > 0)
             | KEEP emp_no, language_code
@@ -1521,10 +1488,6 @@ public class AnalyzerUnmappedGoldenTests extends AnalyzerUnmappedGoldenTestCase 
     // does_not_exist is outer-only and unmapped everywhere, so loaded in all branches (#142033); the ::LONG cast applies per branch via
     // union-type conversion, and the lookup right-side relation is left untouched. Confirms load handles a mixed branching subquery.
     public void testSubqueryWithLookupJoin() throws Exception {
-        assumeTrue(
-            "Requires subquery in FROM command support",
-            EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled()
-        );
         runInNullifyAndLoadModes("""
             FROM employees,
                 (FROM languages | WHERE language_code > 0),

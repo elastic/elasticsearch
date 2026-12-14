@@ -4,3 +4,8 @@
 
 Returns a string constructed by concatenating `string` with itself the specified `number` of times.
 
+::::{note}
+If the result is longer than 1MB, `REPEAT` returns `null` and emits a warning.
+::::
+
+

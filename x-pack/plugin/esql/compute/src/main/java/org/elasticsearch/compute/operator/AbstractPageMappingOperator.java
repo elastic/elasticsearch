@@ -18,6 +18,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -121,6 +122,9 @@ public abstract class AbstractPageMappingOperator implements Operator {
         public static final ProfileSchema<Status> PROFILE_SCHEMA = ProfileSchema.of(Status.class, (builder, status, params) -> {
             builder.startObject();
             status.innerToXContent(builder);
+            for (Operator.Status.ExtraStatus extra : status.extraStatuses) {
+                extra.toXContent(builder, params);
+            }
             return builder.endObject();
         })
             .required("process_nanos", ProfileSchema.integer())
@@ -128,18 +132,42 @@ public abstract class AbstractPageMappingOperator implements Operator {
             .required("pages_processed", ProfileSchema.integer())
             .required("rows_received", ProfileSchema.integer())
             .required("rows_emitted", ProfileSchema.integer())
+            .optional("process_nanos_per_evaluator", ProfileSchema.array(ProfileSchema.integer()))
             .build();
+
+        private static final TransportVersion ESQL_PAGE_MAPPING_OPERATOR_STATUS_EXTRA_FIELDS = TransportVersion.fromName(
+            "esql_page_mapping_operator_status_extra_fields"
+        );
 
         private final long processNanos;
         private final int pagesProcessed;
         private final long rowsReceived;
         private final long rowsEmitted;
+        /**
+         * Extra, operator-specific stats attached to this status, or empty when there are none. Lets an operator such
+         * as {@link EvalOperator} (whose {@code process_nanos_per_evaluator} breaks a batched {@code EVAL}'s timing
+         * down per evaluator) add stats to the profile without an operator-specific field on this status, which every
+         * page-mapping operator shares. Serialized only to nodes new enough to read the collection; older nodes and
+         * remote clusters see the shared stats without the extras.
+         */
+        private final List<Operator.Status.ExtraStatus> extraStatuses;
 
         public Status(long processNanos, int pagesProcessed, long rowsReceived, long rowsEmitted) {
+            this(processNanos, pagesProcessed, rowsReceived, rowsEmitted, List.of());
+        }
+
+        public Status(
+            long processNanos,
+            int pagesProcessed,
+            long rowsReceived,
+            long rowsEmitted,
+            List<Operator.Status.ExtraStatus> extraStatuses
+        ) {
             this.processNanos = processNanos;
             this.pagesProcessed = pagesProcessed;
             this.rowsReceived = rowsReceived;
             this.rowsEmitted = rowsEmitted;
+            this.extraStatuses = extraStatuses;
         }
 
         public Status(StreamInput in) throws IOException {
@@ -147,6 +175,11 @@ public abstract class AbstractPageMappingOperator implements Operator {
             pagesProcessed = in.readVInt();
             rowsReceived = in.readVLong();
             rowsEmitted = in.readVLong();
+            if (in.getTransportVersion().supports(ESQL_PAGE_MAPPING_OPERATOR_STATUS_EXTRA_FIELDS)) {
+                extraStatuses = in.readNamedWriteableCollectionAsList(Operator.Status.ExtraStatus.class);
+            } else {
+                extraStatuses = List.of();
+            }
         }
 
         @Override
@@ -155,6 +188,9 @@ public abstract class AbstractPageMappingOperator implements Operator {
             out.writeVInt(pagesProcessed);
             out.writeVLong(rowsReceived);
             out.writeVLong(rowsEmitted);
+            if (out.getTransportVersion().supports(ESQL_PAGE_MAPPING_OPERATOR_STATUS_EXTRA_FIELDS)) {
+                out.writeNamedWriteableCollection(extraStatuses);
+            }
         }
 
         @Override
@@ -176,6 +212,13 @@ public abstract class AbstractPageMappingOperator implements Operator {
 
         public long processNanos() {
             return processNanos;
+        }
+
+        /**
+         * Extra, operator-specific stats attached to this status, or empty when there are none.
+         */
+        public List<Operator.Status.ExtraStatus> extraStatuses() {
+            return extraStatuses;
         }
 
         @Override
@@ -206,12 +249,13 @@ public abstract class AbstractPageMappingOperator implements Operator {
             return processNanos == status.processNanos
                 && pagesProcessed == status.pagesProcessed
                 && rowsReceived == status.rowsReceived
-                && rowsEmitted == status.rowsEmitted;
+                && rowsEmitted == status.rowsEmitted
+                && extraStatuses.equals(status.extraStatuses);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(processNanos, pagesProcessed, rowsReceived, rowsEmitted);
+            return Objects.hash(processNanos, pagesProcessed, rowsReceived, rowsEmitted, extraStatuses);
         }
 
         @Override

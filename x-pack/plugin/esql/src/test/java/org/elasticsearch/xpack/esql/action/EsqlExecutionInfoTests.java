@@ -98,6 +98,25 @@ public class EsqlExecutionInfoTests extends ESTestCase {
         assertTrue("immediate cut after STOP already sampled hooks must still mark is_partial", info.isPartial());
     }
 
+    public void testAddStopHooksPublishesAllAndFiresWhenAlreadyStopped() {
+        EsqlExecutionInfo info = createEsqlExecutionInfo(false);
+        assertFalse(info.hasStopHooks());
+        AtomicBoolean first = new AtomicBoolean();
+        AtomicBoolean second = new AtomicBoolean();
+        info.markAsStopped();
+        info.addStopHooks(List.of(() -> {
+            first.set(true);
+            return false;
+        }, () -> {
+            second.set(true);
+            return true;
+        }));
+        assertTrue(info.hasStopHooks());
+        assertTrue(first.get());
+        assertTrue(second.get());
+        assertTrue(info.isPartial());
+    }
+
     public void testPlanningBytesAreNotSerialized() throws IOException {
         EsqlExecutionInfo info = createEsqlExecutionInfo(false);
         info.externalPlanning(new ExternalPlanningReservation(NoopCircuitBreaker.INSTANCE));

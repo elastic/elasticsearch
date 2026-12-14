@@ -328,6 +328,61 @@ public class EscfEncoderTests extends ESTestCase {
     }
 
     /**
+     * With float array columns, the arrays at a float element path keep their elements in a 4-byte FLOAT child, on either encode
+     * path, and read exactly as they do from the 8-byte DOUBLE child they get without: the same floats, the same widened doubles,
+     * the same text and the same rebuilt source. Other paths keep their DOUBLE children, and the serialized batch is 4 bytes
+     * shorter per vector element.
+     */
+    public void testFloatArrayColumns() throws IOException {
+        String midpointText = "1.0000001788139343261718749";
+        List<BytesReference> docs = List.of(
+            new BytesArray("{\"vec\":[0.1," + midpointText + ",3,-2.5e-3],\"other\":[0.1,0.2]}"),
+            new BytesArray("{\"other\":[0.5]}"),
+            new BytesArray("{\"vec\":[],\"other\":[]}"),
+            new BytesArray("{\"vec\":[1e-45,3.4028235e38,-0.0,0],\"other\":[1.5]}")
+        );
+        int vectorElements = 8;
+        for (boolean allowSimd : simdModes()) {
+            try (
+                EscfBatch floats = encode(docs, allowSimd, Set.of("vec"), true);
+                EscfBatch doubles = encode(docs, allowSimd, Set.of("vec"), false)
+            ) {
+                EscfColumn vec = column(floats, "vec");
+                EscfColumn doubleVec = column(doubles, "vec");
+                assertEquals(EscfColumnKind.ARRAY, vec.kind());
+                assertEquals(EscfColumnKind.FLOAT, vec.leafValueKind());
+                assertEquals(EscfColumnKind.DOUBLE, doubleVec.leafValueKind());
+                assertEquals(EscfColumnKind.DOUBLE, column(floats, "other").leafValueKind());
+
+                float[] first = vec.numericArrayAsFloats(0, 4);
+                assertArrayEquals(new float[] { 0.1f, Float.parseFloat(midpointText), 3f, -2.5e-3f }, first, 0f);
+                float[] last = vec.numericArrayAsFloats(3, 4);
+                assertEquals(Float.floatToRawIntBits(-0f), Float.floatToRawIntBits(last[2]));
+                for (int row = 0; row < docs.size(); row++) {
+                    assertEquals("row " + row, doubleVec.getTypeByte(row), vec.getTypeByte(row));
+                    if (vec.isPresent(row)) {
+                        ArrayReader expected = doubleVec.getArrayValue(row);
+                        ArrayReader actual = vec.getArrayValue(row);
+                        while (expected.next()) {
+                            assertTrue(actual.next());
+                            assertEquals(SourceValueType.FLOAT, actual.type());
+                            assertEquals(
+                                Double.doubleToRawLongBits(expected.doubleValue()),
+                                Double.doubleToRawLongBits(actual.doubleValue())
+                            );
+                            assertEquals(Float.floatToRawIntBits(expected.floatValue()), Float.floatToRawIntBits(actual.floatValue()));
+                            assertEquals(expected.textValue().string(), actual.textValue().string());
+                        }
+                        assertFalse(actual.next());
+                    }
+                    assertEquals("row " + row, reconstruct(doubles, row), reconstruct(floats, row));
+                }
+                assertEquals(vectorElements * Float.BYTES, doubles.data().length() - floats.data().length());
+            }
+        }
+    }
+
+    /**
      * Floating-point tokens for {@code count} documents: the longest rendering, the token that is one character
      * longer, and random ones for the rest.
      */
@@ -441,8 +496,18 @@ public class EscfEncoderTests extends ESTestCase {
     }
 
     private static EscfBatch encode(List<BytesReference> sources, boolean allowSimd, Set<String> floatElementPaths) throws IOException {
+        // the arrays at float element paths read the same whether they are kept in 4-byte or 8-byte children
+        return encode(sources, allowSimd, floatElementPaths, randomBoolean());
+    }
+
+    private static EscfBatch encode(
+        List<BytesReference> sources,
+        boolean allowSimd,
+        Set<String> floatElementPaths,
+        boolean floatArrayColumns
+    ) throws IOException {
         Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
-        try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd, floatElementPaths)) {
+        try (EscfEncoder encoder = new EscfEncoder(recycler, allowSimd, floatElementPaths, floatArrayColumns)) {
             for (BytesReference source : sources) {
                 encoder.addDocument(source, XContentType.JSON, 0);
             }

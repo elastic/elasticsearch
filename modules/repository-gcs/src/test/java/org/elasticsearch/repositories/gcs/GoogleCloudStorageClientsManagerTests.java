@@ -12,6 +12,7 @@ package org.elasticsearch.repositories.gcs;
 import fixture.gcs.TestUtils;
 import joptsimple.internal.Strings;
 
+import com.google.api.client.http.HttpTransport;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 
 import org.elasticsearch.cluster.ClusterState;
@@ -25,6 +26,7 @@ import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.ProjectSecrets;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
@@ -100,6 +102,7 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
         gcsClientsManager = new GoogleCloudStorageClientsManager(
             clusterService,
             new GoogleCloudStorageClientBuilder(),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
             TestProjectResolvers.allProjects().supportsMultipleProjects()
         );
         gcsClientsManager.start();
@@ -165,7 +168,7 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
             // Client not configured cannot be accessed,
             assertClientNotFound(projectId, anotherClientName);
 
-            // Update client secrets should recreate the client.
+            // Update client secrets should release and recreate the client
             updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName, anotherClientName));
             assertProjectClientSettings(projectId, clientName, anotherClientName);
             final var clientUpdatedRef = getClientFromManager(projectId, clientName);
@@ -264,7 +267,7 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
             updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
         }
         final var projectClientRef = getClientFromManager(projectId, clientName);
-        assertThat(projectClientRef, not(sameInstance(clusterClientRef)));
+        assertThat(projectClientRef.storage(), not(sameInstance(clusterClientRef.storage())));
 
         IOUtils.close(clusterClientRef, projectClientRef);
 
@@ -281,20 +284,194 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
 
     public void testProjectClientsDisabled() throws IOException {
         final var clusterService = spy(this.clusterService);
-        final var managerWithNoProjectSupport = new GoogleCloudStorageClientsManager(
-            clusterService,
-            null,
-            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
-        );
-        managerWithNoProjectSupport.refreshAndClearCacheForClusterClients(
-            GoogleCloudStorageClientSettings.load(clusterService.getSettings())
-        );
-        verify(clusterService, never()).addHighPriorityApplier(any());
-        assertNull(managerWithNoProjectSupport.getPerProjectClientsHolders());
+        try (
+            var managerWithNoProjectSupport = new GoogleCloudStorageClientsManager(
+                clusterService,
+                new GoogleCloudStorageClientBuilder(),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+            )
+        ) {
+            managerWithNoProjectSupport.refreshAndClearCacheForClusterClients(
+                GoogleCloudStorageClientSettings.load(clusterService.getSettings())
+            );
+            verify(clusterService, never()).addHighPriorityApplier(any());
+            assertNull(managerWithNoProjectSupport.getPerProjectClientsHolders());
 
-        // Cluster client still works
+            // Cluster client still works
+            final String clientName = randomFrom(clientNames);
+            assertClientPresent(projectIdForClusterClient(), clientName);
+        }
+    }
+
+    public void testProjectClientsHolderIsClosedWhenProjectUpdated() {
+        final ProjectId projectId = randomUniqueProjectId();
         final String clientName = randomFrom(clientNames);
-        assertClientPresent(projectIdForClusterClient(), clientName);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.start();
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+
+            try (var clientRef = clientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector)) {
+                assertNotNull(clientRef);
+            }
+
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testProjectClientsHolderIsClosedWhenProjectRemoved() {
+        final ProjectId projectId = randomUniqueProjectId();
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.start();
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+
+            try (var clientRef = clientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector)) {
+                assertNotNull(clientRef);
+            }
+
+            removeProjectFromClusterState(projectId);
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testProjectClientIsClosedOnExplicitClose() {
+        final ProjectId projectId = randomUniqueProjectId();
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.start();
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+
+            try (var clusterClientRef = clientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector)) {
+                assertNotNull(clusterClientRef);
+            }
+
+            clientsManager.closeRepositoryClients(projectId, repoNameForClient(clientName));
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testClusterClientIsClosedWhenSettingsAreUpdated() {
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
+
+            try (
+                var clusterClientRef = clientsManager.client(
+                    projectIdForClusterClient(),
+                    clientName,
+                    repoNameForClient(clientName),
+                    statsCollector
+                )
+            ) {
+                assertNotNull(clusterClientRef);
+            }
+
+            clientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testClusterClientIsClosedOnExplicitClose() {
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
+
+            try (
+                var clusterClientRef = clientsManager.client(
+                    projectIdForClusterClient(),
+                    clientName,
+                    repoNameForClient(clientName),
+                    statsCollector
+                )
+            ) {
+                assertNotNull(clusterClientRef);
+            }
+
+            clientsManager.closeRepositoryClients(projectIdForClusterClient(), repoNameForClient(clientName));
+            assertTrue(httpTransport.shutdown);
+        }
     }
 
     private StorageReference getClientFromManager(ProjectId projectId, String clientName) throws IOException {

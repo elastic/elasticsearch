@@ -46,6 +46,8 @@ public final class CsvSpecReader {
         return ctx;
     }
 
+    private static final Pattern LITERAL_POSITION = Pattern.compile("\\b\\d+:\\d+\\b");
+
     private static Pattern warningRegexToPattern(String regex) {
         return Pattern.compile(".*" + regex + ".*");
     }
@@ -385,9 +387,6 @@ public final class CsvSpecReader {
             if (state.testCase == null) return null;
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.startsWith("warning:")) {
-                if (state.testCase.expectedWarningsRegex.isEmpty() == false) {
-                    throw new IllegalArgumentException("Cannot mix warnings and regex warnings in CSV SPEC files: [" + line + "]");
-                }
                 state.testCase.expectedWarnings.add(line.substring("warning:".length()).trim());
                 return Boolean.TRUE;
             }
@@ -401,9 +400,6 @@ public final class CsvSpecReader {
             if (state.testCase == null) return null;
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.startsWith("warningregex:")) {
-                if (state.testCase.expectedWarnings.isEmpty() == false) {
-                    throw new IllegalArgumentException("Cannot mix warnings and regex warnings in CSV SPEC files: [" + line + "]");
-                }
                 String regex = line.substring("warningregex:".length()).trim();
                 state.testCase.expectedWarningsRegexString.add(regex);
                 state.testCase.expectedWarningsRegex.add(warningRegexToPattern(regex));
@@ -769,6 +765,16 @@ public final class CsvSpecReader {
         }
 
         /**
+         * Whether an expected warning spells out a position in the query, like {@code Line 3:52}. Exact warnings do, and so does a
+         * regex with digits in a position. A regex like {@code Line \d+:\d+} or one without a position doesn't. Changing the query in
+         * a way that shifts positions, like prepending a {@code SET}, breaks a test whose warnings have positions.
+         */
+        public boolean expectedWarningsHavePositions() {
+            return expectedWarnings.isEmpty() == false
+                || expectedWarningsRegexString.stream().anyMatch(r -> LITERAL_POSITION.matcher(r).find());
+        }
+
+        /**
          * How should we assert the warnings returned by ESQL.
          * @param deduplicateExact Should tests configured with {@code warnings:} deduplicate
          *                         the warnings before asserting? Normally don't do it because
@@ -777,6 +783,9 @@ public final class CsvSpecReader {
          *                         warnings and it isn't worth fixing them now.
          */
         public AssertWarnings assertWarnings(boolean deduplicateExact) {
+            if (expectedWarnings.isEmpty() == false && expectedWarningsRegex.isEmpty() == false) {
+                return new AssertWarnings.RequiredAndAllowed(expectedWarnings, expectedWarningsRegex, deduplicateExact);
+            }
             if (expectedWarnings.isEmpty() == false) {
                 return deduplicateExact
                     ? new AssertWarnings.DeduplicatedStrings(expectedWarnings)

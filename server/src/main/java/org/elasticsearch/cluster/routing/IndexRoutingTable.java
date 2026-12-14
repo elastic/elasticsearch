@@ -689,15 +689,16 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
         }
 
         /**
-         * Removes one replica of every shard: an unassigned one first, then an initializing one, then one on a leaving node, then
-         * any. Replicas that cannot be promoted to primary go before the others.
+         * Removes one replica of every shard: an unassigned one first, then an initializing one, then one on a leaving node or
+         * moving to one, then any. Replicas that cannot be promoted to primary go before the others.
          *
          * @param leaving whether a node is leaving the cluster
          */
         public Builder removeReplica(Predicate<String> leaving) {
             assert shards != null;
-            final Predicate<ShardRouting> onLeavingNode = shardRouting -> shardRouting.assignedToNode()
-                && leaving.test(shardRouting.currentNodeId());
+            final Predicate<ShardRouting> onLeavingNode = shardRouting -> (shardRouting.assignedToNode()
+                && leaving.test(shardRouting.currentNodeId()))
+                || (shardRouting.relocating() && leaving.test(shardRouting.relocatingNodeId()));
             final List<Predicate<ShardRouting>> removeClauses = Stream.<Predicate<ShardRouting>>of(
                 shardRouting -> shardRouting.isPromotableToPrimary() == false,
                 Predicates.always()

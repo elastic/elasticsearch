@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.routing.RoutingNodesHelper.shardsWithState;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
+import static org.elasticsearch.cluster.routing.ShardRoutingState.RELOCATING;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.UNASSIGNED;
 import static org.hamcrest.Matchers.containsString;
@@ -663,5 +664,41 @@ public class RoutingTableTests extends ESAllocationTestCase {
                 assertThat(shard.toString(), present, equalTo(i >= removed));
             }
         }
+    }
+
+    public void testRemoveReplicasMovingToOrFromALeavingNodeFirst() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shardId = new ShardId(index, 0);
+        for (String leaving : List.of("source", "target")) {
+            final List<ShardRouting> shards = new ArrayList<>();
+            shards.add(TestShardRouting.newShardRouting(shardId, "node1", true, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "node2", false, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "node3", false, STARTED));
+            shards.add(TestShardRouting.newShardRouting(shardId, "source", "target", false, RELOCATING));
+            assertThat(leaving, replicaNodesAfterOneRemoval(index, shards, leaving), equalTo(Set.of("node2", "node3")));
+        }
+    }
+
+    /** Search-only copies go before the ones that can become primary, and those on a leaving node go first. */
+    public void testRemoveSearchOnlyReplicasOnLeavingNodesFirst() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shardId = new ShardId(index, 0);
+        final List<ShardRouting> shards = new ArrayList<>();
+        shards.add(TestShardRouting.newShardRouting(shardId, "index1", true, STARTED, ShardRouting.Role.INDEX_ONLY));
+        shards.add(TestShardRouting.newShardRouting(shardId, "leaving", false, STARTED, ShardRouting.Role.INDEX_ONLY));
+        shards.add(TestShardRouting.newShardRouting(shardId, "search1", false, STARTED, ShardRouting.Role.SEARCH_ONLY));
+        assertThat(replicaNodesAfterOneRemoval(index, shards, "leaving"), equalTo(Set.of("leaving")));
+
+        shards.remove(1);
+        shards.add(TestShardRouting.newShardRouting(shardId, "leaving", false, STARTED, ShardRouting.Role.SEARCH_ONLY));
+        assertThat(replicaNodesAfterOneRemoval(index, shards, "leaving"), equalTo(Set.of("search1")));
+    }
+
+    /** The nodes of the replicas left after removing one. Without a preference, the first one in {@code shards} goes. */
+    private static Set<String> replicaNodesAfterOneRemoval(Index index, List<ShardRouting> shards, String leaving) {
+        final IndexRoutingTable.Builder builder = new IndexRoutingTable.Builder(ShardRoutingRoleStrategy.NO_SHARD_CREATION, index);
+        shards.forEach(builder::addShard);
+        builder.removeReplica(leaving::equals);
+        return builder.build().shard(0).replicaShards().stream().map(ShardRouting::currentNodeId).collect(Collectors.toSet());
     }
 }

@@ -44,6 +44,7 @@ import java.util.concurrent.TimeUnit;
  * up front, so only the decode is timed.
  * <ul>
  *   <li>{@code wideFlat}: a hundred members in the same order on every record, as an exported table has.</li>
+ *   <li>{@code wideFlatNoColumns}: the same records read with no column projected, as a row count reads them.</li>
  *   <li>{@code wideFlatShuffled}: the same members in a different order on every record, as a writer that emits a
  *       hash map does.</li>
  *   <li>{@code wideFlatOptional}: the same order with one member in ten left out of each record.</li>
@@ -75,7 +76,17 @@ public class NdJsonRecordShapeReadBenchmark {
     private static final int WIDE_MEMBERS = 100;
     private static final int DISTINCT_NAMES = 4000;
 
-    @Param({ "wideFlat", "wideFlatShuffled", "wideFlatOptional", "wideFlatOrderSwitch", "nestedSkipped", "nestedProjected", "manyNames" })
+    @Param(
+        {
+            "wideFlat",
+            "wideFlatNoColumns",
+            "wideFlatShuffled",
+            "wideFlatOptional",
+            "wideFlatOrderSwitch",
+            "nestedSkipped",
+            "nestedProjected",
+            "manyNames" }
+    )
     public String shape;
 
     int rowCount = ROW_COUNT;
@@ -101,6 +112,7 @@ public class NdJsonRecordShapeReadBenchmark {
         schema = new NdJsonFormatReader(Settings.EMPTY, blockFactory, null).metadata(schemaSource).schema();
         projectedColumns = switch (shape) {
             case "wideFlat", "wideFlatShuffled", "wideFlatOptional", "wideFlatOrderSwitch" -> List.of("f000", "f041", "f042", "f099");
+            case "wideFlatNoColumns" -> List.of();
             case "nestedSkipped", "manyNames" -> List.of("id");
             case "nestedProjected" -> List.of("id", "meta.a", "geo.lat");
             default -> throw new IllegalArgumentException("unknown shape: " + shape);
@@ -152,7 +164,7 @@ public class NdJsonRecordShapeReadBenchmark {
         StringBuilder sb = new StringBuilder();
         for (int row = 0; row < rowCount; row++) {
             switch (shape) {
-                case "wideFlat" -> appendWide(sb, row, order, random, false);
+                case "wideFlat", "wideFlatNoColumns" -> appendWide(sb, row, order, random, false);
                 case "wideFlatShuffled" -> {
                     Collections.shuffle(order, random);
                     appendWide(sb, row, order, random, false);

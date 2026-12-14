@@ -303,6 +303,51 @@ public class SkipperPruningTests extends ESTestCase {
         assertMatchTailWithRange(true);
     }
 
+    /** No document of the segment is in the range, so the tail is empty. */
+    public void testMatchTailWithRangeThatNoDocumentIsIn() throws IOException {
+        int numDocs = between(2 * SKIPPER_BLOCK, 4 * SKIPPER_BLOCK);
+        try (Directory dir = newDirectory()) {
+            SortField timestampSort = new SortField("@timestamp", SortField.Type.LONG, true);
+            IndexWriterConfig iwc = new IndexWriterConfig(new MockAnalyzer(random())).setIndexSort(new Sort(timestampSort))
+                .setMergePolicy(NoMergePolicy.INSTANCE);
+            try (IndexWriter indexWriter = new IndexWriter(dir, iwc)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    doc.add(NumericDocValuesField.indexedField("@timestamp", 1_000L + i));
+                    indexWriter.addDocument(doc);
+                }
+                indexWriter.commit();
+            }
+            // Above all the values, or below all of them, or between the lower and upper bound the wrong way around
+            long[][] ranges = { { 100_000, 200_000 }, { 0, 500 }, { 5_000, 4_000 } };
+            long[] range = ranges[between(0, ranges.length - 1)];
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                SortedNumericIndexFieldData fd = new SortedNumericIndexFieldData(
+                    "@timestamp",
+                    IndexNumericFieldData.NumericType.LONG,
+                    CoreValuesSourceType.NUMERIC,
+                    null,
+                    IndexType.skippers()
+                );
+                LongValuesComparatorSource source = new LongValuesComparatorSource(
+                    fd,
+                    null,
+                    MultiValueMode.MIN,
+                    null,
+                    IndexNumericFieldData.NumericType.LONG
+                );
+                source.setMatchTailQuery(new SortFieldRange(range[0], range[1]));
+                Sort sort = new Sort(new SortField("@timestamp", source, false));
+                TopFieldCollector collector = new TopFieldCollectorManager(sort, between(1, 10), null, 0).newCollector();
+                int[] collectedPerLeaf = new int[1];
+                Query fallback = NumericDocValuesField.newSlowRangeQuery("@timestamp", range[0], range[1]);
+                search(new IndexSearcher(reader), fallback, collector, collectedPerLeaf);
+                assertThat(collector.topDocs().scoreDocs.length, equalTo(0));
+                assertThat(collectedPerLeaf[0], equalTo(0));
+            }
+        }
+    }
+
     /** Without a skipper the end of the range cannot be found, so the segment uses the normal sort. */
     public void testMatchTailWithRangeWithoutSkipper() throws IOException {
         assertMatchTailWithRange(false);

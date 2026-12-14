@@ -229,7 +229,10 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
 
                             @Override
                             protected void doUpdateCompetitiveIterator() throws IOException {
-                                this.competitiveIterator.update(DocIdSetIterator.range(start, maxDoc));
+                                // A range that no document of the segment is in starts at the end of the segment
+                                this.competitiveIterator.update(
+                                    start < maxDoc ? DocIdSetIterator.range(start, maxDoc) : DocIdSetIterator.empty()
+                                );
                             }
                         };
                     }

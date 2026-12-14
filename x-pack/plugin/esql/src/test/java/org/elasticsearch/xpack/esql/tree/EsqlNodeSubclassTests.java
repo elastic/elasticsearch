@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.tree;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.Build;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -67,6 +68,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDef
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
@@ -553,6 +555,13 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Map.of(randomAlphaOfLength(4), randomAlphaOfLength(5)),
                 Map.of(randomAlphaOfLength(4), "yyyy-MM-dd"),
                 Set.of(randomAlphaOfLength(4), randomAlphaOfLength(5))
+            );
+        } else if (argClass == PruningConditions.class) {
+            return PruningConditions.of(
+                List.of(
+                    new Literal(Source.EMPTY, randomBoolean(), DataType.BOOLEAN),
+                    new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(4)), DataType.KEYWORD)
+                )
             );
         } else if (argClass == MatchConfig.class) {
             // MatchConfig is final, cannot be mocked

@@ -37,7 +37,7 @@ public class Hamming extends VectorSimilarityFunction {
 
         @Override
         public float calculateSimilarity(float[] leftVector, float[] rightVector) {
-            throw new UnsupportedOperationException("Hamming distance is not supported for float vectors");
+            throw new IllegalArgumentException("Hamming distance is not supported for float vectors");
         }
 
         @Override
@@ -59,15 +59,7 @@ public class Hamming extends VectorSimilarityFunction {
 
             @Override
             public float calculateSimilarity(float[] leftVector, float[] rightVector) {
-                byte[] a = new byte[leftVector.length];
-                for (int i = 0; i < leftVector.length; i++) {
-                    a[i] = (byte) leftVector[i];
-                }
-                byte[] b = new byte[rightVector.length];
-                for (int i = 0; i < rightVector.length; i++) {
-                    b[i] = (byte) rightVector[i];
-                }
-                return Hamming.calculateSimilarity(a, b);
+                return Hamming.calculateSimilarity(toBytes(leftVector), toBytes(rightVector));
             }
 
             @Override
@@ -106,6 +98,16 @@ public class Hamming extends VectorSimilarityFunction {
         super(in);
     }
 
+    /**
+     * Hamming distance is bit-based, so unlike the other similarity functions it accepts integers in [-128, 255]: the {@code (byte)}
+     * cast keeps the bit pattern of 128..255, so those values already give correct results and have always been accepted.
+     * Decimals, NaN, infinities and anything outside that range would be silently truncated, so they are rejected instead.
+     */
+    @Override
+    protected void checkByteQueryVector(float[] vector) {
+        checkHammingVector(vector);
+    }
+
     @Override
     public DenseVectorFieldMapper.SimilarityFunction getSimilarityFunction() {
         return SIMILARITY_FUNCTION;
@@ -128,6 +130,47 @@ public class Hamming extends VectorSimilarityFunction {
     @Override
     public String getWriteableName() {
         return ENTRY.name;
+    }
+
+    private static final int MAX_HAMMING_VALUE = 255;
+
+    private static void checkHammingVector(float[] vector) {
+        for (int i = 0; i < vector.length; i++) {
+            checkHammingValue(vector[i], i);
+        }
+    }
+
+    private static void checkHammingValue(float value, int dim) {
+        if (Float.isFinite(value) == false || value % 1.0f != 0.0f) {
+            throw new IllegalArgumentException(
+                "element_type [byte] vectors only support non-decimal values but found value [" + value + "] at dim [" + dim + "];"
+            );
+        }
+        if (value < Byte.MIN_VALUE || value > MAX_HAMMING_VALUE) {
+            throw new IllegalArgumentException(
+                "element_type [byte] vectors only support integers between ["
+                    + Byte.MIN_VALUE
+                    + ", "
+                    + MAX_HAMMING_VALUE
+                    + "] for Hamming distance but found ["
+                    + value
+                    + "] at dim ["
+                    + dim
+                    + "];"
+            );
+        }
+    }
+
+    /**
+     * Validates and narrows in a single pass; the cast is only safe once {@link #checkHammingValue} has accepted the value.
+     */
+    private static byte[] toBytes(float[] vector) {
+        byte[] bytes = new byte[vector.length];
+        for (int i = 0; i < vector.length; i++) {
+            checkHammingValue(vector[i], i);
+            bytes[i] = (byte) vector[i];
+        }
+        return bytes;
     }
 
     public static float calculateSimilarity(byte[] leftScratch, byte[] rightScratch) {

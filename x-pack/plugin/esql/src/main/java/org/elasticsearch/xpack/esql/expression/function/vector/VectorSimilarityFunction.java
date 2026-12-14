@@ -247,15 +247,30 @@ public abstract class VectorSimilarityFunction extends BinaryScalarFunction
                 new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), floatVector)
             );
         } else {
-            byte[] byteVector = new byte[vectorList.size()];
+            float[] floatVector = new float[vectorList.size()];
             for (int i = 0; i < vectorList.size(); i++) {
-                byteVector[i] = ((Number) vectorList.get(i)).byteValue();
+                floatVector[i] = ((Number) vectorList.get(i)).floatValue();
+            }
+            // Fail loudly rather than silently wrapping out-of-range or decimal values when narrowing to bytes.
+            checkByteQueryVector(floatVector);
+            byte[] byteVector = new byte[floatVector.length];
+            for (int i = 0; i < floatVector.length; i++) {
+                byteVector[i] = (byte) floatVector[i];
             }
             return new PushedBlockLoaderExpression(
                 field,
                 new DenseVectorFieldMapper.VectorSimilarityFunctionConfig(getSimilarityFunction(), byteVector)
             );
         }
+    }
+
+    /**
+     * Validates a query vector before it is narrowed to {@code byte[]} for pushdown to a byte-element field. Throws
+     * {@link IllegalArgumentException} if the vector is not valid. By default this applies the same check as indexing
+     * and kNN on {@code element_type: byte} fields.
+     */
+    protected void checkByteQueryVector(float[] vector) {
+        DenseVectorFieldMapper.BYTE_ELEMENT.checkVectorBounds(vector);
     }
 
     interface VectorValueProvider extends Releasable {

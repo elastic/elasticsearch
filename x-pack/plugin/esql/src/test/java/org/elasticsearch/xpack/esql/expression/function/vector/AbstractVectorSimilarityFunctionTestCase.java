@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
@@ -36,13 +37,25 @@ public abstract class AbstractVectorSimilarityFunctionTestCase extends AbstractV
         String className,
         DenseVectorFieldMapper.SimilarityFunction similarityFunction
     ) {
+        return similarityParameters(className, similarityFunction, AbstractVectorTestCase::randomDenseVector);
+    }
+
+    /**
+     * @param vectorGenerator creates a random vector with the given number of dimensions, for functions that only accept
+     *                        a restricted set of values
+     */
+    protected static Iterable<Object[]> similarityParameters(
+        String className,
+        DenseVectorFieldMapper.SimilarityFunction similarityFunction,
+        IntFunction<List<Float>> vectorGenerator
+    ) {
         List<TestCaseSupplier> suppliers = new ArrayList<>();
 
         // Basic test with two dense vectors
         suppliers.add(new TestCaseSupplier(List.of(DENSE_VECTOR, DENSE_VECTOR), () -> {
             int dimensions = between(64, 128);
-            List<Float> left = randomDenseVector(dimensions);
-            List<Float> right = randomDenseVector(dimensions);
+            List<Float> left = vectorGenerator.apply(dimensions);
+            List<Float> right = vectorGenerator.apply(dimensions);
             float[] leftArray = listToFloatArray(left);
             float[] rightArray = listToFloatArray(right);
             double expected = similarityFunction.calculateSimilarity(leftArray, rightArray);
@@ -69,7 +82,7 @@ public abstract class AbstractVectorSimilarityFunctionTestCase extends AbstractV
         suppliers.add(new TestCaseSupplier(List.of(NULL, DENSE_VECTOR), () -> {
             int dimensions = between(64, 128);
             List<Float> left = null;
-            List<Float> right = randomDenseVector(dimensions);
+            List<Float> right = vectorGenerator.apply(dimensions);
 
             return new TestCaseSupplier.TestCase(
                 List.of(
@@ -85,7 +98,7 @@ public abstract class AbstractVectorSimilarityFunctionTestCase extends AbstractV
         // Basic test with NULL right argument
         suppliers.add(new TestCaseSupplier(List.of(DENSE_VECTOR, NULL), () -> {
             int dimensions = between(64, 128);
-            List<Float> left = randomDenseVector(dimensions);
+            List<Float> left = vectorGenerator.apply(dimensions);
             ;
             List<Float> right = null;
 

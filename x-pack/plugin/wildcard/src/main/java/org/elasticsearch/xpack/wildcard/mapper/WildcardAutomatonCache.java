@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.wildcard.mapper;
 
 import org.apache.lucene.util.Accountable;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.settings.Setting;
@@ -21,6 +22,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
@@ -109,14 +111,36 @@ public final class WildcardAutomatonCache {
     public static final WildcardAutomatonCache NOOP = new WildcardAutomatonCache(Limits.OFF);
 
     private static final Logger logger = LogManager.getLogger(WildcardAutomatonCache.class);
-    /** Rough cost of the entry in the {@link Cache}, its map node, the {@link Entry} and the key record, on top of the key's strings. */
-    static final long ENTRY_OVERHEAD_BYTES = 256;
+    /** The entry of the {@link Cache} itself (a key, a value, two timestamps, two links and a state) and the future that holds it. */
+    private static final long CACHE_ENTRY_BYTES = RamUsageEstimator.alignObjectSize(
+        RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + 5L * RamUsageEstimator.NUM_BYTES_OBJECT_REF + 2L * Long.BYTES
+    ) + RamUsageEstimator.shallowSizeOfInstance(CompletableFuture.class);
+    /** A node of the hash map of a {@link Cache} segment (a hash and three references), and its slot in the table. */
+    private static final long HASH_MAP_NODE_BYTES = RamUsageEstimator.alignObjectSize(
+        RamUsageEstimator.NUM_BYTES_OBJECT_HEADER + Integer.BYTES + 3L * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+    ) + RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+    /** The size of an entry without its key and value: our {@link Entry}, and the entry and map node of the {@link Cache}. */
+    static final long ENTRY_OVERHEAD_BYTES = RamUsageEstimator.shallowSizeOfInstance(Entry.class) + CACHE_ENTRY_BYTES + HASH_MAP_NODE_BYTES;
 
     /** Key for the "regexp matches everything" check in {@link WildcardFieldMapper.WildcardFieldType#regexpQuery}. */
-    record RegexpMatchesAll(String pattern, int syntaxFlags, int matchFlags, int maxDeterminizedStates) {}
+    record RegexpMatchesAll(String pattern, int syntaxFlags, int matchFlags, int maxDeterminizedStates) implements Accountable {
+        private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RegexpMatchesAll.class);
+
+        @Override
+        public long ramBytesUsed() {
+            return SHALLOW_SIZE + RamUsageEstimator.sizeOf(pattern);
+        }
+    }
 
     /** Key for a fuzzy query's Levenshtein automaton: exactly the inputs of {@code FuzzyQuery#getAutomata}. */
-    record Fuzzy(String term, int maxEdits, int prefixLength, boolean transpositions) {}
+    record Fuzzy(String term, int maxEdits, int prefixLength, boolean transpositions) implements Accountable {
+        private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(Fuzzy.class);
+
+        @Override
+        public long ramBytesUsed() {
+            return SHALLOW_SIZE + RamUsageEstimator.sizeOf(term);
+        }
+    }
 
     private record Entry(Object value, long bytes) {}
 
@@ -186,7 +210,8 @@ public final class WildcardAutomatonCache {
 
     /**
      * Returns the value cached for {@code key}. If there is none, it takes the value from {@code builder} and caches it unless it
-     * is too large. The value is not cached if {@code builder} throws.
+     * is too large. The value is not cached if {@code builder} throws. Keys should be {@link Accountable} (or strings), so that
+     * their size counts towards the cache.
      */
     @SuppressWarnings("unchecked")
     <V> V computeIfAbsent(Object key, Supplier<V> builder) {
@@ -204,7 +229,8 @@ public final class WildcardAutomatonCache {
     }
 
     private void insert(State current, Object key, Object value) {
-        long size = ENTRY_OVERHEAD_BYTES + 2L * key.toString().length() + (value instanceof Accountable a ? a.ramBytesUsed() : 0);
+        // a value that is not Accountable, such as a Boolean, is a shared instance that costs the entry nothing
+        long size = ENTRY_OVERHEAD_BYTES + RamUsageEstimator.sizeOfObject(key) + (value instanceof Accountable a ? a.ramBytesUsed() : 0);
         if (size > current.limits.maxEntryBytes || size > current.limits.maxBytes) {
             tooLarge.increment();
             return;

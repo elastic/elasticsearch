@@ -15,11 +15,11 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -37,8 +37,8 @@ import org.elasticsearch.test.IndexSettingsModule;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -168,11 +168,9 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
     }
 
     private static Set<Integer> matchingDocs(IndexSearcher searcher, Query query) throws IOException {
-        Set<Integer> docs = new HashSet<>();
-        for (ScoreDoc scoreDoc : searcher.search(query, searcher.getIndexReader().maxDoc() + 1).scoreDocs) {
-            docs.add(scoreDoc.doc);
-        }
-        return docs;
+        return Arrays.stream(searcher.search(query, searcher.getIndexReader().maxDoc() + 1).scoreDocs)
+            .map(scoreDoc -> scoreDoc.doc)
+            .collect(Collectors.toSet());
     }
 
     public void testRegexpMatchesAllIsCached() {
@@ -257,13 +255,14 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
     }
 
     public void testLeastRecentlyUsedEntriesAreEvicted() {
-        // an entry weighs ENTRY_OVERHEAD_BYTES + 2 * key length + its size: 1,200 bytes here, so 8 entries fit in 10,000
-        long valueBytes = 1_200 - WildcardAutomatonCache.ENTRY_OVERHEAD_BYTES - 4;
+        // an entry weighs ENTRY_OVERHEAD_BYTES + the sizes of its key and value: 1,200 bytes here, so 8 entries fit in 10,000
+        long valueBytes = 1_200 - WildcardAutomatonCache.ENTRY_OVERHEAD_BYTES - RamUsageEstimator.sizeOf("k0");
         WildcardAutomatonCache cache = cache(10_000, 10_000);
         for (int i = 0; i < 8; i++) {
             put(cache, "k" + i, valueBytes);
         }
         assertThat(cache.size(), equalTo(8));
+        assertThat(cache.bytes(), equalTo(8 * 1_200L));
         assertThat(cache.evictions(), equalTo(0L));
 
         assertTrue(isCached(cache, "k0")); // k0 is now the most recently used, k1 the least

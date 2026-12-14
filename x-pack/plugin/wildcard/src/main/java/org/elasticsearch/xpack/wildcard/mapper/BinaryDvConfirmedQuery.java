@@ -464,7 +464,14 @@ abstract class BinaryDvConfirmedQuery extends Query {
         ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache);
     }
 
-    private record PatternAutomatonProvider(String matchPattern, boolean caseInsensitive) implements AutomatonProvider {
+    private record PatternAutomatonProvider(String matchPattern, boolean caseInsensitive) implements AutomatonProvider, Accountable {
+        private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(PatternAutomatonProvider.class);
+
+        @Override
+        public long ramBytesUsed() {
+            return SHALLOW_SIZE + RamUsageEstimator.sizeOf(matchPattern);
+        }
+
         @Override
         public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             // the automaton does not depend on the field, so this record is the complete cache key
@@ -481,7 +488,15 @@ abstract class BinaryDvConfirmedQuery extends Query {
 
     private record RegexAutomatonProvider(String value, int syntaxFlags, int matchFlags, int maxDeterminizedStates)
         implements
-            AutomatonProvider {
+            AutomatonProvider,
+            Accountable {
+        private static final long SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RegexAutomatonProvider.class);
+
+        @Override
+        public long ramBytesUsed() {
+            return SHALLOW_SIZE + RamUsageEstimator.sizeOf(value);
+        }
+
         @Override
         public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             return cache.computeIfAbsent(this, () -> {

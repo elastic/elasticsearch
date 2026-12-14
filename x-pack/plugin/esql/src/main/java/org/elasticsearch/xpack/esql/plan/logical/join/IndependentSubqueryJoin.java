@@ -30,10 +30,16 @@ public interface IndependentSubqueryJoin {
 
     /**
      * Returns the children of {@code plan} that belong to the same query as {@code plan}: only the left side of an
-     * {@link IndependentSubqueryJoin}, all children otherwise.
+     * {@link IndependentSubqueryJoin} or a {@link HashJoin} whose build side is a separate query, all children otherwise.
      */
     static List<LogicalPlan> mainScopeChildren(LogicalPlan plan) {
-        return plan instanceof IndependentSubqueryJoin join ? List.of(join.left()) : plan.children();
+        if (plan instanceof IndependentSubqueryJoin join) {
+            return List.of(join.left());
+        }
+        if (plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()) {
+            return List.of(hashJoin.left());
+        }
+        return plan.children();
     }
 
     /**

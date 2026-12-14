@@ -189,7 +189,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 response.readCpuNanos(),
                 response.cpuNanos(),
                 response.driverNanos(),
-                response.searchLoad()
+                response.searchLoad(),
+                response.peakMemoryBytes()
             )
         );
     }
@@ -204,7 +205,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         long readCpuNanos,
         long cpuNanos,
         long driverNanos,
-        SearchLoadMetrics searchLoad
+        SearchLoadMetrics searchLoad,
+        long peakMemoryBytes
     ) {
         static RollupCounters of(DriverCompletionInfo ci) {
             return new RollupCounters(
@@ -216,7 +218,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
                 ci.readCpuNanos(),
                 ci.cpuNanos(),
                 ci.driverNanos(),
-                ci.searchLoad()
+                ci.searchLoad(),
+                ci.peakMemoryBytes()
             );
         }
     }

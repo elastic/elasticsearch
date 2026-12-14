@@ -581,14 +581,14 @@ required_capability: metadata_tsid_field
 
 FROM sample_data,
      (TS k8s METADATA _tsid
-      | STATS cnt = count_distinct(_tsid))
-| WHERE cnt IS NOT NULL OR client_ip == "172.21.0.5"
-| SORT cnt, @timestamp
-| KEEP @timestamp, client_ip, cnt
+      | STATS bytes = max(last_over_time(network.bytes_in)))
+| WHERE bytes IS NOT NULL OR client_ip == "172.21.0.5"
+| SORT bytes, @timestamp
+| KEEP @timestamp, client_ip, bytes
 ;
 
-@timestamp:datetime      | client_ip:ip | cnt:long
-null                     | null         | 9
+@timestamp:datetime      | client_ip:ip | bytes:long
+null                     | null         | 972
 2023-10-23T13:33:34.937Z | 172.21.0.5   | null
 ;
 

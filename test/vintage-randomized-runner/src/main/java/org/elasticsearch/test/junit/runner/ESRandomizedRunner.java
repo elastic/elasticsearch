@@ -23,7 +23,12 @@ import org.junit.runner.notification.RunNotifier;
 import org.junit.runner.notification.StoppedByUserException;
 import org.junit.runners.model.InitializationError;
 
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -37,7 +42,8 @@ import java.util.Set;
  * simplified description for as long as any sibling variant is still in the tree, so a removed variant is run anyway.
  * <p>
  * For filters built by Vintage this runner therefore evaluates the filter once per real test description and only lets the
- * accepted ones through.
+ * accepted ones through. Vintage removes tests one at a time, with a filter for each, so the filters are applied to the tests that
+ * remain, and the result is passed to {@link RandomizedRunner} once, when the runner is next used.
  * <p>
  * The description is also flattened to the suite and its tests, dropping the per-method suites {@link RandomizedRunner} adds. It runs
  * tests in random order, so with those suites the Vintage engine keeps one per method in progress at once, and on every test start it
@@ -49,12 +55,23 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     private static final String VINTAGE_ENGINE_PACKAGE = "org.junit.vintage.engine.";
 
+    /**
+     * The simple name of the filter the Vintage engine builds for each test it removes from its descriptor tree. It rejects exactly
+     * one description, which is what lets {@link #filter} stop at the first test it rejects. Vintage applies one per removed test, so
+     * looking at every test for each of them is quadratic in the size of the suite.
+     */
+    private static final String EXCLUDE_DESCRIPTION_FILTER_NAME = "ExcludeDescriptionFilter";
+
     private final Class<?> suiteClass;
     private final String vintageFilterClassNamePrefix;
     private final Description unfilteredDescription;
 
     // The runner the filters were applied to, {@code null} if no one applied.
     private RandomizedRunner filtered;
+    // The tests of filtered that the Vintage filters accepted, {@code null} if none was applied since filtered last changed.
+    private AcceptedTests accepted;
+    // Whether accepted has tests removed that filtered still has.
+    private boolean acceptedChanged;
 
     @SuppressWarnings("unused") // main Runner constructor
     public ESRandomizedRunner(Class<?> suiteClass) throws InitializationError {
@@ -70,7 +87,11 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     @Override
     public Description getDescription() {
-        return filtered == null ? unfilteredDescription : flatten(filtered.getDescription());
+        if (filtered == null) {
+            return unfilteredDescription;
+        }
+        applyAcceptedIfAnyRemain();
+        return flatten(filtered.getDescription());
     }
 
     private static Description flatten(Description suite) {
@@ -96,6 +117,9 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
         // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
         notifier.addListener(new ReproduceInfoPrinter());
+        if (filtered != null) {
+            applyAcceptedIfAnyRemain();
+        }
         (filtered == null ? newRunner() : filtered).run(notifier);
     }
 
@@ -207,24 +231,64 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
             filtered = newRunner();
         }
         if (filter.getClass().getName().startsWith(vintageFilterClassNamePrefix) == false) {
+            applyAccepted();
             filtered.filter(filter);
+            accepted = null;
             return;
         }
-        Set<Description> accepted = new HashSet<>();
-        collectAccepted(filtered.getDescription(), filter, accepted);
-        filtered.filter(new Filter() {
+        if (accepted == null) {
+            accepted = new AcceptedTests(filtered.getDescription());
+        }
+        if (filter.getClass().getSimpleName().equals(EXCLUDE_DESCRIPTION_FILTER_NAME)) {
+            accepted.removeTheOneRejectedBy(filter);
+        } else {
+            accepted.removeAllRejectedBy(filter);
+        }
+        acceptedChanged = true;
+        if (accepted.isEmpty()) {
+            applyAccepted();
+        }
+    }
+
+    /**
+     * Lets only the {@link #accepted} tests through {@link #filtered}. Filtering {@link RandomizedRunner} goes through all of its tests,
+     * so it is done once for all the filters applied since the last time, when the runner is next used, rather than once per filter.
+     */
+    private void applyAccepted() throws NoTestsRemainException {
+        if (acceptedChanged == false) {
+            return;
+        }
+        acceptedChanged = false;
+        Set<Description> acceptedTests = accepted.tests();
+        Filter vintageFilter = new Filter() {
             @Override
             public boolean shouldRun(Description description) {
                 // The simplified (method name only) descriptions RandomizedRunner also asks about are not leaves of the
                 // description tree for parameterized tests, so they are never accepted here.
-                return accepted.contains(description);
+                return acceptedTests.contains(description);
             }
 
             @Override
             public String describe() {
-                return filter.describe();
+                return "tests accepted by the Vintage engine";
             }
-        });
+        };
+        filtered.filter(vintageFilter);
+    }
+
+    /**
+     * Applies what the Vintage filters left before the runner is used. When no tests remain the filter that removed the last one
+     * already applied them, and threw.
+     */
+    private void applyAcceptedIfAnyRemain() {
+        if (accepted != null && accepted.isEmpty()) {
+            return;
+        }
+        try {
+            applyAccepted();
+        } catch (NoTestsRemainException e) {
+            throw new AssertionError("tests remain", e);
+        }
     }
 
     private RandomizedRunner newRunner() {
@@ -235,15 +299,75 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
         }
     }
 
-    private static void collectAccepted(Description description, Filter filter, Set<Description> accepted) {
-        if (description.isTest()) {
-            if (description.getMethodName() != null && filter.shouldRun(expose(description))) {
-                accepted.add(description);
+    /**
+     * The tests of {@link #filtered} that the Vintage filters applied so far accepted, as the descriptions {@link RandomizedRunner}
+     * has for them and as the Vintage engine sees them.
+     */
+    private static final class AcceptedTests {
+        private final List<Description> tests = new ArrayList<>();
+        private final List<Description> exposed = new ArrayList<>();
+        private final Map<Description, List<Integer>> indicesByExposed = new HashMap<>();
+        private final BitSet remaining = new BitSet();
+        // Where to start looking for the test that the next filter rejects
+        private int next;
+
+        AcceptedTests(Description description) {
+            collect(description);
+            remaining.set(0, tests.size());
+        }
+
+        private void collect(Description description) {
+            if (description.isTest()) {
+                if (description.getMethodName() != null) {
+                    Description exposedTest = expose(description);
+                    indicesByExposed.computeIfAbsent(exposedTest, k -> new ArrayList<>()).add(tests.size());
+                    tests.add(description);
+                    exposed.add(exposedTest);
+                }
+            } else {
+                for (Description child : description.getChildren()) {
+                    collect(child);
+                }
             }
-        } else {
-            for (Description child : description.getChildren()) {
-                collectAccepted(child, filter, accepted);
+        }
+
+        void removeAllRejectedBy(Filter filter) {
+            for (int i = remaining.nextSetBit(0); i >= 0; i = remaining.nextSetBit(i + 1)) {
+                if (filter.shouldRun(exposed.get(i)) == false) {
+                    remaining.clear(i);
+                }
             }
+        }
+
+        /**
+         * For a filter that rejects one description and nothing else: the search stops at the first test it rejects, and every test
+         * with that description is removed. The Vintage engine removes tests in the order of the description, so starting where the
+         * previous search stopped usually finds it right away.
+         */
+        void removeTheOneRejectedBy(Filter filter) {
+            int size = tests.size();
+            for (int searched = 0; searched < size; searched++) {
+                int i = (next + searched) % size;
+                if (remaining.get(i) && filter.shouldRun(exposed.get(i)) == false) {
+                    for (int same : indicesByExposed.get(exposed.get(i))) {
+                        remaining.clear(same);
+                    }
+                    next = (i + 1) % size;
+                    return;
+                }
+            }
+        }
+
+        boolean isEmpty() {
+            return remaining.isEmpty();
+        }
+
+        Set<Description> tests() {
+            Set<Description> result = new HashSet<>();
+            for (int i = remaining.nextSetBit(0); i >= 0; i = remaining.nextSetBit(i + 1)) {
+                result.add(tests.get(i));
+            }
+            return result;
         }
     }
 

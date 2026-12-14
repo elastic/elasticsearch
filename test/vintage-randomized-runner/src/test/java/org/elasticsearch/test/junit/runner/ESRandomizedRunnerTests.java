@@ -326,6 +326,150 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder());
     }
 
+    /**
+     * Stands in for the filter the Vintage engine builds for every test it removes from its descriptor tree, which is how Gradle's
+     * {@code excludeTestsMatching} takes effect: it rejects exactly one description and remembers whether it was asked about it.
+     */
+    public static final class ExcludeDescriptionFilter extends Filter {
+        private final Description excluded;
+        private boolean successful;
+        private int calls;
+
+        ExcludeDescriptionFilter(Description excluded) {
+            this.excluded = excluded;
+        }
+
+        @Override
+        public boolean shouldRun(Description description) {
+            calls++;
+            boolean equal = excluded.equals(description);
+            if (equal) {
+                successful = true;
+            }
+            return equal == false;
+        }
+
+        @Override
+        public String describe() {
+            return "exclude " + excluded;
+        }
+    }
+
+    private static final String VINTAGE_EXCLUDE_FILTER_PREFIX = ESRandomizedRunnerTests.class.getName() + "$ExcludeDescription";
+
+    /** Many variants of one method, so that the cost of removing them one at a time shows. */
+    @TestMethodProviders({ JUnit3MethodProvider.class })
+    public static class ManyVariantsFixture {
+
+        static final int VARIANTS = 200;
+
+        public ManyVariantsFixture(@Name("p") int p) {}
+
+        @ParametersFactory
+        public static Iterable<Object[]> parameters() {
+            List<Object[]> parameters = new ArrayList<>();
+            for (int i = 0; i < VARIANTS; i++) {
+                parameters.add(new Object[] { i });
+            }
+            return parameters;
+        }
+
+        public void testOne() {}
+    }
+
+    public void testTestsExcludedOneAtATimeAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+
+        assertTrue(exclude(runner, "testOne {p=b}"));
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=b}");
+    }
+
+    /** Vintage removes tests in the order of the description, but nothing depends on it. */
+    public void testTestsExcludedOutOfOrderAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+
+        assertTrue(exclude(runner, "testTwo {p=b}"));
+        assertTrue(exclude(runner, "testOne {p=a}"));
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=b}");
+    }
+
+    public void testExcludingATestThatIsNotThereRemovesNothing() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne {p=b}"));
+
+        ExcludeDescriptionFilter again = new ExcludeDescriptionFilter(
+            Description.createTestDescription(ParameterizedFixture.class, "testOne {p=b}")
+        );
+        runner.filter(again);
+
+        assertFalse(again.successful);
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=a}", "testTwo {p=b}");
+    }
+
+    public void testTestsCanBeExcludedAfterTheDescriptionWasRead() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne {p=b}"));
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=a}", "testTwo {p=b}");
+
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=b}");
+    }
+
+    public void testExcludingTheLastTestLeavesNoTests() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(PlainFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne"));
+        assertTrue(exclude(runner, "testTwo"));
+
+        try {
+            exclude(runner, "testThree");
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        assertThat(leafNames(runner.getDescription()), containsInAnyOrder());
+    }
+
+    /**
+     * Smart retry and {@code --tests} exclude whole suites, which Vintage does one test at a time. Asking every filter about every
+     * remaining test made that quadratic: hours for the suites with tens of thousands of tests.
+     */
+    public void testExcludingEveryTestOneAtATimeIsLinear() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ManyVariantsFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        List<Description> tests = new ArrayList<>(runner.getDescription().getChildren());
+        assertThat(tests.size(), equalTo(ManyVariantsFixture.VARIANTS));
+
+        int calls = 0;
+        for (int i = 0; i < tests.size(); i++) {
+            ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(tests.get(i));
+            try {
+                runner.filter(filter);
+            } catch (NoTestsRemainException e) {
+                assertThat(i, equalTo(tests.size() - 1));
+            }
+            assertTrue(filter.successful);
+            calls += filter.calls;
+        }
+
+        assertThat("calls to the filters: " + calls, calls <= 2 * tests.size(), equalTo(true));
+    }
+
+    /** Excludes a test the way Vintage does, by its description in the tree the runner exposes, and says if the filter was used. */
+    private static boolean exclude(ESRandomizedRunner runner, String methodName) throws NoTestsRemainException {
+        Description test = runner.getDescription()
+            .getChildren()
+            .stream()
+            .filter(d -> d.getMethodName().equals(methodName))
+            .findFirst()
+            .orElseThrow();
+        ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(test);
+        runner.filter(filter);
+        return filter.successful;
+    }
+
     public void testDescriptionOfTestsWithoutParametersIsFlat() throws Exception {
         ESRandomizedRunner runner = runnerWithoutIterations(PlainFixture.class, VINTAGE_LIKE_FILTER_PREFIX);
 

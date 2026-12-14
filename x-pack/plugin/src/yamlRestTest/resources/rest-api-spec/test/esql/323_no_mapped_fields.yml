@@ -1,0 +1,96 @@
+---
+setup:
+  - requires:
+      test_runner_features: [ capabilities, allowed_warnings_regex ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ no_fields_on_data_node ]
+      reason: "FROM over a mapping without fields failed on the data node"
+
+  - do:
+      indices.create:
+        index: no_fields_empty
+        body:
+          mappings:
+            properties: { }
+
+  - do:
+      indices.create:
+        index: no_fields_dynamic_false
+        body:
+          mappings:
+            dynamic: false
+            properties: { }
+
+  - do:
+      indices.create:
+        index: no_fields_object_only
+        body:
+          mappings:
+            dynamic: false
+            properties:
+              a:
+                type: object
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "no_fields_dynamic_false" } }
+          - { "a": 1, "b": "two" }
+          - { "index": { "_index": "no_fields_dynamic_false" } }
+          - { "a": 3, "b": "four" }
+          - { "index": { "_index": "no_fields_dynamic_false" } }
+          - { "a": 5, "b": "six" }
+          - { "index": { "_index": "no_fields_object_only" } }
+          - { "c": 3 }
+          - { "index": { "_index": "no_fields_object_only" } }
+          - { "c": 4 }
+
+# The columns are not asserted: whether such a query returns a placeholder column, no column or an error is still open.
+
+---
+"FROM an empty mapping without documents":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_empty'
+  - length: { values: 0 }
+
+---
+"FROM a mapping without fields returns its documents":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false'
+  - length: { values: 3 }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false | LIMIT 2'
+  - length: { values: 2 }
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false | WHERE true'
+  - length: { values: 3 }
+
+---
+"FROM a mapping with only object fields returns its documents":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_object_only'
+  - length: { values: 2 }

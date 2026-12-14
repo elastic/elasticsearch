@@ -86,6 +86,11 @@ public class PatternTextFieldMapperTests extends MapperTestCase {
     }
 
     @Override
+    protected Object getSampleObjectForDocument() {
+        return Map.of("message", "value 42", "id", "AAAAAAAAAAA", "spans", "BgJJ");
+    }
+
+    @Override
     protected void assertExistsQuery(MappedFieldType fieldType, Query query, LuceneDocument fields) {
         assertThat(query, instanceOf(FieldExistsQuery.class));
         FieldExistsQuery fieldExistsQuery = (FieldExistsQuery) query;

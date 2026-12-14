@@ -21,6 +21,8 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.core.GroupedReleasables;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
@@ -48,7 +50,11 @@ import org.elasticsearch.index.mapper.StringStoredFieldFieldLoader;
 import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextParams;
 import org.elasticsearch.index.mapper.TextSearchInfo;
+import org.elasticsearch.xcontent.FilterXContentParserWrapper;
+import org.elasticsearch.xcontent.Text;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -139,6 +145,11 @@ public class PatternTextFieldMapper extends FieldMapper {
 
         private boolean useBinaryDocValuesForArgsColumn() {
             return indexCreatedVersion.onOrAfter(IndexVersions.PATTERN_TEXT_ARGS_IN_BINARY_DOC_VALUES);
+        }
+
+        /** Pre-parsed args can join to more than the SortedSet term limit, so the object form requires binary args. */
+        private boolean preParsedEnabled() {
+            return useBinaryDocValuesForArgsColumn();
         }
 
         @Override
@@ -239,11 +250,28 @@ public class PatternTextFieldMapper extends FieldMapper {
 
     public static final TypeParser PARSER = new TypeParser(Builder::new);
 
+    static final String PRE_PARSED_MESSAGE = "message";
+    static final String PRE_PARSED_ID = "id";
+    static final String PRE_PARSED_SPANS = "spans";
+    private static final SubFieldPath PRE_PARSED_MESSAGE_PATH = SubFieldPath.of(PRE_PARSED_MESSAGE);
+    private static final SubFieldPath PRE_PARSED_ID_PATH = SubFieldPath.of(PRE_PARSED_ID);
+    private static final SubFieldPath PRE_PARSED_SPANS_PATH = SubFieldPath.of(PRE_PARSED_SPANS);
+    private static final Set<SubFieldPath> PRE_PARSED_PATHS = Set.of(PRE_PARSED_MESSAGE_PATH, PRE_PARSED_ID_PATH, PRE_PARSED_SPANS_PATH);
+
+    static final int TEMPLATE_ID_LENGTH = 11;
+    private static final boolean[] IS_BASE64URL = new boolean[256];
+    static {
+        for (char c : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".toCharArray()) {
+            IS_BASE64URL[c] = true;
+        }
+    }
+
     private final NamedAnalyzer analyzer;
     private final FieldType fieldType;
     private final KeywordFieldMapper templateIdMapper;
     private final boolean useBinaryDocValueArgs;
     private final boolean useBinaryDocValuesForRawText;
+    private final boolean preParsedEnabled;
 
     private PatternTextFieldMapper(
         String simpleName,
@@ -261,6 +289,7 @@ public class PatternTextFieldMapper extends FieldMapper {
         this.templateIdMapper = templateIdMapper;
         this.useBinaryDocValueArgs = builder.useBinaryDocValuesForArgsColumn();
         this.useBinaryDocValuesForRawText = builder.useBinaryDocValuesForRawText;
+        this.preParsedEnabled = builder.preParsedEnabled();
     }
 
     @Override
@@ -279,13 +308,140 @@ public class PatternTextFieldMapper extends FieldMapper {
         return mappers.iterator();
     }
 
+    /**
+     * An object at this path is the pre-parsed form of the value, so under a parent with subobjects disabled it must reach this
+     * mapper whole instead of being flattened into dotted leaves.
+     */
+    @Override
+    protected boolean supportsParsingObject() {
+        return preParsedEnabled;
+    }
+
     @Override
     protected void parseCreateField(DocumentParserContext context) throws IOException {
+        if (preParsedEnabled && context.parser().currentToken() == XContentParser.Token.START_OBJECT) {
+            parsePreParsed(context);
+            return;
+        }
         final String value = context.parser().textOrNull();
         if (value == null) {
             return;
         }
+        indexValue(context, value);
+    }
 
+    /**
+     * Parses the pre-parsed form {@code {"message": ..., "id": ..., "spans": ...}}, sent by a producer that has already split the
+     * message into a template and args. The args are cut at {@code spans} and {@code id} becomes the template id, so the stored
+     * columns are the same as for a string, only with the producer's split. A value with only {@code message} is indexed exactly
+     * like that string. An invalid value rejects the document; it is never re-parsed.
+     */
+    private void parsePreParsed(DocumentParserContext context) throws IOException {
+        final XContentParser parser = context.parser();
+        String message = null;
+        String id = null;
+        String spans = null;
+        while (parser.nextToken() != XContentParser.Token.END_OBJECT) {
+            final String key = parser.currentName();
+            switch (key) {
+                case PRE_PARSED_MESSAGE, PRE_PARSED_ID, PRE_PARSED_SPANS -> {
+                    final XContentParser.Token token = parser.nextToken();
+                    if (token != XContentParser.Token.VALUE_STRING) {
+                        throw new IllegalArgumentException("[" + key + "] must be a string but was [" + token + "]");
+                    }
+                }
+                default -> throw new IllegalArgumentException(
+                    "unknown key [" + key + "]; a pre-parsed [pattern_text] value takes [message], [id] and [spans]"
+                );
+            }
+            final String text = parser.text();
+            switch (key) {
+                case PRE_PARSED_MESSAGE -> message = requireFirst(key, message, text);
+                case PRE_PARSED_ID -> id = requireFirst(key, id, text);
+                case PRE_PARSED_SPANS -> spans = requireFirst(key, spans, text);
+                default -> throw new AssertionError(key);
+            }
+        }
+        if (message == null) {
+            throw new IllegalArgumentException("a pre-parsed [pattern_text] value requires [message]");
+        }
+        if ((id == null) != (spans == null)) {
+            throw new IllegalArgumentException("a pre-parsed [pattern_text] value takes [id] and [spans] together");
+        }
+
+        if (id == null) {
+            indexValue(context, message);
+        } else {
+            final BytesRef messageBytes = new BytesRef(message);
+            final BytesRef idBytes = new BytesRef(id);
+            validateTemplateId(idBytes);
+            final PreParsedSpans decodedSpans = new PreParsedSpans();
+            decodedSpans.decode(new BytesRef(spans), messageBytes);
+            indexPreParsed(context, message, messageBytes, decodedSpans, idBytes);
+        }
+
+        final String multiFieldValue = message;
+        multiFields().parse(this, context, () -> context.switchParser(new PreParsedMessageParser(context.parser(), multiFieldValue)));
+    }
+
+    /**
+     * Checks that {@code id} has the shape of a template id: exactly {@value #TEMPLATE_ID_LENGTH} unpadded base64url characters.
+     *
+     * @throws IllegalArgumentException if it does not
+     */
+    private static void validateTemplateId(BytesRef id) {
+        boolean valid = id.length == TEMPLATE_ID_LENGTH;
+        for (int i = 0; valid && i < id.length; i++) {
+            valid = IS_BASE64URL[id.bytes[id.offset + i] & 0xFF];
+        }
+        if (valid == false) {
+            throw new IllegalArgumentException(
+                "[id] must be " + TEMPLATE_ID_LENGTH + " base64url characters but was [" + id.utf8ToString() + "]"
+            );
+        }
+    }
+
+    private static String requireFirst(String key, String previous, String value) {
+        if (previous != null) {
+            throw new IllegalArgumentException("duplicate key [" + key + "] in a pre-parsed [pattern_text] value");
+        }
+        return value;
+    }
+
+    private void indexPreParsed(
+        DocumentParserContext context,
+        String message,
+        BytesRef messageBytes,
+        PreParsedSpans spans,
+        BytesRef templateId
+    ) {
+        addAnalyzedValue(context, message);
+        if (fieldType().disableTemplating()) {
+            storePatternAsRawText(context, message);
+            return;
+        }
+
+        // A fresh splitter per value: the fields below keep references to its buffers until the document is indexed.
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final PatternTextUtf8Splitter.Result result = splitter.splitPreParsed(messageBytes, spans, templateId);
+        context.doc().add(templateIdMapper.buildKeywordField(splitter.templateId()));
+        if (result == PatternTextUtf8Splitter.Result.LENGTH_EXCEEDED) {
+            storePatternAsRawText(context, message);
+        } else {
+            addTemplateFields(context, splitter.template(), splitter.argsInfo(), splitter.argCount() > 0 ? splitter.joinedArgs() : null);
+        }
+    }
+
+    /** The object branch of {@link #parsePreParsed} already ran the multi-fields, on the message. */
+    @Override
+    protected void doParseMultiFields(DocumentParserContext context) throws IOException {
+        if (context.parser().currentToken() == XContentParser.Token.END_OBJECT) {
+            return;
+        }
+        super.doParseMultiFields(context);
+    }
+
+    private void addAnalyzedValue(DocumentParserContext context, String value) {
         var existingValue = context.doc().getField(fieldType().name());
         if (existingValue != null) {
             throw new IllegalArgumentException("Multiple values are not allowed for field [" + fieldType().name() + "].");
@@ -293,6 +449,10 @@ public class PatternTextFieldMapper extends FieldMapper {
 
         // Add index on original value
         context.doc().add(new Field(fieldType().name(), value, fieldType));
+    }
+
+    private void indexValue(DocumentParserContext context, String value) throws IOException {
+        addAnalyzedValue(context, value);
 
         if (fieldType().disableTemplating()) {
             storePatternAsRawText(context, value);
@@ -308,21 +468,26 @@ public class PatternTextFieldMapper extends FieldMapper {
         if (parts.useBinaryDocValuesForRawText()) {
             storePatternAsRawText(context, value);
         } else {
-            // Add template doc_values
-            context.doc().add(new SortedSetDocValuesField(fieldType().templateFieldName(), new BytesRef(parts.template())));
-
-            // Add args Info
             String argsInfoEncoded = Arg.encodeInfo(parts.argsInfo());
-            context.doc().add(new SortedSetDocValuesField(fieldType().argsInfoFieldName(), new BytesRef(argsInfoEncoded)));
+            BytesRef remainingArgs = parts.args().isEmpty() ? null : new BytesRef(Arg.encodeRemainingArgs(parts));
+            addTemplateFields(context, new BytesRef(parts.template()), new BytesRef(argsInfoEncoded), remainingArgs);
+        }
+    }
 
-            // Add args doc_values
-            if (parts.args().isEmpty() == false) {
-                String remainingArgs = Arg.encodeRemainingArgs(parts);
-                if (useBinaryDocValueArgs) {
-                    context.doc().add(new BinaryDocValuesField(fieldType().argsFieldName(), new BytesRef(remainingArgs)));
-                } else {
-                    context.doc().add(new SortedSetDocValuesField(fieldType().argsFieldName(), new BytesRef(remainingArgs)));
-                }
+    /** Adds the doc values of a templated value; {@code remainingArgs} is {@code null} when the value has no args. */
+    private void addTemplateFields(DocumentParserContext context, BytesRef template, BytesRef argsInfo, @Nullable BytesRef remainingArgs) {
+        // Add template doc_values
+        context.doc().add(new SortedSetDocValuesField(fieldType().templateFieldName(), template));
+
+        // Add args Info
+        context.doc().add(new SortedSetDocValuesField(fieldType().argsInfoFieldName(), argsInfo));
+
+        // Add args doc_values
+        if (remainingArgs != null) {
+            if (useBinaryDocValueArgs) {
+                context.doc().add(new BinaryDocValuesField(fieldType().argsFieldName(), remainingArgs));
+            } else {
+                context.doc().add(new SortedSetDocValuesField(fieldType().argsFieldName(), remainingArgs));
             }
         }
     }
@@ -343,16 +508,163 @@ public class PatternTextFieldMapper extends FieldMapper {
         }
     }
 
+    /**
+     * Presents the message of a pre-parsed value to multi-fields as if it were the string value. Multi-field mappers only read
+     * the current text and never advance the parser, which this parser disallows.
+     */
+    private static class PreParsedMessageParser extends FilterXContentParserWrapper {
+        private final String message;
+
+        PreParsedMessageParser(XContentParser innerParser, String message) {
+            super(innerParser);
+            this.message = message;
+        }
+
+        @Override
+        public Token currentToken() {
+            return Token.VALUE_STRING;
+        }
+
+        @Override
+        public String text() {
+            return message;
+        }
+
+        @Override
+        public String textOrNull() {
+            return message;
+        }
+
+        @Override
+        public XContentString optimizedText() {
+            return new Text(message);
+        }
+
+        @Override
+        public XContentString optimizedTextOrNull() {
+            return new Text(message);
+        }
+
+        @Override
+        public int textLength() {
+            return message.length();
+        }
+
+        @Override
+        public Token nextToken() {
+            throw new UnsupportedOperationException();
+        }
+    }
+
     private static boolean useBinaryDocValuesForRawText(IndexSettings indexSettings) {
         return indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.STORE_PATTERN_TEXT_FIELDS_IN_BINARY_DOC_VALUES)
             && indexSettings.useTimeSeriesDocValuesFormat();
     }
 
+    /**
+     * The encoder explodes a pre-parsed object into {@code <field>.message}, {@code <field>.id} and {@code <field>.spans}, which have
+     * no mapper. A group mapper cannot drive multi-fields, so with multi-fields such objects fall back to the row path, while strings
+     * keep the batch path.
+     */
+    @Override
+    public ColumnGroup resolvesColumnGroup() {
+        return preParsedEnabled == false || multiFields().iterator().hasNext() ? ColumnGroup.NONE : ColumnGroup.SINGLE_OBJECT;
+    }
+
+    /**
+     * A batch whose pre-parsed objects carry any key but {@code message}, {@code id} and {@code spans}, including a nested or dotted
+     * one, or no {@code message} at all, falls back here; the row path then rejects the documents that are invalid.
+     */
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings settings, Set<SubFieldPath> relativePaths) {
         return useBinaryDocValueArgs            // only the binary-doc-values args encoding is handled
             && useBinaryDocValuesForRawText     // always true in columnar mode; required for correctness
-            && fieldType().isWithinMultiField() == false;
+            && fieldType().isWithinMultiField() == false
+            && (relativePaths.isEmpty()
+                || (relativePaths.contains(PRE_PARSED_MESSAGE_PATH) && PRE_PARSED_PATHS.containsAll(relativePaths)));
+    }
+
+    /**
+     * Maps the pre-parsed objects of a batch, writing the same columns as {@link #parsePreParsed} does one document at a time.
+     * Any shape the row path would handle differently, such as a value that is not a string, a document with only one of
+     * {@code id} and {@code spans}, or invalid spans, throws so that the batch falls back to the row path, which indexes or rejects
+     * each document on its own.
+     */
+    @Override
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        if (ctx.hasColumn(fieldType().name())) {
+            throw unsupportedPreParsed("mixes strings and pre-parsed objects");
+        }
+        if (ctx.hasColumn(fieldType().templateIdFieldName())) {
+            throw unsupportedPreParsed("has a [template_id] key");
+        }
+        EscfColumn message = null;
+        EscfColumn id = null;
+        EscfColumn spans = null;
+        for (int i = 0; i < columns.length; i++) {
+            if (columns[i].kind() != EscfColumnKind.STRING) {
+                throw unsupportedPreParsed("has a [" + relativePaths[i].joined() + "] value that is not a string in every document");
+            }
+            if (relativePaths[i].equals(PRE_PARSED_MESSAGE_PATH) && message == null) {
+                message = columns[i];
+            } else if (relativePaths[i].equals(PRE_PARSED_ID_PATH) && id == null) {
+                id = columns[i];
+            } else if (relativePaths[i].equals(PRE_PARSED_SPANS_PATH) && spans == null) {
+                spans = columns[i];
+            } else {
+                throw unsupportedPreParsed("has an unexpected or repeated key " + relativePaths[i]);
+            }
+        }
+        if (message == null) {
+            throw unsupportedPreParsed("has no [message]");
+        }
+        final int docCount = ctx.docCount();
+        for (int doc = 0; doc < docCount; doc++) {
+            final boolean hasId = id != null && id.isPresent(doc);
+            final boolean hasSpans = spans != null && spans.isPresent(doc);
+            if (hasId != hasSpans || (hasId && message.isPresent(doc) == false)) {
+                throw unsupportedPreParsed("has a document with [id] or [spans] but not all of [message], [id] and [spans]");
+            }
+        }
+
+        // retainValues=false: every value is consumed within one loop iteration, before the cursors advance.
+        final ObjectTupleCursor<BytesRef> messages = message.bytesRefCursor(false);
+        final ObjectTupleCursor<BytesRef> ids = id == null ? null : id.bytesRefCursor(false);
+        final ObjectTupleCursor<BytesRef> spansValues = spans == null ? null : spans.bytesRefCursor(false);
+        try (BatchColumns output = new BatchColumns(ctx.recycler())) {
+            final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+            final PreParsedSpans decodedSpans = new PreParsedSpans();
+            boolean valuesProduced = false;
+            int previousDoc = -1;
+            for (int doc = messages.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = messages.nextDoc()) {
+                if (doc == previousDoc) {
+                    throw unsupportedPreParsed("has more than one value for doc [" + doc + "]");
+                }
+                previousDoc = doc;
+                valuesProduced = true;
+                final BytesRef messageBytes = messages.value();
+                BytesRef idBytes = null;
+                if (id != null && id.isPresent(doc)) {
+                    final int idDoc = ids.nextDoc();
+                    final int spansDoc = spansValues.nextDoc();
+                    assert idDoc == doc && spansDoc == doc : idDoc + " " + spansDoc + " " + doc;
+                    idBytes = ids.value();
+                    validateTemplateId(idBytes);
+                    decodedSpans.decode(spansValues.value(), messageBytes);
+                }
+
+                mapBatchValue(output, splitter, doc, messageBytes, decodedSpans, idBytes);
+            }
+            if (valuesProduced) {
+                output.finish(ctx, docCount, message.columnData());
+            }
+        }
+    }
+
+    private UnsupportedOperationException unsupportedPreParsed(String reason) {
+        return new UnsupportedOperationException(
+            "mapColumnGroupBatch: the pre-parsed values of pattern_text field [" + fullPath() + "] " + reason
+        );
     }
 
     /**
@@ -381,26 +693,10 @@ public class PatternTextFieldMapper extends FieldMapper {
         // retainValues=false: every value is consumed within one loop iteration, before the cursor advances.
         final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
 
-        // Four of the six builders are created only when a document first needs them, so they cannot sit in
-        // the try-with-resources header; the group releases whichever ones were actually created.
-        try (GroupedReleasables pending = new GroupedReleasables(6)) {
+        try (BatchColumns columns = new BatchColumns(ctx.recycler())) {
             // Zero-copy path: when the source is a plain STRING column (no UNION wrapper for nulls)
-            // the analyzed column can share the column data directly. A builder is allocated lazily
-            // only when the source is UNION/other kind.
-            final EscfColumnBuilder analyzedBuilder = source.leafValueKind() != EscfColumnKind.STRING
-                ? pending.add(newStringBuilder(ctx.recycler()))
-                : null;
-
-            // Never written when templating is disabled, so do not allocate it in that case.
-            final EscfColumnBuilder templateIdBuilder = fieldType().disableTemplating()
-                ? null
-                : pending.add(newStringBuilder(ctx.recycler()));
-            // These are allocated when first needed (TEMPLATED path) to avoid waste for
-            // disable_templating=true or all-LENGTH_EXCEEDED batches.
-            EscfColumnBuilder templateBuilder = null;
-            EscfColumnBuilder argsInfoBuilder = null;
-            EscfColumnBuilder argsBuilder = null;
-            EscfColumnBuilder rawTextBuilder = null;
+            // the analyzed column can share the column data directly. Otherwise each value is copied.
+            final boolean zeroCopyAnalyzed = source.leafValueKind() == EscfColumnKind.STRING;
 
             final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
             boolean valuesProduced = false;
@@ -434,71 +730,135 @@ public class PatternTextFieldMapper extends FieldMapper {
                 valueSeenThisDoc = true;
                 valuesProduced = true;
 
-                // Populate the analyzed column builder when we are not on the zero-copy path.
-                if (analyzedBuilder != null) {
-                    analyzedBuilder.setString(currentDoc, v);
+                if (zeroCopyAnalyzed == false) {
+                    columns.analyzed(currentDoc, v);
                 }
 
-                if (fieldType().disableTemplating()) {
-                    // Templating disabled: emit the analyzed value and the full raw text only.
-                    rawTextBuilder = lazyBuilder(rawTextBuilder, pending, ctx.recycler());
-                    rawTextBuilder.setString(currentDoc, v);
-                    continue;
-                }
-
-                // Run the byte-level split.
-                final PatternTextUtf8Splitter.Result result = splitter.split(v);
-
-                templateIdBuilder.setString(currentDoc, splitter.templateId());
-
-                if (result == PatternTextUtf8Splitter.Result.LENGTH_EXCEEDED) {
-                    // Value exceeds the length limit: store the full original value as raw text.
-                    rawTextBuilder = lazyBuilder(rawTextBuilder, pending, ctx.recycler());
-                    rawTextBuilder.setString(currentDoc, v);
-                } else {
-                    // TEMPLATED: emit template, args_info, and (if present) args.
-                    templateBuilder = lazyBuilder(templateBuilder, pending, ctx.recycler());
-                    templateBuilder.setString(currentDoc, splitter.template());
-
-                    argsInfoBuilder = lazyBuilder(argsInfoBuilder, pending, ctx.recycler());
-                    argsInfoBuilder.setString(currentDoc, splitter.argsInfo());
-
-                    if (splitter.argCount() > 0) {
-                        argsBuilder = lazyBuilder(argsBuilder, pending, ctx.recycler());
-                        argsBuilder.setString(currentDoc, splitter.joinedArgs());
-                    }
-                }
+                mapBatchValue(columns, splitter, currentDoc, v, null, null);
             }
 
             if (valuesProduced == false) {
                 return;
             }
+            columns.finish(ctx, docCount, zeroCopyAnalyzed ? source.columnData() : null);
+        }
+    }
 
-            // Emit the analyzed column (zero-copy when source is plain STRING). Only the built column owns
-            // buffers; the zero-copy branch aliases the source batch, which releases them itself.
-            final EscfColumnData analyzedData = analyzedBuilder != null ? analyzedBuilder.finish(docCount) : source.columnData();
-            if (analyzedBuilder != null) {
-                ctx.addColumn(LuceneBinaryColumn.of(analyzedData, fieldType().name(), fieldType), analyzedData);
+    /**
+     * Writes every column of {@code value} except the analyzed one. The value is split by Elasticsearch when {@code templateId} is
+     * {@code null}, and cut at {@code spans} with {@code templateId} as its id otherwise.
+     */
+    private void mapBatchValue(
+        BatchColumns columns,
+        PatternTextUtf8Splitter splitter,
+        int doc,
+        BytesRef value,
+        @Nullable PreParsedSpans spans,
+        @Nullable BytesRef templateId
+    ) {
+        if (fieldType().disableTemplating()) {
+            // Templating disabled: emit the analyzed value and the full raw text only.
+            columns.raw(doc, value);
+            return;
+        }
+
+        // Run the byte-level split.
+        final PatternTextUtf8Splitter.Result result = templateId == null
+            ? splitter.split(value)
+            : splitter.splitPreParsed(value, spans, templateId);
+        columns.templateId(doc, splitter.templateId());
+        if (result == PatternTextUtf8Splitter.Result.LENGTH_EXCEEDED) {
+            // Value exceeds the length limit: store the full original value as raw text.
+            columns.raw(doc, value);
+        } else {
+            columns.templated(doc, splitter);
+        }
+    }
+
+    /**
+     * The output columns of one batch, each builder created when a document first needs it so that, for example,
+     * {@code disable_templating} or all-{@code LENGTH_EXCEEDED} batches allocate no template builders. Releases
+     * whichever builders were created.
+     */
+    private final class BatchColumns implements Releasable {
+        private final GroupedReleasables pending = new GroupedReleasables(6);
+        private final Recycler<BytesRef> recycler;
+        private EscfColumnBuilder analyzed;
+        private EscfColumnBuilder templateId;
+        private EscfColumnBuilder template;
+        private EscfColumnBuilder argsInfo;
+        private EscfColumnBuilder args;
+        private EscfColumnBuilder raw;
+
+        BatchColumns(Recycler<BytesRef> recycler) {
+            this.recycler = recycler;
+        }
+
+        /** The analyzed value, when it cannot share the source column's data. */
+        void analyzed(int doc, BytesRef value) {
+            analyzed = lazyBuilder(analyzed);
+            analyzed.setString(doc, value);
+        }
+
+        void templateId(int doc, BytesRef id) {
+            templateId = lazyBuilder(templateId);
+            templateId.setString(doc, id);
+        }
+
+        /** The template, args info and (when there are any) args of a {@link PatternTextUtf8Splitter.Result#TEMPLATED} split. */
+        void templated(int doc, PatternTextUtf8Splitter splitter) {
+            template = lazyBuilder(template);
+            template.setString(doc, splitter.template());
+            argsInfo = lazyBuilder(argsInfo);
+            argsInfo.setString(doc, splitter.argsInfo());
+            if (splitter.argCount() > 0) {
+                args = lazyBuilder(args);
+                args.setString(doc, splitter.joinedArgs());
+            }
+        }
+
+        void raw(int doc, BytesRef value) {
+            raw = lazyBuilder(raw);
+            raw.setString(doc, value);
+        }
+
+        /**
+         * Attaches every column written to {@code ctx}.
+         *
+         * @param zeroCopyAnalyzed the source column's data, shared as the analyzed column, or {@code null} when
+         *                         {@link #analyzed} wrote it
+         */
+        void finish(BatchMappingContext ctx, int docCount, @Nullable EscfColumnData zeroCopyAnalyzed) {
+            // Only a built column owns buffers; the zero-copy one aliases the source batch, which releases them itself.
+            if (zeroCopyAnalyzed != null) {
+                ctx.addColumn(LuceneBinaryColumn.of(zeroCopyAnalyzed, fieldType().name(), fieldType));
             } else {
-                ctx.addColumn(LuceneBinaryColumn.of(analyzedData, fieldType().name(), fieldType));
+                addOwnedColumn(ctx, analyzed, docCount, fieldType().name(), fieldType);
             }
+            if (templateId != null) {
+                addOwnedColumn(ctx, templateId, docCount, fieldType().templateIdFieldName(), templateIdMapper.luceneFieldType());
+            }
+            if (template != null) {
+                addOwnedColumn(ctx, template, docCount, fieldType().templateFieldName(), SortedSetDocValuesField.TYPE);
+            }
+            if (argsInfo != null) {
+                addOwnedColumn(ctx, argsInfo, docCount, fieldType().argsInfoFieldName(), SortedSetDocValuesField.TYPE);
+            }
+            if (args != null) {
+                addOwnedColumn(ctx, args, docCount, fieldType().argsFieldName(), BinaryDocValuesField.TYPE);
+            }
+            if (raw != null) {
+                addOwnedColumn(ctx, raw, docCount, fieldType().storedNamed(), BinaryDocValuesField.TYPE);
+            }
+        }
 
-            if (fieldType().disableTemplating() == false) {
-                addOwnedColumn(ctx, templateIdBuilder, docCount, fieldType().templateIdFieldName(), templateIdMapper.luceneFieldType());
-            }
+        private EscfColumnBuilder lazyBuilder(EscfColumnBuilder existing) {
+            return existing != null ? existing : pending.add(newStringBuilder(recycler));
+        }
 
-            if (templateBuilder != null) {
-                addOwnedColumn(ctx, templateBuilder, docCount, fieldType().templateFieldName(), SortedSetDocValuesField.TYPE);
-            }
-            if (argsInfoBuilder != null) {
-                addOwnedColumn(ctx, argsInfoBuilder, docCount, fieldType().argsInfoFieldName(), SortedSetDocValuesField.TYPE);
-            }
-            if (argsBuilder != null) {
-                addOwnedColumn(ctx, argsBuilder, docCount, fieldType().argsFieldName(), BinaryDocValuesField.TYPE);
-            }
-            if (rawTextBuilder != null) {
-                addOwnedColumn(ctx, rawTextBuilder, docCount, fieldType().storedNamed(), BinaryDocValuesField.TYPE);
-            }
+        @Override
+        public void close() {
+            pending.close();
         }
     }
 
@@ -520,10 +880,6 @@ public class PatternTextFieldMapper extends FieldMapper {
         return b;
     }
 
-    private static EscfColumnBuilder lazyBuilder(EscfColumnBuilder existing, GroupedReleasables pending, Recycler<BytesRef> recycler) {
-        return existing != null ? existing : pending.add(newStringBuilder(recycler));
-    }
-
     @Override
     protected String contentType() {
         return PatternTextFieldType.CONTENT_TYPE;
@@ -532,6 +888,18 @@ public class PatternTextFieldMapper extends FieldMapper {
     @Override
     public PatternTextFieldType fieldType() {
         return (PatternTextFieldType) super.fieldType();
+    }
+
+    /**
+     * Pre-parsed values need their spans and id back when history is replayed. Without pre-parsed values, or without templating,
+     * the replayed message re-indexes identically, so there is no loader.
+     */
+    @Override
+    public SourceLoader.SyntheticVectorsLoader syntheticRecoverySourcePatchLoader() {
+        if (preParsedEnabled == false || fieldType().disableTemplating() || fieldType().isWithinMultiField()) {
+            return null;
+        }
+        return new PatternTextRecoverySourcePatchLoader(fullPath(), fieldType());
     }
 
     @Override

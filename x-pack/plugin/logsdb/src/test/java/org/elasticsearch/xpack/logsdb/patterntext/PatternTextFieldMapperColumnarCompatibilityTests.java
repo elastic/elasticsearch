@@ -7,16 +7,28 @@
 
 package org.elasticsearch.xpack.logsdb.patterntext;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.AbstractColumnarMapperCompatibilityTestCase;
+import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.logsdb.LogsDBPlugin;
 
 import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+
+import static org.elasticsearch.xpack.logsdb.patterntext.PreParsedTestUtils.M1;
+import static org.elasticsearch.xpack.logsdb.patterntext.PreParsedTestUtils.M2;
+import static org.elasticsearch.xpack.logsdb.patterntext.PreParsedTestUtils.M3;
+import static org.hamcrest.Matchers.containsString;
 
 public class PatternTextFieldMapperColumnarCompatibilityTests extends AbstractColumnarMapperCompatibilityTestCase {
 
@@ -273,5 +285,210 @@ public class PatternTextFieldMapperColumnarCompatibilityTests extends AbstractCo
                 doc("d3", 3L, "{}")
             )
         );
+    }
+
+    private static XContentBuilder patternTextMapping() throws IOException {
+        return mapping(b -> b.startObject(FIELD).field("type", "pattern_text").endObject());
+    }
+
+    private static String json(Object value) throws IOException {
+        return Strings.toString(JsonXContent.contentBuilder().startObject().field(FIELD, value).endObject());
+    }
+
+    private static Doc objectDoc(int i, Object value) throws IOException {
+        return doc("d" + i, i, json(value));
+    }
+
+    private static Map<String, Object> m1() {
+        return PreParsedTestUtils.object(M1, PreParsedTestUtils.randomTemplateId(), "BgFJFQhB");
+    }
+
+    public void testPreParsedObjects() throws IOException {
+        Doc[] docs = new Doc[randomIntBetween(1, 8)];
+        for (int i = 0; i < docs.length; i++) {
+            docs[i] = objectDoc(i + 1, PreParsedTestUtils.randomObject(PatternTextIntegrationTests.randomMessage(), false));
+        }
+        assertColumnarMatchesXContent(patternTextMapping(), columnarSettings(), batch("pre-parsed objects", 1L, docs));
+    }
+
+    public void testPreParsedMessageOnlyObjects() throws IOException {
+        Doc[] docs = new Doc[randomIntBetween(1, 5)];
+        for (int i = 0; i < docs.length; i++) {
+            docs[i] = objectDoc(i + 1, PreParsedTestUtils.messageOnly(PatternTextIntegrationTests.randomMessage()));
+        }
+        assertColumnarMatchesXContent(patternTextMapping(), columnarSettings(), batch("message-only objects", 1L, docs));
+    }
+
+    public void testPreParsedSparseObjects() throws IOException {
+        assertColumnarMatchesXContent(
+            patternTextMapping(),
+            columnarSettings(),
+            batch(
+                "sparse objects",
+                1L,
+                objectDoc(1, m1()),
+                doc("d2", 2L, "{}"),
+                objectDoc(3, PreParsedTestUtils.messageOnly("Warning 456")),
+                doc("d4", 4L, "{}"),
+                objectDoc(5, PreParsedTestUtils.object(M2, PreParsedTestUtils.randomTemplateId(), "DAJJEAg0"))
+            )
+        );
+    }
+
+    public void testPreParsedObjectsWithExplicitNull() throws IOException {
+        assertColumnarMatchesXContent(
+            patternTextMapping(),
+            columnarSettings(),
+            batch("explicit null", 1L, doc("d1", 1L, "{\"f\":null}"), objectDoc(2, m1()), doc("d3", 3L, "{\"f\":null}"))
+        );
+    }
+
+    public void testPreParsedDisableTemplating() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "pattern_text").field("disable_templating", true).endObject()),
+            columnarSettings(),
+            batch("disable templating", 1L, objectDoc(1, m1()), objectDoc(2, PreParsedTestUtils.messageOnly("No numbers here")))
+        );
+    }
+
+    public void testPreParsedLengthExceeded() throws IOException {
+        String longMessage = "x1 " + "word ".repeat(2000);
+        assertColumnarMatchesXContent(
+            patternTextMapping(),
+            columnarSettings(),
+            batch(
+                "length exceeded",
+                1L,
+                objectDoc(
+                    1,
+                    PreParsedTestUtils.object(
+                        longMessage,
+                        PreParsedTestUtils.randomTemplateId(),
+                        PreParsedTestUtils.encodeSpans(new int[][] { { 0, 2, 'A' } })
+                    )
+                ),
+                objectDoc(2, m1())
+            )
+        );
+    }
+
+    public void testPreParsedSpansWithSpaces() throws IOException {
+        assertColumnarMatchesXContent(
+            patternTextMapping(),
+            columnarSettings(),
+            batch("spans with spaces", 1L, objectDoc(1, PreParsedTestUtils.object(M3, PreParsedTestUtils.randomTemplateId(), "AxdU")))
+        );
+    }
+
+    public void testPreParsedNonAscii() throws IOException {
+        assertColumnarMatchesXContent(
+            patternTextMapping(),
+            columnarSettings(),
+            batch("non-ascii", 1L, objectDoc(1, PreParsedTestUtils.object(M2, PreParsedTestUtils.randomTemplateId(), "DAJJEAg0")))
+        );
+    }
+
+    public void testPreParsedSharedTemplate() throws IOException {
+        String id = PreParsedTestUtils.randomTemplateId();
+        Doc[] docs = new Doc[5];
+        for (int i = 0; i < docs.length; i++) {
+            String message = "Connection refused: 10.0.0." + i + ":" + (8000 + i);
+            docs[i] = objectDoc(
+                i + 1,
+                PreParsedTestUtils.object(message, id, PreParsedTestUtils.encodeSpans(new int[][] { { 20, message.length() - 20, 'A' } }))
+            );
+        }
+        assertColumnarMatchesXContent(patternTextMapping(), columnarSettings(), batch("shared template", 1L, docs));
+    }
+
+    public void testMixedStringAndObjectBatchFallsBack() throws IOException {
+        assertRefusedAndRowPathIndexes(patternTextMapping(), "{\"f\":\"Error 123\"}", json(m1()));
+    }
+
+    public void testInvalidSpansBatchFallsBack() throws IOException {
+        String invalid = json(PreParsedTestUtils.object(M1, PreParsedTestUtils.randomTemplateId(), "HghB"));
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, json(m1()), invalid);
+        assertRowPathRejects(mapperService, invalid, "beyond the message length");
+    }
+
+    public void testIdWithoutSpansFallsBack() throws IOException {
+        String invalid = json(Map.of("message", M1, "id", PreParsedTestUtils.randomTemplateId()));
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, json(m1()), invalid);
+        assertRowPathRejects(mapperService, invalid, "takes [id] and [spans] together");
+    }
+
+    public void testNonStringIdFallsBack() throws IOException {
+        String invalid = json(Map.of("message", M1, "id", 42, "spans", "BgFJFQhB"));
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, json(m1()), invalid);
+        assertRowPathRejects(mapperService, invalid, "[id] must be a string");
+    }
+
+    public void testUnknownKeyFallsBack() throws IOException {
+        String invalid = json(Map.of("message", M1, "foo", "bar"));
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, invalid);
+        assertRowPathRejects(mapperService, invalid, "unknown key [foo]");
+    }
+
+    /**
+     * A {@code template_id} key binds to the {@code .template_id} keyword sub-mapper on the batch path. That sub-mapper's
+     * doc values are SORTED_SET, which {@code KeywordFieldMapper#supportsColumnarDocValues} asserts never happens outside TSDB, so
+     * with assertions enabled the batch path cannot be exercised here; only the row-path rejection is checked.
+     */
+    public void testTemplateIdKeyFallsBack() throws IOException {
+        String invalid = json(Map.of("message", M1, "template_id", PreParsedTestUtils.randomTemplateId()));
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertRowPathRejects(mapperService, invalid, "unknown key [template_id]");
+    }
+
+    public void testDottedSpellingFallsBack() throws IOException {
+        String dotted = "{\"f.message\":\"" + M1 + "\",\"f.id\":\"mOVsnxlxdac\",\"f.spans\":\"BgFJFQhB\"}";
+        assertBatchPathRefuses(createMapperService(columnarSettings(), patternTextMapping()), SourceEncoder.SIMD, dotted);
+    }
+
+    public void testObjectWithMultiFieldFallsBack() throws IOException {
+        XContentBuilder mapping = mapping(b -> {
+            b.startObject(FIELD).field("type", "pattern_text");
+            b.startObject("fields").startObject("raw").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        });
+        assertRefusedAndRowPathIndexes(mapping, json(m1()));
+    }
+
+    public void testEmptyObjectFallsBack() throws IOException {
+        MapperService mapperService = createMapperService(columnarSettings(), patternTextMapping());
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, json(m1()), "{\"f\":{}}");
+        assertRowPathRejects(mapperService, "{\"f\":{}}", "requires [message]");
+    }
+
+    public void testResolvesColumnGroup() throws IOException {
+        assertEquals(FieldMapper.ColumnGroup.SINGLE_OBJECT, fieldMapper(createMapperService(patternTextMapping())).resolvesColumnGroup());
+        XContentBuilder withMultiField = mapping(b -> {
+            b.startObject(FIELD).field("type", "pattern_text");
+            b.startObject("fields").startObject("raw").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        });
+        assertEquals(FieldMapper.ColumnGroup.NONE, fieldMapper(createMapperService(withMultiField)).resolvesColumnGroup());
+    }
+
+    private static FieldMapper fieldMapper(MapperService mapperService) {
+        return (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
+    }
+
+    /** The batch path refuses the documents, and the row path indexes each of them. */
+    private void assertRefusedAndRowPathIndexes(XContentBuilder mapping, String... sources) throws IOException {
+        MapperService mapperService = createMapperService(columnarSettings(), mapping);
+        assertBatchPathRefuses(mapperService, SourceEncoder.SIMD, sources);
+        for (String source : sources) {
+            assertNotNull(mapperService.documentMapper().parse(source(source)).rootDoc().getField(FIELD));
+        }
+    }
+
+    private void assertRowPathRejects(MapperService mapperService, String source, String reason) {
+        Exception e = expectThrows(DocumentParsingException.class, () -> mapperService.documentMapper().parse(source(source)));
+        assertThat(e.getCause().getMessage(), containsString(reason));
     }
 }

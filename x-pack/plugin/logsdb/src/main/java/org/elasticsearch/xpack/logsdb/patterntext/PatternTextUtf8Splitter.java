@@ -94,7 +94,9 @@ final class PatternTextUtf8Splitter {
     PatternTextUtf8Splitter() {
         templateBuf = new byte[256];
         hashBuf = new byte[8];
-        templateIdBuf = new byte[11];
+        templateIdBuf = new byte[PatternTextFieldMapper.TEMPLATE_ID_LENGTH];
+        templateIdRef.bytes = templateIdBuf;
+        templateIdRef.length = templateIdBuf.length;
         argsBuf = new byte[64];
         argOffsets = new int[8];
         argRunStarts = new int[8];
@@ -133,15 +135,81 @@ final class PatternTextUtf8Splitter {
         final byte[] truncated = s.substring(0, PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE)
             .getBytes(StandardCharsets.UTF_8);
         computeTemplateId(truncated, 0, truncated.length);
-        templateIdRef.bytes = templateIdBuf;
-        templateIdRef.offset = 0;
-        templateIdRef.length = templateIdBuf.length;
         return Result.LENGTH_EXCEEDED;
+    }
+
+    /**
+     * Like {@link #split(BytesRef)}, but for a value its producer has already parsed: the args are cut at the given spans instead
+     * of being found by scanning, and the template id is the given one rather than a hash of the template. Each maximal run of
+     * non-space bytes within a span becomes one arg, so the args can be stored space-joined; the spaces stay in the template.
+     * Results have the same lifetime as those of {@link #split(BytesRef)}.
+     *
+     * @param spans      spans already decoded and validated against {@code utf8}
+     * @param templateId an id already checked to be {@link PatternTextFieldMapper#TEMPLATE_ID_LENGTH} base64url characters
+     */
+    Result splitPreParsed(BytesRef utf8, PreParsedSpans spans, BytesRef templateId) {
+        assert templateId.length == templateIdBuf.length : templateId;
+        System.arraycopy(templateId.bytes, templateId.offset, templateIdBuf, 0, templateIdBuf.length);
+
+        final byte[] src = utf8.bytes;
+        final int start = utf8.offset;
+        final int end = utf8.offset + utf8.length;
+        if (utf8.length > PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE
+            && new String(src, start, utf8.length, StandardCharsets.UTF_8)
+                .length() > PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE) {
+            return Result.LENGTH_EXCEEDED;
+        }
+
+        argCount = 0;
+        int templateUtf16Len = 0;
+        int pos = start;
+        for (int i = 0; i < spans.count(); i++) {
+            final int spanStart = start + spans.start(i);
+            final int spanEnd = start + spans.end(i);
+            templateUtf16Len += utf16Length(src, pos, spanStart);
+            pos = spanStart;
+            while (pos < spanEnd) {
+                if (src[pos] == ' ') {
+                    templateUtf16Len++;
+                    pos++;
+                } else {
+                    final int runStart = pos;
+                    do {
+                        pos++;
+                    } while (pos < spanEnd && src[pos] != ' ');
+                    addArgRun(templateUtf16Len, runStart, pos);
+                }
+            }
+        }
+
+        finishTemplated(src, start, end, false);
+        return Result.TEMPLATED;
+    }
+
+    /** UTF-16 length of the valid UTF-8 in {@code src[from, to)}: one unit per code point, two for a supplementary one. */
+    private static int utf16Length(byte[] src, int from, int to) {
+        int length = 0;
+        for (int i = from; i < to; i++) {
+            final int b = src[i] & 0xFF;
+            if ((b & 0xC0) != 0x80) {
+                length += (b & 0xF8) == 0xF0 ? 2 : 1;
+            }
+        }
+        return length;
     }
 
     /** Template bytes; valid on {@link Result#TEMPLATED}. May point into the source. */
     BytesRef template() {
         return templateRef;
+    }
+
+    /**
+     * Computes the id Elasticsearch derives from {@code template}, a template already split from its args, such as one read back
+     * from the index. It overwrites the id that {@link #templateId()} returns, and returns that same view.
+     */
+    BytesRef hashTemplate(BytesRef template) {
+        computeTemplateId(template.bytes, template.offset, template.length);
+        return templateIdRef;
     }
 
     /** The 11-byte unpadded base64url template ID. Valid on both results. */
@@ -226,16 +294,7 @@ final class PatternTextUtf8Splitter {
                 }
 
                 if (isArg) {
-                    if (argCount == argOffsets.length) {
-                        final int newCap = ArrayUtil.oversize(argCount + 1, Integer.BYTES);
-                        argOffsets = Arrays.copyOf(argOffsets, newCap);
-                        argRunStarts = Arrays.copyOf(argRunStarts, newCap);
-                        argRunEnds = Arrays.copyOf(argRunEnds, newCap);
-                    }
-                    argOffsets[argCount] = templateUtf16Len;
-                    argRunStarts[argCount] = runStart;
-                    argRunEnds[argCount] = runEnd;
-                    argCount++;
+                    addArgRun(templateUtf16Len, runStart, runEnd);
                     // templateUtf16Len does not advance: the arg is not part of the template.
                 } else {
                     templateUtf16Len += runStr != null ? runStr.length() : runLen;
@@ -243,27 +302,41 @@ final class PatternTextUtf8Splitter {
             }
         }
 
-        materializeTemplate(src, start, end);
+        finishTemplated(src, start, end, true);
+        return Result.TEMPLATED;
+    }
+
+    /** Builds the template, the joined args and the args info from the recorded arg runs, for a {@link Result#TEMPLATED} split. */
+    private void finishTemplated(byte[] src, int start, int end, boolean computeId) {
+        materializeTemplate(src, start, end, computeId);
         materializeArgs(src);
         encodeArgsInfo();
-
-        templateIdRef.bytes = templateIdBuf;
-        templateIdRef.offset = 0;
-        templateIdRef.length = templateIdBuf.length; // always 11
 
         argsInfoRef.bytes = argsInfoBuf;
         argsInfoRef.offset = 0;
         argsInfoRef.length = argsInfoLen;
+    }
 
-        return Result.TEMPLATED;
+    private void addArgRun(int offsetInTemplate, int runStart, int runEnd) {
+        if (argCount == argOffsets.length) {
+            final int newCap = ArrayUtil.oversize(argCount + 1, Integer.BYTES);
+            argOffsets = Arrays.copyOf(argOffsets, newCap);
+            argRunStarts = Arrays.copyOf(argRunStarts, newCap);
+            argRunEnds = Arrays.copyOf(argRunEnds, newCap);
+        }
+        argOffsets[argCount] = offsetInTemplate;
+        argRunStarts[argCount] = runStart;
+        argRunEnds[argCount] = runEnd;
+        argCount++;
     }
 
     /**
      * Sets {@link #templateRef} to the complement of the arg runs. When that complement is a single
      * contiguous slice the ref points into {@code src} and nothing is copied; otherwise the slices are
-     * assembled into {@link #templateBuf}.
+     * assembled into {@link #templateBuf}. When {@code computeId} is set, the template id is the hash
+     * of the template; otherwise {@link #templateIdBuf} is left as it is.
      */
-    private void materializeTemplate(byte[] src, int start, int end) {
+    private void materializeTemplate(byte[] src, int start, int end, boolean computeId) {
         int nonEmptySlices = 0;
         int singleSliceStart = start; // the sole non-empty slice, when there is only one
         int singleSliceEnd = start;
@@ -285,7 +358,9 @@ final class PatternTextUtf8Splitter {
 
         if (nonEmptySlices <= 1) {
             // Zero copies: hash straight out of src, leaving templateBuf untouched.
-            computeTemplateId(src, singleSliceStart, singleSliceEnd - singleSliceStart);
+            if (computeId) {
+                computeTemplateId(src, singleSliceStart, singleSliceEnd - singleSliceStart);
+            }
             templateRef.bytes = src;
             templateRef.offset = singleSliceStart;
             templateRef.length = singleSliceEnd - singleSliceStart;
@@ -317,7 +392,9 @@ final class PatternTextUtf8Splitter {
                 written += tailLen;
             }
 
-            computeTemplateId(templateBuf, 0, written);
+            if (computeId) {
+                computeTemplateId(templateBuf, 0, written);
+            }
             templateRef.bytes = templateBuf;
             templateRef.offset = 0;
             templateRef.length = written;

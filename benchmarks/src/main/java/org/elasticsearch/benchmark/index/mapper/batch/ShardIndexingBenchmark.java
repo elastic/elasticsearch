@@ -190,7 +190,9 @@ public class ShardIndexingBenchmark {
                 "integer.noindex",
                 "long.nullexplicit",
                 "scaled_float.dense",
-                "date.str" }
+                "date.str",
+                "pattern_text.str",
+                "pattern_text.preparsed" }
         )
         public String shape;
 
@@ -265,7 +267,10 @@ public class ShardIndexingBenchmark {
                 "scaled_float.dense",
                 "scaled_float.mv1to4",
                 "scaled_float.nullexplicit",
-                "date.str" }
+                "date.str",
+                "pattern_text.str",
+                "pattern_text.preparsed",
+                "pattern_text.mixed" }
         )
         public String shape;
 
@@ -307,7 +312,7 @@ public class ShardIndexingBenchmark {
     public static class FallbackState extends ShardFixtureState {
 
         @Param({ "scaled_float.nullexplicit" })
-        @ExtraParam({ "double.mv1to4", "float.mv1to4", "half_float.mv1to4", "scaled_float.mv1to4" })
+        @ExtraParam({ "double.mv1to4", "float.mv1to4", "half_float.mv1to4", "scaled_float.mv1to4", "pattern_text.mixed" })
         public String shape;
 
         @Param({ "5000" })

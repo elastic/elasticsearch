@@ -14,6 +14,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class PatternTextUtf8SplitterTests extends ESTestCase {
 
@@ -460,6 +463,162 @@ public class PatternTextUtf8SplitterTests extends ESTestCase {
         assertEquals(PatternTextValueProcessor.split("Error 123").template(), t1);
         assertEquals(PatternTextValueProcessor.split("Error 123 at line 456").template(), t2);
         assertEquals(PatternTextValueProcessor.split("Warning 789").template(), t3);
+    }
+
+    public void testSplitPreParsedWithEsEquivalentSpansMatchesSplit() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        for (int i = 0; i < 20; i++) {
+            final String message = randomBoolean() ? PatternTextIntegrationTests.randomMessage() : randomLogLine();
+            final Map<String, Object> object = PreParsedTestUtils.esEquivalent(message);
+            final PatternTextValueProcessor.Parts parts = PatternTextValueProcessor.split(message);
+            final PatternTextUtf8Splitter.Result result = splitPreParsed(splitter, object);
+
+            assertEquals(parts.useBinaryDocValuesForRawText(), result == PatternTextUtf8Splitter.Result.LENGTH_EXCEEDED);
+            assertEquals(object.get("id"), splitter.templateId().utf8ToString());
+            if (result == PatternTextUtf8Splitter.Result.TEMPLATED) {
+                assertBytesEqual("template", parts.template(), splitter.template());
+                assertEquals(Arg.encodeInfo(parts.argsInfo()), splitter.argsInfo().utf8ToString());
+                assertEquals(parts.args().size(), splitter.argCount());
+                if (splitter.argCount() > 0) {
+                    assertEquals(Arg.encodeRemainingArgs(parts), splitter.joinedArgs().utf8ToString());
+                }
+            }
+        }
+    }
+
+    public void testSplitPreParsedRoundTripsWithRandomSpans() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        for (int i = 0; i < 20; i++) {
+            final String message = randomBoolean() ? PatternTextIntegrationTests.randomMessage() : randomLogLine();
+            final Map<String, Object> object = PreParsedTestUtils.randomValid(message);
+            final PatternTextUtf8Splitter.Result result = splitPreParsed(splitter, object);
+            assertEquals(object.get("id"), splitter.templateId().utf8ToString());
+            if (result == PatternTextUtf8Splitter.Result.TEMPLATED) {
+                assertEquals(message, merge(splitter));
+            }
+        }
+    }
+
+    public void testSplitPreParsedSplitsSpansOnSpaces() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final String message = "at Mon Jan 5 10:00:00 2026 job done";
+        assertTemplated(splitPreParsed(splitter, message, "AxdU"));
+        assertEquals("at      job done", splitter.template().utf8ToString());
+        assertEquals("Mon Jan 5 10:00:00 2026", splitter.joinedArgs().utf8ToString());
+        assertArgOffsets(splitter, 3, 4, 5, 6, 7);
+        assertEquals(message, merge(splitter));
+    }
+
+    public void testSplitPreParsedAdjacentSpans() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        assertTemplated(splitPreParsed(splitter, "abc123", "AANBAANJ"));
+        assertEquals("", splitter.template().utf8ToString());
+        assertEquals("abc 123", splitter.joinedArgs().utf8ToString());
+        assertArgOffsets(splitter, 0, 0);
+        assertEquals("abc123", merge(splitter));
+    }
+
+    public void testSplitPreParsedNonAsciiOffsetsAreUtf16() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final String message = "naïve user 42 logged in from 10.0.0.1";
+        assertTemplated(splitPreParsed(splitter, message, "DAJJEAg0"));
+        assertEquals("naïve user  logged in from ", splitter.template().utf8ToString());
+        assertEquals("42 10.0.0.1", splitter.joinedArgs().utf8ToString());
+        assertArgOffsets(splitter, 11, 27);
+        assertEquals(message, merge(splitter));
+    }
+
+    public void testSplitPreParsedSupplementaryCharacters() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final String message = "\uD83D\uDE00 id 42";
+        assertTemplated(splitPreParsed(splitter, message, PreParsedTestUtils.encodeSpans(new int[][] { { 8, 2, 'I' } })));
+        assertEquals("\uD83D\uDE00 id ", splitter.template().utf8ToString());
+        assertArgOffsets(splitter, 6);
+        assertEquals(message, merge(splitter));
+    }
+
+    public void testSplitPreParsedZeroSpans() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final String message = "Found 5 errors for service [cheddar1]";
+        assertTemplated(splitPreParsed(splitter, message, ""));
+        assertEquals(message, splitter.template().utf8ToString());
+        assertEquals(0, splitter.argCount());
+        assertEquals("AA", splitter.argsInfo().utf8ToString());
+        assertEquals(message, merge(splitter));
+    }
+
+    public void testSplitPreParsedLengthExceededKeepsGivenId() {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final String id = PreParsedTestUtils.randomTemplateId();
+        final String spans = PreParsedTestUtils.encodeSpans(new int[][] { { 0, 1, 'A' } });
+        final String overLimit = "a".repeat(PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE + 1);
+        assertEquals(PatternTextUtf8Splitter.Result.LENGTH_EXCEEDED, splitPreParsed(splitter, overLimit, id, spans));
+        assertEquals(id, splitter.templateId().utf8ToString());
+
+        // Over the limit in bytes but not in UTF-16 chars: templated, like a string.
+        final String multiByte = "€".repeat(PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE);
+        assertTemplated(splitPreParsed(splitter, multiByte, id, PreParsedTestUtils.encodeSpans(new int[][] { { 0, 3, 'A' } })));
+        assertEquals(id, splitter.templateId().utf8ToString());
+    }
+
+    public void testSplitPreParsedMaxArgs() throws IOException {
+        final PatternTextUtf8Splitter splitter = new PatternTextUtf8Splitter();
+        final int count = PatternTextValueProcessor.MAX_LOG_LEN_TO_STORE_AS_DOC_VALUE;
+        final String message = "€".repeat(count);
+        final int[][] spans = new int[count][];
+        for (int i = 0; i < count; i++) {
+            spans[i] = new int[] { 3 * i, 3, 'A' };
+        }
+        assertTemplated(splitPreParsed(splitter, message, PreParsedTestUtils.encodeSpans(spans)));
+        assertEquals(count, splitter.argCount());
+        assertEquals(0, splitter.template().length);
+        assertThat(splitter.argsInfo().length, lessThanOrEqualTo(32766));
+        assertEquals(32767, splitter.joinedArgs().length);
+        assertEquals(message, merge(splitter));
+    }
+
+    private static PatternTextUtf8Splitter.Result splitPreParsed(PatternTextUtf8Splitter splitter, Map<String, Object> object) {
+        return splitPreParsed(splitter, (String) object.get("message"), (String) object.get("id"), (String) object.get("spans"));
+    }
+
+    private static PatternTextUtf8Splitter.Result splitPreParsed(PatternTextUtf8Splitter splitter, String message, String spans) {
+        return splitPreParsed(splitter, message, PreParsedTestUtils.randomTemplateId(), spans);
+    }
+
+    /** Decodes the spans and splits, with the message placed at a random offset inside a larger array. */
+    private static PatternTextUtf8Splitter.Result splitPreParsed(
+        PatternTextUtf8Splitter splitter,
+        String message,
+        String id,
+        String spans
+    ) {
+        final byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
+        final int offset = randomIntBetween(0, 5);
+        final byte[] padded = new byte[offset + bytes.length + randomIntBetween(0, 5)];
+        Arrays.fill(padded, (byte) '7');
+        System.arraycopy(bytes, 0, padded, offset, bytes.length);
+        final BytesRef utf8 = new BytesRef(padded, offset, bytes.length);
+        final PreParsedSpans decoded = new PreParsedSpans();
+        decoded.decode(new BytesRef(spans), utf8);
+        return splitter.splitPreParsed(utf8, decoded, new BytesRef(id));
+    }
+
+    private static void assertTemplated(PatternTextUtf8Splitter.Result result) {
+        assertEquals(PatternTextUtf8Splitter.Result.TEMPLATED, result);
+    }
+
+    private static void assertArgOffsets(PatternTextUtf8Splitter splitter, int... expected) throws IOException {
+        final List<Arg.Info> infos = Arg.decodeInfo(splitter.argsInfo().utf8ToString());
+        assertArrayEquals(expected, infos.stream().mapToInt(Arg.Info::offsetInTemplate).toArray());
+    }
+
+    private static String merge(PatternTextUtf8Splitter splitter) throws IOException {
+        final String[] args = splitter.argCount() == 0 ? new String[0] : Arg.decodeRemainingArgs(splitter.joinedArgs().utf8ToString());
+        return PatternTextValueProcessor.merge(
+            splitter.template().utf8ToString(),
+            args,
+            Arg.decodeInfo(splitter.argsInfo().utf8ToString())
+        );
     }
 
     /** Generates a random log-like string mixing words, numbers, and delimiters. */

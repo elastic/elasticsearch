@@ -9,18 +9,23 @@
 
 package org.elasticsearch.benchmark.index.mapper.batch;
 
+import org.apache.lucene.store.ByteArrayDataOutput;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.plugins.MapperPlugin;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.logsdb.LogsDBPlugin;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -119,6 +124,9 @@ public final class Shapes {
         );
         add(shapes, metrics4());
         add(shapes, dateStrings());
+        add(shapes, patternTextStrings());
+        add(shapes, patternTextPreParsed());
+        add(shapes, patternTextMixed());
         return Collections.unmodifiableMap(shapes);
     }
 
@@ -152,6 +160,48 @@ public final class Shapes {
             EnumSet.of(Feature.DENSE, Feature.STRING_INPUT),
             Expect.COLUMN,
             List.of()
+        );
+    }
+
+    /** One {@code pattern_text} field holding log lines sent as plain strings, so Elasticsearch splits them itself. */
+    private static BenchShape patternTextStrings() {
+        return new BenchShape(
+            "pattern_text.str",
+            IndexMode.COLUMNAR,
+            mapping(new String[] { PatternTextDocs.FIELD }, "pattern_text", Map.of()),
+            new PatternTextDocs(PatternTextDocs.Form.STRING),
+            EnumSet.of(Feature.DENSE, Feature.STRING_INPUT),
+            Expect.COLUMN,
+            List.of(new LogsDBPlugin(Settings.EMPTY))
+        );
+    }
+
+    /**
+     * The log lines of {@code pattern_text.str} sent as pre-parsed {@code {"message", "id", "spans"}} objects, so Elasticsearch
+     * cuts them at the given spans instead of splitting them.
+     */
+    private static BenchShape patternTextPreParsed() {
+        return new BenchShape(
+            "pattern_text.preparsed",
+            IndexMode.COLUMNAR,
+            mapping(new String[] { PatternTextDocs.FIELD }, "pattern_text", Map.of()),
+            new PatternTextDocs(PatternTextDocs.Form.PRE_PARSED),
+            EnumSet.of(Feature.DENSE),
+            Expect.COLUMN,
+            List.of(new LogsDBPlugin(Settings.EMPTY))
+        );
+    }
+
+    /** Strings and pre-parsed objects alternating in the same field, which the columnar path cannot map. */
+    private static BenchShape patternTextMixed() {
+        return new BenchShape(
+            "pattern_text.mixed",
+            IndexMode.COLUMNAR,
+            mapping(new String[] { PatternTextDocs.FIELD }, "pattern_text", Map.of()),
+            new PatternTextDocs(PatternTextDocs.Form.MIXED),
+            EnumSet.of(Feature.DENSE),
+            Expect.FALLBACK_MAP,
+            List.of(new LogsDBPlugin(Settings.EMPTY))
         );
     }
 
@@ -438,6 +488,134 @@ public final class Shapes {
                 b.field(name, ISO_MILLIS.format(Instant.ofEpochMilli(timestamp + r.nextInt(5_000))));
             }
         }
+    }
+
+    /**
+     * Log lines from eight fixed templates. Every argument contains a digit and is delimited by spaces or brackets, so the
+     * arguments are exactly the tokens that {@code pattern_text}'s own split extracts.
+     */
+    private record PatternTextDocs(Form form) implements DocGenerator {
+
+        static final String FIELD = "message";
+
+        enum Form {
+            STRING,
+            PRE_PARSED,
+            /** Even documents carry a string, odd ones a pre-parsed object. */
+            MIXED
+        }
+
+        private static final LogTemplate[] TEMPLATES = {
+            new LogTemplate(List.of("Received block ", " of size ", " from ", ""), List.of(LogArg.BLOCK, LogArg.INT, LogArg.IP)),
+            new LogTemplate(List.of("Connection from ", " port ", " closed after ", ""), List.of(LogArg.IP, LogArg.INT, LogArg.MILLIS)),
+            new LogTemplate(List.of("Worker [", "] finished task ", " in ", ""), List.of(LogArg.INT, LogArg.INT, LogArg.MILLIS)),
+            new LogTemplate(List.of("GET item ", " returned status ", " in ", ""), List.of(LogArg.INT, LogArg.INT, LogArg.MILLIS)),
+            new LogTemplate(List.of("User session ", " expired after ", " seconds"), List.of(LogArg.HEX, LogArg.INT)),
+            new LogTemplate(List.of("Flushed ", " documents to segment ", " [", "]"), List.of(LogArg.INT, LogArg.HEX, LogArg.MILLIS)),
+            new LogTemplate(List.of("Cache miss for key ", " on node ", ""), List.of(LogArg.HEX, LogArg.IP)),
+            new LogTemplate(List.of("Retrying request ", " attempt ", " of ", ""), List.of(LogArg.INT, LogArg.INT, LogArg.INT)) };
+
+        @Override
+        public JsonKind kind() {
+            return JsonKind.STRING;
+        }
+
+        @Override
+        public void write(XContentBuilder b, Random r, int doc) throws IOException {
+            b.field(TIMESTAMP, ValueDist.MONOTONIC_TS.nextLong(r, doc));
+            int template = r.nextInt(TEMPLATES.length);
+            boolean preParsed = switch (form) {
+                case STRING -> false;
+                case PRE_PARSED -> true;
+                case MIXED -> doc % 2 == 1;
+            };
+            if (preParsed) {
+                TEMPLATES[template].writePreParsed(b, FIELD, TEMPLATE_IDS[template], r);
+            } else {
+                b.field(FIELD, TEMPLATES[template].message(r));
+            }
+        }
+
+        /** Fixed 11-character template ids, one per entry of {@link #TEMPLATES}; the field stores whatever id it is given. */
+        private static final String[] TEMPLATE_IDS = {
+            "benchTmpl00",
+            "benchTmpl01",
+            "benchTmpl02",
+            "benchTmpl03",
+            "benchTmpl04",
+            "benchTmpl05",
+            "benchTmpl06",
+            "benchTmpl07" };
+    }
+
+    /** A log line template: {@code literals} has one more entry than {@code args}, and the two interleave. */
+    private record LogTemplate(List<String> literals, List<LogArg> args) {
+
+        String message(Random r) {
+            StringBuilder message = new StringBuilder(literals.get(0));
+            for (int i = 0; i < args.size(); i++) {
+                message.append(args.get(i).next(r)).append(literals.get(i + 1));
+            }
+            return message.toString();
+        }
+
+        /**
+         * Writes a pre-parsed {@code pattern_text} object with one span per argument. Spans are base64 of
+         * {@code uvarint(gap) uvarint(len) u8(type)} records in UTF-8 byte offsets; literals and arguments are ASCII, so
+         * character offsets are byte offsets.
+         */
+        void writePreParsed(XContentBuilder b, String field, String id, Random r) throws IOException {
+            StringBuilder message = new StringBuilder(literals.get(0));
+            byte[] spans = new byte[args.size() * 11];
+            ByteArrayDataOutput out = new ByteArrayDataOutput(spans);
+            int previousEnd = 0;
+            for (int i = 0; i < args.size(); i++) {
+                int start = message.length();
+                message.append(args.get(i).next(r));
+                out.writeVInt(start - previousEnd);
+                out.writeVInt(message.length() - start);
+                out.writeByte((byte) 'A');
+                previousEnd = message.length();
+                message.append(literals.get(i + 1));
+            }
+            String encodedSpans = Base64.getEncoder().encodeToString(Arrays.copyOf(spans, out.getPosition()));
+            b.startObject(field).field("message", message.toString()).field("id", id).field("spans", encodedSpans).endObject();
+        }
+    }
+
+    private enum LogArg {
+        INT {
+            @Override
+            String next(Random r) {
+                return Integer.toString(r.nextInt(100_000));
+            }
+        },
+        BLOCK {
+            @Override
+            String next(Random r) {
+                return "blk_" + (r.nextLong() & Long.MAX_VALUE);
+            }
+        },
+        IP {
+            @Override
+            String next(Random r) {
+                return "10." + r.nextInt(256) + "." + r.nextInt(256) + "." + r.nextInt(256);
+            }
+        },
+        MILLIS {
+            @Override
+            String next(Random r) {
+                return r.nextInt(10_000) + "ms";
+            }
+        },
+        HEX {
+            @Override
+            String next(Random r) {
+                return "0x" + Integer.toHexString(r.nextInt());
+            }
+        };
+
+        abstract String next(Random r);
     }
 
     public static final class NumericShapeBuilder {

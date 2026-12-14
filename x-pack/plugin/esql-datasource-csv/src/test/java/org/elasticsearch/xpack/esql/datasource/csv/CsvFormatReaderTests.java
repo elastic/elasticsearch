@@ -459,6 +459,37 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * The boundary of {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} under a pin: a header of exactly that many
+     * columns is read, both as the file's schema and as the header names later splits are handed, and one more is
+     * refused, for a typed and an untyped header.
+     */
+    public void testAPinnedHeaderAtTheReadableWidthIsReadAndOneMoreIsRefused() throws Exception {
+        int ceiling = CsvFormatReader.MAX_SETTLED_SCHEMA_COLUMNS;
+        List<DatasetField> pinned = List.of(datasetColumn("c0", DataType.INTEGER, true));
+        for (boolean typed : new boolean[] { false, true }) {
+            for (int width : new int[] { ceiling, ceiling + 1 }) {
+                String header = typed
+                    ? IntStream.range(0, width).mapToObj(i -> "c" + i + ":integer").collect(Collectors.joining(","))
+                    : header(width);
+                String csv = header + "\n" + "1,".repeat(width - 1) + "1\n";
+                String shape = (typed ? "typed" : "untyped") + " header of " + width + " columns";
+                CsvFormatReader reader = ((CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(3)
+                    .withConfigTrackingConsumedKeys(Map.of())
+                    .value()).withSchema(pinned);
+                if (width == ceiling) {
+                    assertEquals(shape, width, reader.schema(createStorageObject(csv)).size());
+                    assertEquals(shape, width, reader.fileHeaderColumns(createStorageObject(csv)).size());
+                } else {
+                    Exception e = expectThrows(ExternalClientException.class, shape, () -> reader.schema(createStorageObject(csv)));
+                    assertThat(shape, e.getMessage(), containsString("the most that can be read"));
+                    e = expectThrows(ExternalClientException.class, shape, () -> reader.fileHeaderColumns(createStorageObject(csv)));
+                    assertThat(shape, e.getMessage(), containsString("the most that can be read"));
+                }
+            }
+        }
+    }
+
+    /**
      * At the ceiling a headerless file's sampled rows resolving an unpinned schema are refused as a limit of inference,
      * both from {@code schema()} and from a read resolving its schema, with no remedy. A header too wide is refused
      * with the file's width.

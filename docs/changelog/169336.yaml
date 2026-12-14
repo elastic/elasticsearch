@@ -13,7 +13,8 @@ breaking:
     refused for its width. Header columns and NDJSON fields the schema doesn't name are skipped. A
     row of a headerless CSV or TSV file with more fields than the schema is a malformed row, which
     `error_mode` handles. A dataset that declares its columns in `mappings` with `dynamic: false`
-    already read files wider than `schema_max_fields`, and still does up to 100,000.
+    already read files wider than `schema_max_fields`, and still does, except where a header
+    row or a sample parsed in parallel is wider than 100,000.
   impact: >-
     A dataset that declares its columns with `dynamic: false` is now refused over a file wider than
     100,000 columns or fields, where it was read before: a CSV or TSV file whose header row is that

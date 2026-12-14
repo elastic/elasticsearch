@@ -373,24 +373,24 @@ public class CsvFormatReaderTests extends ESTestCase {
      * inference then agrees with the plain read, which binds the declared columns without inferring. The synthesized
      * columns stay bounded by the breaker ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
      */
-    public void testDeclaredHeaderlessSchemaWiderThanTheCapIsRefusedToo() throws Exception {
+    public void testHeaderlessResolveIsCappedAndADeclaredReadIsNot() throws Exception {
         String csv = "1,2,3,4\n5,6,7,8\n";
         CsvFormatReader capped = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(3)
             .withDeclaredProvenanceBinding(true)
             .withConfigTrackingConsumedKeys(Map.of("header_row", false))
             .value();
         expectThrows(ExternalClientException.class, () -> capped.schema(createStorageObject(csv)));
+        List<DatasetField> declared = List.of(
+            datasetColumn("column1", DataType.INTEGER, false),
+            datasetColumn("column2", DataType.INTEGER, false)
+        );
+        assertEquals(2, readRowCount(capped, createStorageObject(csv), declared, null));
 
         CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(4)
             .withDeclaredProvenanceBinding(true)
             .withConfigTrackingConsumedKeys(Map.of("header_row", false))
             .value();
         assertEquals(4, reader.schema(createStorageObject(csv)).size());
-        List<DatasetField> declared = List.of(
-            datasetColumn("column1", DataType.INTEGER, false),
-            datasetColumn("column2", DataType.INTEGER, false)
-        );
-        assertEquals(2, readRowCount(reader, createStorageObject(csv), declared, null));
     }
 
     /**

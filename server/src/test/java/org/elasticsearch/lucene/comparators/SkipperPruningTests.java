@@ -30,6 +30,7 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FilterCollector;
 import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.IndexSortSortedNumericDocValuesRangeQuery;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.Query;
@@ -418,12 +419,15 @@ public class SkipperPruningTests extends ESTestCase {
                 Sort sort = new Sort(new SortField("@timestamp", source, false));
                 TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, between(0, 1)).newCollector();
                 int[] collectedPerLeaf = new int[numSegments];
-                search(
-                    new IndexSearcher(reader),
-                    NumericDocValuesField.newSlowRangeQuery("@timestamp", lower, upper),
-                    collector,
-                    collectedPerLeaf
-                );
+                // The query of a date field is the range on doc values in a query that uses the index sort, as the sort field is the
+                // primary one. Its scorer is a plain range of documents. Lucene does not skip the documents of a scorer of the other
+                // kind, which checks the values block by block, so only the first kind makes the collector read fewer documents.
+                Query fallback = NumericDocValuesField.newSlowRangeQuery("@timestamp", lower, upper);
+                boolean usesIndexSort = skipper && randomBoolean();
+                Query query = usesIndexSort
+                    ? new IndexSortSortedNumericDocValuesRangeQuery("@timestamp", lower, upper, fallback)
+                    : fallback;
+                search(new IndexSearcher(reader), query, collector, collectedPerLeaf);
 
                 List<Long> expected = liveValues.stream().filter(v -> v >= lower && v <= upper).sorted().limit(numHits).toList();
                 ScoreDoc[] hits = collector.topDocs().scoreDocs;
@@ -432,7 +436,7 @@ public class SkipperPruningTests extends ESTestCase {
                     actual.add((Long) ((FieldDoc) hit).fields[0]);
                 }
                 assertThat("range [" + lower + ", " + upper + "]", actual, equalTo(expected));
-                if (skipper) {
+                if (usesIndexSort) {
                     for (int segment = 0; segment < numSegments; segment++) {
                         // The oldest documents, the slack for the deleted ones, and the block of the bound that only some documents match
                         assertThat(

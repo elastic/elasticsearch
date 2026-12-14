@@ -24,7 +24,9 @@ public class SearchCaptureContextBuilder extends QueryCaptureContextBuilder<Sear
         this.namedWriteableRegistry = namedWriteableRegistry;
     }
 
-    // Retain the source after coordinator rewrite alongside, not instead of, the request's own source.
+    /**
+     * Retain the source after a rewrite alongside the request source.
+     */
     void setRewrittenSource(SearchSourceBuilder rewrittenSource) {
         this.rewrittenSource = rewrittenSource;
     }

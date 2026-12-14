@@ -54,16 +54,6 @@ public class SearchCaptureContext extends QueryCaptureContext {
         NamedWriteableRegistry namedWriteableRegistry,
         SearchRequest request,
         long tookInNanos,
-        SearchResponse response
-    ) {
-        this(task, namedWriteableRegistry, request, null, response, tookInNanos, null);
-    }
-
-    SearchCaptureContext(
-        Task task,
-        NamedWriteableRegistry namedWriteableRegistry,
-        SearchRequest request,
-        long tookInNanos,
         Exception error
     ) {
         this(task, namedWriteableRegistry, request, null, null, tookInNanos, error);

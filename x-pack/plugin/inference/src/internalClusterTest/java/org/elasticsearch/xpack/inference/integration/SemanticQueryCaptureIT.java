@@ -242,6 +242,7 @@ public class SemanticQueryCaptureIT extends ESIntegTestCase {
                 @Override
                 public void accept(QueryCaptureContext context) {
                     if (context instanceof SearchCaptureContext searchContext && Arrays.asList(context.getIndices()).contains(INDEX_NAME)) {
+                        assertNotNull("rewritten source must be captured", searchContext.getRewrittenSource());
                         QueryBuilder rewritten = searchContext.getRewrittenSource().query();
                         if (rewritten instanceof InterceptedQueryBuilderWrapper wrapper) {
                             rewritten = wrapper.query();

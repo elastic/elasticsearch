@@ -4718,6 +4718,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         GroupType group = field.asGroupType();
         LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && isCollectionOfStructs(group, budget)) {
+            return;
+        }
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
@@ -4745,8 +4748,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * The lists of structures of {@code schema}, by dotted path, with the type of each leaf under an element by its name relative
-     * to the element. A query is to read them only through {@code NESTED_ANY}, so they are described apart from
-     * the columns of {@link #collectAttributes}.
+     * to the element. A query reads them only through {@code NESTED_ANY}, so they are not columns of {@link #collectAttributes}.
      */
     static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema, SchemaBudget budget) {
         Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
@@ -4780,6 +4782,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         for (Type child : group.getFields()) {
             collectNestedSchemas(child, dottedPath + "." + child.getName(), out, budget);
         }
+    }
+
+    private static boolean isCollectionOfStructs(GroupType list, SchemaBudget budget) {
+        GroupType element = listElementStruct(list);
+        return element != null && elementLeaves(element, budget).isEmpty() == false;
     }
 
     private static Map<String, DataType> elementLeaves(GroupType element, SchemaBudget budget) {

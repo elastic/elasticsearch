@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -65,6 +66,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -211,6 +213,7 @@ public class Verifier {
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        checkNestedAnyNotOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -346,6 +349,17 @@ public class Verifier {
         if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
             metrics.incFillNull(FillNullMetric.REJECTED);
         }
+    }
+
+    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+        plan.forEachDown(p -> {
+            if (p.anyMatch(ExternalRelation.class::isInstance)) {
+                p.forEachExpression(
+                    NestedPredicate.class,
+                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
+                );
+            }
+        });
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */

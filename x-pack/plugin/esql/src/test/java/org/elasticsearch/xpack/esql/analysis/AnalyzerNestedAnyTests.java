@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPred
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.hamcrest.Matcher;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -48,6 +49,8 @@ import static org.hamcrest.Matchers.startsWith;
  * {@code items} with {@code sku}, {@code qty}, {@code loc} and nested {@code items.parts}, and nested {@code events}.
  */
 public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
+    private static final String DATASET_REFUSAL = "NESTED_ANY is not supported over a dataset";
+
     public AnalyzerNestedAnyTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -635,6 +638,81 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         nestedAnalyzer().error(
             "FROM ne | EVAL u = items.sku | WHERE NESTED_ANY(items.sku == \"a\")",
             containsString("Unknown column [items.sku]")
+        );
+    }
+
+    public void testWhereOverADatasetIsRefused() {
+        datasetError("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)", containsString(DATASET_REFUSAL));
+    }
+
+    public void testNegatedWhereOverADatasetIsRefused() {
+        datasetError("FROM dns | WHERE NOT NESTED_ANY(answers.ttl < 60)", containsString(DATASET_REFUSAL));
+    }
+
+    public void testEvalOverADatasetIsRefused() {
+        datasetError("FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit", containsString(DATASET_REFUSAL));
+    }
+
+    public void testRefusalReportsEachPredicate() {
+        String message = datasetError(
+            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL hit = NESTED_ANY(answers.type == \"A\")",
+            containsString(DATASET_REFUSAL)
+        );
+        assertThat(message, startsWith("Found 2 problems"));
+    }
+
+    public void testRefusalFollowsOtherCommands() {
+        datasetError(
+            "FROM dns | SORT question | LIMIT 10 | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question",
+            containsString(DATASET_REFUSAL)
+        );
+    }
+
+    public void testOrWithAnotherConditionOverADatasetIsRejected() {
+        datasetError(
+            "FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers.ttl < 60)",
+            containsString("NESTED_ANY over a dataset must be a whole condition of WHERE, joined to the others by AND, and may be negated")
+        );
+    }
+
+    public void testPredicateInsideAFunctionOverADatasetIsRejected() {
+        datasetError(
+            "FROM dns | WHERE COALESCE(NESTED_ANY(answers.ttl < 60), false)",
+            containsString("NESTED_ANY over a dataset must be a whole condition of WHERE")
+        );
+    }
+
+    public void testEvalFieldThatIsNotTheWholePredicateOverADatasetIsRejected() {
+        datasetError(
+            "FROM dns | EVAL hit = NESTED_ANY(answers.ttl < 60) AND question == \"x\"",
+            containsString("NESTED_ANY over a dataset must be the whole value of an EVAL field, and may be negated")
+        );
+    }
+
+    public void testConditionJoinedByAndReachesTheRefusal() {
+        String message = datasetError(
+            "FROM dns | WHERE question == \"x\" AND NOT NESTED_ANY(answers.ttl < 60) AND ttl_cap > 1",
+            containsString(DATASET_REFUSAL)
+        );
+        assertThat(message, not(containsString("must be a whole condition")));
+    }
+
+    public void testNegatedEvalFieldReachesTheRefusal() {
+        String message = datasetError("FROM dns | EVAL miss = NOT NESTED_ANY(answers.ttl < 60)", containsString(DATASET_REFUSAL));
+        assertThat(message, not(containsString("must be the whole value")));
+    }
+
+    public void testPlacementRulesDoNotApplyToIndices() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE id == \"x\" OR NESTED_ANY(items.sku == \"a\")");
+        assertThat(predicate(plan).path(), equalTo("items"));
+    }
+
+    private String datasetError(String query, Matcher<String> messageMatcher) {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        return AnalyzerNestedAnyDatasetTests.error(
+            AnalyzerNestedAnyDatasetTests.datasetAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION)),
+            query,
+            messageMatcher
         );
     }
 

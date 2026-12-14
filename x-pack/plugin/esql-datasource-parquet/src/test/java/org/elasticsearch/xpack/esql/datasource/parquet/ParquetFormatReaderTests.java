@@ -6506,10 +6506,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
             .stream()
             .collect(Collectors.toMap(DatasetField::name, DatasetField::dataType));
         assertEquals(DataType.INTEGER, types.get("repeated_primitive"));
-        assertEquals(DataType.UNSUPPORTED, types.get("multi_field"));
+        assertFalse(types.containsKey("multi_field"));
         assertEquals(DataType.UNSUPPORTED, types.get("repeated_child"));
-        assertEquals(DataType.UNSUPPORTED, types.get("named_array"));
-        assertEquals(DataType.UNSUPPORTED, types.get("named_tuple"));
+        assertFalse(types.containsKey("named_array"));
+        assertFalse(types.containsKey("named_tuple"));
         assertEquals(DataType.INTEGER, types.get("required_element"));
         assertEquals(DataType.INTEGER, types.get("optional_element"));
     }

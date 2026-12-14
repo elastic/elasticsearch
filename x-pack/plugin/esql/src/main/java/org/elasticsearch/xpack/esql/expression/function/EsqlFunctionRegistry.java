@@ -347,23 +347,16 @@ public class EsqlFunctionRegistry {
 
     private final EsqlFunctionRegistry snapshotRegistry;
 
-    private final boolean nestedEnabled;
-
     @SuppressWarnings("this-escape")
     public EsqlFunctionRegistry() {
-        this(false, EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled());
-    }
-
-    static EsqlFunctionRegistry withNested(boolean nestedEnabled) {
-        return new EsqlFunctionRegistry(false, nestedEnabled);
+        this(false);
     }
 
     @SuppressWarnings("this-escape")
-    private EsqlFunctionRegistry(boolean snapshot, boolean nestedEnabled) {
-        this.nestedEnabled = nestedEnabled;
+    private EsqlFunctionRegistry(boolean snapshot) {
         register(functions());
         buildDataTypesForStringLiteralConversion(functions());
-        if (nestedEnabled) {
+        if (EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled()) {
             register(nestedFunctions());
             buildDataTypesForStringLiteralConversion(nestedFunctions());
         }
@@ -376,7 +369,7 @@ public class EsqlFunctionRegistry {
             buildDataTypesForStringLiteralConversion(snapshotFunctions());
             snapshotRegistry = this;
         } else {
-            snapshotRegistry = Build.current().isSnapshot() ? new EsqlFunctionRegistry(true, nestedEnabled) : this;
+            snapshotRegistry = Build.current().isSnapshot() ? new EsqlFunctionRegistry(true) : this;
         }
     }
 
@@ -386,7 +379,6 @@ public class EsqlFunctionRegistry {
      * without losing the custom functions.
      */
     EsqlFunctionRegistry(FunctionDefinition... functions) {
-        nestedEnabled = false;
         snapshotRegistry = this;
         register(functions);
     }
@@ -1202,25 +1194,14 @@ public class EsqlFunctionRegistry {
             if (false == filterAliases.add(def.name())) {
                 continue;
             }
-            addCapabilities(def, capabilities, enabled);
-        }
-        for (FunctionDefinition[] group : nestedFunctions()) {
-            for (FunctionDefinition def : group) {
-                if (filterAliases.add(def.name())) {
-                    addCapabilities(def, capabilities, enabled && nestedEnabled);
-                }
+            String name = "fn_" + def.name();
+            capabilities.add(name, enabled);
+            for (String sub : def.capabilities()) {
+                capabilities.add(name + "_" + sub, enabled);
             }
-        }
-    }
-
-    private static void addCapabilities(FunctionDefinition def, EsqlCapabilities.Builder capabilities, boolean enabled) {
-        String name = "fn_" + def.name();
-        capabilities.add(name, enabled);
-        for (String sub : def.capabilities()) {
-            capabilities.add(name + "_" + sub, enabled);
-        }
-        for (String sub : def.snapshotCapabilities()) {
-            capabilities.add(name + "_" + sub, enabled && Build.current().isSnapshot());
+            for (String sub : def.snapshotCapabilities()) {
+                capabilities.add(name + "_" + sub, enabled && Build.current().isSnapshot());
+            }
         }
     }
 

@@ -522,7 +522,7 @@ public class EsqlParser {
             if (recognizer instanceof EsqlBaseParser parser) {
                 Matcher m;
 
-                if (parser.isNestedEnabled()) {
+                if (EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()) {
                     message = message.replace(NESTED_EXPAND_TOKEN, "'nested_expand'");
                 } else {
                     message = REMOVE_NESTED_EXPAND.matcher(message).replaceAll(StringUtils.EMPTY);

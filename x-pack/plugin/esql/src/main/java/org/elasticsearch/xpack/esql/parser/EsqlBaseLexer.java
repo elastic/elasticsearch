@@ -478,7 +478,7 @@ public class EsqlBaseLexer extends LexerConfig {
   private boolean DEV_NESTED_EXPAND_sempred(RuleContext _localctx, int predIndex) {
     switch (predIndex) {
     case 9:
-      return this.isNestedEnabled();
+      return EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
     }
     return true;
   }

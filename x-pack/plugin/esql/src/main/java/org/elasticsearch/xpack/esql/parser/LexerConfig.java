@@ -30,10 +30,6 @@ public abstract class LexerConfig extends Lexer {
         return config == null || config.isDevVersion();
     }
 
-    boolean isNestedEnabled() {
-        return config == null || config.isNestedEnabled();
-    }
-
     void setEsqlConfig(EsqlConfig config) {
         this.config = config;
     }

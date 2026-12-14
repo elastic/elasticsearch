@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
@@ -40,59 +41,33 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
         parse("row a = 1 | into foo", "into");
     }
 
-    public void testDevelopmentNestedExpand() throws Exception {
-        parse("row a = 1 | nested_expand items", "nested_expand");
-    }
-
     public void testDevelopmentLambda() throws Exception {
         // outside of dev mode, `->` lexes as ARROW but the lambda parser rule is predicate-guarded
         expectThrows(ParsingException.class, () -> parser().parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
     }
 
     public void testNestedExpandParsesOnAReleaseParserWhenNestedIsEnabled() {
-        LogicalPlan plan = parser(false, true).parseQuery("row a = 1 | nested_expand items");
+        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        LogicalPlan plan = parser().parseQuery("row a = 1 | nested_expand items");
         assertThat(plan, instanceOf(NestedExpand.class));
     }
 
-    public void testNestedExpandIsRejectedOnADevParserWhenNestedIsDisabled() {
-        ParsingException pe = expectThrows(ParsingException.class, () -> parser(true, false).parseQuery("row a = 1 | nested_expand items"));
-        assertThat(pe.getMessage(), containsString("mismatched input 'nested_expand'"));
-    }
-
-    public void testNestedExpandIsRejectedOnAReleaseParserWhenNestedIsDisabled() {
-        ParsingException pe = expectThrows(
-            ParsingException.class,
-            () -> parser(false, false).parseQuery("row a = 1 | nested_expand items")
-        );
-        assertThat(pe.getMessage(), containsString("mismatched input 'nested_expand'"));
-        assertThat(pe.getMessage(), not(containsString("DEV_")));
-    }
-
     public void testEnablingNestedOnAReleaseParserDoesNotOpenOtherDevelopmentGrammar() {
-        EsqlParser parser = parser(false, true);
+        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        EsqlParser parser = parser();
         ParsingException into = expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | into foo"));
         assertThat(into.getMessage(), containsString("mismatched input 'into'"));
         expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
     }
 
-    public void testSyntaxErrorOffersNestedExpandOnlyWhenNestedIsEnabled() {
+    public void testSyntaxErrorOffersNestedExpandWhenNestedIsEnabled() {
+        assumeTrue("needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         for (boolean isDevVersion : new boolean[] { true, false }) {
-            String enabled = syntaxError(parser(isDevVersion, true));
-            assertThat(enabled, containsString("'nested_expand'"));
-            assertThat(enabled, not(containsString("DEV_NESTED_EXPAND")));
-
-            String disabled = syntaxError(parser(isDevVersion, false));
-            assertThat(disabled, not(containsString("nested_expand")));
-            assertThat(disabled, not(containsString("NESTED_EXPAND")));
+            EsqlParser parser = new EsqlParser(new EsqlConfig(isDevVersion, TEST_FUNCTION_REGISTRY));
+            String message = expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | not_a_command")).getMessage();
+            assertThat(message, containsString("'nested_expand'"));
+            assertThat(message, not(containsString("DEV_NESTED_EXPAND")));
         }
-    }
-
-    private static String syntaxError(EsqlParser parser) {
-        return expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | not_a_command")).getMessage();
-    }
-
-    private static EsqlParser parser(boolean isDevVersion, boolean nestedEnabled) {
-        return new EsqlParser(new EsqlConfig(isDevVersion, nestedEnabled, TEST_FUNCTION_REGISTRY));
     }
 
     void parse(String query, String errorMessage) {

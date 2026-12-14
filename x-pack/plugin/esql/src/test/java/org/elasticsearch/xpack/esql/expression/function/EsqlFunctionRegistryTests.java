@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfiguration
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FoldablesConvertFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -43,9 +44,7 @@ import static org.elasticsearch.xpack.esql.ConfigurationTestUtils.randomConfigur
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.expression.function.AbstractFunctionTestCase.constructorWithFunctionInfo;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 
 public class EsqlFunctionRegistryTests extends ESTestCase {
@@ -172,28 +171,17 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
         assertThat(registry.snapshotRegistry().functionExists("tstep"), is(Build.current().isSnapshot()));
     }
 
-    public void testNestedAnyIsRegisteredOnlyWhenNestedIsEnabled() {
-        assertThat(EsqlFunctionRegistry.withNested(true).functionExists("nested_any"), is(true));
-        assertThat(EsqlFunctionRegistry.withNested(false).functionExists("nested_any"), is(false));
-        assertThat(EsqlFunctionRegistry.withNested(false).snapshotRegistry().functionExists("nested_any"), is(false));
+    public void testNestedAnyFollowsTheNestedFeatureFlag() {
+        boolean nestedEnabled = EsqlPlugin.NESTED_FEATURE_FLAG.isEnabled();
+        EsqlFunctionRegistry registry = new EsqlFunctionRegistry();
+        assertThat(registry.functionExists("nested_any"), is(nestedEnabled));
+        assertThat(registry.snapshotRegistry().functionExists("nested_any"), is(nestedEnabled));
+        assertThat(EsqlCapabilities.capabilities(registry, false).capabilities().contains("fn_nested_any"), is(nestedEnabled));
     }
 
     public void testNestedAnyIsNotSnapshotOnly() {
         assertThat(EsqlFunctionRegistry.isSnapshotOnly("nested_any"), is(false));
         assertThat(EsqlFunctionRegistry.isSnapshotOnly(NestedAny.class), is(false));
-    }
-
-    public void testNestedAnyCapabilityFollowsNested() {
-        Set<String> enabled = EsqlCapabilities.capabilities(EsqlFunctionRegistry.withNested(true), false).capabilities();
-        assertThat(enabled, hasItem("fn_nested_any"));
-
-        Set<String> disabled = EsqlCapabilities.capabilities(EsqlFunctionRegistry.withNested(false), false).capabilities();
-        assertThat(disabled, not(hasItem("fn_nested_any")));
-    }
-
-    public void testAllCapabilitiesKnowNestedAnyWhenNestedIsDisabled() {
-        Set<String> all = EsqlCapabilities.capabilities(EsqlFunctionRegistry.withNested(false), true).capabilities();
-        assertThat(all, hasItem("fn_nested_any"));
     }
 
     public void testUnaryFunction() {

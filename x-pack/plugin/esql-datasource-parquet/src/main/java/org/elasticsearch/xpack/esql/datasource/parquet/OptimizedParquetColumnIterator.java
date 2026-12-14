@@ -416,6 +416,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final Map<Expression, boolean[]> dictionaryBitmaps;
     private int dictionaryBitmapsRowGroup = -1;
     private long rowsEliminatedByLateMaterialization;
+
+    long rowsEliminatedByLateMaterializationForTests() {
+        return rowsEliminatedByLateMaterialization;
+    }
+
     /**
      * When {@code true}, row-group statistics prove every row in the current row group satisfies
      * the pushed filter, so late materialization is bypassed for this row group: filter

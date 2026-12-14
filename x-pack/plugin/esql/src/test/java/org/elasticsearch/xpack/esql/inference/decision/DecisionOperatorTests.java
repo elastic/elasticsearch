@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.inference.decision;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Block;
@@ -201,32 +202,29 @@ public class DecisionOperatorTests extends InferenceOperatorTestCase<DecisionRes
     }
 
     public void testFailedRequestGivesNullAnswers() {
-        Predicate<String> failed = text -> text.length() % 2 == 1;
+        inputChannel = 0;
+        Predicate<String> failed = text -> text.startsWith("fail");
         InferenceService service = mockedInferenceService(
             inputs -> failed.test(inputs.getFirst()),
             new ElasticsearchException("Inference service unavailable"),
             null
         );
         DriverContext driverContext = driverContext();
-        List<Page> results = new TestDriverRunner().builder(driverContext)
-            .input(simpleInput(driverContext.blockFactory(), between(1, 100)))
-            .run(factory(service, List.of(inputChannel)));
+        BytesRefBlock input;
+        try (var builder = driverContext.blockFactory().newBytesRefBlockBuilder(3)) {
+            input = builder.appendBytesRef(new BytesRef("succeeds"))
+                .appendBytesRef(new BytesRef("fails"))
+                .appendBytesRef(new BytesRef("succeeds too"))
+                .build();
+        }
+        List<Page> results = new TestDriverRunner().builder(driverContext).input(input).run(factory(service, List.of(inputChannel)));
         try {
+            assertThat(results.stream().mapToInt(Page::getPositionCount).sum(), equalTo(3));
             assertAnswers(results, failed);
-            BlockStringReader reader = new BlockStringReader();
-            boolean anyFailed = false;
-            for (Page page : results) {
-                BytesRefBlock block = page.getBlock(inputChannel);
-                for (int pos = 0; pos < page.getPositionCount(); pos++) {
-                    anyFailed |= block.isNull(pos) == false && failed.test(reader.readString(block, pos));
-                }
-            }
-            if (anyFailed) {
-                assertThat(
-                    collectWarnings(driverContext),
-                    hasItem(matchesRegex(".*evaluation of \\[DECISION\\] failed, treating result as null.*"))
-                );
-            }
+            assertThat(
+                collectWarnings(driverContext),
+                hasItem(matchesRegex(".*evaluation of \\[DECISION\\] failed, treating result as null.*"))
+            );
         } finally {
             results.forEach(Page::releaseBlocks);
         }

@@ -106,7 +106,7 @@ public class AlignMergeBranchesTests extends ESTestCase {
     /**
      * A null fill keeps the merge column's type, including counters, except {@code UNSUPPORTED}, which is filled as {@code KEYWORD}.
      */
-    public void testNullFillTypes() {
+    public void testForkNullFillTypes() {
         List<Attribute> output = List.of(
             new ReferenceAttribute(Source.EMPTY, "a", INTEGER),
             new ReferenceAttribute(Source.EMPTY, "unsupported", UNSUPPORTED),
@@ -133,6 +133,26 @@ public class AlignMergeBranchesTests extends ESTestCase {
                     COUNTER_DOUBLE
                 )
             );
+        }
+        assertFalse(hasConsistencyFailures(aligned));
+    }
+
+    /**
+     * {@code UnionAll} output reaches alignment with counters already demoted by the analyzer, so its counter column is a {@code LONG}.
+     */
+    public void testUnionAllNullFillTypes() {
+        List<Attribute> output = List.of(
+            new ReferenceAttribute(Source.EMPTY, "a", INTEGER),
+            new ReferenceAttribute(Source.EMPTY, "unsupported", UNSUPPORTED),
+            new ReferenceAttribute(Source.EMPTY, "counter", LONG)
+        );
+        UnionAll union = new UnionAll(Source.EMPTY, List.of(row("a"), row("a")), output);
+
+        MergePlan aligned = align(union);
+
+        for (LogicalPlan branch : aligned.children()) {
+            Eval fill = as(as(branch, Project.class).child(), Eval.class);
+            assertNullFills(fill, Map.of("unsupported", KEYWORD, "counter", LONG));
         }
         assertFalse(hasConsistencyFailures(aligned));
     }

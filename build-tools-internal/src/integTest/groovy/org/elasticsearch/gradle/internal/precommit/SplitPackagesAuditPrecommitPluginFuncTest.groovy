@@ -90,6 +90,31 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
         "relocated"    | "layout.buildDirectory = file('out/build')" | "jar"
     }
 
+    def "reports the build-qualified owner of a project in an included build with isolated projects enabled"() {
+        given:
+        settingsFile << "includeBuild 'lib'\n"
+        file("lib/settings.gradle").text = "rootProject.name = 'lib'\n"
+        file("lib/build.gradle").text = """
+        plugins {
+            id 'java'
+        }
+        group = 'org.acme'
+        """
+        file("lib/src/main/java/org/acme/splitpkg/FromLib.java").text = """
+        package org.acme.splitpkg;
+        public class FromLib {}
+        """
+        splitPackageProject("b", "dependencies { implementation 'org.acme:lib' }")
+
+        when:
+        def result = gradleRunner(":b:splitPackagesAudit", "--isolated-projects").buildAndFail()
+
+        then:
+        result.task(":b:splitPackagesAudit").outcome == TaskOutcome.FAILED
+        // the build tree path of the included build's root project, not its local path ":"
+        assertSplitPackageReported(result.output, "project :lib")
+    }
+
     def "reports the owning project of a file dependency into a project build directory"() {
         given:
         applyProjectBuildDirsSettingsPlugin()
@@ -172,6 +197,10 @@ class SplitPackagesAuditPrecommitPluginFuncTest extends AbstractGradleInternalPl
     }
 
     private void assertSplitPackageReported(String output, String dependencyLabel) {
+        // the report must come from a configuration that Gradle could store with isolated projects enabled
+        assertOutputContains(output, "Configuration cache entry stored.")
+        assertOutputMissing(output, "problem was found")
+        assertOutputMissing(output, "problems were found")
         assertOutputContains(
             output,
             """Project :b defines classes in package org.acme.splitpkg exposed by dependencies

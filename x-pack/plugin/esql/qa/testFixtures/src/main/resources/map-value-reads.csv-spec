@@ -164,6 +164,21 @@ f1         | a
 f2         | c
 ;
 
+// A row with several maps has the children of all of them
+readFromSeveralMapsAfterStats
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| STATS v = VALUES(attributes)
+| EVAL h = MV_SORT(v.host), e = v.env, z = v.zone
+| KEEP h, e, z
+;
+
+h:keyword | e:keyword | z:keyword
+[a, c]    | prod      | null
+;
+
 // The column [attributes.host] of the main index stays what it is. No column is called [attributes.zone], so the name is read from
 // the map that the join brought in.
 readFromTheMapOfALookupIndex

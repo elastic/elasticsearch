@@ -395,6 +395,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new InferKnnSimilarity(),
                 new AddImplicitLimit(),
                 new AddImplicitTimestampSort(),
+                new VerifyTsidOnlyReturned(),
                 new VerifyTimeSeries(),
                 // Replace TimeSeriesWithout grouping nodes with TimeSeriesMetadataAttribute carrying the excluded dimensions.
                 // Must run before TranslateTimeSeriesAggregate which expects the lowered attribute form.

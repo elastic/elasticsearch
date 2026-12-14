@@ -376,6 +376,15 @@ final class ParquetPushedExpressions {
         ASCII_ONLY
     }
 
+    private static boolean differsOnlyInLastByte(BytesRef prefix, @Nullable BytesRef upper) {
+        if (upper == null || upper.length != prefix.length || prefix.length == 0) {
+            return false;
+        }
+        int last = prefix.length - 1;
+        return Arrays.equals(prefix.bytes, prefix.offset, prefix.offset + last, upper.bytes, upper.offset, upper.offset + last)
+            && prefix.bytes[prefix.offset + last] != upper.bytes[upper.offset + last];
+    }
+
     private static boolean containsNullLiteral(In in) {
         for (Expression item : in.list()) {
             if (item.foldable() && literalValueOf(item) == null) {
@@ -1147,20 +1156,26 @@ final class ParquetPushedExpressions {
             FilterPredicate lower = FilterApi.gtEq(col, toBinary(prefix));
             BytesRef upper = StringPrefixUtils.nextPrefixUpperBound(prefix);
             FilterPredicate fp = upper != null ? FilterApi.and(lower, FilterApi.lt(col, toBinary(upper))) : lower;
+            // Positive STARTS_WITH is exact only when [prefix, upper) admits strictly raw byte strings
+            // starting with prefix. When nextPrefixUpperBound returns null (trailing U+10FFFF) or
+            // changes length/earlier bytes (e.g. "\x7F" -> C2 80, "¿" C2 BF -> C3 80), malformed
+            // byte sequences inside [prefix, upper) sanitize to U+FFFD and fail startsWith; decline
+            // exactness so FilterExec re-checks.
             BinaryCheckMode checkMode = underNot ? BinaryCheckMode.NO_REPLACEMENT_CHAR : BinaryCheckMode.POSITIVE_EXACT;
-            boolean exact = exactDecodedDomain(
-                ne,
-                schema,
-                formats,
-                declaredTypeColumns,
-                true,
-                checkMode,
-                prefix,
-                null,
-                null,
-                temporalBoundsColumns,
-                nonNegativeLongColumns
-            );
+            boolean exact = (underNot || differsOnlyInLastByte(prefix, upper))
+                && exactDecodedDomain(
+                    ne,
+                    schema,
+                    formats,
+                    declaredTypeColumns,
+                    true,
+                    checkMode,
+                    prefix,
+                    null,
+                    null,
+                    temporalBoundsColumns,
+                    nonNegativeLongColumns
+                );
             return new TranslatedExpr(fp, exact);
         }
         // WildcardLike has no native Parquet FilterPredicate translation: Parquet only supports

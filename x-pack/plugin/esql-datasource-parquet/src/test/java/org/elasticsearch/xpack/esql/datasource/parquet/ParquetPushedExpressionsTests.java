@@ -1905,6 +1905,48 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         );
     }
 
+    public void testTranslatedFilterStartsWithUpperBoundExactness() {
+        MessageType schema = Types.buildMessage()
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .named("schema");
+
+        // Plain ASCII prefix: upper bound differs only in the last byte -> stays exact.
+        ParquetPushedExpressions.TranslatedFilter ascii = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("abc"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(ascii.predicate());
+        assertTrue(ascii.allConjunctsExact());
+
+        // Bumping "¿" (C2 BF) yields C3 80 (changes first byte too) -> raw [C2 BF, C3 80) admits C2 FF.
+        ParquetPushedExpressions.TranslatedFilter invertedQuestion = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("\u00BF"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(invertedQuestion.predicate());
+        assertFalse(invertedQuestion.allConjunctsExact());
+
+        // Bumping "\x7F" yields C2 80 (length grows 1 -> 2) -> raw [7F, C2 80) admits 0x80.
+        ParquetPushedExpressions.TranslatedFilter del = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("\u007F"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(del.predicate());
+        assertFalse(del.allConjunctsExact());
+
+        // Trailing U+10FFFF leaves no single-byte bump (upper == null) -> non-exact.
+        ParquetPushedExpressions.TranslatedFilter maxCodePoint = new ParquetPushedExpressions(
+            List.of(
+                new StartsWith(
+                    Source.EMPTY,
+                    attr("s", DataType.KEYWORD),
+                    lit(new BytesRef(Character.toString(Character.MAX_CODE_POINT)), DataType.KEYWORD)
+                )
+            )
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(maxCodePoint.predicate());
+        assertFalse(maxCodePoint.allConjunctsExact());
+    }
+
     public void testTranslatedFilterExactnessRules() {
         MessageType schema = Types.buildMessage()
             .required(INT32)

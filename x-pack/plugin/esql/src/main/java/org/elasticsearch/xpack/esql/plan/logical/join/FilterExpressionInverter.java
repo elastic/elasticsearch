@@ -48,7 +48,7 @@ public final class FilterExpressionInverter {
     );
 
     private static final FilterExpressionInverter PRODUCTION = new FilterExpressionInverter(
-        List.of(DateTruncFilterInverter.INSTANCE, CastFilterInverter.INSTANCE)
+        List.of(DateTruncFilterInverter.INSTANCE, CastFilterInverter.INSTANCE, LinearScaleFilterInverter.INSTANCE)
     );
 
     private final List<Rule> rules;

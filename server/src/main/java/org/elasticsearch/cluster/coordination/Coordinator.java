@@ -1592,7 +1592,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             assert version >= 0 : "version: " + version;
         }
 
-        boolean isNewerThan(TermAndVersion other) {
+        public boolean isNewerThan(TermAndVersion other) {
             return term > other.term || (term == other.term && version > other.version);
         }
     }
@@ -2243,8 +2243,13 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         /// Called once the commit check passes, before any node is told to apply the state.
         private void onCommitted() {
             synchronized (mutex) {
-                // publications run one at a time, each newer than the last, so this never moves backwards
                 assert currentPublication.isPresent() && currentPublication.get() == this : currentPublication + " vs " + this;
+                // Each publication from this node is newer than its previous one (higher version in the same term, or a new term).
+                // Commits also complete in that order, for different reasons:
+                // - stateful: synchronous, so we can't get here out-of-order
+                // - stateless: commit check is async, but master is the only voter, so it has to apply previous state before the next one
+                assert publishedTermAndVersion().isNewerThan(lastCommittedAsMaster)
+                    : publishedTermAndVersion() + " vs " + lastCommittedAsMaster;
                 lastCommittedAsMaster = publishedTermAndVersion();
             }
         }

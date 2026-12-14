@@ -42,19 +42,12 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
-/// Transport action used to do a consistent cluster state read against the currently elected master.
+/// Returns a cluster state which, at some point between invocation and completion, was not older than the state applied, or being
+/// applied, on any node. Use before destructive actions that are only safe if no other node knows a newer state, e.g. deleting blobs
+/// of an index this node doesn't know about.
 ///
-/// This action relies on the blob store term lease to ensure that the reading node is still member of the cluster,
-/// waiting to re-join otherwise. Once the blob store term lease (term, node-left-generation) are aligned the action
-/// tries to read the last committed (term, version) from the latest known elected master. Knowing the elected master (term, version)
-/// the local waits until the locally applied cluster state is at least on the (term, version).
-///
-/// We read the master-committed rather than master-applied CS because this action aims to prevent a case where one node
-/// is applying or applied a CS, and another node is currently unaware of it and is attempting to ensure it doesn't perform an invalid
-/// action with stale information. E.g. deleting "dangling" objects in the object store, if master-applied CS was returned, a new CS
-/// could've been committed and sent out to one node which started uploading files, and another node with older CS spots those files,
-/// asks master whether the CS it has applied is newer, it isn't, therefore it considers those files as dangling and deletes them
-/// incorrectly.
+/// How: wait until the local `(term, node-left-generation)` matches the blob store lease, ask the master for the `(term, version)` it last
+/// committed, then wait until the local node has applied at least that.
 public final class TransportConsistentClusterStateReadAction extends TransportAction<
     TransportConsistentClusterStateReadAction.Request,
     TransportConsistentClusterStateReadAction.Response> {
@@ -150,6 +143,7 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
             listener.onFailure(new TaskCancelledException("Task was cancelled"));
             return;
         }
+        final var masterCommitted = new Coordinator.TermAndVersion(response.getTerm(), response.getVersion());
         ClusterStateObserver.waitForState(clusterService, threadPool.getThreadContext(), new ClusterStateObserver.Listener() {
             @Override
             public void onNewClusterState(ClusterState state) {
@@ -165,7 +159,11 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
             public void onTimeout(TimeValue timeout) {
                 listener.onFailure(new RuntimeException());
             }
-        }, state -> state.term() >= response.getTerm() && state.version() >= response.getVersion(), TimeValue.MAX_VALUE, logger);
+        },
+            state -> masterCommitted.isNewerThan(new Coordinator.TermAndVersion(state.term(), state.version())) == false,
+            TimeValue.MAX_VALUE,
+            logger
+        );
     }
 
     private void readMasterClusterStateTermAndVersion(

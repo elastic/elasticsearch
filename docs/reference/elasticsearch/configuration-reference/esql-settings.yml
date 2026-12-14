@@ -21,6 +21,21 @@ groups:
       }
       ```
     settings:
+      - setting: esql.query.allow_partial_results
+        id: esql-query-allow-partial-results
+        description: |
+          Sets whether an {{esql}} query returns partial results when some shards fail. When `true`, the query continues on the remaining shards and the response sets `is_partial` to `true`. When `false`, any such failure fails the query. A per-request `allow_partial_results` query parameter on the [{{esql}} query API]({{es-apis}}operation/operation-esql-query) overrides this default. This is a dynamic cluster setting.
+        datatype: boolean
+        type: dynamic
+        default: true
+        applies_to:
+          stack: ga 9.1
+          ech: ga
+          ece: ga
+          eck: ga
+          self: ga
+          serverless: unavailable
+
       - setting: esql.query.max_fillnull_fields
         id: esql-query-max-fillnull-fields
         description: |

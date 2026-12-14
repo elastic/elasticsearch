@@ -29,6 +29,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -38,7 +39,7 @@ import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.SampleProbability;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -105,12 +106,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -909,7 +908,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 // by literal sample probabilities. This is required for physical plan
                 // optimization. Since subplan execution is not done in the golden tests,
                 // manually replace the placeholders instead by a fixed value.
-                logicallyOptimized = ApproximationPlan.substituteSampleProbability(logicallyOptimized, SAMPLE_PROBABILITY);
+                logicallyOptimized = SampleProbability.substitute(logicallyOptimized, SAMPLE_PROBABILITY);
                 logicallyOptimized = substituteHashJoinBuildSides(logicallyOptimized);
                 var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, transportVersion));
                 PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(
@@ -1133,15 +1132,14 @@ public abstract class GoldenTestCase extends ESTestCase {
      * a result.
      */
     private static LogicalPlan substituteHashJoinBuildSides(LogicalPlan plan) {
-        Set<LocalRelation> results = Collections.newSetFromMap(new IdentityHashMap<>());
-        HashJoin.LogicalPlanTuple subPlans;
-        while ((subPlans = HashJoin.firstSubPlan(plan, results)) != null) {
-            LogicalPlan subPlan = subPlans.subPlan();
-            LocalRelation result = new LocalRelation(subPlan.source(), subPlan.output(), EmptyLocalSupplier.EMPTY);
-            results.add(result);
-            plan = HashJoin.newMainPlan(plan, subPlans, result);
-        }
-        return plan;
+        LogicalPlan substituted = plan.transformUp(
+            HashJoin.class,
+            join -> join.right() instanceof LocalRelation
+                ? join
+                : join.withSubPlanResult(new LocalRelation(join.right().source(), join.right().output(), EmptyLocalSupplier.EMPTY), null)
+        );
+        substituted.setOptimized();
+        return substituted;
     }
 
     private static Test.TestResult createNewOutput(Path output, QueryPlan<?> plan) throws IOException {
@@ -1187,11 +1185,13 @@ public abstract class GoldenTestCase extends ESTestCase {
     }
 
     /**
-     * Rewrites seeds of random sampling queries to a fixed seed of 42.
+     * Rewrites seeds of random sampling queries, sampled time-series aggregates, and time series sampling to a fixed seed of 42.
      * The seed generated during plan building can vary between runs, so this is needed to keep golden output deterministic.
      */
     private static String normalizeRandomSeeds(String line) {
-        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142");
+        return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+((?:,true)?])$", "$142$2");
     }
 
     /**
@@ -1437,11 +1437,15 @@ public abstract class GoldenTestCase extends ESTestCase {
                 }
             } else {
                 for (String index : indexName.split(",")) {
-                    var dataset = CSV_DATASET.get(index);
+                    // A remote index, such as remote:languages, reads its index's dataset, see remoteClusterIndices. The local and
+                    // the remote copy of an index, as in employees,remote:employees, share it.
+                    var dataset = CSV_DATASET.get(RemoteClusterAware.splitIndexName(index).indexExpression());
                     if (dataset == null) {
                         throw new IllegalArgumentException("unknown CSV dataset for table [" + index + "]");
                     }
-                    datasets.add(dataset);
+                    if (datasets.contains(dataset) == false) {
+                        datasets.add(dataset);
+                    }
                 }
             }
             if (datasets.isEmpty() == false) {
@@ -1495,7 +1499,27 @@ public abstract class GoldenTestCase extends ESTestCase {
             .map(ds -> new MappingPerIndex(ds.indexName(), createMappingForIndex(ds)))
             .toList();
         var mergedMappings = mergeMappings(mappings, trackUnmappedFieldIndices);
-        return IndexResolution.valid(new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, Map.of(), Map.of()));
+        Map<String, List<String>> clusterIndices = remoteClusterIndices(datasets.indexPattern());
+        return IndexResolution.valid(
+            new EsIndex(datasets.indexPattern(), mergedMappings.mapping, indexModes, clusterIndices, clusterIndices)
+        );
+    }
+
+    /**
+     * The indices of {@code indexPattern} keyed by their cluster, when it names a remote cluster, as in {@code remote:languages}. The
+     * remote index has the data of the local dataset of the same name, so a test can read it from a remote cluster. Empty when every
+     * index is local.
+     */
+    private static Map<String, List<String>> remoteClusterIndices(String indexPattern) {
+        Map<String, List<String>> clusterIndices = new TreeMap<>();
+        boolean remote = false;
+        for (String index : indexPattern.split(",")) {
+            RemoteClusterAware.QualifiedIndexExpression qualified = RemoteClusterAware.splitIndexName(index.strip());
+            remote |= qualified.clusterAlias() != null;
+            clusterIndices.computeIfAbsent(qualified.getClusterGroupingKey(), cluster -> new ArrayList<>())
+                .add(qualified.indexExpression());
+        }
+        return remote ? clusterIndices : Map.of();
     }
 
     private static IndexResolution singleIndex(IndexResolution resolution) {

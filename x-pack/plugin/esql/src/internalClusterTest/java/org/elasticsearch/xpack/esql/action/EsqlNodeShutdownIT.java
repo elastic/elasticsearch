@@ -13,12 +13,17 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.http.HttpServerTransport;
 import org.elasticsearch.node.ShutdownPrepareService;
+import org.elasticsearch.node.internal.TerminationHandler;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -35,6 +40,8 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 
 import java.util.ArrayList;
@@ -57,6 +64,10 @@ import static org.hamcrest.Matchers.instanceOf;
  * <p>
  * The query is started on one node, acting as coordinator, against an index allocated on a separate data-only node. The data node
  * work is paused on the {@code pause_me} runtime field while the data node prepares for shutdown.
+ * <p>
+ * The nodes of an internal cluster have no termination handler, so their shutdown takes the stateful path and never drains. The drain
+ * tests build their own {@link ShutdownPrepareService} with a handler that reports {@link TerminationHandler.Outcome#READY}, see
+ * {@link #shutdownServiceWithReadyHandler}.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
 public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
@@ -152,13 +163,115 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
     }
 
     /**
+     * An open admitted before the cutoff holds the drain back, and the data node request that follows it after the cutoff still runs on
+     * this node. The reply to the open is held until admission is closed, so the coordinator only sends the data node request then.
+     */
+    public void testDrainWaitsForExchangeAdmittedBeforeCutoff() throws Exception {
+        // the sink exists and the exchange is recorded as admitted once the reply is ready
+        CountDownLatch openAdmitted = new CountDownLatch(1);
+        SubscribableListener<Void> releaseOpenReply = new SubscribableListener<>();
+        EsqlUnclaimedExchangeSinkIT.holdReplies(
+            List.of(MockTransportService.getInstance(dataNode)),
+            ExchangeService.OPEN_EXCHANGE_ACTION_NAME,
+            openAdmitted,
+            releaseOpenReply
+        );
+        try {
+            ActionFuture<EsqlQueryResponse> query = startQuery();
+            safeAwait(openAdmitted);
+
+            PlainActionFuture<Void> shutdown = prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode);
+            ExchangeService exchangeService = internalCluster().getInstance(ExchangeService.class, dataNode);
+            assertBusy(() -> assertTrue(exchangeService.isAdmissionClosed()));
+            // the admitted exchange has not finished, so neither can the drain
+            expectThrows(TimeoutException.class, () -> shutdown.get(1, TimeUnit.SECONDS));
+
+            releaseOpenReply.onResponse(null);
+            // the data node request arrives after the cutoff and runs here, paused on the script
+            awaitDataNodeTask();
+            expectThrows(TimeoutException.class, () -> shutdown.get(1, TimeUnit.SECONDS));
+
+            scriptPermits.release(numberOfDocs());
+            assertQueryResult(query);
+            safeGet(shutdown);
+            assertTrue(exchangeService.isEmpty());
+        } finally {
+            releaseOpenReply.onResponse(null);
+        }
+    }
+
+    /**
+     * With {@code esql.shutdown.admission_gate.enabled} turned off on the running cluster, a node that shuts down keeps admitting
+     * exchanges and does not wait for those it admitted: its shutdown is prepared while an open is held, and a query that comes
+     * afterwards still opens its exchange there.
+     */
+    public void testKillSwitchKeepsAdmissionOpen() throws Exception {
+        updateClusterSettings(Settings.builder().put(EsqlPlugin.SHUTDOWN_ADMISSION_GATE_ENABLED.getKey(), false));
+        SubscribableListener<Void> releaseOpenReply = new SubscribableListener<>();
+        try {
+            ExchangeService exchangeService = internalCluster().getInstance(ExchangeService.class, dataNode);
+            CountDownLatch openAdmitted = new CountDownLatch(1);
+            EsqlUnclaimedExchangeSinkIT.holdReplies(
+                List.of(MockTransportService.getInstance(dataNode)),
+                ExchangeService.OPEN_EXCHANGE_ACTION_NAME,
+                openAdmitted,
+                releaseOpenReply
+            );
+
+            ActionFuture<EsqlQueryResponse> query = startQuery();
+            safeAwait(openAdmitted);
+
+            // with the gate, the exchange admitted above would hold this back, see testDrainWaitsForExchangeAdmittedBeforeCutoff
+            safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode));
+            assertFalse(exchangeService.isAdmissionClosed());
+            assertFalse("the exchange was not waited for", exchangeService.isEmpty());
+
+            releaseOpenReply.onResponse(null);
+            scriptPermits.release(numberOfDocs());
+            assertQueryResult(query);
+
+            AtomicInteger opensAfterShutdown = countOpens(dataNode);
+            scriptPermits.release(numberOfDocs());
+            assertQueryResult(client(coordinator).execute(EsqlQueryAction.INSTANCE, EsqlQueryRequest.syncEsqlQueryRequest(QUERY)));
+            assertThat(opensAfterShutdown.get(), equalTo(1));
+            assertFalse(exchangeService.isAdmissionClosed());
+        } finally {
+            releaseOpenReply.onResponse(null);
+            updateClusterSettings(Settings.builder().putNull(EsqlPlugin.SHUTDOWN_ADMISSION_GATE_ENABLED.getKey()));
+        }
+    }
+
+    /**
+     * A node that stopped admitting exchanges refuses the open of a query whose coordinator still targets it. The coordinator resolves
+     * the shard again, leaves that node out, and gets the result from the node the shard moved to. The query runs without resolution
+     * attempts, so only a refusal, which is not charged against them, can get it there.
+     */
+    public void testRefusedOpenIsRetriedOnTheNodeTheShardMovedTo() throws Exception {
+        assertOpenRetriedOnTheNodeTheShardMovedTo(true);
+    }
+
+    /**
      * The coordinator cannot reach the node a shard is leaving any more. Its open to that node is held until the shard has moved to a
      * new node, so the coordinator still targets the data node, and then fails as if the node could not be reached. The coordinator
      * resolves the shard again and gets the result from the node the shard moved to.
      */
     public void testOpenToUnreachableNodeIsRetriedOnTheNodeTheShardMovedTo() throws Exception {
+        assertOpenRetriedOnTheNodeTheShardMovedTo(false);
+    }
+
+    /**
+     * Holds the coordinator's open to the data node until the shard has moved to a new node, so the coordinator still targets the data
+     * node, then lets the data node, whose admission is closed by then, refuse the open, or fails it as if the node could not be
+     * reached.
+     */
+    private void assertOpenRetriedOnTheNodeTheShardMovedTo(boolean refuse) throws Exception {
         String replacement = internalCluster().startDataOnlyNode();
         ExchangeService dataNodeExchanges = internalCluster().getInstance(ExchangeService.class, dataNode);
+        if (refuse) {
+            // nothing is admitted yet, so the drain completes right away and the node stays up with admission closed
+            safeGet(prepareForShutdownAsync(shutdownServiceWithReadyHandler(dataNode), dataNode));
+            assertTrue(dataNodeExchanges.isAdmissionClosed());
+        }
         AtomicInteger opensOnDataNode = countOpens(dataNode);
         AtomicInteger opensOnReplacement = countOpens(replacement);
         AtomicInteger dataRequestsOnDataNode = countRequests(dataNode, ComputeService.DATA_ACTION_NAME);
@@ -172,13 +285,19 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                     if (action.equals(ExchangeService.OPEN_EXCHANGE_ACTION_NAME)) {
                         openSent.countDown();
                         safeAwait(shardMoved, HELD_SEND_TIMEOUT);
-                        throw new NodeNotConnectedException(connection.getNode(), "simulated");
+                        if (refuse == false) {
+                            throw new NodeNotConnectedException(connection.getNode(), "simulated");
+                        }
                     }
                     connection.sendRequest(requestId, action, request, options);
                 }
             );
 
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(randomBoolean());
+        if (refuse) {
+            request.acceptedPragmaRisks(true)
+                .pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS.getKey(), 0).build()));
+        }
         scriptPermits.drainPermits();
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
@@ -199,10 +318,10 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
             assertFalse(response.isPartial());
             assertThat(getValuesList(response), equalTo(List.of(List.of((long) numberOfDocs()))));
         }
-        assertThat(opensOnDataNode.get(), equalTo(0));
+        assertThat(opensOnDataNode.get(), equalTo(refuse ? 1 : 0));
         assertThat(opensOnReplacement.get(), equalTo(1));
         assertThat("no data node request reaches the node the shard left", dataRequestsOnDataNode.get(), equalTo(0));
-        assertTrue("an open that was not sent leaves no sink", dataNodeExchanges.isEmpty());
+        assertTrue("an open that was refused or not sent leaves no sink", dataNodeExchanges.isEmpty());
     }
 
     /**
@@ -535,8 +654,33 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         );
     }
 
+    /**
+     * A shutdown service for the node like the one it is built with, but with a termination handler that confirms the node is safe to
+     * shut down, so the plugin drains run. A node only gets a termination handler from a service provider, and one on the test
+     * classpath would be found through every plugin of every node of this source set.
+     */
+    static ShutdownPrepareService shutdownServiceWithReadyHandler(String nodeName) {
+        List<ShutdownAwarePlugin> plugins = internalCluster().getInstance(PluginsService.class, nodeName)
+            .filterPlugins(ShutdownAwarePlugin.class)
+            .toList();
+        return new ShutdownPrepareService(
+            internalCluster().getInstance(ClusterService.class, nodeName).getSettings(),
+            internalCluster().getInstance(HttpServerTransport.class, nodeName),
+            internalCluster().getInstance(TransportService.class, nodeName),
+            () -> TerminationHandler.Outcome.READY,
+            plugins.stream().flatMap(p -> p.getActionsToAwaitOnShutdown().stream()).toList(),
+            plugins.stream().map(p -> new ShutdownPrepareService.PluginDrain(p.getClass().getName(), p::startDrainOnShutdown)).toList()
+        );
+    }
+
     private PlainActionFuture<Void> prepareForShutdownAsync(String nodeName) {
-        var shutdownPrepareService = internalCluster().getInstance(ShutdownPrepareService.class, nodeName);
+        return prepareForShutdownAsync(internalCluster().getInstance(ShutdownPrepareService.class, nodeName), nodeName);
+    }
+
+    /**
+     * Prepares the node for shutdown through the given service, on a thread of its own, since that blocks until the node is ready.
+     */
+    static PlainActionFuture<Void> prepareForShutdownAsync(ShutdownPrepareService shutdownPrepareService, String nodeName) {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
         new Thread(() -> {
             try {

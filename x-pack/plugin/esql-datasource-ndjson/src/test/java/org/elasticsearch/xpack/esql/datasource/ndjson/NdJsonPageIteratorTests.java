@@ -35,14 +35,11 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinator;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -74,6 +71,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 public class NdJsonPageIteratorTests extends ESTestCase {
 
@@ -236,30 +235,30 @@ public class NdJsonPageIteratorTests extends ESTestCase {
      */
     public void testFlatDottedColumnsFromEmployeesFixtureShape() throws IOException {
         String ndjson = """
-            {
-                "birth_date":"1953-09-02T00:00:00Z",
-                "emp_no":10001,
-                "first_name":"Georgi",
-                "gender":"M",
-                "hire_date":"1986-06-26T00:00:00Z",
-                "languages":2,
-                "languages.long":2,
-                "languages.short":2,
-                "languages.byte":2,
-                "last_name":"Facello",
-                "salary":57305,
-                "height":2.03,
-                "height.float":2.03,
-                "height.scaled_float":2.03,
-                "height.half_float":2.03,
-                "still_hired":true,
-                "avg_worked_seconds":268728049,
-                "job_positions":["Senior Python Developer","Accountant"],
-                "is_rehired":[false,true],
-                "salary_change":[1.19],
-                "salary_change.int":[1],
-                "salary_change.long":[1],
-                "salary_change.keyword":["1.19"]
+            {\
+            "birth_date":"1953-09-02T00:00:00Z",\
+            "emp_no":10001,\
+            "first_name":"Georgi",\
+            "gender":"M",\
+            "hire_date":"1986-06-26T00:00:00Z",\
+            "languages":2,\
+            "languages.long":2,\
+            "languages.short":2,\
+            "languages.byte":2,\
+            "last_name":"Facello",\
+            "salary":57305,\
+            "height":2.03,\
+            "height.float":2.03,\
+            "height.scaled_float":2.03,\
+            "height.half_float":2.03,\
+            "still_hired":true,\
+            "avg_worked_seconds":268728049,\
+            "job_positions":["Senior Python Developer","Accountant"],\
+            "is_rehired":[false,true],\
+            "salary_change":[1.19],\
+            "salary_change.int":[1],\
+            "salary_change.long":[1],\
+            "salary_change.keyword":["1.19"]\
             }""";
         var object = new BytesStorageObject("memory://employees-qa.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
@@ -1222,10 +1221,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///nums.ndjson", ok.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "m", DataType.LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("n", DataType.LONG, false), datasetColumn("m", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1248,7 +1244,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
         String fraction = "{\"m\": \"1.9\"}\n";
         var bad = new BytesStorageObject("file:///frac.ndjson", fraction.getBytes(StandardCharsets.UTF_8));
-        List<Attribute> mOnly = List.of(new ReferenceAttribute(Source.EMPTY, null, "m", DataType.LONG));
+        List<DatasetField> mOnly = List.of(datasetColumn("m", DataType.LONG, false));
         expectThrows(Exception.class, () -> {
             try (
                 var iterator = reader.read(
@@ -1274,7 +1270,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"n\": \"notanumber\"}\n";
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<DatasetField> schema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1311,7 +1307,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<DatasetField> schema = List.of(datasetColumn("n", DataType.LONG, false));
         ErrorPolicy nullField = new ErrorPolicy(ErrorPolicy.Mode.NULL_FIELD, 100, 0.0, false);
         try (
             var iterator = reader.read(
@@ -1339,7 +1335,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///nf.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "d", DataType.DOUBLE));
+        List<DatasetField> schema = List.of(datasetColumn("d", DataType.DOUBLE, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1366,7 +1362,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"ts\": 20260101}\n";
         var object = new BytesStorageObject("file:///dt.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory).withDeclaredDateFormats(Map.of("ts", "yyyyMMdd"));
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "ts", DataType.DATETIME));
+        List<DatasetField> schema = List.of(datasetColumn("ts", DataType.DATETIME, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1419,7 +1415,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"n\": true}\n";
         var object = new BytesStorageObject("file:///xkind.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<DatasetField> schema = List.of(datasetColumn("n", DataType.LONG, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1452,7 +1448,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///bad.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG));
+        List<DatasetField> schema = List.of(datasetColumn("n", DataType.LONG, false));
         ErrorPolicy skipRow = new ErrorPolicy(10, true);
         try (
             var iterator = reader.read(
@@ -1483,7 +1479,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///arr.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "vals", DataType.LONG));
+        List<DatasetField> schema = List.of(datasetColumn("vals", DataType.LONG, false));
         ErrorPolicy skipRow = new ErrorPolicy(10, true);
         try (
             var iterator = reader.read(
@@ -1514,10 +1510,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///flat-shape.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "event", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "user", DataType.KEYWORD)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("event", DataType.LONG, false), datasetColumn("user", DataType.KEYWORD, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1552,7 +1545,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("memory://shadowed-flat.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(List.of("a", "a.b"), names(schema));
         try (var iterator = reader.read(object, FormatReadContext.builder().batchSize(100).errorPolicy(ErrorPolicy.STRICT).build())) {
             Page page = iterator.next();
@@ -1564,8 +1557,8 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
     }
 
-    private static List<String> names(List<Attribute> schema) {
-        return schema.stream().map(Attribute::name).toList();
+    private static List<String> names(List<DatasetField> schema) {
+        return schema.stream().map(DatasetField::name).toList();
     }
 
     public void testSkipRowChargesErrorBudgetOncePerRecordNotPerField() throws IOException {
@@ -1580,10 +1573,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("file:///budget.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG),
-            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.LONG)
-        );
+        List<DatasetField> schema = List.of(datasetColumn("a", DataType.LONG, false), datasetColumn("b", DataType.LONG, false));
         ErrorPolicy skipRowBudgetOne = new ErrorPolicy(1, true); // max_errors=1, skip_row
         try (
             var iterator = reader.read(
@@ -1671,7 +1661,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         String ndjson = "{\"t\": \"hello\"}\n";
         var object = new BytesStorageObject("file:///text.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "t", DataType.TEXT));
+        List<DatasetField> schema = List.of(datasetColumn("t", DataType.TEXT, false));
         try (
             var iterator = reader.read(
                 object,
@@ -1692,7 +1682,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
     public void testDeclaredIpColumnReadsValidIpAndBadFailsUnderStrict() throws IOException {
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, null, "addr", DataType.IP));
+        List<DatasetField> schema = List.of(datasetColumn("addr", DataType.IP, false));
 
         // A valid IP string parses to the encoded InetAddressPoint form (matching CsvFormatReader.tryParseIp).
         String good = "{\"addr\": \"192.168.1.1\"}\n";
@@ -1906,7 +1896,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("memory://scalar-then-object-flat.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(List.of("user", "user.id", "user.tier"), userFamily(schema));
         try (var iterator = reader.read(object, FormatReadContext.builder().batchSize(100).build())) {
             assertTrue(iterator.hasNext());
@@ -1937,7 +1927,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("memory://object-then-scalar-flat.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
+        List<DatasetField> schema = reader.metadata(object).schema();
         assertEquals(List.of("user", "user.id", "user.tier"), userFamily(schema));
         try (var iterator = reader.read(object, FormatReadContext.builder().batchSize(100).build())) {
             assertTrue(iterator.hasNext());
@@ -1971,8 +1961,8 @@ public class NdJsonPageIteratorTests extends ESTestCase {
             """;
         var object = new BytesStorageObject("memory://flatten.ndjson", ndjson.getBytes(StandardCharsets.UTF_8));
         var reader = new NdJsonFormatReader(null, blockFactory);
-        List<Attribute> schema = reader.metadata(object).schema();
-        assertEquals(List.of("a.b", "id"), schema.stream().map(Attribute::name).toList());
+        List<DatasetField> schema = reader.metadata(object).schema();
+        assertEquals(List.of("a.b", "id"), schema.stream().map(DatasetField::name).toList());
         try (var iterator = reader.read(object, FormatReadContext.builder().batchSize(100).build())) {
             assertTrue(iterator.hasNext());
             Page page = iterator.next();
@@ -2009,8 +1999,8 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /** The {@code user} family of a schema: the bare name plus every dotted descendant, in schema order. */
-    private static List<String> userFamily(List<Attribute> schema) {
-        return schema.stream().map(Attribute::name).filter(n -> n.equals("user") || n.startsWith("user.")).toList();
+    private static List<String> userFamily(List<DatasetField> schema) {
+        return schema.stream().map(DatasetField::name).filter(n -> n.equals("user") || n.startsWith("user.")).toList();
     }
 
     /**
@@ -2042,7 +2032,7 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
     }
 
-    private static int indexOf(List<Attribute> schema, String name) {
+    private static int indexOf(List<DatasetField> schema, String name) {
         for (int i = 0; i < schema.size(); i++) {
             if (schema.get(i).name().equals(name)) {
                 return i;
@@ -2749,9 +2739,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
         }
     }
 
-    private static void assertSchema(List<Attribute> attributes, String expected) {
+    private static void assertSchema(List<DatasetField> attributes, String expected) {
         var str = attributes.stream()
-            .map(a -> a.name() + ":" + a.dataType().toString() + (a.nullable() == Nullability.TRUE ? "?" : ""))
+            .map(a -> a.name() + ":" + a.dataType().toString() + (a.nullable() ? "?" : ""))
             .collect(Collectors.joining(", "));
 
         assertEquals(expected, str);
@@ -3183,7 +3173,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3241,7 +3233,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(payload, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, payload.length - pos));
+                return new ByteArrayInputStream(payload, Math.min(pos, payload.length), n);
             }
 
             @Override
@@ -3584,12 +3578,11 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /**
-     * Issue 965 feedback (streaming cap gap, lenient): on the streaming/fallback path a lenient oversized
-     * record has no cheap resumption point, so the read truncates at it (matching the segmentator) rather than
-     * dropping-and-continuing as the buffered byte-array path does. Rows before the oversized record are
-     * emitted; rows after it are not; a partial-results warning is surfaced.
+     * On the streaming/fallback path a lenient oversized record that fits the chunk buffer is whole in memory, so
+     * it is dropped and the read continues, as on the byte-array path. The rows around it are emitted and no
+     * partial-results warning is raised.
      */
-    public void testStreamingFallbackLenientModeTruncatesAtOversizedRecord() throws IOException {
+    public void testStreamingFallbackLenientModeDropsOversizedRecordAndContinues() throws IOException {
         int maxRecordBytes = 16;
         String data = "{\"id\":1}\n" + "{\"id\":2,\"text\":\"" + "x".repeat(maxRecordBytes) + "\"}\n" + "{\"id\":3}\n";
         byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
@@ -3607,13 +3600,13 @@ public class NdJsonPageIteratorTests extends ESTestCase {
                 page.releaseBlocks();
             }
         }
-        assertThat("truncate stops at the oversized record: only the leading row is emitted", total, Matchers.equalTo(1L));
-
+        assertThat("the oversized record is dropped, the rows around it are emitted", total, Matchers.equalTo(2L));
         List<String> warnings = drainWarnings();
-        assertThat("a partial-results warning must be surfaced", warnings, Matchers.not(Matchers.empty()));
-        // The warning names the limit, not the byte offset; NdJsonPageDecoderMaxRecordSizeTests pins the offset
-        // through NdJsonPageDecoder.truncatedAtByte().
-        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"));
+        assertThat(warnings, Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; skipped"));
+        assertThat(
+            warnings,
+            Matchers.not(Matchers.hasItem("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial"))
+        );
     }
 
     /**
@@ -3666,7 +3659,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                return new ByteArrayInputStream(bytes, (int) position, (int) length);
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
             }
 
             @Override
@@ -3893,7 +3888,9 @@ public class NdJsonPageIteratorTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long len) {
-                throw new UnsupportedOperationException();
+                int pos = (int) position;
+                int n = (int) Math.min(len, Math.max(0, data.length - pos));
+                return new ByteArrayInputStream(data, Math.min(pos, data.length), n);
             }
 
             @Override

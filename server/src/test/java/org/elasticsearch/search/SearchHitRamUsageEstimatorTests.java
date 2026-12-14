@@ -15,6 +15,7 @@ import org.apache.lucene.search.TotalHits.Relation;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.document.DocumentField;
 import org.elasticsearch.search.fetch.subphase.highlight.HighlightField;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.Text;
@@ -22,6 +23,7 @@ import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -192,6 +194,29 @@ public class SearchHitRamUsageEstimatorTests extends ESTestCase {
         try {
             long sources = hit.rawSourceLength() + firstLevel.rawSourceLength() + secondLevel.rawSourceLength();
             assertEquals(sources, SearchHitRamUsageEstimator.estimate(hit) - SearchHitRamUsageEstimator.estimateWithoutSources(hit));
+        } finally {
+            hit.decRef();
+        }
+    }
+
+    public void testEstimateNotChargedByFetchLeavesOutWhatTheFetchChargesAtEveryLevel() {
+        SearchHit inner = new SearchHit(1, "inner");
+        inner.sourceRef(new BytesArray(randomAlphaOfLength(between(1, 1000))));
+        inner.setDocumentField(new DocumentField("tag", List.of(randomAlphaOfLength(between(1, 100)))));
+        SearchHit hit = new SearchHit(0, "outer");
+        hit.sourceRef(new BytesArray(randomAlphaOfLength(between(1, 1000))));
+        hit.setDocumentField(new DocumentField("tag", List.of(randomAlphaOfLength(between(1, 100)))));
+        hit.highlightFields(Map.of("body", new HighlightField("body", new Text[] { new Text(randomAlphaOfLength(between(1, 100))) })));
+        hit.sortValues(new Object[] { randomLong() }, new DocValueFormat[] { DocValueFormat.RAW });
+        hit.setInnerHits(Map.of("inner", new SearchHits(new SearchHit[] { inner }, new TotalHits(1, Relation.EQUAL_TO), 1f)));
+        try {
+            // What FetchPhase charges for each hit, including the inner one that the nested fetch charged.
+            long chargedByFetch = hit.rawSourceLength() + SearchHitRamUsageEstimator.estimateSubPhaseOutput(hit) + inner.rawSourceLength()
+                + SearchHitRamUsageEstimator.estimateSubPhaseOutput(inner);
+            long notCharged = SearchHitRamUsageEstimator.estimateNotChargedByFetch(hit);
+            assertEquals(SearchHitRamUsageEstimator.estimate(hit), chargedByFetch + notCharged);
+            // Every hit costs at least this, whatever the fetch charged for it.
+            assertThat(notCharged, greaterThanOrEqualTo(2 * SearchHitRamUsageEstimator.BASE_BYTES));
         } finally {
             hit.decRef();
         }

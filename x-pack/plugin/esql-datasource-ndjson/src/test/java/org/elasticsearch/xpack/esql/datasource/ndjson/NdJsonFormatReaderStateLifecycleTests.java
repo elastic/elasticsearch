@@ -12,8 +12,6 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -25,6 +23,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * The lifecycle gate over {@link NdJsonFormatReader}'s mutable state. Counters are now passed via
@@ -246,7 +246,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
     private static Object[] sampleArgsFor(String wither) {
         return switch (wither) {
             case "withConfig", "withConfigTrackingConsumedKeys" -> new Object[] { Map.of("schema_sample_size", 64) };
-            case "withSchema" -> new Object[] { List.of(new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG)) };
+            case "withSchema" -> new Object[] { List.of(datasetColumn("a", DataType.LONG, false)) };
             case "withDeclaredDateFormats" -> new Object[] { Map.of("b", "yyyy-MM-dd") };
             case "withReadConfig" -> new Object[] { "0123456789abcdef0123456789abcdef" };
             case "withBlockFactory" -> new Object[] {

@@ -21,6 +21,7 @@ import org.elasticsearch.common.lucene.store.BytesReferenceIndexInput;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Streams;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -79,7 +80,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                     randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
                 );
                 for (StatelessCommitRef statelessCommitRef : indexCommits) {
-                    assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                    assertTrue(
+                        virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                    );
                 }
                 virtualBatchedCompoundCommit.freeze();
 
@@ -156,7 +159,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
 
-            assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+            assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
 
             virtualBatchedCompoundCommit.freeze();
 
@@ -230,7 +233,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             assertThat(closedCommitRefGenerations, is(empty()));
@@ -267,7 +270,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             virtualBatchedCompoundCommit.freeze();
 
@@ -376,7 +379,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             if (randomBoolean()) {
                 StatelessCommitRef firstCommit = commits.get(0);
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(firstCommit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(firstCommit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 commits.remove(0);
             }
 
@@ -385,7 +388,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 try {
                     for (StatelessCommitRef statelessCommitRef : commits) {
                         appendBlock.acquire(); // wait on the slow validator thread to reach the point that it calls getBytesByRange
-                        assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                        assertTrue(
+                            virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                        );
                     }
                 } catch (Exception e) {
                     assert false : "Unexpected exception: " + e.getMessage();
@@ -471,7 +476,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             try (BytesStreamOutput output = new BytesStreamOutput()) {
@@ -486,7 +491,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             }
 
             final StatelessCommitRef newCommitRef = fakeNode.generateIndexCommits(1).get(0);
-            assertFalse(virtualBatchedCompoundCommit.appendCommit(newCommitRef, randomBoolean(), null));
+            assertFalse(virtualBatchedCompoundCommit.appendCommit(newCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
         }
     }
 
@@ -613,7 +618,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
         );
         for (StatelessCommitRef commit : commits) {
-            assertTrue(vbcc.appendCommit(commit, randomBoolean(), null));
+            assertTrue(vbcc.appendCommit(commit, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
         }
         return vbcc;
     }
@@ -652,7 +657,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             );
 
             for (StatelessCommitRef commit : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, true, null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(commit, true, LuceneSegmentsMetadata.EMPTY));
             }
 
             var batchedCompoundCommitBlobs = new HashMap<String, BytesReference>();
@@ -735,7 +740,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : commits) {
-                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             virtualBatchedCompoundCommit.freeze();
 
@@ -810,7 +815,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (StatelessCommitRef statelessCommitRef : noDeletionsCommits) {
-                assertTrue(noDeletionsVbcc.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(noDeletionsVbcc.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             // Since there are no deletions and therefore no generational files, the sizes match.
@@ -837,7 +842,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (int i = 0; i < intoNewVbcc; i++) {
-                assertTrue(intermediaryVbcc.appendCommit(commitsWithDeletions.get(i), randomBoolean(), null));
+                assertTrue(intermediaryVbcc.appendCommit(commitsWithDeletions.get(i), randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             // Since there are no deletions and therefore no generational files, the sizes match.
@@ -855,7 +860,9 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
             );
             for (int i = intoNewVbcc; i < commitsWithDeletions.size(); i++) {
-                assertTrue(vbccWithCopiedGenerationalFiles.appendCommit(commitsWithDeletions.get(i), randomBoolean(), null));
+                assertTrue(
+                    vbccWithCopiedGenerationalFiles.appendCommit(commitsWithDeletions.get(i), randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                );
             }
 
             // We don't always generate deletes so they can be equal.

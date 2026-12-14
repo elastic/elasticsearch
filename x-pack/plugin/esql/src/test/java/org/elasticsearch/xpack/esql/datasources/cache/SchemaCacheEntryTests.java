@@ -8,13 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -27,10 +23,12 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+
 public class SchemaCacheEntryTests extends ESTestCase {
 
     public void testFromSourceMetadataPreservesIdentityFields() {
-        List<Attribute> schema = List.of(attr("id", DataType.INTEGER), attr("name", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attr("id", DataType.INTEGER), attr("name", DataType.KEYWORD));
         SourceMetadata meta = meta(schema, "parquet", "s3://bucket/file.parquet", Map.of("k", "v"), Map.of("c", "d"), null);
 
         SchemaCacheEntry entry = SchemaCacheEntry.from(meta);
@@ -38,7 +36,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals("parquet", entry.sourceType());
         assertEquals("s3://bucket/file.parquet", entry.location());
         assertEquals(Map.of("c", "d"), entry.connectorConfig());
-        List<Attribute> rebuilt = entry.toAttributes();
+        List<DatasetField> rebuilt = entry.toAttributes();
         assertEquals(2, rebuilt.size());
         assertEquals("id", rebuilt.get(0).name());
         assertEquals(DataType.INTEGER, rebuilt.get(0).dataType());
@@ -141,37 +139,43 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(Long.valueOf(40), SourceStatisticsSerializer.extractColumnSizeBytes(entry.safeMetadata(), "id"));
     }
 
-    public void testToAttributesReturnsFreshNameIdsOnEachCall() {
-        SchemaCacheEntry entry = SchemaCacheEntry.from(meta(List.of(attr("a", DataType.INTEGER)), "p", "x", Map.of(), Map.of(), null));
-
-        List<Attribute> first = entry.toAttributes();
-        List<Attribute> second = entry.toAttributes();
-
-        // Fresh ReferenceAttribute instances every call (avoids NameId sharing across queries —
-        // the load-bearing reason SchemaCacheEntry stores raw arrays, not List<Attribute>).
-        assertNotSame(first.get(0), second.get(0));
-        NameId firstId = first.get(0).id();
-        NameId secondId = second.get(0).id();
-        assertNotEquals(firstId, secondId);
-    }
-
-    public void testToAttributesPreservesNullabilityAndSyntheticFlags() {
+    public void testColumns() {
         SchemaCacheEntry entry = SchemaCacheEntry.from(
-            List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "n", DataType.LONG, Nullability.TRUE, null, false),
-                new ReferenceAttribute(Source.EMPTY, null, "s", DataType.KEYWORD, Nullability.FALSE, null, true)
-            ),
+            List.of(datasetColumn("n", DataType.LONG, true), datasetColumn("s", DataType.KEYWORD, false)),
             "parquet",
             "p",
             Map.of(),
             Map.of()
         );
 
-        List<Attribute> rebuilt = entry.toAttributes();
-        assertEquals(Nullability.TRUE, rebuilt.get(0).nullable());
-        assertFalse(rebuilt.get(0).synthetic());
-        assertEquals(Nullability.FALSE, rebuilt.get(1).nullable());
-        assertTrue(rebuilt.get(1).synthetic());
+        assertEquals(List.of(datasetColumn("n", DataType.LONG, true), datasetColumn("s", DataType.KEYWORD, false)), entry.toAttributes());
+    }
+
+    /** A column costs its name, a type reference and one byte of nullability. */
+    public void testEstimatedBytesPerColumn() {
+        SchemaCacheEntry one = new SchemaCacheEntry(
+            new String[] { "a" },
+            new DataType[] { DataType.LONG },
+            new boolean[] { true },
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of(),
+            List.of(),
+            List.of()
+        );
+        SchemaCacheEntry two = new SchemaCacheEntry(
+            new String[] { "a", "b" },
+            new DataType[] { DataType.LONG, DataType.KEYWORD },
+            new boolean[] { true, false },
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of(),
+            List.of(),
+            List.of()
+        );
+        assertEquals(SchemaCacheEntry.estimatedStringBytes("b") + Long.BYTES + 1, two.estimatedBytes() - one.estimatedBytes());
     }
 
     public void testFromPrimitivesRejectsMismatchedColumnArrays() {
@@ -181,8 +185,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
             () -> new SchemaCacheEntry(
                 new String[] { "a", "b" },
                 new DataType[] { DataType.INTEGER },
-                new Nullability[] { Nullability.TRUE },
-                new boolean[] { false },
+                new boolean[] { true },
                 "parquet",
                 "p",
                 Map.of(),
@@ -231,12 +234,12 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertTrue("estimatedBytes must grow with column count", large.estimatedBytes() > small.estimatedBytes());
     }
 
-    private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, null, null, false);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     private static SourceMetadata meta(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         Map<String, Object> sourceMetadata,
@@ -245,7 +248,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
     ) {
         return new SourceMetadata() {
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

@@ -321,6 +321,29 @@ errors:long | service:keyword
 ;
 
 
+// The same triage, grouped by message as well: the messages show the cause. web_tier keeps msg
+// but drops the status code, so the frontend's failed requests appear by request path.
+triageOriginFailureByMessage
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+
+FROM all_issues
+| WHERE level == "ERROR" AND @timestamp >= "2026-10-21" AND @timestamp < "2026-10-22"
+| STATS errors = COUNT() BY service, msg
+| SORT errors DESC, service
+;
+
+errors:long | service:keyword | msg:keyword
+33          | cdn-edge        | Origin unreachable
+17          | web-frontend    | GET /api/products
+8           | web-frontend    | GET /api/orders
+1           | auth-api        | Login failed
+1           | billing-api     | Refund failed
+1           | orders-api      | Order fulfillment failed
+1           | web-backend     | POST /api/restock
+;
+
+
 // METADATA _class and _name tell the caller which view or index each row came from,
 // without the view definitions declaring anything.
 viewIdentityMetadata

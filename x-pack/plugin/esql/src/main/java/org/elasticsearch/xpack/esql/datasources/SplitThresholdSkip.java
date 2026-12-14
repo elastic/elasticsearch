@@ -15,6 +15,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 
+import java.util.Arrays;
+import java.util.Collection;
+
 /**
  * Claim-time skip of splits whose min/max (or partition bound) cannot beat the live TopN
  * threshold. Evaluated when a split is claimed, not when it is appended, so a tightening
@@ -32,11 +35,9 @@ final class SplitThresholdSkip {
         return dominated(split, threshold, threshold == null ? null : threshold.columnName());
     }
 
-    /**
-     * {@code column} is the name stats and partition maps use. Readers see a physicalized
-     * {@link DynamicThreshold#columnName()}; split stats stay logical, so a {@code path} rename
-     * must look up the logical name.
-     */
+    // column is the name stats and partition maps use. Readers see a physicalized
+    // DynamicThreshold#columnName(); split stats stay logical, so a path rename must look up
+    // the logical name.
     static boolean dominated(ExternalSplit split, @Nullable DynamicThreshold threshold, @Nullable String column) {
         if (split == null || threshold == null || threshold.hasBound() == false || column == null) {
             return false;
@@ -111,11 +112,9 @@ final class SplitThresholdSkip {
         return null;
     }
 
-    /**
-     * Encode a stats/partition value in the same raw space as {@link DynamicThreshold}. Fail closed
-     * on a type mismatch so TIMESTAMP micros vs nanos, or DECIMAL vs DOUBLE, cannot skip a split.
-     * {@link Double#NaN} is unusable as a bound.
-     */
+    // Encode a stats/partition value in the same raw space as DynamicThreshold. Fail closed on a
+    // type mismatch so TIMESTAMP micros vs nanos, or DECIMAL vs DOUBLE, cannot skip a split.
+    // Double.NaN is unusable as a bound.
     @Nullable
     private static Long toRawLong(Object value, ElementType elementType) {
         if (value == null) {
@@ -139,5 +138,129 @@ final class SplitThresholdSkip {
             }
             default -> null;
         };
+    }
+
+    static SplitOrder bestFirstOrder(String column, ElementType elementType, boolean ascending, boolean nullsFirst) {
+        if (column == null) {
+            throw new IllegalArgumentException("column must not be null");
+        }
+        if (elementType == null) {
+            throw new IllegalArgumentException("elementType must not be null");
+        }
+        return new SplitOrder(column, elementType, ascending, nullsFirst);
+    }
+
+    static final class SplitOrder {
+        private final String column;
+        private final ElementType elementType;
+        private final boolean ascending;
+        private final boolean nullsFirst;
+
+        private SplitOrder(String column, ElementType elementType, boolean ascending, boolean nullsFirst) {
+            this.column = column;
+            this.elementType = elementType;
+            this.ascending = ascending;
+            this.nullsFirst = nullsFirst;
+        }
+
+        RankedSplit[] rankAndSort(Collection<? extends ExternalSplit> splits) {
+            RankedSplit[] ranked = new RankedSplit[splits.size()];
+            int i = 0;
+            for (ExternalSplit split : splits) {
+                ranked[i++] = rank(split);
+            }
+            if (ranked.length > 1) {
+                Arrays.sort(ranked, this::compareRanked);
+            }
+            return ranked;
+        }
+
+        RankedSplit rank(ExternalSplit split) {
+            return rankSplit(split, column, elementType, ascending, nullsFirst);
+        }
+
+        int compareRanked(RankedSplit a, RankedSplit b) {
+            return a.compareTo(b, ascending);
+        }
+    }
+
+    private static RankedSplit rankSplit(
+        ExternalSplit split,
+        String column,
+        ElementType elementType,
+        boolean ascending,
+        boolean nullsFirst
+    ) {
+        if (split instanceof FileSplit file) {
+            Object partVal = file.partitionValues().get(column);
+            if (partVal != null) {
+                RankedSplit ranked = tryRankFromExtremum(split, partVal, elementType, nullsFirst ? 1 : 0);
+                return ranked != null ? ranked : unknownRank(split, nullsFirst);
+            }
+        }
+        SplitStats stats = split == null ? null : split.splitStats();
+        if (stats == null || stats.hasColumn(column) == false) {
+            return unknownRank(split, nullsFirst);
+        }
+        long nullCount = stats.columnNullCount(column);
+        Object min = stats.columnMin(column);
+        Object max = stats.columnMax(column);
+        Object extObj = ascending ? min : max;
+        boolean allNull = min == null && max == null && nullCount >= 0 && nullCount == stats.rowCount() && stats.rowCount() > 0;
+        if (nullsFirst) {
+            if (nullCount > 0) {
+                RankedSplit ranked = extObj == null ? null : tryRankFromExtremum(split, extObj, elementType, 0);
+                return ranked != null ? ranked : new RankedSplit(split, 0, false, 0L, null);
+            }
+            RankedSplit ranked = extObj == null ? null : tryRankFromExtremum(split, extObj, elementType, 1);
+            return ranked != null ? ranked : unknownRank(split, true);
+        }
+        if (extObj != null) {
+            RankedSplit ranked = tryRankFromExtremum(split, extObj, elementType, 0);
+            if (ranked != null) {
+                return ranked;
+            }
+        }
+        if (allNull) {
+            return new RankedSplit(split, 2, false, 0L, null);
+        }
+        return unknownRank(split, false);
+    }
+
+    private static RankedSplit unknownRank(ExternalSplit split, boolean nullsFirst) {
+        return new RankedSplit(split, nullsFirst ? 2 : 1, false, 0L, null);
+    }
+
+    @Nullable
+    private static RankedSplit tryRankFromExtremum(ExternalSplit split, Object extObj, ElementType elementType, int bucket) {
+        if (elementType == ElementType.BYTES_REF) {
+            BytesRef bytes = toBytesRef(extObj);
+            return bytes == null ? null : new RankedSplit(split, bucket, true, 0L, bytes);
+        }
+        Long raw = toRawLong(extObj, elementType);
+        return raw == null ? null : new RankedSplit(split, bucket, true, raw, null);
+    }
+
+    // Priority buckets (lower = opened earlier):
+    // nullsFirst=true: 0 = known nulls (nullCount > 0 or implicit all-null), 1 = known extremum, 2 = unknown stats
+    // nullsFirst=false: 0 = known extremum, 1 = unknown stats, 2 = known all-null
+    record RankedSplit(ExternalSplit split, int bucket, boolean hasExtremum, long numExtremum, @Nullable BytesRef bytesExtremum) {
+        int compareTo(RankedSplit other, boolean ascending) {
+            int cmp = Integer.compare(bucket, other.bucket);
+            if (cmp != 0) {
+                return cmp;
+            }
+            if (hasExtremum != other.hasExtremum) {
+                return hasExtremum ? -1 : 1;
+            }
+            if (hasExtremum == false) {
+                return 0;
+            }
+            if (bytesExtremum != null) {
+                int c = bytesExtremum.compareTo(other.bytesExtremum);
+                return ascending ? c : -c;
+            }
+            return ascending ? Long.compare(numExtremum, other.numExtremum) : Long.compare(other.numExtremum, numExtremum);
+        }
     }
 }

@@ -64,7 +64,16 @@ final class DatasourceBenchmarks {
      * {@link StorageObject#readBytes(long, ByteBuffer)} fast path.
      */
     static StorageObject inMemoryStorageObject(byte[] data, String uri) {
-        return new InMemoryStorageObject(data, uri);
+        return new InMemoryStorageObject(data, uri, false);
+    }
+
+    /**
+     * Same in-memory bytes as {@link #inMemoryStorageObject}, but {@link StorageObject#supportsNativeAsync()}
+     * is true so a Parquet scan can take the two-phase reader. Reads still complete through the default
+     * async wrapper over {@link StorageObject#readBytes}.
+     */
+    static StorageObject inMemoryNativeAsyncStorageObject(byte[] data, String uri) {
+        return new InMemoryStorageObject(data, uri, true);
     }
 
     private static final class InMemoryStorageObject implements StorageObject {
@@ -78,10 +87,17 @@ final class DatasourceBenchmarks {
 
         private final byte[] data;
         private final String uri;
+        private final boolean nativeAsync;
 
-        InMemoryStorageObject(byte[] data, String uri) {
+        InMemoryStorageObject(byte[] data, String uri, boolean nativeAsync) {
             this.data = data;
             this.uri = uri;
+            this.nativeAsync = nativeAsync;
+        }
+
+        @Override
+        public boolean supportsNativeAsync() {
+            return nativeAsync;
         }
 
         @Override

@@ -263,6 +263,9 @@ public final class BulkShardRequest extends ReplicatedWriteRequest<BulkShardRequ
         for (BulkItemRequest item : items) {
             sum += item.ramBytesUsed();
         }
+        if (bulkShardBatch != null) {
+            sum += bulkShardBatch.getBatch().ramBytesUsed();
+        }
         return sum;
     }
 

@@ -55,6 +55,7 @@ public class ServerSentEventsRestActionListener implements ActionListener<Infere
     private static final Logger logger = LogManager.getLogger(ServerSentEventsRestActionListener.class);
     private final StreamingSubscriber subscriber = new StreamingSubscriber();
     private final AtomicBoolean isLastPart = new AtomicBoolean(false);
+    private final AtomicBoolean streamSubscribed = new AtomicBoolean(false);
     private final RestChannel channel;
     private final ToXContent.Params params;
     private final SetOnce<ThreadPool> threadPool;
@@ -92,7 +93,42 @@ public class ServerSentEventsRestActionListener implements ActionListener<Infere
                 );
             }
         } catch (Exception e) {
+            if (response.isStreaming()) {
+                cancelUnconsumedStream(response.publisher());
+            }
             onFailure(e);
+        }
+    }
+
+    /**
+     * The transport action has already started the stream, registered a task for it and is holding the provider's response. The
+     * stream only ends once it is cancelled or its terminal signal is requested, so a stream that is never subscribed to (for example
+     * because the client disconnected before the provider responded) would keep its task, and the provider response, forever.
+     */
+    private void cancelUnconsumedStream(Flow.Publisher<?> publisher) {
+        if (streamSubscribed.compareAndSet(false, true) == false) {
+            return;
+        }
+        try {
+            publisher.subscribe(new Flow.Subscriber<Object>() {
+                @Override
+                public void onSubscribe(Flow.Subscription subscription) {
+                    subscription.cancel();
+                }
+
+                @Override
+                public void onNext(Object item) {}
+
+                @Override
+                public void onError(Throwable throwable) {
+                    logger.debug("Stream failed after it was cancelled because the response was not sent", throwable);
+                }
+
+                @Override
+                public void onComplete() {}
+            });
+        } catch (Exception e) {
+            logger.debug("Failed to cancel a stream that was not sent", e);
         }
     }
 
@@ -126,6 +162,7 @@ public class ServerSentEventsRestActionListener implements ActionListener<Infere
         );
 
         // subscribe will call onSubscribe, which requests the first chunk
+        streamSubscribed.set(true);
         response.publisher().subscribe(subscriber);
     }
 

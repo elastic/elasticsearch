@@ -810,6 +810,38 @@ public class ReplaceStatsFilteredOrNullAggWithEvalTests extends AbstractLogicalP
         as(eval.child(), EsRelation.class);
     }
 
+    /*
+     * The right-hand side's Projects must keep the left-hand side columns, here c2, which only exists as an alias of c1.
+     * Project[[c1{r}#4, c1{r}#4 AS c2#6, x{r}#8]]
+     * \_Eval[[null[DOUBLE] AS x#8]]
+     *   \_Limit[1000[INTEGER],false,false]
+     *     \_Aggregate[[],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c1#4]]
+     *       \_EsRelation[test][_meta_field{f}#15, emp_no{f}#9, first_name{f}#10, g..]
+     */
+    public void testReplaceInlineStatsNullAggKeepsLeftHandSideAliases() {
+        var query = """
+            FROM test
+            | STATS c1 = count(*), c2 = count(*)
+            | INLINE STATS x = sum(null) + std_dev(null)
+            """;
+        if (releaseBuildForInlineStats(query)) {
+            return;
+        }
+        var plan = plan(query);
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("c1", "c2", "x"));
+
+        var eval = as(project.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("x"));
+        var aliasX = as(eval.fields().getFirst(), Alias.class);
+        assertThat(aliasX.child().fold(FoldContext.small()), nullValue());
+
+        var limit = as(eval.child(), Limit.class);
+        var aggregate = as(limit.child(), Aggregate.class);
+        assertThat(Expressions.names(aggregate.aggregates()), contains("c1"));
+        as(aggregate.child(), EsRelation.class);
+    }
+
     /**
      * {@snippet lang="text":
      * Limit[1000[INTEGER],false,false]

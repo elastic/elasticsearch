@@ -28,7 +28,6 @@ import java.util.Map;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.not;
-import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.CoreMatchers.sameInstance;
 import static org.hamcrest.Matchers.hasKey;
 
@@ -120,32 +119,36 @@ public class RoutingAllocationTests extends ESTestCase {
         assertThat(allocation.perReplicaDemand(shard0), sameInstance(share0));
     }
 
-    public void testPerReplicaDemandOmitsIndexWithNoReplicas() {
-        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), 0);
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
+    public void testPerReplicaDemandWithReplicasBelowOne() {
+        final int shards = randomIntBetween(1, 3);
+        final IndexMetadata index = indexWithReplicas(shards, 0);
+        final ShardId shardId = new ShardId(index.getIndex(), randomIntBetween(0, shards - 1));
         final SearchCopyDemand total = new SearchCopyDemand(
             randomDoubleBetween(0.1d, 1_000d, true),
             randomDoubleBetween(0.1d, 1_000d, true)
         );
         final RoutingAllocation allocation = allocation(index, Map.of(shardId, total));
 
-        assertThat(allocation.perReplicaDemand(shardId), nullValue());
-        assertThat(allocation.perReplicaDemand(shardId), nullValue());
-        assertThat(allocation.perReplicaDemandCache, not(hasKey(shardId)));
+        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
+        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
+        assertThat(allocation.perReplicaDemandCache.get(shardId), sameInstance(share));
     }
 
-    public void testPerReplicaDemandOmitsMissingIndex() {
-        final IndexMetadata index = indexWithReplicas(randomIntBetween(1, 3), randomIntBetween(1, 6));
-        final ShardId missing = new ShardId(new Index(randomIdentifier(), randomUUID()), randomIntBetween(0, 3));
+    public void testPerReplicaDemandWithMissingIndex() {
+        final int shards = randomIntBetween(1, 3);
+        final IndexMetadata index = indexWithReplicas(shards, randomIntBetween(1, 6));
+        final ShardId missing = new ShardId(new Index(randomIdentifier(), randomUUID()), randomIntBetween(0, shards - 1));
         final SearchCopyDemand total = new SearchCopyDemand(
             randomDoubleBetween(0.1d, 1_000d, true),
             randomDoubleBetween(0.1d, 1_000d, true)
         );
         final RoutingAllocation allocation = allocation(index, Map.of(missing, total));
 
-        assertThat(allocation.perReplicaDemand(missing), nullValue());
-        assertThat(allocation.perReplicaDemand(missing), nullValue());
-        assertThat(allocation.perReplicaDemandCache, not(hasKey(missing)));
+        final SearchCopyDemand share = allocation.perReplicaDemand(missing);
+        assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
+        assertThat(allocation.perReplicaDemand(missing), sameInstance(share));
+        assertThat(allocation.perReplicaDemandCache.get(missing), sameInstance(share));
     }
 
     /** Replacing ClusterInfo does not replace a per-replica share that was already stored. */

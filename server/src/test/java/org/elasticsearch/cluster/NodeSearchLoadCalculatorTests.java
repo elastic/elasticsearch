@@ -256,8 +256,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
-     * A search copy whose index has {@code number_of_replicas} below one has no per-replica share. An unmeasured copy should be charged
-     * zero. A measured copy should just keep its measurement
+     * A search copy whose index has {@code number_of_replicas} below one is charged zero demand. A measured copy should just
+     * keep its measurement.
      */
     public void testSearchCopyDemandWithNoReplicas() {
         final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
@@ -279,7 +279,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
             buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
         );
-        assertNull(allocation.perReplicaDemand(shardId));
+        final SearchCopyDemand share = allocation.perReplicaDemand(shardId);
+        assertThat(share, equalTo(new SearchCopyDemand(0d, 0d)));
+        assertThat(allocation.perReplicaDemand(shardId), sameInstance(share));
         final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = new NodeSearchLoadCalculator(allocation).calculate();
 
         final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeLoads.get(hostingNodeName);

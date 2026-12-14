@@ -39,8 +39,8 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
-import java.util.Set;
 import java.util.function.BiFunction;
 
 /** Enum defining the type of range */
@@ -105,12 +105,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeIPRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeIPRanges(ranges);
         }
 
@@ -256,12 +256,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return LONG.encodeRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return LONG.encodeRangesInOrder(ranges);
         }
 
@@ -364,12 +364,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeFloatRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeFloatRangesInOrder(ranges);
         }
 
@@ -477,12 +477,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeDoubleRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeDoubleRangesInOrder(ranges);
         }
 
@@ -593,12 +593,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return LONG.encodeRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return LONG.encodeRangesInOrder(ranges);
         }
 
@@ -688,12 +688,12 @@ public enum RangeType {
         }
 
         @Override
-        public BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeLongRanges(ranges);
         }
 
         @Override
-        public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
+        public BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
             return BinaryRangeUtil.encodeLongRangesInOrder(ranges);
         }
 
@@ -961,14 +961,15 @@ public enum RangeType {
 
     // No need to take into account Range#includeFrom or Range#includeTo, because from and to have already been
     // rounded up via parseFrom and parseTo methods.
-    public abstract BytesRef encodeRanges(Set<RangeFieldMapper.Range> ranges) throws IOException;
+    // Numeric ranges are encoded sorted by from, then to. Callers deduplicate by passing a Set.
+    public abstract BytesRef encodeRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException;
 
     /**
      * Encodes the ranges in the order given, duplicates included, in the same layout as {@link #encodeRanges}. Strict columnar indices
      * use it so a document's ranges come back in source order. Readers that need the ranges sorted, such as the range histograms, sort
      * them after decoding.
      */
-    public abstract BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException;
+    public abstract BytesRef encodeRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException;
 
     public abstract List<RangeFieldMapper.Range> decodeRanges(BytesRef bytes) throws IOException;
 

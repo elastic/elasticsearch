@@ -51,6 +51,7 @@ import java.net.InetAddress;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -59,7 +60,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 import static org.elasticsearch.index.query.RangeQueryBuilder.GTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.GT_FIELD;
@@ -705,33 +705,27 @@ public class RangeFieldMapper extends FieldMapper {
 
     static class BinaryRangesDocValuesField extends CustomDocValuesField {
 
-        // Exactly one of these is set: the ranges in source order, duplicates included, or the ranges to encode sorted and deduplicated.
-        @Nullable
-        private final List<Range> rangesInOrder;
-        @Nullable
-        private final Set<Range> uniqueRanges;
+        // A List in source order, duplicates included, when keeping array order; otherwise a Set, encoded sorted.
+        private final Collection<Range> ranges;
         private final RangeType rangeType;
+        private final boolean keepArrayOrder;
 
         BinaryRangesDocValuesField(String name, Range range, RangeType rangeType, boolean keepArrayOrder) {
             super(name);
             this.rangeType = rangeType;
-            rangesInOrder = keepArrayOrder ? new ArrayList<>() : null;
-            uniqueRanges = keepArrayOrder ? null : new HashSet<>();
+            this.keepArrayOrder = keepArrayOrder;
+            ranges = keepArrayOrder ? new ArrayList<>() : new HashSet<>();
             add(range);
         }
 
         void add(Range range) {
-            if (rangesInOrder != null) {
-                rangesInOrder.add(range);
-            } else {
-                uniqueRanges.add(range);
-            }
+            ranges.add(range);
         }
 
         @Override
         public BytesRef binaryValue() {
             try {
-                return rangesInOrder != null ? rangeType.encodeRangesInOrder(rangesInOrder) : rangeType.encodeRanges(uniqueRanges);
+                return keepArrayOrder ? rangeType.encodeRangesInOrder(ranges) : rangeType.encodeRanges(ranges);
             } catch (IOException e) {
                 throw new ElasticsearchException("failed to encode ranges", e);
             }

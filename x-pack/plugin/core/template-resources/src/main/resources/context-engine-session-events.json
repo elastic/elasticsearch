@@ -67,11 +67,14 @@
         "raw": {
           "type": "object",
           "enabled": false
+        },
+        "deleted_at": {
+          "type": "date"
         }
       }
     }
   },
   "composed_of": [],
   "priority": 500,
-  "version": 1
+  "version": 2
 }

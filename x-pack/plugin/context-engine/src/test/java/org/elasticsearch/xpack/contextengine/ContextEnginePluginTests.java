@@ -79,11 +79,13 @@ public class ContextEnginePluginTests extends ESTestCase {
                 "content",
                 "tool_name",
                 "status",
-                "raw"
+                "raw",
+                "deleted_at"
             )
         );
         assertThat(asMap(asMap(properties.get("content")).get("fields")), hasEntry("semantic_text", Map.of("type", "semantic_text")));
         assertThat(properties, hasEntry("raw", Map.of("type", "object", "enabled", false)));
+        assertThat(properties, hasEntry("deleted_at", Map.of("type", "date")));
     }
 
     /**

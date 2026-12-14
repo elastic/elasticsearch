@@ -52,8 +52,9 @@ public class EnrichPolicyMaintenanceService implements LocalNodeMasterListener {
     private final ThreadPool threadPool;
     private final EnrichPolicyLocks enrichPolicyLocks;
 
-    private volatile boolean isMaster = false;
-    private volatile Scheduler.Cancellable cancellable;
+    // A task can outlive cancellation while it is running. Only its own master tenure may reschedule it.
+    private volatile Object masterTenure;
+    private Scheduler.Cancellable cancellable;
     private final Semaphore maintenanceLock = new Semaphore(1);
 
     private final SetOnce<LifecycleListener> beforeStopListener = new SetOnce<>();
@@ -77,10 +78,10 @@ public class EnrichPolicyMaintenanceService implements LocalNodeMasterListener {
     }
 
     @Override
-    public void onMaster() {
-        if (cancellable == null || cancellable.isCancelled()) {
-            isMaster = true;
-            scheduleNext();
+    public synchronized void onMaster() {
+        if (masterTenure == null) {
+            masterTenure = new Object();
+            scheduleNext(masterTenure);
             // Only set the lifecycle listener if it hasn't already been set.
             if (beforeStopListener.trySet(new StopMaintenanceOnLifecycleStop())) {
                 clusterService.addLifecycleListener(beforeStopListener.get());
@@ -89,10 +90,11 @@ public class EnrichPolicyMaintenanceService implements LocalNodeMasterListener {
     }
 
     @Override
-    public void offMaster() {
-        if (cancellable != null && cancellable.isCancelled() == false) {
-            isMaster = false;
+    public synchronized void offMaster() {
+        masterTenure = null;
+        if (cancellable != null) {
             cancellable.cancel();
+            cancellable = null;
         }
     }
 
@@ -106,12 +108,11 @@ public class EnrichPolicyMaintenanceService implements LocalNodeMasterListener {
         }
     }
 
-    // Visible for testing
-    protected void scheduleNext() {
-        if (isMaster) {
+    private synchronized void scheduleNext(Object tenure) {
+        if (masterTenure == tenure) {
             try {
                 TimeValue waitTime = EnrichPlugin.ENRICH_CLEANUP_PERIOD.get(settings);
-                cancellable = threadPool.schedule(this::execute, waitTime, threadPool.generic());
+                cancellable = threadPool.schedule(() -> execute(tenure), waitTime, threadPool.generic());
             } catch (EsRejectedExecutionException e) {
                 if (e.isExecutorShutdown()) {
                     logger.debug("Failed to schedule next [enrich] maintenance task; Shutting down", e);
@@ -124,11 +125,11 @@ public class EnrichPolicyMaintenanceService implements LocalNodeMasterListener {
         }
     }
 
-    private void execute() {
+    private void execute(Object tenure) {
         logger.debug("Triggering scheduled [enrich] maintenance task");
-        if (isMaster) {
+        if (masterTenure == tenure) {
             maybeCleanUpEnrichIndices();
-            scheduleNext();
+            scheduleNext(tenure);
         } else {
             logger.debug("No longer master; Skipping next scheduled [enrich] maintenance task");
         }

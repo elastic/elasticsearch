@@ -20,6 +20,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -46,6 +47,7 @@ import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class EnrichPolicyMaintenanceServiceTests extends ESSingleNodeTestCase {
 
@@ -114,27 +116,71 @@ public class EnrichPolicyMaintenanceServiceTests extends ESSingleNodeTestCase {
     public void testOnlyOneLifecycleListenerAdded() {
         ClusterService clusterService = mock(ClusterService.class);
         ThreadPool threadPool = mock(ThreadPool.class);
-        // Extend the maintenance service to do no work on the schedule call.
         EnrichPolicyMaintenanceService service = new EnrichPolicyMaintenanceService(
             Settings.EMPTY,
             client(),
             clusterService,
             threadPool,
             new EnrichPolicyLocks()
-        ) {
-            @Override
-            protected void scheduleNext() {
-                // Do nothing
-            }
-        };
+        );
 
         // Execute the onMaster operation which should "schedule" the runnable and set the lifecycle listener.
         service.onMaster();
-        // Since it doesn't actually schedule the runnable, we can just run it again to check if it sets the listener twice.
+        service.offMaster();
         service.onMaster();
 
         // Only set the listener once, despite multiple master swaps.
         verify(clusterService, times(1)).addLifecycleListener(any());
+    }
+
+    public void testReschedulesAfterReelectionWhenCancellationCannotStopRunningCleanup() {
+        assertReschedulesAfterReelection(false);
+    }
+
+    public void testOldCleanupDoesNotRescheduleAfterReelection() {
+        assertReschedulesAfterReelection(true);
+    }
+
+    private void assertReschedulesAfterReelection(boolean reelectDuringCleanup) {
+        ThreadPool threadPool = mock(ThreadPool.class);
+        List<Runnable> scheduled = new ArrayList<>();
+        when(threadPool.schedule(any(), any(), any())).thenAnswer(invocation -> {
+            scheduled.add(invocation.getArgument(0));
+            // A scheduler future can be complete while its dispatched work is still running.
+            return mock(Scheduler.ScheduledCancellable.class);
+        });
+        EnrichPolicyMaintenanceService service = new EnrichPolicyMaintenanceService(
+            Settings.EMPTY,
+            client(),
+            mock(ClusterService.class),
+            threadPool,
+            new EnrichPolicyLocks()
+        ) {
+            private boolean firstCleanup = true;
+
+            @Override
+            void cleanUpEnrichIndices() {
+                if (firstCleanup) {
+                    firstCleanup = false;
+                    offMaster();
+                    if (reelectDuringCleanup) {
+                        onMaster();
+                    }
+                }
+                concludeMaintenance();
+            }
+        };
+
+        service.onMaster();
+        assertEquals(1, scheduled.size());
+        scheduled.get(0).run();
+        if (reelectDuringCleanup == false) {
+            assertEquals(1, scheduled.size());
+            service.onMaster();
+        }
+        assertEquals(2, scheduled.size());
+        scheduled.get(1).run();
+        assertEquals(3, scheduled.size());
     }
 
     private void assertEnrichIndicesExist(Set<String> activeIndices) {

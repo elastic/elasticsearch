@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
@@ -33,6 +34,7 @@ import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingState;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignmentMetadata;
+import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobState;
 import org.elasticsearch.xpack.core.ml.job.config.JobTaskState;
 import org.elasticsearch.xpack.core.ml.job.config.JobTests;
@@ -69,7 +71,7 @@ public class StrandedJobFloorTests extends ESTestCase {
     private NodesShutdownMetadata shutdowns = NodesShutdownMetadata.EMPTY;
     private Settings clusterSettingValues = Settings.EMPTY;
     private int nodeCount = 2;
-    private String machineMemoryAttr = String.valueOf(2L * 1024 * 1024 * 1024);
+    private String machineMemoryAttr = String.valueOf(ByteSizeValue.ofGb(2).getBytes());
     private final Map<String, String> machineMemoryAttrByNode = new HashMap<>();
 
     private DiscoveryNodes nodes() {
@@ -144,9 +146,14 @@ public class StrandedJobFloorTests extends ESTestCase {
     }
 
     private void waitingAnomalyDetectionJob(String id, long memory) {
+        waitingAnomalyDetectionJob(JobTests.buildJobBuilder(id).build(), memory);
+    }
+
+    private void waitingAnomalyDetectionJob(Job job, long memory) {
+        String id = job.getId();
         jobMemory.put(id, memory);
         OpenJobAction.JobParams params = new OpenJobAction.JobParams(id);
-        params.setJob(JobTests.buildJobBuilder(id).build());
+        params.setJob(job);
         tasks.addTask(MlTasks.jobTaskId(id), MlTasks.JOB_TASK_NAME, params, AWAITING_LAZY_ASSIGNMENT);
     }
 
@@ -273,6 +280,20 @@ public class StrandedJobFloorTests extends ESTestCase {
         assertFloor(3);
     }
 
+    public void testJobThatNoActiveNodeAcceptsShouldHaveNoFloor() {
+        long mem = nodeMlMemory();
+        runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
+        runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
+        // A new node of the same kind would reject the job as well, so adding one does not help.
+        Job needsNewerNode = JobTests.buildJobBuilder("waiting")
+            .setModelSnapshotId("snapshot")
+            .setModelSnapshotMinVersion(MlConfigVersion.fromId(MlConfigVersion.CURRENT.id() + 1000))
+            .build();
+        waitingAnomalyDetectionJob(needsNewerNode, mem * 6 / 10);
+
+        assertFloor(null);
+    }
+
     public void testStrandedDataFrameAnalyticsJobShouldHaveAFloorAsOneExtraNode() {
         long mem = nodeMlMemory();
         runningDataFrameAnalyticsJob("running-0", "node-0", mem * 6 / 10);
@@ -319,7 +340,7 @@ public class StrandedJobFloorTests extends ESTestCase {
     }
 
     public void testInferenceDeploymentOnEveryNodeShouldNotHideAStrandedJob() {
-        machineMemoryAttr = String.valueOf(8L * 1024 * 1024 * 1024);
+        machineMemoryAttr = String.valueOf(ByteSizeValue.ofGb(8).getBytes());
         long mem = nodeMlMemory();
         // The allocator charges the deployment on both nodes, legacy autoscaling counts it once.
         inferenceDeploymentOnEveryNode(mem * 7 / 10);
@@ -371,7 +392,7 @@ public class StrandedJobFloorTests extends ESTestCase {
         runningAnomalyDetectionJob("running-0", "node-0", mem * 6 / 10);
         runningAnomalyDetectionJob("running-1", "node-1", mem * 6 / 10);
         waitingAnomalyDetectionJob("waiting", mem * 6 / 10);
-        machineMemoryAttrByNode.put("node-1", String.valueOf(4L * 1024 * 1024 * 1024));
+        machineMemoryAttrByNode.put("node-1", String.valueOf(ByteSizeValue.ofGb(4).getBytes()));
 
         assertFloor(null);
     }

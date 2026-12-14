@@ -36,7 +36,7 @@ final class StrandedJobFloorLog {
         failing = false;
         if (lastDifference != null) {
             lastDifference = null;
-            logger.info("{} The floor changes nothing again.", LOG_MARKER);
+            logger.info("{} The floor and legacy autoscaling give the same minimum node count.", LOG_MARKER);
         }
     }
 

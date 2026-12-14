@@ -65,7 +65,7 @@ public class StrandedJobFloorLogTests extends ESTestCase {
     public void testEndOfADifferenceShouldLogOnce() {
         var log = new StrandedJobFloorLog(false);
         log.reportDifference(1, 3, 1, 2);
-        assertLogged(Level.INFO, MARKER + " The floor changes nothing again.", log::reportNoDifference);
+        assertLogged(Level.INFO, MARKER + " The floor and legacy autoscaling give the same minimum node count.", log::reportNoDifference);
         assertNotLogged(Level.INFO, log::reportNoDifference);
     }
 

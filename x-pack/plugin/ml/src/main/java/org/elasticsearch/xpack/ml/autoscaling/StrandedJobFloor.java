@@ -12,6 +12,7 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.util.FeatureFlag;
+import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
@@ -36,8 +37,8 @@ import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
 import static org.elasticsearch.xpack.ml.job.JobNodeSelector.AWAITING_LAZY_ASSIGNMENT;
 
 /**
- * Raises {@code wantedMinNodes} of the legacy ML autoscaling stats by one node when a waiting job is stranded: it fits an empty node,
- * but no active node that can run it has a free slot and enough memory. Legacy adds its memory to the tier total only.
+ * Raises {@code wantedMinNodes} of the legacy ML autoscaling stats to one more than the active ML node count when a waiting job
+ * is stranded: it fits an empty node, but no active node that can run it has a free slot and enough memory.
  * Without the flag the floor is computed and logged, and the legacy stats are returned.
  */
 public final class StrandedJobFloor {
@@ -121,8 +122,9 @@ public final class StrandedJobFloor {
             return Optional.empty();
         }
 
-        // The controller adds nodes when (model memory + extra model memory) / (ML memory per node - overhead) exceeds the node
-        // count. Do not raise the floor above what the stats already request.
+        // Assumes the autoscaler sizes the tier as ceil((model memory + extra model memory) / (ML memory per node - overhead)).
+        // If it divides by more, this check skips the floor where the autoscaler would not scale either: a missed scale-up,
+        // never an extra node. Do not raise the floor above what the stats already request.
         long memoryPerNode = nodeMemory - legacy.currentPerNodeMemoryOverheadBytes();
         long nodesForMemory = memoryPerNode > 0
             ? Math.ceilDiv(legacy.currentTotalModelMemoryBytes() + legacy.wantedExtraModelMemoryBytes(), memoryPerNode)
@@ -174,7 +176,7 @@ public final class StrandedJobFloor {
         return waitingJobs;
     }
 
-    private static boolean isWaiting(org.elasticsearch.persistent.PersistentTasksCustomMetadata.PersistentTask<?> task) {
+    private static boolean isWaiting(PersistentTasksCustomMetadata.PersistentTask<?> task) {
         MemoryTrackedTaskState state = MlTasks.getMemoryTrackedTaskState(task);
         return AWAITING_LAZY_ASSIGNMENT.equals(task.getAssignment()) && (state == null || state.consumesMemory());
     }

@@ -2383,6 +2383,34 @@ public class MlAutoscalingResourceTrackerTests extends ESTestCase {
         }
     }
 
+    public void testDivergenceLogShouldNotCountShuttingDownNodesAsActive() throws InterruptedException {
+        List<String> nodes = mlNodeIds(6);
+        List<String> assignments = new ArrayList<>();
+        for (String node : nodes) {
+            assignments.addAll(Collections.nCopies(4, node));
+        }
+        assignments.add(null);
+        try (MockLog mockLog = MockLog.capture(FragmentationAwareScaling.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "active nodes",
+                    FragmentationAwareScaling.class.getCanonicalName(),
+                    Level.INFO,
+                    "[1] jobs wait for a node. [5] ML nodes are active."
+                )
+            );
+            assertStats(
+                adJobs(assignments),
+                nodes,
+                Set.of(nodes.get(0)),
+                Collections.nCopies(assignments.size(), JOB_MEMORY),
+                disabled(),
+                stats -> {}
+            );
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
     public void testFragmentedFreeMemoryShouldNotRaiseMinNodesWhenDisabled() throws InterruptedException {
         List<String> nodes = mlNodeIds(6);
         List<String> assignments = new ArrayList<>();

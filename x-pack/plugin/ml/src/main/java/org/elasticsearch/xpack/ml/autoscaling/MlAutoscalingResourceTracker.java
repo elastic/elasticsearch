@@ -390,7 +390,8 @@ public final class MlAutoscalingResourceTracker {
                     dummyAutoscalingEntity
                 )
             );
-            fragmentationAwareScaling.report(legacy, aware, waitingJobsMemory.size(), nodeSizeByMlNode.size());
+            int activeNodes = (int) nodeSizeByMlNode.keySet().stream().filter(id -> shuttingDownNodeIds.contains(id) == false).count();
+            fragmentationAwareScaling.report(legacy, aware, waitingJobsMemory.size(), activeNodes);
         } catch (RuntimeException e) {
             fragmentationAwareScaling.reportFailure(e);
             aware = legacy;

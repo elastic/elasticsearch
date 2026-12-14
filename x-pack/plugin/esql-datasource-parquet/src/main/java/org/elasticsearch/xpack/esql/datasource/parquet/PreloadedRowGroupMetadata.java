@@ -752,7 +752,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     predicateColumnPaths,
                     dictUseful,
                     dictionaryColumns,
-                    rowGroupMask,
+                    rowGroupSurvives,
                     offsetIndexes,
                     preWarmedChunks,
                     storageObject,

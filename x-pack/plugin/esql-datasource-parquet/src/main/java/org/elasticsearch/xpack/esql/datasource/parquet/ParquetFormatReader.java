@@ -2609,6 +2609,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         StorageObject object,
         MessageType parquetSchema,
         MessageType projectedSchema,
+        List<DatasetField> attributes,
         List<DatasetField> projectedAttributes,
         ColumnInfo[] columnInfos,
         @Nullable List<DatasetField> resolvedAttributes
@@ -2622,7 +2623,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 .map(DatasetField::name)
                 .filter(n -> ColumnExtractor.ROW_POSITION_COLUMN.equals(n) == false)
                 .collect(Collectors.toSet());
-        Map<String, String[]> boundPhysicalPaths = new HashMap<>(projectedAttributes.size());
+        Map<String, String[]> boundPhysicalPaths = new HashMap<>(Math.max(attributes.size(), projectedAttributes.size()));
         for (int i = 0; i < projectedAttributes.size(); i++) {
             String name = projectedAttributes.get(i).name();
             if (ColumnExtractor.ROW_POSITION_COLUMN.equals(name)) {
@@ -2636,6 +2637,27 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 boundPhysicalPaths.put(name, null);
             } else {
                 boundPhysicalPaths.put(name, ci.descriptor().getPath());
+            }
+        }
+        // Mirror validatePlannerTypesAgainstFile: any column whose file type is neither widening-compatible
+        // with the planner's type nor a declared supported coercion will be null-filled (or dropped/failed
+        // by validation), so footer pruning on its physical stats (e.g. IS NULL) must be declined.
+        for (DatasetField attr : attributes) {
+            String name = attr.name();
+            if (ColumnExtractor.ROW_POSITION_COLUMN.equals(name)
+                || attr.dataType() == DataType.NULL
+                || attr.dataType() == DataType.UNSUPPORTED) {
+                continue;
+            }
+            Type resolved = resolveFieldType(parquetSchema, name);
+            if (resolved == null) {
+                continue;
+            }
+            DataType actualInFile = convertParquetTypeToEsql(resolved);
+            boolean declared = declaredTypeColumns.contains(name);
+            boolean declaredCoercible = declared && DeclaredTypeCoercions.supports(actualInFile, attr.dataType());
+            if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
+                boundPhysicalPaths.put(name, null);
             }
         }
         try {
@@ -3425,6 +3447,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     object,
                     parquetSchema,
                     projectedSchema,
+                    attributes,
                     projectedAttributes,
                     columnInfos,
                     resolvedAttributes
@@ -3433,23 +3456,24 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
             // Count-only fast path: when the planner asks for zero data columns (e.g. a query
             // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
-            // atop the source) and no pushdown is active on this file, walk the row group
-            // metadata and emit row-count-only pages instead of building a column iterator over
-            // the entire file schema. Skipped when any predicate path is active (record filter,
-            // FilterPredicate, {@link ParquetPushedExpressions}, or pruning predicate) so we keep the row-group
-            // pruning and YES-conjunct re-evaluation the column iterator performs - the legacy
-            // "empty projection -> full schema" fallback then over-projects. Those surplus blocks
-            // are not leaked: a virtual-column wrap that narrows the page releases them
-            // ({@link org.elasticsearch.xpack.esql.datasources.VirtualColumnIterator}), and when
-            // no wrap is needed (a zero-output read such as a bare COUNT(*)) the page is forwarded
-            // whole, so every block stays owned by its page and is released downstream with it.
+            // atop the source) and no query filter pushdown is active on this file, walk the row
+            // group metadata (masked by any resolved footer pruning predicate) and emit
+            // row-count-only pages instead of building a column iterator over the entire file
+            // schema. Skipped when a row-level query predicate is active (record filter,
+            // FilterPredicate, or {@link ParquetPushedExpressions}).
             if (projectedColumns != null
                 && projectedColumns.isEmpty()
                 && filterPredicate == null
                 && pushedExpressions == null
-                && pruningPredicate == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
-                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit);
+                List<BlockMetaData> blocks = reader.getRowGroups();
+                boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
+                if (counters != null && pruningSurvivors != null) {
+                    for (boolean kept : pruningSurvivors) {
+                        counters.addRowGroupFiltered(kept);
+                    }
+                }
+                return new ParquetCountOnlyIterator(reader, batchSize, rowLimit, pruningSurvivors);
             }
 
             if (projectedSchema == null) {

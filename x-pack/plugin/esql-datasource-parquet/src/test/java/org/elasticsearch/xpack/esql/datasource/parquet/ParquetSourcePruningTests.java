@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
@@ -87,6 +88,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -567,6 +569,154 @@ public class ParquetSourcePruningTests extends ESTestCase {
         }
         assertEquals(disabledIds, enabledIds);
         assertEquals(disabledTs, enabledTs);
+    }
+
+    public void testZeroProjectionWithPruningStaysMetadataOnlyCountOnly() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(INT32)
+            .named("id")
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("payload")
+            .named("zero_proj_pruning");
+        String pad = "x".repeat(256);
+        byte[] data = writeParquet(schema, 10, (rg, f) -> {
+            List<Group> rows = new ArrayList<>(10);
+            for (int r = 0; r < 10; r++) {
+                rows.add(f.newGroup().append("id", rg * 100 + r).append("payload", pad + rg + "_" + r));
+            }
+            return rows;
+        }, 3);
+        ReferenceAttribute idAttr = new ReferenceAttribute(SRC, "id", DataType.INTEGER);
+        ParquetFormatReader unprunedZeroProj = new ParquetFormatReader(blockFactory, true).withPushedFilter(null);
+        ParquetFormatReader zeroProj = pruner(new Equals(SRC, idAttr, new Literal(SRC, 105, DataType.INTEGER))).withPushedFilter(null);
+
+        List<long[]> unprunedGets = new ArrayList<>();
+        try (
+            CloseableIterator<Page> it = unprunedZeroProj.read(
+                recordingStorageObject(data, StoragePath.of("memory://zero_proj_unpruned.parquet"), unprunedGets),
+                ctxBuilder().projectedColumns(List.of()).build()
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                assertEquals("zero-column read must emit zero-block count-only pages", 0, page.getBlockCount());
+                page.releaseBlocks();
+            }
+        }
+
+        List<long[]> gets = new ArrayList<>();
+        ParquetReaderCounters counters = (ParquetReaderCounters) zeroProj.newReadCounters();
+        long rows = 0;
+        try (
+            CloseableIterator<Page> it = zeroProj.read(
+                recordingStorageObject(data, StoragePath.of("memory://zero_proj.parquet"), gets),
+                ctxBuilder().projectedColumns(List.of()).readCounters(counters).build()
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                assertEquals("zero-column read must emit zero-block count-only pages", 0, page.getBlockCount());
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(10L, rows);
+        assertEquals(
+            "pruned zero-column read must perform only the same footer GETs as unpruned count-only",
+            unprunedGets.stream().map(Arrays::toString).toList(),
+            gets.stream().map(Arrays::toString).toList()
+        );
+        ParquetReaderStatus status = counters.snapshot();
+        assertEquals(3L, status.rowGroupsTotal());
+        assertEquals(1L, status.rowGroupsKept());
+        assertFalse(status.lateMaterializationUsed());
+        assertFalse(status.predicatePushdownUsed());
+        assertFalse(status.pageIndexUsed());
+
+        // Row limit on the pruned count-only path must also cap surviving rows accurately.
+        long limitedRows = countRows(zeroProj, data, ctxBuilder().projectedColumns(List.of()).rowLimit(4).build(), true);
+        assertEquals(4L, limitedRows);
+    }
+
+    public void testInferredIncompatibleColumnNullFillsAndDeclinesIsNullPruning() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(INT32)
+            .named("id")
+            .optional(INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.NANOS))
+            .named("ts")
+            .named("inferred_nanos_as_datetime");
+        // RG0 has non-null TIMESTAMP(NANOS); RG1 has null. Under inferred first_file_wins DATETIME,
+        // validatePlannerTypesAgainstFile null-fills ts on this file, so ts IS NULL matches both groups.
+        byte[] data = writeParquet(schema, 1, (rg, f) -> {
+            Group g = f.newGroup().append("id", rg + 1);
+            if (rg == 0) {
+                g.append("ts", 1_000_000L);
+            }
+            return List.of(g);
+        }, 2);
+        List<DatasetField> inferredDatetime = List.of(
+            DatasetField.value("id", DataType.INTEGER, false),
+            DatasetField.value("ts", DataType.DATETIME, true)
+        );
+        ErrorPolicy nullField = ErrorPolicy.fromConfig(Map.of(ErrorPolicy.CONFIG_ERROR_MODE, "null_field"), ErrorPolicy.STRICT);
+        ReferenceAttribute tsAttr = new ReferenceAttribute(SRC, "ts", DataType.DATETIME);
+        Expression tsIsNull = new IsNull(SRC, tsAttr);
+
+        FormatReader unpruned = new ParquetFormatReader(blockFactory, true);
+        FormatReader pruned = new ParquetFormatReader(blockFactory, true).withPruningConditions(List.of(tsIsNull));
+
+        assertEquals(
+            List.of(1, 2),
+            readIntColumn(
+                unpruned,
+                data,
+                ctxBuilder().projectedColumns(List.of("id", "ts"))
+                    .readSchema(inferredDatetime)
+                    .errorPolicy(nullField)
+                    .informationalWarningSink(w -> {})
+                    .build()
+            )
+        );
+        assertEquals(
+            List.of(1, 2),
+            readIntColumn(
+                pruned,
+                data,
+                ctxBuilder().projectedColumns(List.of("id", "ts"))
+                    .readSchema(inferredDatetime)
+                    .errorPolicy(nullField)
+                    .informationalWarningSink(w -> {})
+                    .build()
+            )
+        );
+        // Even when ts is omitted from projectedColumns, inferred incompatibility must still decline pruning.
+        assertEquals(
+            List.of(1, 2),
+            readIntColumn(
+                pruned,
+                data,
+                ctxBuilder().projectedColumns(List.of("id"))
+                    .readSchema(inferredDatetime)
+                    .errorPolicy(nullField)
+                    .informationalWarningSink(w -> {})
+                    .build()
+            )
+        );
+        assertEquals(
+            2L,
+            countRows(
+                pruned,
+                data,
+                ctxBuilder().projectedColumns(List.of())
+                    .readSchema(inferredDatetime)
+                    .errorPolicy(nullField)
+                    .informationalWarningSink(w -> {})
+                    .build(),
+                true
+            )
+        );
     }
 
     public void testOrdinaryDateRangeOverflowDeclinesPushdown() throws IOException {

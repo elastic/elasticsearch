@@ -192,7 +192,7 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
     }
 
     /**
-     * Fewer replicas remove the copy on a node that is leaving, rather than one that the node shutdown would then have to move.
+     * Fewer replicas remove the copy on a node marked for removal.
      */
     public void testFewerReplicasRemoveTheCopyOnALeavingNode() {
         final ThreadPool threadPool = new TestThreadPool(getClass().getName());
@@ -230,7 +230,7 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
     }
 
     /**
-     * When a node is marked for removal, auto-expand removes the copy on that node rather than one that the shutdown would then move.
+     * Auto-expand removes the copy on a node marked for removal.
      */
     public void testAutoExpandRemovesTheCopyOnALeavingNode() {
         final AllocationService allocation = createAllocationService();

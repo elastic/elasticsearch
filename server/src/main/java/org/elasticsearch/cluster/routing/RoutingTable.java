@@ -445,12 +445,9 @@ public class RoutingTable implements Iterable<IndexRoutingTable>, Diffable<Routi
         }
 
         /**
-         * Update the number of replicas for the specified indices. Fewer replicas remove a started copy on a leaving node before other started copies.
+         * Update the number of replicas for the specified indices.
          *
-         * @param numberOfReplicas the number of replicas
-         * @param indices          the indices to update the number of replicas for
-         * @param leaving          whether a node is leaving the cluster
-         * @return the builder
+         * @param leaving whether a node is leaving the cluster, see {@link IndexRoutingTable.Builder#removeReplica(Predicate)}
          */
         public Builder updateNumberOfReplicas(final int numberOfReplicas, final String[] indices, final Predicate<String> leaving) {
             if (indicesRouting == null) {

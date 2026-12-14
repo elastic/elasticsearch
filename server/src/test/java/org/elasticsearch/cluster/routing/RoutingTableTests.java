@@ -636,7 +636,7 @@ public class RoutingTableTests extends ESAllocationTestCase {
     }
 
     public void testRemoveStartedReplicasOnLeavingNodesFirst() {
-        // an initializing copy goes before a started one, so that a started copy keeps serving until the shutdown moves it
+        // initializing copies go before started ones, even on a leaving node
         final List<String> rightRemoveOrder = List.of("unassigned", "node2", "node4", "node3");
         Index index = new Index("index", "uuid");
         ShardId shardId = new ShardId(index, 0);

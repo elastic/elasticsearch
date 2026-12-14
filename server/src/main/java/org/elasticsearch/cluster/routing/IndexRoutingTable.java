@@ -692,7 +692,7 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
          * Removes one replica of every shard: an unassigned one first, then an initializing one, then one on a leaving node, then
          * any. Replicas that cannot be promoted to primary go before the others.
          *
-         * @param leaving whether a node is leaving the cluster, so that its copies are removed rather than moved away
+         * @param leaving whether a node is leaving the cluster
          */
         public Builder removeReplica(Predicate<String> leaving) {
             assert shards != null;

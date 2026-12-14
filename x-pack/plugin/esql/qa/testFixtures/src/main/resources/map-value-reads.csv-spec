@@ -169,11 +169,11 @@ f1         | L            | L
 f2         | null         | null
 ;
 
-// Under load too, the map in scope answers. Before children the name was the source field literally named [a.host], which
-// no document has.
+// Under load too, the map in scope answers. The name is not the source field literally named [a.host], which no document has.
 nameUnderARenamedMapIsItsChildUnderLoad
 required_capability: flattened_keys
 required_capability: map_value_reads
+required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped
@@ -206,11 +206,11 @@ id:keyword | host:keyword | missing:keyword | nope:null
 f1         | a            | null            | null
 ;
 
-// Without children the name is loaded from _source, where u1 has "d". With them the map that the join brings
-// in answers, and it has no row for u1.
+// The name is not loaded from _source, where u1 has "d": the map that the join brings in answers, and it has no row for u1.
 loadReadsTheMapOfALookupIndexAndNotSource
 required_capability: flattened_keys
 required_capability: map_value_reads
+required_capability: optional_fields_v5
 required_capability: join_lookup_v12
 
 SET unmapped_fields="load"\;
@@ -229,6 +229,7 @@ loadReadsTheMapOfAnEnrichPolicyAndNotSource
 skip_flattened_rewrite: enrich_on_rejects_flattened
 required_capability: flattened_keys
 required_capability: map_value_reads
+required_capability: optional_fields_v5
 required_capability: enrich_load
 
 SET unmapped_fields="load"\;
@@ -246,6 +247,7 @@ u1         | null
 loadReadsSourceWithoutAMapInScope
 required_capability: flattened_keys
 required_capability: map_value_reads
+required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
 FROM flattened_paths_unmapped

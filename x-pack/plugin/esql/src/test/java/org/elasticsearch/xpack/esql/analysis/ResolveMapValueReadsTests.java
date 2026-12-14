@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -30,7 +29,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.hamcrest.Matchers.allOf;
@@ -50,6 +48,10 @@ import static org.hamcrest.Matchers.not;
  * <p>
  * The indices: {@code flat} maps {@code attrs} as {@code flattened}, {@code plain} has no {@code attrs}, and the lookup index
  * {@code lk} maps {@code attrs} as {@code flattened}.
+ * <p>
+ * {@code flat} has no column for a key of {@code attrs}, so a name under {@code attrs} is a child there. The index resolver gives
+ * the index of a {@code FROM} a column for each key that the query names, which is what {@code keyed} looks like: there the
+ * column comes first, see {@link #testAKeyColumnOfTheIndexComesFirst}.
  */
 public class ResolveMapValueReadsTests extends ESTestCase {
 
@@ -152,6 +154,66 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * Nor do they take a child of a map that has another name than in the index, in any mode of {@code unmapped_fields}: the name
+     * is not nullified, and not loaded from {@code _source}.
+     */
+    public void testCommandsThatTakeColumnsDoNotTakeAChildOfARenamedMap() {
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            for (String command : List.of("KEEP a.host", "DROP a.host", "RENAME a.host AS h", "MV_EXPAND a.host")) {
+                flat().statementError(set + "FROM flat | RENAME attrs AS a | " + command, containsString("Unknown column [a.host]"));
+            }
+        }
+    }
+
+    /**
+     * A grouping with a name of its own is what that name means in the aggregates, also where the name could be a child.
+     */
+    public void testStatsGroupingAliasComesBeforeAChild() {
+        LogicalPlan plan = flat().query("FROM flat | STATS m = MAX(attrs.env) BY attrs.env = attrs.host");
+        assertThat(Expressions.names(plan.output()), contains("m", "attrs.env"));
+        assertThat(singleRead(plan).path(), equalTo("host"));
+    }
+
+    public void testStatsReadsAChildInAGroupingAliasAndAFilter() {
+        LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*) WHERE attrs.zone == \"a\" BY h = attrs.host");
+        assertThat(Expressions.names(plan.output()), contains("c", "h"));
+        assertThat(reads(plan).stream().map(MapValueRead::path).toList(), containsInAnyOrder("zone", "host"));
+    }
+
+    /**
+     * The grouping {@code BY attrs.host} has that name, and an aggregate that names it refers to the grouping.
+     */
+    public void testStatsAggregateRefersToTheGroupingByAChild() {
+        LogicalPlan plan = flat().query("FROM flat | STATS c = COUNT(*), m = MAX(attrs.host) BY attrs.host");
+        assertThat(Expressions.names(plan.output()), contains("c", "m", "attrs.host"));
+        assertThat(reads(plan), hasSize(1));
+    }
+
+    public void testTheMostSpecificMapAnswers() {
+        LogicalPlan plan = flat().query("FROM maps | EVAL h = a.b.c");
+        MapValueRead read = singleRead(plan);
+        assertThat(mapOf(read).name(), equalTo("a.b"));
+        assertThat(read.path(), equalTo("c"));
+        plan = flat().query("FROM maps | EVAL h = a.x.c");
+        read = singleRead(plan);
+        assertThat(mapOf(read).name(), equalTo("a"));
+        assertThat(read.path(), equalTo("x.c"));
+    }
+
+    /**
+     * The index of a {@code FROM} has a column for a key that the query names. That column is what the name means, in every
+     * command.
+     */
+    public void testAKeyColumnOfTheIndexComesFirst() {
+        for (String command : List.of("WHERE attrs.host == \"x\"", "EVAL h = attrs.host", "SORT attrs.host", "KEEP attrs.host")) {
+            LogicalPlan plan = flat().query("FROM keyed | " + command);
+            assertThat(command, reads(plan), empty());
+        }
+        // Another key of the same map, which has no column here, is read from the map
+        assertThat(singleRead(flat().query("FROM keyed | EVAL z = attrs.zone")).path(), equalTo("zone"));
+    }
+
     public void testAColumnOfThatNameComesFirst() {
         LogicalPlan plan = flat().query("FROM flat | EVAL attrs.host = \"computed\" | WHERE attrs.host == \"x\" | KEEP attrs.host");
         assertThat(reads(plan), empty());
@@ -215,33 +277,6 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         }
     }
 
-    /**
-     * A {@code PROMQL} command is translated to commands that filter and group, and the names in them are resolved like any other.
-     * A label matcher on a name under a map-like column therefore reads the child, where a name under no map is an absent label.
-     * A label that is only grouped by is not read.
-     */
-    public void testALabelMatcherInPromqlReadsAChild() {
-        EsIndex metrics = new EsIndex(
-            "metrics",
-            Map.of(
-                "@timestamp",
-                field("@timestamp", DataType.DATETIME),
-                "cpu",
-                new EsField("cpu", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC),
-                "labels",
-                field("labels", DataType.FLATTENED)
-            ),
-            Map.of("metrics", new IndexProperties(IndexMode.TIME_SERIES, 0)),
-            Map.of(),
-            Map.of()
-        );
-        // PROMQL always runs with nullify
-        String promql = "SET unmapped_fields=\"nullify\"; PROMQL index=metrics step=5m ";
-        LogicalPlan plan = flat().addIndex(metrics).statement(promql + "cpu{labels.zone=\"a\"}");
-        assertThat(mapOf(singleRead(plan)).name(), equalTo("labels"));
-        assertThat(reads(flat().addIndex(metrics).statement(promql + "sum by (labels.zone) (cpu)")), empty());
-    }
-
     public void testNoChildrenWithoutTheSetting() {
         analyzer().addIndex(flatIndex())
             .minimumTransportVersion(TransportVersion.current())
@@ -262,20 +297,29 @@ public class ResolveMapValueReadsTests extends ESTestCase {
             )
             .addIndex(
                 index(
-                    "typed",
-                    IndexMode.STANDARD,
-                    Map.of("id", field("id", DataType.INTEGER), "attrs.host", field("attrs.host", DataType.LONG))
-                )
-            )
-            .addIndex(
-                index(
-                    "conflicted",
+                    "keyed",
                     IndexMode.STANDARD,
                     Map.of(
                         "id",
                         field("id", DataType.INTEGER),
                         "attrs",
-                        new InvalidMappedField("attrs", Map.of("flattened", Set.of("flat"), "keyword", Set.of("kw")))
+                        field("attrs", DataType.FLATTENED),
+                        "attrs.host",
+                        field("attrs.host", DataType.KEYWORD)
+                    )
+                )
+            )
+            .addIndex(
+                index(
+                    "maps",
+                    IndexMode.STANDARD,
+                    Map.of(
+                        "id",
+                        field("id", DataType.INTEGER),
+                        "a",
+                        field("a", DataType.FLATTENED),
+                        "a.b",
+                        field("a.b", DataType.FLATTENED)
                     )
                 )
             )

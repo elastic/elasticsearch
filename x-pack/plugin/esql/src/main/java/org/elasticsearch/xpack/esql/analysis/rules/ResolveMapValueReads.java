@@ -34,8 +34,11 @@ import java.util.Set;
 /**
  * What a dotted name means when no column has it, see {@link MapLike}: an expression on the most specific map-like column in scope
  * whose name is a prefix of it, which reads the child from the value of that column. {@code RENAME attrs AS a | WHERE a.host == "x"}
- * reads the key {@code host} of {@code a}, and so do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in,
- * a name after a {@code STATS}, and a name above a view or a union.
+ * reads the key {@code host} of {@code a}, and so do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in
+ * and a name after a {@code STATS}.
+ * <p>
+ * A column of the name always comes first. That includes the column that the index of a {@code FROM} has for a key of one of its
+ * map-like fields that the query names. Only a name that neither is a column nor is under a map-like column is unmapped.
  * <p>
  * This rule replaces the name by that expression in a {@code WHERE}, an {@code EVAL}, a {@code SORT} and a {@code STATS}. It adds
  * no column, so after {@code WHERE a.host == "x"} the output has no {@code a.host}. A grouping {@code BY a.host} is named
@@ -116,15 +119,18 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
     }
 
     private static LogicalPlan resolve(LogicalPlan plan) {
-        return switch (plan) {
-            case Eval eval -> inEval(eval);
-            case Aggregate aggregate -> inAggregate(aggregate);
+        if (plan instanceof Eval eval) {
+            return inEval(eval);
+        }
+        if (plan instanceof Aggregate aggregate) {
+            return inAggregate(aggregate);
+        }
+        if (plan instanceof Filter || plan instanceof OrderBy) {
             // Every name in these commands is in the place of an expression
-            case Filter filter -> inExpressions(filter);
-            case OrderBy orderBy -> inExpressions(orderBy);
-            // Every other command is left alone: it takes the names of columns, and a child is not a column
-            default -> plan;
-        };
+            return inExpressions((UnaryPlan) plan);
+        }
+        // Every other command is left alone
+        return plan;
     }
 
     private static LogicalPlan inExpressions(UnaryPlan plan) {
@@ -175,20 +181,25 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
     /**
      * A grouping that is the name of a child, as in {@code STATS ... BY a.host}, becomes a grouping expression under that name, and
      * the aggregates refer to it by that name. Every other name of a child is inside a grouping expression or an aggregate function.
+     * <p>
+     * A name in an aggregate that is the name of a grouping refers to that grouping, as it does for any other name: in
+     * {@code STATS m = MAX(a.env) BY a.env = a.host} the {@code a.env} of the {@code MAX} is the grouping and no child of {@code a}.
      */
     private static LogicalPlan inAggregate(Aggregate aggregate) {
         List<Attribute> scope = aggregate.child().output();
         Map<String, Alias> namedGroupings = new HashMap<>();
+        Set<String> aliasedGroupings = new HashSet<>();
         List<Expression> groupings = new ArrayList<>(aggregate.groupings().size());
         boolean changed = false;
         for (Expression grouping : aggregate.groupings()) {
             Expression withReads;
             if (grouping instanceof UnresolvedAttribute name) {
                 Expression read = valueRead(name, scope);
-                withReads = read == null
-                    ? read(name, scope)
-                    : namedGroupings.computeIfAbsent(name.name(), n -> new Alias(name.source(), n, read));
+                withReads = read == null ? name : namedGroupings.computeIfAbsent(name.name(), n -> new Alias(name.source(), n, read));
             } else {
+                if (grouping instanceof Alias alias) {
+                    aliasedGroupings.add(alias.name());
+                }
                 withReads = grouping.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
             }
             changed |= withReads != grouping;
@@ -201,7 +212,13 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
                 Alias grouping = namedGroupings.get(name.name());
                 withReads = grouping == null ? name : grouping.toAttribute();
             } else {
-                withReads = (NamedExpression) agg.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
+                withReads = (NamedExpression) agg.transformDown(UnresolvedAttribute.class, name -> {
+                    Alias grouping = namedGroupings.get(name.name());
+                    if (grouping != null) {
+                        return grouping.toAttribute();
+                    }
+                    return aliasedGroupings.contains(name.name()) ? name : read(name, scope);
+                });
             }
             changed |= withReads != agg;
             aggregates.add(withReads);
@@ -224,7 +241,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
      * when a column has that name, when no map-like column is a prefix, or when that column's type has no such child.
      */
     @Nullable
-    public static Expression valueRead(UnresolvedAttribute name, List<Attribute> scope) {
+    private static Expression valueRead(UnresolvedAttribute name, List<Attribute> scope) {
         Attribute map = mapColumn(name, scope);
         if (map == null) {
             return null;
@@ -238,7 +255,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
      * whose type has such a child. {@code null} when a column of {@code scope} has that name, or when there is no such map.
      */
     @Nullable
-    public static Attribute mapColumn(UnresolvedAttribute name, List<Attribute> scope) {
+    private static Attribute mapColumn(UnresolvedAttribute name, List<Attribute> scope) {
         String full = name.name();
         if (full.indexOf('.') < 0 || name.qualifier() != null) {
             return null;

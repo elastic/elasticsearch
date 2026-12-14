@@ -23,10 +23,10 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
@@ -292,7 +292,7 @@ public final class ColumnMapping implements Writeable {
      */
     static ColumnMapping alignToQuery(
         ExternalSchema queryDataSchema,
-        @Nullable List<Attribute> perFileReadSchema,
+        @Nullable List<DatasetField> perFileReadSchema,
         List<String> perFileCols
     ) {
         assert perFileCols != null : "perFileCols comes from perFileQueryProjection and is never null at adaptSchema";
@@ -308,7 +308,7 @@ public final class ColumnMapping implements Writeable {
         }
 
         for (int i = 0; i < width; i++) {
-            Attribute queryAttr = queryDataSchema.get(i);
+            DatasetField queryAttr = queryDataSchema.get(i);
             String name = queryAttr.name();
             Integer localObj = colIndex.get(name);
             int local = localObj == null ? -1 : localObj;
@@ -450,7 +450,7 @@ public final class ColumnMapping implements Writeable {
      * sources.
      */
     @Nullable
-    static DataType[] buildPerFileColumnTypes(@Nullable List<Attribute> perFileReadSchema, @Nullable List<String> perFileCols) {
+    static DataType[] buildPerFileColumnTypes(@Nullable List<DatasetField> perFileReadSchema, @Nullable List<String> perFileCols) {
         if (perFileReadSchema == null || perFileReadSchema.isEmpty() || perFileCols == null || perFileCols.isEmpty()) {
             return null;
         }
@@ -462,12 +462,12 @@ public final class ColumnMapping implements Writeable {
         return types;
     }
 
-    private static Map<String, DataType> typesByName(@Nullable List<Attribute> schema) {
+    private static Map<String, DataType> typesByName(@Nullable List<DatasetField> schema) {
         if (schema == null || schema.isEmpty()) {
             return Map.of();
         }
         Map<String, DataType> types = Maps.newHashMapWithExpectedSize(schema.size());
-        for (Attribute attr : schema) {
+        for (DatasetField attr : schema) {
             types.put(attr.name(), attr.dataType());
         }
         return types;

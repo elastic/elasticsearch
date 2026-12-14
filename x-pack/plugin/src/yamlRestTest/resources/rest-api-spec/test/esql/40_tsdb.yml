@@ -1345,6 +1345,40 @@ Stats on aggregate_metric_double with no count, but has sum:
   - contains: { error.reason: 'cannot sort on _tsid' }
 
 ---
+'_tsid can only be returned':
+  - requires:
+      test_runner_features: [ contains ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [ tsid_only_returned ]
+      reason: "_tsid can only be returned since this change"
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test METADATA _tsid | STATS c = COUNT_DISTINCT(_tsid)'
+  - match: { status: 400 }
+  - match: { error.type: verification_exception }
+  - contains: { error.reason: 'cannot use [_tsid] in [COUNT_DISTINCT(_tsid)], values of type [_tsid] can only be returned' }
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'TS test METADATA _tsid | STATS BY _tsid'
+  - match: { status: 400 }
+  - match: { error.type: verification_exception }
+  - contains: { error.reason: 'cannot group by [_tsid], values of type [_tsid] can only be returned' }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test METADATA _tsid | KEEP _tsid | LIMIT 1'
+  - length: { values: 1 }
+
+---
 sort by counter_integer:
   - requires:
       test_runner_features: [capabilities]

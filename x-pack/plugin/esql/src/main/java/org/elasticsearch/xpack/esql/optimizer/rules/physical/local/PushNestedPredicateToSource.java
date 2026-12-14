@@ -18,9 +18,11 @@ import org.elasticsearch.xpack.esql.capabilities.TranslationAware.Translatable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.querydsl.query.MatchAll;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -37,7 +39,9 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.capabilities.TranslationAware.translatable;
 import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_HANDLER;
@@ -47,9 +51,13 @@ import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_
  * leave the index. Every shard must accept nested queries, which {@code search.allow_expensive_queries: false} refuses. Each shard
  * mapping must allow Lucene to compare the child values as their block loaders read them, including
  * having searchable doc values and no keyword normalizer that changes query literals. An exact translation replaces the
- * predicate; one that needs a recheck is pushed and still evaluated; anything else stays in memory. A {@code true} predicate, as
- * in {@code NESTED_ANY(items, true)}, matches any child document. {@code NOT NESTED_ANY(<predicate>)} is pushed as
- * {@code NOT nested(<predicate>)} only when the translation is exact: negating a superset would drop parents that match.
+ * predicate; one that needs a recheck is pushed and still evaluated. Only the conjuncts of the predicate that Lucene can run on
+ * every shard are pushed; with any left out the query is a superset and the predicate is still evaluated, and with none pushed
+ * the predicate stays in memory. A {@code true} predicate, as in {@code NESTED_ANY(items, true)}, matches any child document.
+ * {@code NOT NESTED_ANY(<predicate>)} is pushed as {@code NOT nested(<predicate>)} only when the translation is exact: negating
+ * a superset would drop parents that match. Even then it is a superset of the parents the negation keeps unless the predicate is
+ * never {@code null}, because a parent with a {@code null} child and no {@code true} one is {@code null}, not {@code false}, so
+ * the negation stays in the filter to be evaluated over the children.
  */
 public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FilterExec,
@@ -94,7 +102,7 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         }
         return new Pushed(
             negated ? QueryBuilders.boolQuery().mustNot(translation.query()) : translation.query(),
-            negated || translation.translatable().finish() == FinishedTranslatable.YES
+            negated ? predicate.nullable() == Nullability.FALSE : translation.translatable().finish() == FinishedTranslatable.YES
         );
     }
 
@@ -106,16 +114,30 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         if (stats.nestedQueriesAllowed() == false) {
             return null;
         }
-        Expression childPredicate = childPredicate(predicate, stats);
-        if (childPredicate == null) {
+        NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
+        List<Expression> conjuncts = childConjuncts.conjuncts()
+            .stream()
+            .filter(conjunct -> Literal.TRUE.equals(conjunct) == false)
+            .toList();
+        List<Expression> pushable = new ArrayList<>();
+        Map<QueryableField, Boolean> queryableFields = new HashMap<>();
+        Translatable translatable = Translatable.YES;
+        for (Expression conjunct : conjuncts) {
+            Translatable conjunctTranslatable = translatable(conjunct, children);
+            if (conjunctTranslatable.finish() != FinishedTranslatable.NO && queryable(conjunct, stats, queryableFields)) {
+                pushable.add(conjunct);
+                translatable = translatable.merge(conjunctTranslatable);
+            }
+        }
+        if (pushable.isEmpty() && (conjuncts.isEmpty() == false || childConjuncts.complete() == false)) {
             return null;
         }
-        boolean matchAll = Literal.TRUE.equals(childPredicate);
-        Translatable translatable = matchAll ? Translatable.YES : translatable(childPredicate, children);
-        if (translatable.finish() == FinishedTranslatable.NO) {
-            return null;
+        if (childConjuncts.complete() == false || pushable.size() < conjuncts.size()) {
+            translatable = translatable.merge(Translatable.RECHECK);
         }
-        Query child = matchAll ? new MatchAll(predicate.source()) : TRANSLATOR_HANDLER.asQuery(children, childPredicate);
+        Query child = pushable.isEmpty()
+            ? new MatchAll(predicate.source())
+            : TRANSLATOR_HANDLER.asQuery(children, Predicates.combineAnd(pushable));
         QueryBuilder nested = new NestedQuery(predicate.source(), predicate.path(), child, ScoreMode.None).toQueryBuilder();
         return new Translation(nested, translatable);
     }
@@ -134,14 +156,18 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         return plan instanceof EsQueryExec query && query.limit() == null ? query : null;
     }
 
-    private static Expression childPredicate(NestedPredicate predicate, SearchStats stats) {
-        List<String> names = predicate.fieldNames();
-        for (int i = 0; i < names.size(); i++) {
-            if (stats.nestedFieldIsQueryable(new FieldAttribute.FieldName(names.get(i)), predicate.inputs().get(i).dataType()) == false) {
-                return null;
-            }
-        }
-        return predicate.childPredicate();
+    private record QueryableField(FieldAttribute.FieldName name, DataType type) {}
+
+    private static boolean queryable(Expression conjunct, SearchStats stats, Map<QueryableField, Boolean> queryableFields) {
+        return conjunct.references()
+            .stream()
+            .allMatch(
+                attribute -> attribute instanceof FieldAttribute field
+                    && queryableFields.computeIfAbsent(
+                        new QueryableField(new FieldAttribute.FieldName(field.name()), field.dataType()),
+                        key -> stats.nestedFieldIsQueryable(key.name(), key.type())
+                    )
+            );
     }
 
     static PhysicalPlan withQuery(PhysicalPlan plan, List<QueryBuilder> queries) {

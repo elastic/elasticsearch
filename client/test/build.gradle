@@ -33,10 +33,9 @@ dependencies {
   runtimeOnly "org.junit.platform:junit-platform-launcher"
 
   // mockito
-  api 'org.mockito:mockito-core:5.23.0'
-  api 'org.mockito:mockito-subclass:5.23.0'
-  api 'net.bytebuddy:byte-buddy:1.18.12'
-  api 'org.objenesis:objenesis:3.3'
+  api 'org.mockito:mockito-core:5.25.0'
+  api 'org.mockito:mockito-subclass:5.25.0'
+  api 'net.bytebuddy:byte-buddy:1.18.17'
 }
 
 tasks.named('forbiddenApisMain').configure {

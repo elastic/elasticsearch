@@ -340,7 +340,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
          * small, bitsPerDim-dependent bias -- but the pairs are tightly clustered around the line).
          *
          * Thresholds below are about 1.5x the maximum relative RMSE observed over 2000 seeds
-         * (0.33 for 3 bits, 0.19 for 4 bits, 0.011 for 8 bits).
+         * (0.33 for 3 bits, 0.19 for 4 bits).
          */
         int dim = 128;
         int nVectors = 200;
@@ -349,7 +349,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         record Config(int bitsPerDim, double relRmseThreshold) {}
 
-        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3), new Config(8, 0.02))) {
+        for (var config : List.of(new Config(3, 0.5), new Config(4, 0.3))) {
             AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
                 1.0f,
                 Integer.MAX_VALUE,

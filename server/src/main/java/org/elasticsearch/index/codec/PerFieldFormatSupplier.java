@@ -405,6 +405,12 @@ public class PerFieldFormatSupplier {
          */
         @Nullable
         StringColumnOptions stringOptionsOf(final String field) {
+            if (IdFieldMapper.NAME.equals(field)
+                && mapperService.getIndexSettings().getIndexVersionCreated().before(IndexVersions.COLUMNAR_ID_FIELD)) {
+                // The _id mapper doesn't see the index version, so the gate lives here (unlike ip, which gates in its mapper).
+                // Older indices keep the layout their _id doc values were written in.
+                return null;
+            }
             final MappingLookup lookup = mapperService.mappingLookup();
             final Mapper mapper = lookup.getMapper(field);
             if (mapper != null) {

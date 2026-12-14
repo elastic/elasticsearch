@@ -361,8 +361,8 @@ public interface FormatReader extends Closeable {
      * schema is inferred; it does not leak into how columns bind.
      * <p>
      * Only the text readers need it to bind. Parquet/ORC bind by footer name and NDJSON by object key under either
-     * provenance, so they keep the no-op default. It does not touch the file-width cap
-     * ({@code schema_max_fields}): no reader lifts that cap for a declared read. The strict declared path's
+     * provenance, so they keep the no-op default. Provenance does not touch the file-width cap
+     * ({@code schema_max_fields}); a settled schema does, whatever its provenance (see {@link #withSchema}). The strict declared path's
      * coercibility probe raises it at resolution time, which is a separate decision about what the cap is for.
      *
      * @param declaredProvenanceBinding true when the pinned schema is a DECLARED claim (provenance DECLARED)

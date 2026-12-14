@@ -10,6 +10,7 @@ package org.elasticsearch.compute.lucene.query;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
@@ -198,6 +199,7 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     @Nullable
     private DocIdSet competitiveDocs;
+    private long competitiveBytes;
     private long competitiveCost;
     private long competitiveBound;
     private boolean hasCompetitiveBound;
@@ -349,11 +351,12 @@ final class BatchedTopNCollector implements TopNCollector {
             leafSortedOnKey = sortedOnKey(leaf.reader());
             leafKey = leafSortedOnKey ? null : nonDecreasingKey(leaf.reader());
             points = pruningPoints(leaf.reader());
-            competitiveDocs = null;
+            releaseCompetitiveDocs();
             competitiveCost = leaf.reader().maxDoc();
             hasCompetitiveBound = false;
         }
-        if (hasBound() && cannotBeatBound(leaf.reader())) {
+        Long bound = effectiveBoundKey();
+        if (bound != null && cannotBeatBound(leaf.reader(), bound)) {
             scorer.markAsDone();
         }
     }
@@ -375,8 +378,9 @@ final class BatchedTopNCollector implements TopNCollector {
             reader = newReader.apply(breaker);
         }
         batchDocs.count = batchSize;
-        boolean bounded = hasBound();
-        long bound = bounded ? effectiveBoundKey() : 0;
+        Long effectiveKey = effectiveBoundKey();
+        boolean bounded = effectiveKey != null;
+        long bound = bounded ? effectiveKey : 0;
         int docBase = leaf.docBase;
         if (size + batchSize > keys.length) {
             growCandidates(size + batchSize);
@@ -409,8 +413,9 @@ final class BatchedTopNCollector implements TopNCollector {
         if (size >= compactAt || (this.hasBound == false && size >= limit)) {
             compact();
         }
-        if (leafKey != null && hasBound()) {
-            pastBound = pastBound(lastValueCount, lastValue);
+        if (leafKey != null) {
+            Long compacted = effectiveBoundKey();
+            pastBound = compacted != null && pastBound(lastValueCount, lastValue, compacted);
         }
     }
 
@@ -418,8 +423,7 @@ final class BatchedTopNCollector implements TopNCollector {
      * Whether a document with {@code valueCount} values, the first being {@code value}, and the rest of its slice sort after
      * the bound on {@link #leafKey}.
      */
-    private boolean pastBound(int valueCount, long value) {
-        long bound = effectiveBoundKey();
+    private boolean pastBound(int valueCount, long value, long bound) {
         // Documents without a value sort with the extreme values, which aren't a bound
         if (bound == Long.MIN_VALUE || bound == Long.MAX_VALUE) {
             return false;
@@ -451,12 +455,21 @@ final class BatchedTopNCollector implements TopNCollector {
         if (first.getReverse() == ascending || first.nullsFirst() != missingFirst) {
             return null;
         }
-        if (missingFirst == false && DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) == null) {
-            // Documents with several values have no key and sort last, but may beat the bound
-            return null;
-        }
         IndexSortParser parser = IndexSortParser.get();
-        return parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
+        LongUnaryOperator key = parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
+        if (key == null || missingFirst) {
+            return key;
+        }
+        FieldInfo info = reader.getFieldInfos().fieldInfo(field);
+        if (info == null) {
+            return key;
+        }
+        // Documents with several values have no key and sort last, but may beat the bound
+        return switch (info.getDocValuesType()) {
+            case NUMERIC -> key;
+            case SORTED_NUMERIC -> DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) == null ? null : key;
+            case NONE, BINARY, SORTED, SORTED_SET -> null;
+        };
     }
 
     private void charge(long bytes) {
@@ -521,14 +534,11 @@ final class BatchedTopNCollector implements TopNCollector {
         offerBound();
     }
 
-    private boolean hasBound() {
-        return hasBound || sharedBoundKey() != null;
-    }
-
     /**
-     * The best of this collector's bound and the bound shared with the other drivers, as a key.
+     * The best of this collector's bound and the bound shared with the other drivers, as a key, or {@code null} if there is none.
      */
-    private long effectiveBoundKey() {
+    @Nullable
+    private Long effectiveBoundKey() {
         Long shared = sharedBoundKey();
         if (hasBound == false) {
             return shared;
@@ -560,10 +570,11 @@ final class BatchedTopNCollector implements TopNCollector {
      * Skips the blocks of the field's skipper that can't beat the bound and returns the documents to score next.
      */
     private int skipBlocks(LuceneScorer scorer) throws IOException {
-        if (hasBound() == false) {
+        Long effectiveKey = effectiveBoundKey();
+        if (effectiveKey == null) {
             return RANGE;
         }
-        long bound = value(effectiveBoundKey());
+        long bound = value(effectiveKey);
         if (blockSkipper == null || blockSkipper.matches(scorer) == false) {
             blockSkipper = new BlockSkipper(scorer, field, missingFirst);
         }
@@ -590,10 +601,11 @@ final class BatchedTopNCollector implements TopNCollector {
      * Lucene's numeric comparators.
      */
     private void updateCompetitiveDocs() throws IOException {
-        if (hasBound() == false) {
+        Long effectiveKey = effectiveBoundKey();
+        if (effectiveKey == null) {
             return;
         }
-        long bound = value(effectiveBoundKey());
+        long bound = value(effectiveKey);
         if (hasCompetitiveBound && bound == competitiveBound) {
             return;
         }
@@ -650,14 +662,25 @@ final class BatchedTopNCollector implements TopNCollector {
             return;
         }
         points.intersect(visitor);
-        competitiveDocs = builder.build();
-        competitiveCost = competitiveDocs.iterator().cost();
+        DocIdSet docs = builder.build();
+        long bytes = docs.ramBytesUsed();
+        charge(bytes);
+        releaseCompetitiveDocs();
+        competitiveDocs = docs;
+        competitiveBytes = bytes;
+        competitiveCost = docs.iterator().cost();
+    }
+
+    private void releaseCompetitiveDocs() {
+        competitiveDocs = null;
+        release(competitiveBytes);
+        competitiveBytes = 0;
     }
 
     /**
      * Whether no document of the segment can beat the bound.
      */
-    private boolean cannotBeatBound(LeafReader reader) throws IOException {
+    private boolean cannotBeatBound(LeafReader reader, long effectiveKey) throws IOException {
         if (reader.getFieldInfos().fieldInfo(field) == null) {
             // No document has a value
             return missingFirst == false;
@@ -685,7 +708,7 @@ final class BatchedTopNCollector implements TopNCollector {
         } else {
             return false;
         }
-        long bound = value(effectiveBoundKey());
+        long bound = value(effectiveKey);
         return ascending ? min > bound : max < bound;
     }
 

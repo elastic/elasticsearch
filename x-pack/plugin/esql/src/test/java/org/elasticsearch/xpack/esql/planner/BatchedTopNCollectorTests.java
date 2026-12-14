@@ -54,11 +54,13 @@ import org.elasticsearch.xpack.esql.index.EsqlIndexSortParser;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItems;
 
 /**
  * Checks the sort keys of the top N of every {@link LuceneTopNSourceOperator.CollectorKind} against the top N of all matching
@@ -238,11 +240,51 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         });
     }
 
+    /**
+     * A {@code long} field with binary doc values on an index sorted first on a computed key in the order of the query.
+     */
+    public void testBinaryLongOnComputedKey() throws IOException {
+        Settings settings = Settings.builder()
+            .put("index.mode", "columnar")
+            .put("index.binary_numeric_doc_values.enabled", true)
+            .put("index.sort", "DATE_TRUNC(1 hour, t) DESC NULLS LAST")
+            .build();
+        MapperService mapperService = createMapperService(settings, """
+            {"_doc": {"properties": {"v": {"type": "long"}, "t": {"type": "date"}}}}""");
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < 10; i++) {
+                int n = i;
+                iw.addDocuments(mapperService.documentMapper().parse(source(Integer.toString(i), b -> {
+                    b.field("v", n);
+                    b.field("t", START + n * 3_600_000L);
+                }, null)).docs());
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            var ctx = createSearchExecutionContext(mapperService, newSearcher(reader));
+            ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+            List<SortBuilder<?>> sorts = List.of(new FieldSortBuilder("v").order(SortOrder.DESC).missing("_last"));
+            assertThat(LuceneTopNSourceOperator.CollectorKind.AUTO.batched(shardContext, sorts, false), equalTo(true));
+            LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+            List<Integer> docs = run(
+                shardContext,
+                Queries.ALL_DOCS_INSTANCE,
+                sorts,
+                3,
+                LuceneTopNSourceOperator.CollectorKind.AUTO,
+                breaker
+            );
+            assertThat(breaker.getUsed(), equalTo(0L));
+            // The index sort puts the largest values first
+            assertThat(docs, hasItems(0, 1, 2));
+        });
+    }
+
     private static Object value(String type, int distinct) {
         long v = randomIntBetween(0, distinct);
         return switch (type) {
             case "date" -> START + v * 1000;
-            case "date_nanos" -> (START + v * 1000) * 1_000_000;
+            case "date_nanos" -> Instant.ofEpochMilli(START + v * 1000).plusNanos(v).toString();
             case "long" -> v - distinct / 2;
             default -> throw new IllegalArgumentException(type);
         };

@@ -52,7 +52,7 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getDataSources(), arrayContaining("s3_main"));
         assertThat(
             context.getRollupCounters().orElseThrow(),
-            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY))
+            equalTo(new EsqlCaptureContext.RollupCounters(1, 2, 3, 4, 5, 6, 70, 8, SearchLoadMetrics.EMPTY, 0))
         );
     }
 

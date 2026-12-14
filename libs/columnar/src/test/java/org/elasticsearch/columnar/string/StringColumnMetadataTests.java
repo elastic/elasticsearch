@@ -13,7 +13,9 @@ import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ByteArrayDataInput;
 import org.apache.lucene.store.ByteArrayDataOutput;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.ColumnarTestUtils;
 import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
@@ -236,6 +238,49 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
+    /** {@link FormatVersion#VERSION_NO_NULL_SLOTS} leaves out only the null count, in either layout. */
+    public void testTheNoNullSlotsLayoutDropsOnlyTheNullCount() throws IOException {
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), randomFrom(1, 6), randomBoolean(), false);
+        for (DictionaryPolicy policy : new DictionaryPolicy[] { DictionaryPolicy.NONE, new DictionaryPolicy(512 * 1024, 0.0, 1.0) }) {
+            withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                assertFalse(metadata.hasNullSlots());
+                final byte[] legacy = written(metadata, FormatVersion.VERSION_VALUES_LENGTH);
+                final byte[] current = written(metadata, FormatVersion.VERSION_NO_NULL_SLOTS);
+                assertEquals("a null count of zero is one byte", legacy.length - 1, current.length);
+                final StringColumnMetadata fromLegacy = roundTrip(metadata, docSlots.length, FormatVersion.VERSION_VALUES_LENGTH);
+                final StringColumnMetadata fromCurrent = roundTrip(metadata, docSlots.length, FormatVersion.VERSION_NO_NULL_SLOTS);
+                assertEquals(0L, fromCurrent.numNullSlots());
+                assertFalse(fromCurrent.hasNullSlots());
+                assertEquals(fromLegacy.layout(), fromCurrent.layout());
+                assertEquals(fromLegacy.numDocsWithField(), fromCurrent.numDocsWithField());
+                assertEquals(fromLegacy.numValues(), fromCurrent.numValues());
+                assertEquals(fromLegacy.valueBytes(), fromCurrent.valueBytes());
+                assertEquals(fromLegacy.minLength(), fromCurrent.minLength());
+                assertEquals(fromLegacy.maxLength(), fromCurrent.maxLength());
+                assertEquals(fromLegacy.hasValueAddresses(), fromCurrent.hasValueAddresses());
+                assertArrayEquals("same bytes from either version", current, written(fromLegacy, FormatVersion.CURRENT));
+            });
+        }
+    }
+
+    /** Null slots fail to write in {@link FormatVersion#VERSION_NO_NULL_SLOTS} and round-trip in every earlier version. */
+    public void testTheNoNullSlotsLayoutHasNoRoomForNullSlots() throws IOException {
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), 6, randomBoolean(), true);
+        docSlots[0] = new BytesRef[] { null, new BytesRef("a") };
+        withColumn(docSlots, (metadata, reader) -> {
+            assertTrue(metadata.hasNullSlots());
+            final IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> written(metadata, FormatVersion.VERSION_NO_NULL_SLOTS)
+            );
+            assertThat(e.getMessage(), containsString("has no room for null slots"));
+            for (int v = FormatVersion.BASELINE.version(); v < FormatVersion.VERSION_NO_NULL_SLOTS.version(); v++) {
+                final FormatVersion legacy = new FormatVersion(v);
+                assertEquals(legacy.toString(), metadata.numNullSlots(), roundTrip(metadata, docSlots.length, legacy).numNullSlots());
+            }
+        });
+    }
+
     public void testACurrentPlainColumnRoundTripsWithAndWithoutASkipper() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (metadata, reader) -> {
@@ -296,6 +341,60 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             (metadata, reader) -> {
                 assertEquals(StringColumnLayout.DICTIONARY, metadata.layout());
                 assertArrayEquals(written(metadata, FormatVersion.BASELINE), written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN));
+            }
+        );
+    }
+
+    /**
+     * Every version writes the column counts in the order it always has. The bytes are decoded here rather than by
+     * {@code readFrom}, so a change to an existing version's layout fails even when the writer and the reader change together.
+     */
+    public void testEveryVersionKeepsTheLayoutOfItsColumnCounts() throws IOException {
+        for (int v = FormatVersion.BASELINE.version(); v <= FormatVersion.CURRENT.version(); v++) {
+            assertTheLayoutOfTheColumnCounts(new FormatVersion(v));
+        }
+    }
+
+    private void assertTheLayoutOfTheColumnCounts(FormatVersion version) throws IOException {
+        // A version without null slots records no null count, and cannot write a column holding one.
+        final boolean nullSlots = version.onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS) == false;
+        final BytesRef[][] docSlots = randomDocSlots(between(20, 400), 6, randomBoolean(), nullSlots);
+        docSlots[0] = nullSlots ? new BytesRef[] { null, new BytesRef("a") } : new BytesRef[] { new BytesRef("a") };
+        long valueBytes = 0;
+        int minLength = Integer.MAX_VALUE;
+        int maxLength = 0;
+        for (BytesRef[] slots : docSlots) {
+            for (BytesRef slot : slots == null ? new BytesRef[0] : slots) {
+                if (slot != null) {
+                    valueBytes += slot.length;
+                    minLength = Math.min(minLength, slot.length);
+                    maxLength = Math.max(maxLength, slot.length);
+                }
+            }
+        }
+        final long expectedValueBytes = valueBytes;
+        final int expectedMinLength = minLength;
+        final int expectedMaxLength = maxLength;
+        // The counts come before the layout, so a plain column, whose valueBytes is exactly the sum of its values, pins them for both.
+        withColumn(
+            docSlots,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            DictionaryPolicy.NONE,
+            (metadata, reader) -> {
+                final String label = "v" + version.version() + " ";
+                final ByteArrayDataInput in = new ByteArrayDataInput(written(metadata, version));
+                ColumnIteratorMetadata.readFrom(in, docSlots.length, version);
+                assertEquals(label + "numDocsWithField", numDocsWithField(docSlots), in.readVInt());
+                assertEquals(label + "numValues", numValues(docSlots), in.readVLong());
+                if (nullSlots) {
+                    assertEquals(label + "numNullSlots", numNullSlots(docSlots), in.readVLong());
+                }
+                assertEquals(label + "valueBytes", expectedValueBytes, in.readVLong());
+                // Both lengths are shifted by one on disk.
+                assertEquals(label + "minLength", expectedMinLength + 1, in.readVInt());
+                assertEquals(label + "maxLength", expectedMaxLength + 1, in.readVInt());
             }
         );
     }
@@ -380,10 +479,15 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     }
 
     private static StringColumnMetadata roundTrip(StringColumnMetadata metadata, int maxDoc) throws IOException {
+        return roundTrip(metadata, maxDoc, ColumnarTestUtils.writeVersionFor(metadata.hasNullSlots()));
+    }
+
+    private static StringColumnMetadata roundTrip(StringColumnMetadata metadata, int maxDoc, FormatVersion formatVersion)
+        throws IOException {
         final byte[] buffer = new byte[1 << 16];
         final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-        metadata.writeTo(out, FormatVersion.CURRENT);
+        metadata.writeTo(out, formatVersion);
         final ByteArrayDataInput in = new ByteArrayDataInput(buffer, 0, out.getPosition());
-        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), FormatVersion.CURRENT);
+        return StringColumnMetadata.readFrom(in, Math.max(maxDoc, 1), formatVersion);
     }
 }

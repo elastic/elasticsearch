@@ -286,10 +286,7 @@ public class MlAutoscalingResourceTrackerParameterizedTests extends ESTestCase {
     }
 
     private static ClusterSettings createClusterSettings() {
-        return new ClusterSettings(
-            Settings.EMPTY,
-            Set.of(MachineLearning.ALLOCATED_PROCESSORS_SCALE, MachineLearning.MAX_OPEN_JOBS_PER_NODE)
-        );
+        return new ClusterSettings(Settings.EMPTY, Set.of(MachineLearning.ALLOCATED_PROCESSORS_SCALE));
     }
 
     private static MlMemoryTracker createMlMemoryTracker() {
@@ -444,7 +441,7 @@ public class MlAutoscalingResourceTrackerParameterizedTests extends ESTestCase {
             testCase.clusterSettings,
             testCase.mlMemoryTracker,
             testCase.settings,
-            new FragmentationAwareScaling(true, () -> 0L),
+            FragmentationAwareScaling.NOOP,
             executionVerificationListener
         );
 

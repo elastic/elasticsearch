@@ -16,8 +16,8 @@ import java.util.function.LongSupplier;
 
 /**
  * Gate and observability for the fragmentation-aware ML autoscaling decision.
- * The tracker always computes both the legacy and the fragmentation-aware decision. Only the decision of the enabled mode is returned.
- * This class logs when the two decisions differ, so a rollout can be watched before the flag is enabled.
+ * With the feature flag on, the tracker also computes the fragmentation-aware decision, but it still returns the legacy one.
+ * This class logs when the two decisions differ, so a rollout can be watched before the decision is used.
  */
 public final class FragmentationAwareScaling {
 
@@ -83,10 +83,8 @@ public final class FragmentationAwareScaling {
         diverging = true;
         lastLegacy = legacy;
         lastAware = aware;
-        String message = enabled
-            ? "{} ML autoscaling requests {}. Legacy autoscaling would request {}. [{}] jobs wait for a node. [{}] ML nodes are active."
-            : "{} Fragmentation-aware autoscaling is disabled. It would request {}. Legacy autoscaling requests {}. "
-                + "[{}] jobs wait for a node. [{}] ML nodes are active.";
+        String message = "{} Fragmentation-aware autoscaling is observation only. It would request {}. Legacy autoscaling requests {}. "
+            + "[{}] jobs wait for a node. [{}] ML nodes are active.";
         if (changed) {
             lastDivergenceLogMillis = now;
             logger.info(message, LOG_MARKER, aware.describe(), legacy.describe(), waitingJobs, activeNodes);

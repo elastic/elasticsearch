@@ -1,5 +1,5 @@
 area: Machine Learning
 issues: []
 pr: 167262
-summary: Scale up for jobs stranded by fragmentation, behind the ml_autoscaling_fragmentation feature flag
+summary: Log ML jobs that wait because of node fragmentation, behind the ml_autoscaling_fragmentation feature flag
 type: bug

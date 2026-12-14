@@ -1,0 +1,96 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.ml.autoscaling;
+
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.autoscaling.StrandedJobProbe.WaitingJob;
+import org.elasticsearch.xpack.ml.job.NodeLoad;
+
+import java.util.List;
+import java.util.Map;
+import java.util.OptionalInt;
+import java.util.function.Function;
+
+import static org.hamcrest.Matchers.equalTo;
+
+public class StrandedJobProbeTests extends ESTestCase {
+
+    private static final long NODE_MEMORY = 1_000_000_000L;
+    private static final long OVERHEAD = MachineLearning.NATIVE_EXECUTABLE_CODE_OVERHEAD.getBytes();
+    private static final long JOB_MEMORY = 600_000_000L;
+    private static final DiscoveryNode NODE_0 = DiscoveryNodeUtils.create("node-0");
+    private static final DiscoveryNode NODE_1 = DiscoveryNodeUtils.create("node-1");
+
+    private static NodeLoad.Builder emptyNode(DiscoveryNode node, long memory) {
+        return NodeLoad.builder(node.getId()).setUseMemory(true).setMaxMemory(memory).setMaxJobs(10);
+    }
+
+    private static NodeLoad.Builder fullNode(DiscoveryNode node) {
+        return emptyNode(node, NODE_MEMORY).incNumAssignedAnomalyDetectorJobs()
+            .incAssignedNativeCodeOverheadMemory(OVERHEAD)
+            .incAssignedAnomalyDetectorMemory(JOB_MEMORY);
+    }
+
+    private static OptionalInt minNodes(Function<DiscoveryNode, String> filter, Map<DiscoveryNode, NodeLoad> loads) {
+        return StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, filter)), List.copyOf(loads.keySet()), n -> loads.get(n));
+    }
+
+    public void testJobThatFitsNowhereShouldRequestOneMoreNode() {
+        var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, fullNode(NODE_1).build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.of(3)));
+    }
+
+    public void testExactFitShouldNotBeStranded() {
+        long assignedForExactFit = NODE_MEMORY - OVERHEAD - JOB_MEMORY;
+        var loads = Map.of(
+            NODE_0,
+            fullNode(NODE_0).build(),
+            NODE_1,
+            emptyNode(NODE_1, NODE_MEMORY).incAssignedNativeCodeOverheadMemory(OVERHEAD)
+                .incAssignedAnomalyDetectorMemory(assignedForExactFit)
+                .incNumAssignedAnomalyDetectorJobs()
+                .build()
+        );
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.empty()));
+    }
+
+    public void testIncompatibleNodeWithRoomShouldNotHideAStrandedJob() {
+        var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, emptyNode(NODE_1, NODE_MEMORY).build());
+        assertThat(minNodes(n -> n.equals(NODE_1) ? "incompatible" : null, loads), equalTo(OptionalInt.of(3)));
+    }
+
+    public void testJobWithoutAnyCompatibleNodeShouldNotBeStranded() {
+        var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, fullNode(NODE_1).build());
+        assertThat(minNodes(n -> "incompatible", loads), equalTo(OptionalInt.empty()));
+    }
+
+    public void testExhaustedSlotsShouldStrandAJobThatFitsByMemory() {
+        var loads = Map.of(NODE_0, emptyNode(NODE_0, NODE_MEMORY).setMaxJobs(1).incNumAssignedAnomalyDetectorJobs().build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.of(2)));
+    }
+
+    public void testMixedNodeSizesShouldGiveNoFloor() {
+        var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, emptyNode(NODE_1, NODE_MEMORY * 2).build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.empty()));
+    }
+
+    public void testUnknownLoadShouldGiveNoFloor() {
+        var loads = Map.of(NODE_0, fullNode(NODE_0).build(), NODE_1, fullNode(NODE_1).setError("unknown").build());
+        assertThat(minNodes(n -> null, loads), equalTo(OptionalInt.empty()));
+    }
+
+    public void testNoActiveNodeShouldGiveNoFloor() {
+        assertThat(
+            StrandedJobProbe.minNodes(List.of(new WaitingJob(JOB_MEMORY, n -> null)), List.of(), n -> null),
+            equalTo(OptionalInt.empty())
+        );
+    }
+}

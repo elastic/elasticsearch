@@ -818,7 +818,7 @@ public abstract class AbstractHyperLogLog extends AbstractCardinalityAlgorithm {
         double weightSum = 0.0;
         double biasSum = 0.0;
         for (int i = 0, j = index; i < BIAS_K; ++i, ++j) {
-            final double w = weights[i];
+            final double w = weights[j % BIAS_K];
             final double b = biasData[j];
             biasSum += w * b;
             weightSum += w;

@@ -226,7 +226,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
      * <p>The row is the one that serializing the map to JSON and parsing the bytes builds, which is what the caller would
      * otherwise do, without the bytes: {@link EscfMapWalker} reports the map to the handler that the direct walk of JSON
      * reports to. A map that it does not walk, because of a value of a type that it does not know, is serialized and
-     * parsed instead, so this accepts what serializing accepts and fails where it fails.
+     * parsed instead, so this accepts what serializing accepts and fails where it fails. What the sink throws to abandon
+     * a document is let through, after the sink is reset. The encoder then holds nothing of the row of that document; the
+     * columns that the document added stay, as they do when the bytes of a document fail to parse.
      *
      * <p>In raw-text mode, the text of a number or a boolean is how Java renders the value, there being no source bytes.
      *
@@ -255,6 +257,13 @@ public final class EscfEncoder implements SourceBatchEncoder {
             sink.reset();
             arrayAccumulators.clear();
             logger.debug("Map walk failed, falling back to serializing the map: [{}]", e.getMessage());
+        } catch (RuntimeException e) {
+            // Thrown by the sink to abandon the document, most likely, which parsing the bytes would only meet again. The
+            // next beginRow() discards what was written of the row. No sink is called inside an array, so clearing the
+            // accumulators is for what else may throw there, and only drops references.
+            sink.reset();
+            arrayAccumulators.clear();
+            throw e;
         }
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             builder.map(source, false);

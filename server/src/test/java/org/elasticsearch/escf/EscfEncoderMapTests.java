@@ -442,6 +442,97 @@ public class EscfEncoderMapTests extends ESTestCase {
         assertSameAsSerialized(List.of(Map.of("a", 1), map, Map.of("l", List.of("s", 2)), map));
     }
 
+    /**
+     * The leaves that a sink was told of before the walk met a value that it does not know are taken back, and the parse
+     * of the serialized map tells it of each once.
+     */
+    public void testNotWalkedAfterLeavesWereReported() throws IOException {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("s", "x");
+        map.put("n", 42);
+        map.put("d", 1.5);
+        map.put("b", true);
+        map.put("o", Map.of("k", "v"));
+        map.put("l", List.of(1, 2, 3));
+        map.put("last", Instant.ofEpochMilli(0));
+        BytesReference bytes = serialized(map);
+        for (boolean allowSimd : new boolean[] { true, false }) {
+            for (boolean rawText : new boolean[] { false, true }) {
+                RecordingSink mapSink = new RecordingSink(rawText);
+                RecordingSink bytesSink = new RecordingSink(rawText);
+                Recycler<BytesRef> recycler = newRecycler();
+                try (
+                    EscfEncoder mapEncoder = new EscfEncoder(recycler, allowSimd);
+                    EscfEncoder bytesEncoder = new EscfEncoder(recycler, allowSimd)
+                ) {
+                    mapEncoder.encodeToScratch(map, mapSink);
+                    mapEncoder.commitScratchTo(0);
+                    bytesEncoder.parseToScratch(bytes, XContentType.JSON, bytesSink);
+                    bytesEncoder.commitScratchTo(0);
+                    // the map is serialized, so the two rows are of the same parser, whichever it is
+                    assertSameBatches(mapEncoder, bytesEncoder, true);
+                }
+                assertEquals(1, mapSink.resets);
+                assertEquals(0, bytesSink.resets);
+                assertEquals(bytesSink.leaves, mapSink.leaves);
+                List<String> paths = mapSink.leaves.stream().map(leaf -> leaf.substring(0, leaf.indexOf('='))).toList();
+                assertEquals("each leaf once: " + mapSink.leaves, Set.copyOf(paths).size(), paths.size());
+                assertTrue(mapSink.leaves.toString(), paths.containsAll(List.of("s", "n", "d", "b", "o.k", "l", "last")));
+            }
+        }
+    }
+
+    /**
+     * A sink may throw to abandon a document, which the walk lets through as the parse of the bytes does. The walk leaves
+     * the sink reset, where the parse of the bytes leaves it with what it was told of again before it threw again. The
+     * encoder holds nothing of the row of that document: the documents after it are encoded as they are by an encoder of
+     * bytes that met the same. No sink is told of what is inside an array, so the one here cannot throw from inside one.
+     */
+    public void testSinkThatThrows() throws IOException {
+        Map<String, Object> bad = new LinkedHashMap<>();
+        bad.put("s", "x");
+        bad.put("o", Map.of("k", 1));
+        bad.put("l", List.of(1, List.of("a", Map.of("boom", 2, "after", 3))));
+        bad.put("boom", "top");
+        bad.put("z", 1.5);
+        Map<String, Object> good = new LinkedHashMap<>();
+        good.put("s", "y");
+        good.put("l", List.of(4, 5));
+        good.put("z", 2.5);
+        for (boolean allowSimd : new boolean[] { true, false }) {
+            for (boolean rawText : new boolean[] { false, true }) {
+                Recycler<BytesRef> recycler = newRecycler();
+                try (
+                    EscfEncoder mapEncoder = new EscfEncoder(recycler, allowSimd);
+                    EscfEncoder bytesEncoder = new EscfEncoder(recycler, allowSimd)
+                ) {
+                    for (Map<String, Object> map : List.of(good, bad, good, bad)) {
+                        RecordingSink mapSink = new RecordingSink(rawText, "boom");
+                        RecordingSink bytesSink = new RecordingSink(rawText, "boom");
+                        BytesReference bytes = serialized(map);
+                        if (map == bad) {
+                            Exception e = expectThrows(IllegalStateException.class, () -> mapEncoder.encodeToScratch(map, mapSink));
+                            assertEquals("sink abandons the document", e.getMessage());
+                            assertEquals(1, mapSink.resets);
+                            assertEquals(List.of(), mapSink.leaves);
+                            expectThrows(
+                                IllegalStateException.class,
+                                () -> bytesEncoder.parseToScratch(bytes, XContentType.JSON, bytesSink)
+                            );
+                        } else {
+                            mapEncoder.encodeToScratch(map, mapSink);
+                            mapEncoder.commitScratchTo(0);
+                            bytesEncoder.parseToScratch(bytes, XContentType.JSON, bytesSink);
+                            bytesEncoder.commitScratchTo(0);
+                            assertEquals(bytesSink.leaves, mapSink.leaves);
+                        }
+                    }
+                    assertSameBatches(mapEncoder, bytesEncoder, allowSimd);
+                }
+            }
+        }
+    }
+
     /** A name with an unpaired surrogate is serialized as an escape that no parser takes, so such a document is not encoded. */
     public void testFieldNameWithUnpairedSurrogate() throws IOException {
         List<Map<String, Object>> maps = List.of(
@@ -672,6 +763,84 @@ public class EscfEncoderMapTests extends ESTestCase {
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
             builder.map(map, false);
             return BytesReference.bytes(builder);
+        }
+    }
+
+    /** A sink that keeps what it is told of a document and, as a sink has to, forgets it when it is reset. */
+    private static final class RecordingSink implements LeafSink {
+        private final boolean rawText;
+        /** The last part of the path of the leaves to throw at, or null to throw at none. */
+        private final String throwAt;
+        final List<String> leaves = new ArrayList<>();
+        int resets;
+
+        RecordingSink(boolean rawText) {
+            this(rawText, null);
+        }
+
+        RecordingSink(boolean rawText, String throwAt) {
+            this.rawText = rawText;
+            this.throwAt = throwAt;
+        }
+
+        private void leaf(String path, String value) {
+            if (throwAt != null && (path.equals(throwAt) || path.endsWith("." + throwAt))) {
+                throw new IllegalStateException("sink abandons the document");
+            }
+            leaves.add(path + "=" + value);
+        }
+
+        @Override
+        public boolean passRawText() {
+            return rawText;
+        }
+
+        @Override
+        public void onTextPrimitive(int col, String path, byte type, XContentString.UTF8Bytes bytes) {
+            leaf(path, type + ":" + new String(bytes.bytes(), bytes.offset(), bytes.length(), StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void onLongPrimitive(int col, String path, byte type, long value) {
+            leaf(path, type + ":" + value);
+        }
+
+        @Override
+        public void onDoublePrimitive(int col, String path, byte type, double value) {
+            leaf(path, type + ":" + value);
+        }
+
+        @Override
+        public void onBooleanPrimitive(int col, String path, boolean value) {
+            leaf(path, Boolean.toString(value));
+        }
+
+        @Override
+        public void onArrayLeaf(int col, String path) {
+            leaf(path, "array");
+        }
+
+        @Override
+        public void reset() {
+            leaves.clear();
+            resets++;
+        }
+    }
+
+    /**
+     * Builds what each encoder holds and asserts that the batches are the same, as {@link #assertSameBatch} does.
+     *
+     * @param sameParser whether the rows of the two are reported by the same code, so that the batches are the same bytes
+     */
+    private static void assertSameBatches(EscfEncoder mapEncoder, EscfEncoder bytesEncoder, boolean sameParser) throws IOException {
+        try (EscfBatch mapBatch = mapEncoder.buildPartition(0); EscfBatch bytesBatch = bytesEncoder.buildPartition(0)) {
+            assertEquals(bytesBatch.docCount(), mapBatch.docCount());
+            for (int i = 0; i < bytesBatch.docCount(); i++) {
+                assertEquals("row " + i, reconstruct(bytesBatch, i), reconstruct(mapBatch, i));
+            }
+            if (sameParser && EscfEncoder.isSimdEnabled()) {
+                assertEquals(bytesBatch.data(), mapBatch.data());
+            }
         }
     }
 

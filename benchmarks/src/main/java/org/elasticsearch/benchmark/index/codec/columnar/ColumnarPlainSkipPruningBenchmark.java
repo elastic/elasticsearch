@@ -54,6 +54,10 @@ import java.util.stream.Stream;
  * <p>The column holds {@value #GROUPS} groups of {@value #GROUP_DOCS} documents, in random order. Every value of a group
  * starts with the number of the group, and a group fills whole chunks. A query that asks for values of
  * {@code keptPercent} of the groups can rule out every chunk of the others.
+ *
+ * <p>It compares the same column written with and without bounds ({@code bounds}). With {@code keptPercent} 100 the
+ * bounds rule out nothing, so the difference is what a query pays for bounds that do not help. {@link #count} times the
+ * whole query and {@link #firstMatch} the work before the first match.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
@@ -62,7 +66,7 @@ import java.util.stream.Stream;
 @Threads(1)
 @Warmup(iterations = 3, time = 1)
 @Measurement(iterations = 5, time = 1)
-public class ColumnarPlainSkipUsageBenchmark {
+public class ColumnarPlainSkipPruningBenchmark {
 
     static final int GROUPS = 64;
     static final int GROUP_DOCS = 16384;

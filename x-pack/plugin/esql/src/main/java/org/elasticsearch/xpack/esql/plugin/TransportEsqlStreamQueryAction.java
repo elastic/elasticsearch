@@ -76,6 +76,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
@@ -303,6 +304,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
+        // the completion info of the final compute, once it completed
+        AtomicReference<DriverCompletionInfo> finalWork = new AtomicReference<>();
 
         PlanRunner planRunner = new PlanRunner() {
             @Override
@@ -454,8 +457,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             externalSourceConcurrency(),
             (CancellableTask) task,
             coordination.breaker(),
-            ActionListener.wrap(versionedResult -> {
+            ActionListener.wrap(completed -> {
+                Versioned<Result> versionedResult = TransportEsqlQueryAction.withPeakMemory(completed, coordination);
                 Result result = versionedResult.inner();
+                finalWork.set(result.completionInfo());
                 try {
                     TransportEsqlQueryAction.failIfCancelled(task, result);
                 } catch (TaskCancelledException cancelled) {
@@ -532,18 +537,20 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
                 Exception ex = QueryCpuCap.resolve(failure, executionInfo);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
-                transportEsqlQueryAction.collectMetricsOnce(
-                    metricsCollected,
+                DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
                     executionInfo,
-                    workDoneBeforeFailure(executionInfo, resultRef.get()),
-                    PlanExecutor.outcomeOf(ex)
+                    finalWork.get(),
+                    coordination
                 );
+                transportEsqlQueryAction.collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
                 PageStreamPublisher.StreamFooter footer = failureFooter(
                     ex,
                     executionInfo,
                     completedWork.finish(),
+                    workDone.peakMemoryBytes(),
                     threadPool.getThreadContext()
                 );
+                executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
                 } else {
@@ -951,10 +958,15 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         return () -> executionInfo.isPartial() || completedWork.partial();
     }
 
+    /**
+     * The footer of a failed query. It reports no stats, but the peak memory, the highest of {@code peakMemoryBytes} and the peak of
+     * {@code completedWork}, since it tells how close the query came to the memory limits.
+     */
     static PageStreamPublisher.StreamFooter failureFooter(
         Exception ex,
         EsqlExecutionInfo executionInfo,
         DriverCompletionInfo completedWork,
+        long peakMemoryBytes,
         ThreadContext threadContext
     ) {
         return new PageStreamPublisher.StreamFooter(
@@ -965,7 +977,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             null,
             null,
             ex,
-            null
+            null,
+            Math.max(peakMemoryBytes, completedWork.peakMemoryBytes())
         );
     }
 

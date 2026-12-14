@@ -14,6 +14,7 @@ import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.LowerCaseFilter;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.FieldType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
@@ -620,6 +621,31 @@ public class KeywordFieldMapperTests extends MapperTestCase {
             b.field("@timestamp", Instant.now());
         }));
         assertThat(doc.docs().get(0).getFields("field"), hasSize(greaterThan(1)));
+    }
+
+    public void testKeywordFieldRejectsImmenseTermOnlyWhereLuceneLimitsIt() {
+        BytesRef immense = new BytesRef(randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH + 1));
+
+        FieldType indexed = new FieldType();
+        indexed.setIndexOptions(IndexOptions.DOCS);
+        indexed.setTokenized(false);
+        indexed.freeze();
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new KeywordFieldMapper.KeywordField("field", immense, indexed)
+        );
+        assertThat(e.getMessage(), containsString("immense term in field=\"field\""));
+
+        FieldType sortedSet = new FieldType();
+        sortedSet.setDocValuesType(DocValuesType.SORTED_SET);
+        sortedSet.freeze();
+        expectThrows(IllegalArgumentException.class, () -> new KeywordFieldMapper.KeywordField("field", immense, sortedSet));
+
+        // Lucene has no length limit for stored fields, so these are accepted
+        FieldType stored = new FieldType();
+        stored.setStored(true);
+        stored.freeze();
+        new KeywordFieldMapper.KeywordField("field", immense, stored);
     }
 
     public void testDimensionExtraLongKeyword() throws IOException {

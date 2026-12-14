@@ -2007,7 +2007,7 @@ public class ComputeService {
             }).map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
                 if (exchangeSinkSupplier == null) {
-                    failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                    failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 }
                 return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }), execInfo::addFailedWork)) {
@@ -2075,7 +2075,7 @@ public class ComputeService {
             // A non-null sink means this executePlan is one FORK / UNION ALL / FROM-subquery branch. Skip the query-wide all-targets check
             // and markEndQuery; the root merge listener runs both after every branch has reported.
             if (exchangeSinkSupplier == null) {
-                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher, completionInfo);
                 execInfo.markEndQuery();
             }
             l.onResponse(new Result(outputAttributes, collectedPages, null, configuration, completionInfo, execInfo, null));
@@ -2508,14 +2508,21 @@ public class ComputeService {
     /**
      * Runs {@link #failIfAllShardsFailed} unless this query already streamed rows to the client. Streaming roots never fill
      * {@code collectedPages}; an empty list would otherwise look like "no results" and fail a query that already published rows.
+     * A query that fails here reports {@code completionInfo} as the work it did, see {@link EsqlExecutionInfo#addFailedWork}.
      */
     static void failIfAllShardsFailedUnlessStreamed(
         EsqlExecutionInfo execInfo,
         List<Page> collectedPages,
-        @Nullable PageStreamPublisher streamPublisher
+        @Nullable PageStreamPublisher streamPublisher,
+        DriverCompletionInfo completionInfo
     ) {
         if (streamPublisher == null || streamPublisher.rowsPublished() == 0) {
-            failIfAllShardsFailed(execInfo, collectedPages);
+            try {
+                failIfAllShardsFailed(execInfo, collectedPages);
+            } catch (Exception e) {
+                execInfo.addFailedWork(completionInfo);
+                throw e;
+            }
         }
     }
 
@@ -2814,6 +2821,7 @@ public class ComputeService {
                 logicalPlanJson,
                 planTimeProfile,
                 planningBytesRead,
+                computePart,
                 approximationApplied
             );
             QueryDriverExecutor driverExecutor = new QueryDriverExecutor(
@@ -2825,10 +2833,7 @@ public class ComputeService {
                 waitingLoad
             );
             // includes the task that prepared the compute, such as acquiring search contexts
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            if (running != null && running.load() == queryLoad) {
-                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
-            }
+            chargeRunningSoFar(queryLoad);
             final AtomicReference<ElasticsearchStatusException> capFailure = new AtomicReference<>();
             final QueryCpuCap.Watcher capWatcher = cpuCapWatcher(context, drivers, readsExternal, capFailure);
             if (capWatcher != null) {
@@ -2866,12 +2871,15 @@ public class ComputeService {
                 capWatcher.start(threadPool, driversConfiguration.pragmas().statusInterval());
             }
         } catch (Exception e) {
+            // no driver ran, but preparing them took time and may have charged the query's breaker
+            chargeRunningSoFar(context.queryLoad());
+            long peakMemoryBytes = computePart.peakMemoryBytes();
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
                 Releasables.close(context.searchContexts().iterable());
             }
             LOGGER.debug("Error in ComputeService.runCompute for : " + context.description());
-            listener.onFailure(e);
+            failWithUsage(listener, e, List.of(), 0L, context.queryLoad(), peakMemoryBytes, false);
         }
     }
 
@@ -2884,6 +2892,7 @@ public class ComputeService {
         String logicalPlanJson,
         PlanTimeProfile planTimeProfile,
         long planningBytesRead,
+        QueryScheduler.QueryPart computePart,
         boolean approximated
     ) {
         /*
@@ -2907,6 +2916,7 @@ public class ComputeService {
                     planTimeProfile,
                     planningBytesRead,
                     context.queryLoad(),
+                    computePart.peakMemoryBytes(),
                     approximated,
                     planJson,
                     logicalPlanJson
@@ -2922,12 +2932,28 @@ public class ComputeService {
                 }
             }
 
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, context.queryLoad(), approximated);
+            return DriverCompletionInfo.excludingProfiles(
+                drivers,
+                planningBytesRead,
+                context.queryLoad(),
+                computePart.peakMemoryBytes(),
+                approximated
+            );
         });
         return ActionListener.wrap(
             onDriversSucceeded::onResponse,
-            e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), approximated)
+            e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), computePart.peakMemoryBytes(), approximated)
         );
+    }
+
+    /**
+     * Charges the task running on this thread to {@code load} up to now, if it runs for that load.
+     */
+    static void chargeRunningSoFar(QueryLoad load) {
+        QueryLoad.Charging running = QueryLoad.Charging.running();
+        if (running != null && running.load() == load) {
+            TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
+        }
     }
 
     /**
@@ -2941,10 +2967,11 @@ public class ComputeService {
         List<Driver> drivers,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximated
     ) {
         if (listener instanceof ComputeCompletionListener completionListener) {
-            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, queryLoad, approximated));
+            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, queryLoad, peakMemoryBytes, approximated));
         } else {
             listener.onFailure(e);
         }
@@ -2960,10 +2987,11 @@ public class ComputeService {
         List<Driver> drivers,
         long planningBytesRead,
         QueryLoad queryLoad,
+        long peakMemoryBytes,
         boolean approximated
     ) {
         try {
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, queryLoad, approximated);
+            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, queryLoad, peakMemoryBytes, approximated);
         } catch (Exception e) {
             LOGGER.debug("failed to read the usage of the drivers of a failed compute", e);
             return DriverCompletionInfo.EMPTY;

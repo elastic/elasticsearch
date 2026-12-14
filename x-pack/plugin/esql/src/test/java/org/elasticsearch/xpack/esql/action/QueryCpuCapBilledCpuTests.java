@@ -109,7 +109,7 @@ public class QueryCpuCapBilledCpuTests extends ComputeTestCase {
         List<Driver> drivers = finishedDrivers();
         long expectedReadCpu = drivers.stream().mapToLong(d -> d.status().completedOperators().get(0).readCpuNanos()).sum();
 
-        DriverCompletionInfo excluding = DriverCompletionInfo.excludingProfiles(drivers, 0, new QueryLoad(), false);
+        DriverCompletionInfo excluding = DriverCompletionInfo.excludingProfiles(drivers, 0, new QueryLoad(), 0L, false);
         DriverCompletionInfo including = DriverCompletionInfo.includingProfiles(
             drivers,
             "test",
@@ -120,6 +120,7 @@ public class QueryCpuCapBilledCpuTests extends ComputeTestCase {
             new PlanTimeProfile(),
             0,
             new QueryLoad(),
+            0L,
             false,
             null,
             null
@@ -136,7 +137,7 @@ public class QueryCpuCapBilledCpuTests extends ComputeTestCase {
         DriverCompletionInfo.AtomicAccumulator accumulator = new DriverCompletionInfo.AtomicAccumulator();
         long billed = 0;
         for (Driver driver : drivers) {
-            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), 0, new QueryLoad(), false);
+            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), 0, new QueryLoad(), 0L, false);
             accumulator.accumulate(info);
             billed += billed(info);
         }

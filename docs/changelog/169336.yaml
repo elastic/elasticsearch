@@ -12,13 +12,13 @@ breaking:
     each later file is matched against them, and a file wider than `schema_max_fields` is no longer
     refused for its width. Header columns and NDJSON fields the schema doesn't name are skipped. A
     row of a headerless CSV or TSV file with more fields than the schema is a malformed row, which
-    `error_mode` handles. A dataset that declares its columns in `mappings` already read files wider
-    than `schema_max_fields`, and still does up to 100,000.
+    `error_mode` handles. A dataset that declares its columns in `mappings` with `dynamic: false`
+    already read files wider than `schema_max_fields`, and still does up to 100,000.
   impact: >-
-    A dataset that declares its columns is now refused over a file wider than 100,000 columns or
-    fields, where it was read before: a CSV or TSV file whose header row is that wide, and a
-    headerless CSV or TSV file or an NDJSON file whose sampled rows are that wide when it is
-    parsed in parallel, because it is compressed or, for CSV and TSV, because it sets
+    A dataset that declares its columns with `dynamic: false` is now refused over a file wider than
+    100,000 columns or fields, where it was read before: a CSV or TSV file whose header row is that
+    wide, and a headerless CSV or TSV file or an NDJSON file whose sampled rows are that wide when
+    it is parsed in parallel, because it is compressed or, for CSV and TSV, because it sets
     `multi_value_syntax: brackets`. No setting raises 100,000. A compressed headerless CSV or TSV
     file or NDJSON file can be stored uncompressed instead, unless it uses `brackets`; otherwise,
     reduce the file to at most 100,000 columns or fields. Affects deployments where ES|QL Data

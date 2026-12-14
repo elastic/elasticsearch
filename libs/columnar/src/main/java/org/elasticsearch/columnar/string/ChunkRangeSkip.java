@@ -27,6 +27,11 @@ import java.io.IOException;
  * <p>Every value of an entry lies within its bounds, so a query that lies outside them matches none. The bounds may be
  * wider than the values, so a query inside them can still match none, and they never show that a value matches.
  *
+ * <p>A reader uses the bounds for every query on the column. Its documents are walked through
+ * {@link PlainRangePresence}, which checks each one against the chunks the query keeps. A query that rules out no chunk,
+ * or few, reads the same values as without bounds and still pays that check on every document, so it can be slower than
+ * on a column that has none.
+ *
  * <p>The region is a directory of {@link #ENTRY_BYTES} per entry, followed by a payload. An entry records its first
  * slot, the document that holds it, its flags, the length of the prefix its two bounds share, the length of what
  * follows that prefix in each bound, and where in the payload it starts. The payload of an entry is the shared prefix,

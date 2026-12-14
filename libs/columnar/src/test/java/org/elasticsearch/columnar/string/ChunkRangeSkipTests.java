@@ -306,19 +306,6 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
-    public void testSkippingIsWorthItOnlyWhenSomeEntryIsRuledOut() throws IOException {
-        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
-        try (Directory directory = newDirectory()) {
-            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
-            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
-                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
-                final BytesRef term = column.values[between(0, column.values.length - 1)];
-                assertTrue(SkipUsage.isWorthIt(reader, PlainSkipQuery.range(term, true, term, true)));
-                assertFalse(SkipUsage.isWorthIt(reader, PlainSkipQuery.range(null, false, null, false)));
-            }
-        }
-    }
-
     private interface Values {
         BytesRef at(int chunk, int index);
     }

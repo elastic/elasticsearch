@@ -91,8 +91,32 @@ public final class PlainStringColumnReader extends StringColumnReader {
         if (skipper == null) {
             return iterator();
         }
-        final PlainSkipKind.Reader bounds = newBoundsReader();
-        return skipper.kind() != ChunkRangeSkip.ID || SkipUsage.isWorthIt(bounds, query) ? presenceWithin(query, bounds) : iterator();
+        return new PlainRangePresence(
+            iterator(),
+            PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex),
+            query,
+            new PlainRangePresence.Slots() {
+                @Override
+                public long firstAddress(int rank) throws IOException {
+                    return firstValueAddress(rank);
+                }
+
+                @Override
+                public long count(int rank) throws IOException {
+                    return valueCount(rank);
+                }
+
+                @Override
+                public boolean oneSlotADocument() {
+                    return hasValueAddresses() == false;
+                }
+
+                @Override
+                public boolean everySlotHoldsAValue() {
+                    return hasNullSlots == false;
+                }
+            }
+        );
     }
 
     private ColumnIterator presenceForAnyOf(NavigableSet<BytesRef> terms) throws IOException {
@@ -100,34 +124,6 @@ public final class PlainStringColumnReader extends StringColumnReader {
             return iterator();
         }
         return presenceWithin(PlainSkipQuery.terms(terms));
-    }
-
-    private PlainSkipKind.Reader newBoundsReader() throws IOException {
-        return PlainSkipKind.forId(skipper.kind()).newReader(skipper, numValues, skipIndex);
-    }
-
-    private ColumnIterator presenceWithin(PlainSkipQuery query, PlainSkipKind.Reader bounds) throws IOException {
-        return new PlainRangePresence(iterator(), bounds, query, new PlainRangePresence.Slots() {
-            @Override
-            public long firstAddress(int rank) throws IOException {
-                return firstValueAddress(rank);
-            }
-
-            @Override
-            public long count(int rank) throws IOException {
-                return valueCount(rank);
-            }
-
-            @Override
-            public boolean oneSlotADocument() {
-                return hasValueAddresses() == false;
-            }
-
-            @Override
-            public boolean everySlotHoldsAValue() {
-                return hasNullSlots == false;
-            }
-        });
     }
 
     /** See {@link PlainValues.Reader#prefetch}. */

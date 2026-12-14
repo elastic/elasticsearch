@@ -19,8 +19,7 @@ package org.elasticsearch.columnar.string;
  * {@code boundBytes} beyond what the two share. At the end of the column, {@link SkipEligibility} scores the bounds and
  * keeps them, which writes the region, or rejects them, which writes none and records the rejection, or concludes
  * nothing. A merge takes over a recorded rejection from its inputs and does not collect again, see
- * {@link InheritedRejection}. A reader uses the region of a column for a query only if it rules out at least one chunk
- * of that query.
+ * {@link InheritedRejection}. A reader uses the region of a column for every term, range, prefix and terms query.
  *
  * <p>None of it is recorded in the column. A reader takes the length of each bound from the region, so these settings
  * change what a writer does and nothing a reader needs.

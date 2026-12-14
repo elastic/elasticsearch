@@ -338,6 +338,22 @@ public final class CompositeIndexEventListener implements IndexEventListener {
         }));
     }
 
+    /// A failing listener is logged and skipped: this one is only a hint to stop waiting early, so a failure
+    /// must neither stop the remaining listeners from being notified nor fail the request to cancel the recovery.
+    @Override
+    public void onRecoveryCancellationRequested(IndexShard indexShard) {
+        for (IndexEventListener listener : listeners) {
+            try {
+                listener.onRecoveryCancellationRequested(indexShard);
+            } catch (Exception e) {
+                logger.warn(
+                    () -> "[" + indexShard.shardId() + "] on recovery cancellation requested listener [" + listener + "] failed",
+                    e
+                );
+            }
+        }
+    }
+
     @Override
     public void afterFilesRestoredFromRepository(IndexShard indexShard) {
         for (IndexEventListener listener : listeners) {

@@ -194,6 +194,17 @@ public interface IndexEventListener {
     }
 
     /**
+     * Called the first time {@link IndexShard#requestRecoveryCancellation()} accepts a request, so that anything waiting on behalf of
+     * the recovery can stop early. It is only a hint, as the recovery still notices the cancellation itself. Implementations must not
+     * block. Exceptions are logged and ignored.
+     * <p>
+     * Runs on the requesting thread, without the shard mutex.
+     *
+     * @param indexShard the shard whose recovery cancellation was requested
+     */
+    default void onRecoveryCancellationRequested(IndexShard indexShard) {}
+
+    /**
      * Called after the raw files have been restored from the repository but any other recovery processing has happened
      * @param indexShard the shard that is recovering
      */

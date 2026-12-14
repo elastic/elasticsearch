@@ -28,10 +28,11 @@ import java.util.TreeMap;
  * Analysis-only schema for fields under a mapped {@code nested} object. It is requested only by a query that uses
  * {@code NESTED_EXPAND} or {@code NESTED_ANY}, and it stays out of ordinary field resolution so a query without them still
  * hides nested fields.
+ * <p>
+ * A {@link Kind#COLLECTION} is a mapped nested object, an {@link Kind#OBJECT} an object under it that is not itself nested, and
+ * a {@link Kind#VALUE} a physical leaf stored on the collection's child documents.
  */
-public final class NestedScopeField extends EsField {
-    public static final String NAMESPACE = "$$nested_scope";
-    public static final String PREFIX = NAMESPACE + ".";
+public final class NestedScopeField extends EsField implements NestedField {
 
     /**
      * Whether {@code attribute} reads a child of a nested object. Inside {@code NESTED_ANY} such an attribute, and a cast of it,
@@ -39,19 +40,6 @@ public final class NestedScopeField extends EsField {
      */
     public static boolean readsChild(FieldAttribute attribute) {
         return attribute.parentName() != null && attribute.parentName().startsWith(PREFIX);
-    }
-
-    /**
-     * How a field in this namespace relates to the nested collection that owns its documents. Ordinary resolution, scope
-     * construction, and type-conflict handling all use this classification.
-     */
-    public enum Kind {
-        /** The mapped nested object. */
-        COLLECTION,
-        /** An object under a collection that is not itself nested. */
-        OBJECT,
-        /** A physical leaf stored on the collection's child documents. */
-        VALUE
     }
 
     private final String path;
@@ -102,14 +90,17 @@ public final class NestedScopeField extends EsField {
         this.parentRuntimeFields = Set.copyOf(parentRuntimeFields);
     }
 
+    @Override
     public String path() {
         return path;
     }
 
+    @Override
     public Kind kind() {
         return kind;
     }
 
+    @Override
     @Nullable
     public String conflict() {
         return conflict;

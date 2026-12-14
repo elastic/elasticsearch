@@ -14,11 +14,10 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.NestedField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 
@@ -213,9 +212,16 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     }
 
     private boolean expandedScope(Attribute attribute) {
-        return attribute instanceof FieldAttribute field
-            && field.field() instanceof NestedScopeField scope
-            && (bound() == false || scope.path().equals(path) || scope.path().startsWith(path + "."));
+        NestedField scope = NestedField.of(attribute);
+        return scope != null && expands(scope);
+    }
+
+    /**
+     * Whether this expansion consumes {@code scope}: once bound, a field of the expanded collection or of one nested under it;
+     * before that, any.
+     */
+    boolean expands(NestedField scope) {
+        return bound() == false || scope.path().equals(path) || scope.path().startsWith(path + ".");
     }
 
     @Override

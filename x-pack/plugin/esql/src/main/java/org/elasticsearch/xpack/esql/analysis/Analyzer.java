@@ -83,6 +83,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -1074,7 +1075,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Set<String> hidden = new HashSet<>();
             plan.forEachUp(EsRelation.class, relation -> {
                 for (Attribute attribute : relation.output()) {
-                    if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {
+                    if (NestedField.of(attribute) != null) {
                         hidden.add(attribute.name());
                     }
                 }
@@ -2049,16 +2050,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
-            String rootName = NestedScopeField.PREFIX + name;
-            FieldAttribute root = null;
+            String rootName = NestedField.PREFIX + name;
+            Attribute root = null;
             Set<String> collections = new HashSet<>();
             for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof FieldAttribute field
-                    && field.field() instanceof NestedScopeField scope
-                    && scope.kind() == NestedScopeField.Kind.COLLECTION) {
+                NestedField scope = NestedField.of(attribute);
+                if (scope != null && scope.kind() == NestedField.Kind.COLLECTION) {
                     collections.add(scope.path());
-                    if (field.name().equals(rootName)) {
-                        root = field;
+                    if (attribute.name().equals(rootName)) {
+                        root = attribute;
                     }
                 }
             }
@@ -2068,7 +2068,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return resolveExpressions(expand, childrenOutput);
             }
-            NestedScopeField scope = (NestedScopeField) root.field();
+            NestedField scope = NestedField.of(root);
             if (scope.conflict() != null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + scope.conflict());
             }
@@ -2086,34 +2086,38 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsIndexRows(expand.child(), target);
-            List<FieldAttribute> children = new ArrayList<>();
+            List<Attribute> children = new ArrayList<>();
             for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof FieldAttribute field
-                    && field.field() instanceof NestedScopeField child
-                    && inNestedPath(field.name(), rootName)) {
+                NestedField child = NestedField.of(attribute);
+                if (child != null && inNestedPath(attribute.name(), rootName)) {
                     // A child that another index nests under a different path carries a conflict: one path is read for all indices
                     if (child.conflict() != null) {
-                        String publicName = field.name().substring(NestedScopeField.PREFIX.length());
+                        String publicName = attribute.name().substring(NestedField.PREFIX.length());
                         throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + publicName + "]: " + child.conflict());
                     }
-                    if (child.kind() == NestedScopeField.Kind.VALUE && child.path().equals(path)) {
-                        children.add(field);
+                    if (child.kind() == NestedField.Kind.VALUE && child.path().equals(path)) {
+                        children.add(attribute);
                     }
                 }
             }
-            children.sort(Comparator.comparing(FieldAttribute::name));
+            children.sort(Comparator.comparing(Attribute::name));
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, scope, expand.child());
-            for (FieldAttribute child : children) {
-                String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
+            // Runtime fields that are columns of the parent rows exist only in an index mapping
+            Map<String, FieldAttribute> runtimeParents = root instanceof FieldAttribute field
+                && field.field() instanceof NestedScopeField index
+                    ? runtimeFieldsOfTheParent(childrenOutput, index, expand.child())
+                    : Map.of();
+            for (Attribute child : children) {
+                String relative = child.name().substring(NestedField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
+                // An index's child becomes the column ordinary resolution makes of its leaf
                 FieldAttribute expandedChild = fieldAttribute(
                     expand.source(),
                     parentName,
                     childName,
-                    ((NestedScopeField) child.field()).leaf(),
+                    ((NestedScopeField) ((FieldAttribute) child).field()).leaf(),
                     false
                 );
                 paths.add(relative);

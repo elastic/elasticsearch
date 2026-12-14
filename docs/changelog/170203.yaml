@@ -1,6 +1,5 @@
 area: ES|QL
-issues:
- - 111545
+issues: []
 pr: 170203
 summary: Fill <no-fields> on the data node
 type: bug

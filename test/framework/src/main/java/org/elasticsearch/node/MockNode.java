@@ -49,6 +49,7 @@ import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.fetch.FetchPhase;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.telemetry.tracing.Tracer;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockHttpTransport;
@@ -132,7 +133,8 @@ public class MockNode extends Node {
             CircuitBreakerService circuitBreakerService,
             ExecutorSelector executorSelector,
             OnlinePrewarmingService onlinePrewarmingService,
-            TaskManager taskManager
+            TaskManager taskManager,
+            MeterRegistry meterRegistry
         ) {
             if (pluginsService.filterPlugins(MockSearchService.TestPlugin.class).findAny().isEmpty()) {
                 return super.newSearchService(
@@ -146,7 +148,8 @@ public class MockNode extends Node {
                     circuitBreakerService,
                     executorSelector,
                     onlinePrewarmingService,
-                    taskManager
+                    taskManager,
+                    meterRegistry
                 );
             }
 
@@ -160,7 +163,8 @@ public class MockNode extends Node {
                 circuitBreakerService,
                 executorSelector,
                 onlinePrewarmingService,
-                taskManager
+                taskManager,
+                meterRegistry
             );
         }
 

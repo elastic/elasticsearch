@@ -140,6 +140,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.QueryAdmissionMetrics;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -158,6 +159,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.Scheduler.Cancellable;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -469,6 +471,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private final ThreadPool threadPool;
     private final QueryScheduler queryScheduler;
+    private final QueryAdmissionMetrics admissionMetrics;
 
     private final ClusterService clusterService;
 
@@ -550,6 +553,34 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         OnlinePrewarmingService onlinePrewarmingService,
         TaskManager taskManager
     ) {
+        this(
+            clusterService,
+            indicesService,
+            threadPool,
+            scriptService,
+            bigArrays,
+            fetchPhase,
+            circuitBreakerService,
+            executorSelector,
+            onlinePrewarmingService,
+            taskManager,
+            MeterRegistry.NOOP
+        );
+    }
+
+    public SearchService(
+        ClusterService clusterService,
+        IndicesService indicesService,
+        ThreadPool threadPool,
+        ScriptService scriptService,
+        BigArrays bigArrays,
+        FetchPhase fetchPhase,
+        CircuitBreakerService circuitBreakerService,
+        ExecutorSelector executorSelector,
+        OnlinePrewarmingService onlinePrewarmingService,
+        TaskManager taskManager,
+        MeterRegistry meterRegistry
+    ) {
         Settings settings = clusterService.getSettings();
         this.sessionId = UUIDs.randomBase64UUID();
         this.activeReaders = new ActiveReaders(this.sessionId);
@@ -561,6 +592,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.fetchPhase = fetchPhase;
         this.circuitBreaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
         this.queryScheduler = new QueryScheduler(System::nanoTime, circuitBreaker);
+        this.admissionMetrics = QueryAdmissionMetrics.create(meterRegistry, queryScheduler);
         // a query is tracked on this node at most until the tasks that run it here are removed
         this.closeQueryParts = queryScheduler.removedTaskListener();
         this.multiBucketConsumerService = new MultiBucketConsumerService(clusterService, settings, circuitBreaker);
@@ -921,6 +953,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     protected void doClose() {
         doStop();
         keepAliveReaper.cancel();
+        admissionMetrics.close();
     }
 
     /**

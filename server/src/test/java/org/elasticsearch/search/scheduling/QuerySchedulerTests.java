@@ -14,6 +14,9 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -33,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.telemetry.RecordingMeterRegistry.measures;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -859,6 +863,48 @@ public class QuerySchedulerTests extends ESTestCase {
             assertThat(scheduler.coordinatingQueries(), equalTo(1));
         }
         assertThat(scheduler.coordinatingQueries(), equalTo(0));
+    }
+
+    /**
+     * The gauges report the coordinating-query count and the query-breaker bytes admission reads. A query records its
+     * peak once it is forgotten, including after it has already released those bytes.
+     */
+    public void testAdmissionMetricsReportTheValuesTheCheckReads() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        QueryScheduler tracked = new QueryScheduler(System::nanoTime);
+        try (QueryAdmissionMetrics metrics = QueryAdmissionMetrics.create(registry, tracked)) {
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 0);
+            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_CURRENT, 0);
+            assertThat(recordedPeaks(registry), empty());
+
+            QueryScheduler.QueryPart coordination = tracked.admit(queryId("q"), searchTask(1));
+            coordination.breaker().addWithoutBreaking(30);
+            coordination.breaker().addWithoutBreaking(50);
+            coordination.breaker().addWithoutBreaking(-40);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 1);
+            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_CURRENT, 40);
+            assertThat(recordedPeaks(registry), empty());
+
+            coordination.close();
+            coordination.breaker().addWithoutBreaking(-40);
+            assertThat(recordedPeaks(registry), contains(80L));
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 0);
+            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_CURRENT, 0);
+        }
+    }
+
+    private static List<Long> recordedPeaks(RecordingMeterRegistry registry) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_HISTOGRAM, QueryAdmissionMetrics.QUERY_MEMORY_PEAK)
+            .stream()
+            .map(Measurement::getLong)
+            .toList();
+    }
+
+    private static void assertGauge(RecordingMeterRegistry registry, String name, long expected) {
+        registry.getRecorder().resetCalls();
+        registry.getRecorder().collect();
+        assertThat(registry.getRecorder().getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, name), measures(expected));
     }
 
     private static SearchTask searchTask(long id) {

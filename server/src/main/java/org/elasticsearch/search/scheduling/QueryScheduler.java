@@ -32,6 +32,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -79,6 +80,8 @@ public final class QueryScheduler {
     private final LongAdder totalMemory = new LongAdder();
     /** Queries this node coordinates, admitted or exempt, whose coordination part is still open. */
     private final AtomicInteger coordinatingQueries = new AtomicInteger();
+    /** Records a query's peak bytes once, when the query is forgotten. */
+    private volatile LongConsumer queryPeak = value -> {};
     /** {@code -1} does not limit how many coordinating queries may be reserved. */
     private volatile int maxInFlightQueries = -1;
     /** Byte limit for memory charged through query circuit breakers. {@code -1} does not limit them. */
@@ -299,10 +302,25 @@ public final class QueryScheduler {
     }
 
     /**
+     * Where a query's peak bytes are recorded once {@link #untrack} forgets it.
+     */
+    void onQueryForgotten(LongConsumer queryPeak) {
+        this.queryPeak = queryPeak;
+    }
+
+    /**
      * Drops a query that has just been forgotten. Its admission slot was released when its coordination part closed.
+     * A query that had a breaker records the most bytes it held at once.
      */
     private void untrack(Query query) {
         queries.remove(query.id, query);
+        long peak;
+        synchronized (query) {
+            peak = query.breaker == null ? -1 : query.breaker.peakBytes();
+        }
+        if (peak >= 0) {
+            queryPeak.accept(peak);
+        }
     }
 
     /**

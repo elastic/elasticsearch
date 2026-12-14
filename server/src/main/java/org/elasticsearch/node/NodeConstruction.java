@@ -1409,7 +1409,8 @@ class NodeConstruction {
             circuitBreakerService,
             systemIndices.getExecutorSelector(),
             onlinePrewarmingService,
-            transportService.getTaskManager()
+            transportService.getTaskManager(),
+            telemetryProvider.getMeterRegistry()
         );
         searchTransportService.setSearchService(searchService);
 

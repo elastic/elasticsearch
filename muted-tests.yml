@@ -404,8 +404,3 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
   method: test {feature:METRICS}
   issue: https://github.com/elastic/elasticsearch/issues/159827
-- class: org.elasticsearch.xpack.esql.action.FromDatasetIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testWildcardSpanningIndexAndDatasetSucceeds
-  issue: https://github.com/elastic/elasticsearch/issues/170235

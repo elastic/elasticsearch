@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
-import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -54,8 +53,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
 
     @Before
     public void requireCapability() {
-        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     @Override

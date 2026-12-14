@@ -281,9 +281,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     /** Where a merged column's terms came from, and what they were. */
     record MergedVocabulary(Source source, Vocabulary.Terms terms) {
         /**
-         * The ways of knowing a merged column's terms. A deletion that may have removed one of the terms is asked first, and
-         * settles the merge as {@link #SURVEY}, because the segments' records still name a deleted value. Otherwise they are
-         * tried in the order listed.
+         * The ways of knowing a merged column's terms, in the order they are tried. A deletion that may have
+         * removed a term skips straight to {@link #SURVEY}.
          */
         enum Source {
             /** Taken from the segments' own dictionaries, which name every value between them. */
@@ -293,8 +292,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             /** No dictionary kept, either because the segments' records rule one out or because they cannot
              * show one, which at equal caps is as much as the values would show. */
             SUMMARY_REFUSAL,
-            /** The records cannot speak: a deletion that may have removed a term, a segment without one, or a cap tighter
-             * than the dictionary's. The merged values are surveyed as a flush surveys them. */
+            /** The records cannot speak: a deletion that may have removed a term, a segment without a summary, or a
+             * cap tighter than the dictionary's. The merged values are surveyed as a flush surveys them. */
             SURVEY
         }
     }
@@ -304,8 +303,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     /**
      * How a merged column's vocabulary is settled, without reading a value where that is possible.
      *
-     * <p>With deletions in any input that holds values for the field, the values: the records of the inputs still
-     * name deleted values.
+     * <p>Deletions in an input holding the field force the values, since the records still name deleted values.
      * Otherwise, tried in order: the union of the segments' own dictionaries, which names every value between them;
      * what the segments summarised, whose summed counts can prove a dictionary worth keeping and whose best
      * coverage can prove none is, and which decides the layout either way while it was allowed the
@@ -336,9 +334,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
      */
     record MergeInput(StringColumnReader column, boolean hasDeletions) {
         /**
-         * Whether the segment holds values for the field. One that does not has nothing to contribute and nothing to
-         * disagree with, so it must not decide the shape of the merged column, and its deletions cannot have removed one
-         * of the field's terms.
+         * Whether the segment holds values for the field. One that does not must not shape the merged column, and
+         * its deletions cannot have removed a term.
          */
         boolean contributes() {
             return column != null && column.numValues() > 0;
@@ -347,7 +344,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
 
     /**
      * The same decision over inputs already opened, so which way it went can be established without a merge in
-     * flight. Only inputs that hold values for the field take part, whether they are read or have deletions.
+     * flight. Only inputs holding values for the field are read or have their deletions counted.
      *
      * @param inputs each input segment of the merge, each column in them one this codec wrote
      */
@@ -358,17 +355,13 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         for (MergeInput input : inputs) {
             if (input.contributes()) {
                 inputColumns.add(input.column());
-                // NOTE: only an input holding values for the field can have deleted one of its terms. In an index
-                // that updates documents nearly every merge has a deletion somewhere, and counting those would send
-                // every string column to the values.
+                // NOTE: only an input holding the field can have deleted one of its terms. Counting the rest would send
+                // nearly every merge in an updating index to the values.
                 hasDeletions |= input.hasDeletions();
             }
         }
-        // NOTE: asked before anything is read from the inputs. A deleted value is still named by its segment's
-        // dictionary and counted in its summary, so neither could be used as it stands: a term whose last document
-        // was deleted would survive every merge, and the terms enum API would keep suggesting it. Surveying the
-        // live values costs one hashing pass over them, which a merge with deletions mostly pays already to
-        // recount the column, and it is what drops the dead terms.
+        // NOTE: asked before anything is read. Dictionaries and summaries still name deleted values, so reusing
+        // them would keep a dead term alive forever; surveying the live values drops it.
         if (hasDeletions) {
             return SURVEYED;
         }
@@ -385,8 +378,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     /**
-     * Each input's column for {@code field}, a segment the field never appeared in having none, or null where any
-     * input holds a binary column this codec did not write and so describes nothing a merge can reuse.
+     * Each input's column for {@code field} (null where the segment lacks it), or null overall where any input
+     * holds a binary column this codec did not write.
      */
     private static List<MergeInput> mergeInputs(FieldInfo field, MergeState mergeState) throws IOException {
         final List<MergeInput> inputs = new ArrayList<>(mergeState.docValuesProducers.length);
@@ -444,10 +437,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         if (union.isEmpty()) {
             return null;
         }
-        // How often each term is used is not recorded in a dictionary column, so the union carries no
-        // counts. It does not need them: it names every value, so a merge of these segments prefers it to a survey.
-        // That holds only where no deletion may have removed a term, because a dictionary still names a deleted value.
-        // That is settled before the union is asked for, in vocabularyFrom, and must stay ahead of it.
+        // The union carries no counts and needs none: it names every value. It also names deleted ones, so
+        // vocabularyFrom must rule out deletions before asking for it.
         return Vocabulary.known(
             new ArrayList<>(union),
             columnBytes,

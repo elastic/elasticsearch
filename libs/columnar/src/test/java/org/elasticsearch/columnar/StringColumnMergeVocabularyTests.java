@@ -121,7 +121,6 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         }
     }
 
-    // NOTE: a deletion alone rewrites nothing, so the dead term is still named until a merge reads the segment that holds it.
     public void testADeletedTermIsNamedUntilTheNextMergeDropsIt() throws IOException {
         final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
         final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
@@ -173,8 +172,6 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
         }
     }
 
-    // NOTE: a term loses its place in the dictionary only with its last live document, so deleting some of its documents
-    // sends the merge to the values but leaves the term named.
     public void testATermWithALiveDocumentSurvivesTheMergeThatReadsDeletions() throws IOException {
         final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
         final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
@@ -1108,10 +1105,8 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
     }
 
     /**
-     * Which way the merge settles its vocabulary for the segments flushed so far, through the same {@code vocabularyFrom}
-     * decision a merge makes. The inputs are built here rather than by the merge, which needs a real {@code MergeState}: a
-     * segment the field never appeared in is given no column, as a merge gives it none, but a change to how the merge builds
-     * its inputs is not seen by this helper.
+     * Which way {@code vocabularyFrom} settles the vocabulary for the segments flushed so far. Inputs are built
+     * here like {@code mergeInputs} builds them, so changes to that method are not covered.
      */
     private static MergedVocabulary.Source settledBy(Directory dir, DictionaryPolicy dictionaryPolicy, SummaryPolicy summaryPolicy)
         throws IOException {

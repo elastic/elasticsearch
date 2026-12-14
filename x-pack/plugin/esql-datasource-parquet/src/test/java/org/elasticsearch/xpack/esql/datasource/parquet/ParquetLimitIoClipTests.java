@@ -18,6 +18,7 @@ import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.format.ColumnChunk;
 import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetFileReader;
@@ -709,6 +710,60 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         assertThat(iterRef.get().bulkDecodedColumns(), greaterThan(0));
     }
 
+    public void testFilteredLimitDenseMalformedProjectionOffsetIndexFallsBackAndReleasesBreaker() throws Exception {
+        // 500 rows in 1 batch, 465 survivors, LIMIT 350, valid page bytes, 1 unindexed payload page,
+        // and malformed id OffsetIndex starting at row -1. Must preserve dense full-chunk fallback,
+        // match oracle, and release compacted predicate blocks.
+        String pad = "x".repeat(9000);
+        IntPredicate matches = r -> r < 475 && (r >= 110 || r % 11 != 5);
+        byte[] validMixed = createMixedIndexDenseFile(matches, pad);
+        byte[] parquetData = withMalformedIdOffsetIndex(validMixed);
+
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(stripOffsetIndex(parquetData), false, cols, 500, 350, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> actual = readFiltered(parquetData, true, cols, 500, 350, null, storage, iterRef);
+        assertEquals(350, actual.size());
+        assertEquals(oracle, actual);
+        assertFullChunkGet(storage, parquetData, 0, "id");
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+        assertEquals(1L, iterRef.get().twoPhaseRowGroupsFullProjectionFetch());
+        assertEquals(0L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(2, iterRef.get().bulkDecodedColumns());
+    }
+
+    public void testFilteredLimitAdjacentProjectionChunksPreserveBulkAndGet() throws Exception {
+        // Schema order k | id | payload: id (5 indexed 100-row pages) immediately precedes 1-page unindexed payload.
+        // Coalescing fills the 100-row id tail hole anyway, so clip must stay on the original full-chunk bulk path.
+        String pad = "x".repeat(9000);
+        IntPredicate matches = r -> r < 475 && (r >= 110 || r % 11 != 5);
+        byte[] parquetData = createMixedIndexDenseFile(matches, pad, true);
+        assertEquals(5, pageCount(parquetData, 0, "id"));
+        assertEquals(0, pageCount(parquetData, 0, "payload"));
+        ColumnChunkMetaData idCol = columnChunk(parquetData, 0, "id");
+        ColumnChunkMetaData payloadCol = columnChunk(parquetData, 0, "payload");
+        assertEquals(idCol.getStartingPos() + idCol.getTotalSize(), payloadCol.getStartingPos());
+
+        List<String> cols = List.of("id", "k", "payload");
+        List<String> oracle = readFiltered(parquetData, false, cols, 500, 350, null, null, null);
+        RecordingStorageObject storage = new RecordingStorageObject(parquetData, true);
+        AtomicReference<OptimizedParquetColumnIterator> iterRef = new AtomicReference<>();
+        List<String> actual = readFiltered(parquetData, true, cols, 500, 350, null, storage, iterRef);
+        assertEquals(350, actual.size());
+        assertEquals(oracle, actual);
+
+        RecordingStorageObject baselineStorage = new RecordingStorageObject(stripOffsetIndex(parquetData), true);
+        List<String> baseline = readFiltered(stripOffsetIndex(parquetData), true, cols, 500, 350, null, baselineStorage, null);
+        assertEquals(baseline, actual);
+        assertEquals(projectionGets(parquetData, baselineStorage), projectionGets(parquetData, storage));
+        assertFullChunkGet(storage, parquetData, 0, "id");
+        assertFullChunkGet(storage, parquetData, 0, "payload");
+        assertEquals(1L, iterRef.get().twoPhaseRowGroupsFullProjectionFetch());
+        assertEquals(0L, iterRef.get().twoPhaseRowGroupsWithPageSkipping());
+        assertEquals(2, iterRef.get().bulkDecodedColumns());
+    }
+
     public void testFilteredLimitWithListProjectionMatchesOracle() throws Exception {
         byte[] parquetData = createFilteredLimitFile(1, 500, 150, true);
         List<String> cols = List.of("id", "k", "payload", "tags");
@@ -895,8 +950,12 @@ public class ParquetLimitIoClipTests extends ESTestCase {
     }
 
     private byte[] createMixedIndexDenseFile(IntPredicate matches, String pad) throws IOException {
-        byte[] multiPage = createFilteredLimitFile(500, 100, matches, r -> pad, false);
-        byte[] singlePage = createFilteredLimitFile(500, 1000, matches, r -> pad, true);
+        return createMixedIndexDenseFile(matches, pad, false);
+    }
+
+    private byte[] createMixedIndexDenseFile(IntPredicate matches, String pad, boolean kFirst) throws IOException {
+        byte[] multiPage = createFilteredLimitFile(500, 100, matches, r -> pad, false, kFirst);
+        byte[] singlePage = createFilteredLimitFile(500, 1000, matches, r -> pad, true, kFirst);
         assertEquals(1, pageCount(singlePage, 0, "payload"));
         ParquetReadOptions options = PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -962,13 +1021,32 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         IntFunction<String> padFn,
         boolean singlePage
     ) throws IOException {
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
-            .as(LogicalTypeAnnotation.stringType())
-            .named("k")
-            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+        return createFilteredLimitFile(rowCount, pageRowCountLimit, matches, padFn, singlePage, false);
+    }
+
+    private byte[] createFilteredLimitFile(
+        int rowCount,
+        int pageRowCountLimit,
+        IntPredicate matches,
+        IntFunction<String> padFn,
+        boolean singlePage,
+        boolean kFirst
+    ) throws IOException {
+        Types.GroupBuilder<MessageType> builder = Types.buildMessage();
+        if (kFirst) {
+            builder = builder.required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("k")
+                .required(PrimitiveType.PrimitiveTypeName.INT64)
+                .named("id");
+        } else {
+            builder = builder.required(PrimitiveType.PrimitiveTypeName.INT64)
+                .named("id")
+                .required(PrimitiveType.PrimitiveTypeName.BINARY)
+                .as(LogicalTypeAnnotation.stringType())
+                .named("k");
+        }
+        MessageType schema = builder.required(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
             .named("payload")
             .named("filtered_limit_schema");
@@ -1084,6 +1162,61 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         result.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(newFooter.length).array());
         result.write(parquetBytes, len - 4, 4);
         return result.toByteArray();
+    }
+
+    private static byte[] withMalformedIdOffsetIndex(byte[] parquetBytes) throws IOException {
+        int len = parquetBytes.length;
+        int footerLen = ByteBuffer.wrap(parquetBytes, len - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        int footerStart = len - 8 - footerLen;
+        FileMetaData thriftMeta;
+        try (var in = new ByteArrayInputStream(parquetBytes, footerStart, footerLen)) {
+            thriftMeta = Util.readFileMetaData(in);
+        }
+        ColumnChunk idChunk = thriftMeta.getRow_groups()
+            .get(0)
+            .getColumns()
+            .stream()
+            .filter(c -> List.of("id").equals(c.getMeta_data().getPath_in_schema()))
+            .findFirst()
+            .orElseThrow();
+        org.apache.parquet.format.OffsetIndex oi;
+        try (var in = new ByteArrayInputStream(parquetBytes, (int) idChunk.getOffset_index_offset(), idChunk.getOffset_index_length())) {
+            oi = Util.readOffsetIndex(in);
+        }
+        List<PageLocation> locs = oi.getPage_locations();
+        PageLocation badFirst = locs.get(0).deepCopy().setFirst_row_index(-1L);
+        PageLocation tail = locs.get(locs.size() - 1).deepCopy().setFirst_row_index(400L);
+        oi.setPage_locations(List.of(badFirst, tail));
+        ByteArrayOutputStream newOiBuf = new ByteArrayOutputStream();
+        Util.writeOffsetIndex(oi, newOiBuf);
+        byte[] newOi = newOiBuf.toByteArray();
+        idChunk.setOffset_index_offset(footerStart);
+        idChunk.setOffset_index_length(newOi.length);
+
+        ByteArrayOutputStream newFooterBuf = new ByteArrayOutputStream();
+        Util.writeFileMetaData(thriftMeta, newFooterBuf);
+        byte[] newFooter = newFooterBuf.toByteArray();
+        ByteArrayOutputStream result = new ByteArrayOutputStream(footerStart + newOi.length + newFooter.length + 8);
+        result.write(parquetBytes, 0, footerStart);
+        result.write(newOi);
+        result.write(newFooter);
+        result.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(newFooter.length).array());
+        result.write(parquetBytes, len - 4, 4);
+        return result.toByteArray();
+    }
+
+    private List<String> projectionGets(byte[] parquetData, RecordingStorageObject storage) throws IOException {
+        ColumnChunkMetaData idCol = columnChunk(parquetData, 0, "id");
+        ColumnChunkMetaData payloadCol = columnChunk(parquetData, 0, "payload");
+        long projStart = Math.min(idCol.getStartingPos(), payloadCol.getStartingPos());
+        long projEnd = Math.max(idCol.getStartingPos() + idCol.getTotalSize(), payloadCol.getStartingPos() + payloadCol.getTotalSize());
+        List<String> gets = new ArrayList<>();
+        for (long[] get : storage.gets) {
+            if (isFooterGet(get[0], get[1], parquetData) == false && get[0] < projEnd && get[0] + get[1] > projStart) {
+                gets.add(get[0] + ":" + get[1]);
+            }
+        }
+        return gets;
     }
 
     /**

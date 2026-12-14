@@ -158,7 +158,7 @@ public class InlinedSubqueryGuardedRelationsTests extends ESTestCase {
     private static ExternalRelation hiveRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
+            ExternalSchema.fieldsOf(output),
             "parquet",
             "s3://bucket/data/*.parquet",
             null,

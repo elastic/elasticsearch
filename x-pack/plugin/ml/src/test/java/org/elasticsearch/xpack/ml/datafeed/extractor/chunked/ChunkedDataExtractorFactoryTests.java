@@ -18,8 +18,10 @@ import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -28,7 +30,12 @@ import java.util.Date;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class ChunkedDataExtractorFactoryTests extends ESTestCase {
@@ -101,10 +108,10 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
     public void testEsqlWindowShouldAlignToDescribeInterval() {
         ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueSeconds(1));
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(3_980L, 9_200L);
+        WindowArgs dataExtractor = windowArgs(factory, 3_980L, 9_200L);
 
-        assertThat(dataExtractor.getContext().start(), equalTo(3_000L));
-        assertThat(dataExtractor.getContext().end(), equalTo(9_000L));
+        assertThat(dataExtractor.start(), equalTo(3_000L));
+        assertThat(dataExtractor.end(), equalTo(9_000L));
     }
 
     public void testEsqlWindowShouldIncludeBucketContainingUnalignedStart() {
@@ -112,10 +119,10 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         // start 09:14:53 inside the [09:00, 10:00) bucket: that bucket (emitted with time 09:00) must not be dropped
         long start = Duration.ofHours(9).plusMinutes(14).plusSeconds(53).toMillis();
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(start, Duration.ofHours(10).toMillis());
+        WindowArgs dataExtractor = windowArgs(factory, start, Duration.ofHours(10).toMillis());
 
-        assertThat(dataExtractor.getContext().start(), equalTo(Duration.ofHours(9).toMillis()));
-        assertThat(dataExtractor.getContext().end(), equalTo(Duration.ofHours(10).toMillis()));
+        assertThat(dataExtractor.start(), equalTo(Duration.ofHours(9).toMillis()));
+        assertThat(dataExtractor.end(), equalTo(Duration.ofHours(10).toMillis()));
     }
 
     public void testEsqlResumeFromEndStampedRecordShouldStartAtNextBucketBoundary() {
@@ -129,11 +136,11 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
         long bucketStartResume = (9 * hour) + hour - 1 + 1;
 
         long windowEnd = 12 * hour;
-        ChunkedDataExtractor endStamped = (ChunkedDataExtractor) factory.newExtractor(endStampedResume, windowEnd);
-        ChunkedDataExtractor bucketStart = (ChunkedDataExtractor) factory.newExtractor(bucketStartResume, windowEnd);
+        long endStampedStart = windowArgs(factory, endStampedResume, windowEnd).start();
+        long bucketStartStart = windowArgs(factory, bucketStartResume, windowEnd).start();
 
-        assertThat(endStamped.getContext().start(), equalTo(10 * hour));
-        assertThat(bucketStart.getContext().start(), equalTo(10 * hour));
+        assertThat(endStampedStart, equalTo(10 * hour));
+        assertThat(bucketStartStart, equalTo(10 * hour));
     }
 
     public void testEsqlWindowInsideSingleBucketShouldBeEmptyRatherThanInverted() {
@@ -141,21 +148,20 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         long windowStart = Duration.ofHours(9).plusMinutes(14).toMillis();
         long windowEnd = Duration.ofHours(9).plusMinutes(29).toMillis();
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(windowStart, windowEnd);
+        WindowArgs dataExtractor = windowArgs(factory, windowStart, windowEnd);
 
         // the bucket containing the (unaligned) end is still open, so it is never extracted
-        assertThat(dataExtractor.getContext().start(), equalTo(Duration.ofHours(9).toMillis()));
-        assertThat(dataExtractor.getContext().end(), equalTo(Duration.ofHours(9).toMillis()));
-        assertThat(dataExtractor.hasNext(), is(false));
+        assertThat(dataExtractor.start(), equalTo(Duration.ofHours(9).toMillis()));
+        assertThat(dataExtractor.end(), equalTo(Duration.ofHours(9).toMillis()));
     }
 
     public void testEsqlWindowShouldAlignToOneMinuteDescribeInterval() {
         ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueMinutes(1));
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(3_650_000L, 7_250_000L);
+        WindowArgs dataExtractor = windowArgs(factory, 3_650_000L, 7_250_000L);
 
-        assertThat(dataExtractor.getContext().start(), equalTo(3_600_000L));
-        assertThat(dataExtractor.getContext().end(), equalTo(7_200_000L));
+        assertThat(dataExtractor.start(), equalTo(3_600_000L));
+        assertThat(dataExtractor.end(), equalTo(7_200_000L));
     }
 
     public void testEsqlWindowShouldAlignToDescribeIntervalShorterThanBucketSpan() {
@@ -164,10 +170,10 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         long start = Duration.ofHours(9).plusMinutes(20).toMillis();
         long end = Duration.ofHours(11).plusMinutes(40).toMillis();
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(start, end);
+        WindowArgs dataExtractor = windowArgs(factory, start, end);
 
-        assertThat(dataExtractor.getContext().start(), equalTo(Duration.ofHours(9).plusMinutes(15).toMillis()));
-        assertThat(dataExtractor.getContext().end(), equalTo(Duration.ofHours(11).plusMinutes(30).toMillis()));
+        assertThat(dataExtractor.start(), equalTo(Duration.ofHours(9).plusMinutes(15).toMillis()));
+        assertThat(dataExtractor.end(), equalTo(Duration.ofHours(11).plusMinutes(30).toMillis()));
     }
 
     public void testEsqlRawQueryShouldKeepUnalignedStartSoAlreadyPostedRowsAreNotReread() {
@@ -175,10 +181,10 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         // resume at latest_record_time + 1 (09:14:53.001): rows between 09:00 and 09:14:53 were already posted
         long start = Duration.ofHours(9).plusMinutes(14).plusSeconds(53).plusMillis(1).toMillis();
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(start, Duration.ofHours(12).toMillis());
+        WindowArgs dataExtractor = windowArgs(factory, start, Duration.ofHours(12).toMillis());
 
-        assertThat(dataExtractor.getContext().start(), equalTo(start));
-        assertThat(dataExtractor.getContext().end(), equalTo(Duration.ofHours(12).toMillis()));
+        assertThat(dataExtractor.start(), equalTo(start));
+        assertThat(dataExtractor.end(), equalTo(Duration.ofHours(12).toMillis()));
     }
 
     public void testEsqlRawWindowInsideSingleBucketShouldBeKeptUnaligned() {
@@ -186,51 +192,44 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
 
         long windowStart = Duration.ofHours(9).plusMinutes(14).toMillis();
         long windowEnd = Duration.ofHours(9).plusMinutes(29).toMillis();
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(windowStart, windowEnd);
+        WindowArgs dataExtractor = windowArgs(factory, windowStart, windowEnd);
 
         // raw rows keep source timestamps, so neither edge is moved to a bucket grid
-        assertThat(dataExtractor.getContext().start(), equalTo(windowStart));
-        assertThat(dataExtractor.getContext().end(), equalTo(windowEnd));
-        assertThat(dataExtractor.hasNext(), is(true));
+        assertThat(dataExtractor.start(), equalTo(windowStart));
+        assertThat(dataExtractor.end(), equalTo(windowEnd));
     }
 
-    public void testEsqlSingleChunkSpanShouldBeConfiguredFrequency() {
+    public void testEsqlWindowShouldSpanSeveralBucketsOnlyBeyondConfiguredFrequency() {
+        long frequency = TimeValue.timeValueMinutes(7).millis();
         ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueSeconds(1), "FROM logs", TimeValue.timeValueMinutes(7));
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(0L, 5_000L);
-
-        assertThat(dataExtractor.getContext().hasEsqlQuery(), is(true));
-        assertThat(dataExtractor.getContext().singleChunkSpan(), equalTo(TimeValue.timeValueMinutes(7).millis()));
+        assertThat(windowArgs(factory, 0L, frequency).multiBucket(), is(false));
+        assertThat(windowArgs(factory, 0L, frequency + 1).multiBucket(), is(true));
     }
 
-    public void testEsqlSingleChunkSpanShouldDefaultFromBucketSpanWhenFrequencyIsUnset() {
+    public void testEsqlWindowFrequencyShouldDefaultFromBucketSpanWhenFrequencyIsUnset() {
         // A bucket span of up to two minutes defaults the frequency to one minute, which is a multiple of the 1s DESCRIBE interval.
         ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueSeconds(1), "FROM logs", null);
+        long frequency = TimeValue.timeValueMinutes(1).millis();
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(0L, 5_000L);
-
-        assertThat(dataExtractor.getContext().singleChunkSpan(), equalTo(TimeValue.timeValueMinutes(1).millis()));
+        assertThat(windowArgs(factory, 0L, frequency).multiBucket(), is(false));
+        assertThat(windowArgs(factory, 0L, frequency + 1).multiBucket(), is(true));
     }
 
-    public void testEsqlSingleChunkSpanShouldDefaultToDescribeIntervalWhenFrequencyIsUnset() {
-        ChunkedDataExtractorFactory factory = createEsqlFactory(
-            TimeValue.timeValueHours(1),
-            TimeValue.timeValueMinutes(15).millis(),
-            AGGREGATING_ESQL_QUERY,
-            null
-        );
+    public void testEsqlWindowShouldSpanSeveralBucketsOnlyBeyondDescribeIntervalWhenFrequencyIsUnset() {
+        long quarterHour = TimeValue.timeValueMinutes(15).millis();
+        ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueHours(1), quarterHour, AGGREGATING_ESQL_QUERY, null);
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(0L, 5_000L);
-
-        assertThat(dataExtractor.getContext().singleChunkSpan(), equalTo(TimeValue.timeValueMinutes(15).millis()));
+        assertThat(windowArgs(factory, 0L, quarterHour).multiBucket(), is(false));
+        assertThat(windowArgs(factory, 0L, 2 * quarterHour).multiBucket(), is(true));
     }
 
-    public void testRawEsqlSingleChunkSpanShouldNotSnapWhenFrequencyIsUnset() {
+    public void testRawEsqlFrequencyShouldNotSnapWhenFrequencyIsUnset() {
         ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueHours(1), 0L, "FROM logs", null);
+        long frequency = TimeValue.timeValueMinutes(10).millis();
 
-        ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) factory.newExtractor(0L, 5_000L);
-
-        assertThat(dataExtractor.getContext().singleChunkSpan(), equalTo(TimeValue.timeValueMinutes(10).millis()));
+        assertThat(windowArgs(factory, 0L, frequency).multiBucket(), is(false));
+        assertThat(windowArgs(factory, 0L, frequency + 1).multiBucket(), is(true));
     }
 
     public void testEsqlTimeBucketMillisShouldDelegateToInnerFactory() {
@@ -240,11 +239,45 @@ public class ChunkedDataExtractorFactoryTests extends ESTestCase {
         assertThat(factory.timeBucketMillis(), equalTo(3_600_000L));
     }
 
+    public void testAggregatedEsqlUsesWindowedExtractor() {
+        ChunkedDataExtractorFactory factory = createEsqlFactory(TimeValue.timeValueMinutes(15));
+        DataExtractor windowed = mock(DataExtractor.class);
+        long quarterHour = TimeValue.timeValueMinutes(15).millis();
+        when(dataExtractorFactory.newWindowedExtractor(anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong())).thenReturn(windowed);
+
+        assertThat(factory.newExtractor(0L, 12 * quarterHour + 5_000L), sameInstance(windowed));
+        WindowArgs args = windowArgs(factory, 0L, 12 * quarterHour + 5_000L);
+        assertThat(args.span(), equalTo(quarterHour));
+        // The window is longer than the default frequency, so it spans several buckets.
+        assertThat(args.multiBucket(), is(true));
+        assertThat(args.maxSpan(), equalTo(1000 * quarterHour));
+    }
+
     public void testDslDatafeedShouldHaveNoSingleChunkSpan() {
         ChunkedDataExtractor dataExtractor = (ChunkedDataExtractor) createFactory(1000L).newExtractor(2000, 5000);
 
         assertThat(dataExtractor.getContext().hasEsqlQuery(), is(false));
         assertThat(dataExtractor.getContext().singleChunkSpan(), equalTo(0L));
+    }
+
+    private record WindowArgs(long start, long end, long span, boolean multiBucket, long maxSpan) {}
+
+    /** Reads the arguments the factory passes to the windowed extractor, which the mocked delegate returns as null. */
+    private WindowArgs windowArgs(ChunkedDataExtractorFactory factory, long start, long end) {
+        factory.newExtractor(start, end);
+        ArgumentCaptor<Long> starts = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<Long> ends = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<Long> spans = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<Boolean> multi = ArgumentCaptor.forClass(Boolean.class);
+        ArgumentCaptor<Long> maxSpans = ArgumentCaptor.forClass(Long.class);
+        verify(dataExtractorFactory, atLeastOnce()).newWindowedExtractor(
+            starts.capture(),
+            ends.capture(),
+            spans.capture(),
+            multi.capture(),
+            maxSpans.capture()
+        );
+        return new WindowArgs(starts.getValue(), ends.getValue(), spans.getValue(), multi.getValue(), maxSpans.getValue());
     }
 
     private static final String RAW_ESQL_QUERY = "FROM logs";

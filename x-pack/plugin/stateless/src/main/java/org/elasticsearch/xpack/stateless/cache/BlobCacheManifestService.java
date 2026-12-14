@@ -17,6 +17,7 @@ import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.blobcache.shared.CacheManifest;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
@@ -111,6 +112,7 @@ public class BlobCacheManifestService {
     private final StatelessSharedBlobCacheService cacheService;
     private final Function<ShardId, BlobStoreCacheDirectory> localShardDirectory;
     private final ThreadPool threadPool;
+
     // ordered from the oldest manifest to the newest, guarded by itself
     private final Map<String, CacheManifest<FileCacheKey>> manifests = new LinkedHashMap<>();
 
@@ -132,6 +134,13 @@ public class BlobCacheManifestService {
     }
 
     /**
+     * Captures a manifest of every index. See {@link #capture(String, Set, ActionListener)}.
+     */
+    public void capture(String name, ActionListener<CaptureManifestSummary> listener) {
+        capture(name, null, listener);
+    }
+
+    /**
      * Records the populated ranges of every cached region of the shards that are on this node, and
      * keeps the record under {@code name}. An earlier manifest with the same name is replaced. Only
      * the {@value #MAX_MANIFESTS} most recent manifests are kept, so capturing another one drops the
@@ -141,14 +150,21 @@ public class BlobCacheManifestService {
      * <p>
      * The listener fails with an {@link IllegalStateException} if a region is still waiting for its
      * data timestamp, as the node is recovering a shard and the cache is not stable yet.
+     * <p>
+     * Only the regions of the given indices are recorded, and reinstating the manifest only evicts
+     * the regions of those indices, unless the cache is full (see {@link #reinstate}). This keeps a
+     * manifest valid when other indices change, which matters for indices that commit all the time.
+     *
+     * @param indices the indices to record, or {@code null} for every index
      */
-    public void capture(String name, ActionListener<CaptureManifestSummary> listener) {
-        threadPool.generic().execute(ActionRunnable.supply(listener, () -> captureManifest(name)));
+    public void capture(String name, @Nullable Set<Index> indices, ActionListener<CaptureManifestSummary> listener) {
+        threadPool.generic().execute(ActionRunnable.supply(listener, () -> captureManifest(name, indices)));
     }
 
-    private CaptureManifestSummary captureManifest(String name) {
+    private CaptureManifestSummary captureManifest(String name, @Nullable Set<Index> indices) {
         final Map<ShardId, Boolean> shardIsLocal = new HashMap<>();
         final CacheManifest<FileCacheKey> manifest = cacheService.captureManifest(
+            indices,
             key -> shardIsLocal.computeIfAbsent(key.shardId(), shardId -> localShardDirectory.apply(shardId) != null)
         );
         keep(name, manifest);
@@ -157,9 +173,13 @@ public class BlobCacheManifestService {
     }
 
     /**
-     * Puts the cache back into the state recorded under {@code name}: evicts every region that holds
-     * data not described by the manifest, then downloads any manifest ranges that are missing. The
-     * listener is completed once all of the downloads have finished.
+     * Puts the cache back into the state recorded under {@code name}: evicts every region that
+     * holds data not described by the manifest, then downloads any manifest ranges that are
+     * missing. If the manifest was captured for some indices only, the regions of other indices
+     * are not evicted by this. Downloading the missing ranges can still evict them if the cache is
+     * full, as nothing keeps room for them: this is meant for controlled circumstances, such as
+     * benchmarks, where the cache is large enough for everything. The listener is completed once
+     * all of the downloads have finished.
      * <p>
      * The listener fails if a shard of the manifest is no longer on this node, or if a blob cannot
      * be downloaded, for example because it was deleted after the manifest was captured.

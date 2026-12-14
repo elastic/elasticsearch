@@ -8,6 +8,8 @@
 package org.elasticsearch.blobcache.shared;
 
 import org.elasticsearch.blobcache.common.ByteRange;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.Index;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -16,6 +18,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -28,6 +31,11 @@ import java.util.TreeMap;
  * <p>
  * A manifest lets a caller put the cache back into a known state: {@link SharedBlobCacheService#evictNotCoveredBy} removes whatever the
  * manifest does not describe, and the caller (for example {@code BlobCacheManifestService}) then fetches the ranges that are missing.
+ * <p>
+ * A manifest can be restricted to a subset of indices: it will only record regions from those
+ * indices, and a corresponding reinstate will only evict regions of those indices. Refilling the
+ * cache can still evict the regions of other indices if the cache is full, as nothing keeps room
+ * for them.
  *
  * @param <KeyType> the cache key type
  */
@@ -72,9 +80,12 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
     }
 
     private final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey;
+    @Nullable
+    private final Set<Index> indices;
 
-    private CacheManifest(Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey) {
+    private CacheManifest(Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey, @Nullable Set<Index> indices) {
         this.regionsByKey = regionsByKey;
+        this.indices = indices;
     }
 
     public static <KeyType extends SharedBlobCacheService.KeyBase> Builder<KeyType> builder() {
@@ -96,6 +107,22 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
         return regionsByKey;
     }
 
+    /**
+     * @return the indices that the manifest is about, or {@code null} if it is about every index
+     */
+    @Nullable
+    public Set<Index> indices() {
+        return indices;
+    }
+
+    /**
+     * @return whether the manifest is about the index of the given key, whether or not it records
+     *         any region of the key
+     */
+    public boolean includes(KeyType key) {
+        return indices == null || indices.contains(key.shardId().getIndex());
+    }
+
     public int regionCount() {
         return regionsByKey.values().stream().mapToInt(Map::size).sum();
     }
@@ -110,12 +137,13 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
 
     @Override
     public boolean equals(Object o) {
-        return this == o || (o instanceof CacheManifest<?> that && regionsByKey.equals(that.regionsByKey));
+        return this == o
+            || (o instanceof CacheManifest<?> that && regionsByKey.equals(that.regionsByKey) && Objects.equals(indices, that.indices));
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(regionsByKey);
+        return Objects.hash(regionsByKey, indices);
     }
 
     @Override
@@ -146,8 +174,20 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
     public static final class Builder<KeyType extends SharedBlobCacheService.KeyBase> {
 
         private final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> regionsByKey = new HashMap<>();
+        @Nullable
+        private Set<Index> indices;
 
         private Builder() {}
+
+        /**
+         * Sets the indices that the manifest is about.
+         *
+         * @param indices the indices, or {@code null} for every index
+         */
+        public Builder<KeyType> indices(@Nullable Set<Index> indices) {
+            this.indices = indices == null ? null : Set.copyOf(indices);
+            return this;
+        }
 
         /**
          * Adds a region. Regions with no ranges are ignored.
@@ -168,7 +208,7 @@ public final class CacheManifest<KeyType extends SharedBlobCacheService.KeyBase>
         public CacheManifest<KeyType> build() {
             final Map<KeyType, SortedMap<Integer, RegionPopulationMetadata>> copy = new HashMap<>();
             regionsByKey.forEach((key, regions) -> copy.put(key, Collections.unmodifiableSortedMap(new TreeMap<>(regions))));
-            return new CacheManifest<>(Collections.unmodifiableMap(copy));
+            return new CacheManifest<>(Collections.unmodifiableMap(copy), indices);
         }
     }
 }

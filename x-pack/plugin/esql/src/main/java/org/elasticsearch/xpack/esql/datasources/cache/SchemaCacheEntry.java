@@ -8,12 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
@@ -25,9 +22,8 @@ import java.util.Objects;
 
 /**
  * Cache entry for schema inference results. Stores raw schema data (names, types,
- * nullabilities) instead of Attribute objects to avoid NameId sharing across queries.
- * Each call to {@link #toAttributes()} reconstructs fresh ReferenceAttribute instances
- * with fresh NameIds, ensuring safe concurrent use.
+ * nullabilities) in arrays, the shape {@link #estimatedBytes()} weighs, instead of field objects.
+ * Each call to {@link #toAttributes()} rebuilds the fields from them.
  * <p>
  * A class rather than a record so that {@link #estimatedBytes()} can be computed once. The shared
  * {@code Cache} runs its weigher TWICE on every hit that is not already at the LRU head:
@@ -42,8 +38,7 @@ public final class SchemaCacheEntry {
 
     private final String[] columnNames;
     private final DataType[] columnTypes;
-    private final Nullability[] columnNullabilities;
-    private final boolean[] columnSynthetics;
+    private final boolean[] columnNullabilities;
     private final String sourceType;
     private final String location;
     private final Map<String, Object> safeMetadata;
@@ -55,8 +50,7 @@ public final class SchemaCacheEntry {
     public SchemaCacheEntry(
         String[] columnNames,
         DataType[] columnTypes,
-        Nullability[] columnNullabilities,
-        boolean[] columnSynthetics,
+        boolean[] columnNullabilities,
         String sourceType,
         String location,
         Map<String, Object> safeMetadata,
@@ -64,15 +58,12 @@ public final class SchemaCacheEntry {
         List<String> warnings,
         List<WidenedColumn> widenedColumns
     ) {
-        if (columnNames.length != columnTypes.length
-            || columnNames.length != columnNullabilities.length
-            || columnNames.length != columnSynthetics.length) {
+        if (columnNames.length != columnTypes.length || columnNames.length != columnNullabilities.length) {
             throw new IllegalArgumentException("All column arrays must have the same length");
         }
         this.columnNames = columnNames;
         this.columnTypes = columnTypes;
         this.columnNullabilities = columnNullabilities;
-        this.columnSynthetics = columnSynthetics;
         this.sourceType = sourceType;
         this.location = location;
         this.safeMetadata = safeMetadata != null ? Map.copyOf(safeMetadata) : Map.of();
@@ -90,12 +81,8 @@ public final class SchemaCacheEntry {
         return columnTypes;
     }
 
-    public Nullability[] columnNullabilities() {
+    public boolean[] columnNullabilities() {
         return columnNullabilities;
-    }
-
-    public boolean[] columnSynthetics() {
-        return columnSynthetics;
     }
 
     public String sourceType() {
@@ -124,7 +111,7 @@ public final class SchemaCacheEntry {
     }
 
     /**
-     * Component-wise, which compares the four arrays by reference and not by content - the semantics a
+     * Component-wise, which compares the three arrays by reference and not by content - the semantics a
      * component-wise {@code Objects.equals} gives. Two entries holding equal column names in different arrays
      * are therefore unequal.
      * <p>
@@ -140,7 +127,6 @@ public final class SchemaCacheEntry {
             return columnNames == other.columnNames
                 && columnTypes == other.columnTypes
                 && columnNullabilities == other.columnNullabilities
-                && columnSynthetics == other.columnSynthetics
                 && Objects.equals(sourceType, other.sourceType)
                 && Objects.equals(location, other.location)
                 && Objects.equals(safeMetadata, other.safeMetadata)
@@ -157,7 +143,6 @@ public final class SchemaCacheEntry {
             System.identityHashCode(columnNames),
             System.identityHashCode(columnTypes),
             System.identityHashCode(columnNullabilities),
-            System.identityHashCode(columnSynthetics),
             sourceType,
             location,
             safeMetadata,
@@ -177,7 +162,6 @@ public final class SchemaCacheEntry {
             columnNames,
             columnTypes,
             columnNullabilities,
-            columnSynthetics,
             sourceType,
             location,
             metadata,
@@ -188,7 +172,7 @@ public final class SchemaCacheEntry {
     }
 
     public static SchemaCacheEntry from(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         Map<String, Object> metadata,
@@ -202,7 +186,7 @@ public final class SchemaCacheEntry {
      * @param widenedColumns see {@link SourceMetadata#widenedColumns()}; cached for the same reason.
      */
     public static SchemaCacheEntry from(
-        List<Attribute> schema,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         Map<String, Object> metadata,
@@ -213,44 +197,21 @@ public final class SchemaCacheEntry {
         int size = schema.size();
         String[] names = new String[size];
         DataType[] types = new DataType[size];
-        Nullability[] nullabilities = new Nullability[size];
-        boolean[] synthetics = new boolean[size];
+        boolean[] nullabilities = new boolean[size];
         for (int i = 0; i < size; i++) {
-            Attribute attr = schema.get(i);
+            DatasetField attr = schema.get(i);
             names[i] = attr.name();
             types[i] = attr.dataType();
             nullabilities[i] = attr.nullable();
-            synthetics[i] = attr.synthetic();
         }
-        return new SchemaCacheEntry(
-            names,
-            types,
-            nullabilities,
-            synthetics,
-            sourceType,
-            location,
-            metadata,
-            connectorConfig,
-            warnings,
-            widenedColumns
-        );
+        return new SchemaCacheEntry(names, types, nullabilities, sourceType, location, metadata, connectorConfig, warnings, widenedColumns);
     }
 
-    /** Reconstructs fresh Attributes with fresh NameIds -- safe for concurrent queries */
-    public List<Attribute> toAttributes() {
-        List<Attribute> result = new ArrayList<>(columnNames.length);
+    /** The cached columns, in order. */
+    public List<DatasetField> toAttributes() {
+        List<DatasetField> result = new ArrayList<>(columnNames.length);
         for (int i = 0; i < columnNames.length; i++) {
-            result.add(
-                new ReferenceAttribute(
-                    Source.EMPTY,
-                    null,
-                    columnNames[i],
-                    columnTypes[i],
-                    columnNullabilities[i],
-                    null,
-                    columnSynthetics[i]
-                )
-            );
+            result.add(DatasetField.value(columnNames[i], columnTypes[i], columnNullabilities[i]));
         }
         return result;
     }
@@ -277,8 +238,8 @@ public final class SchemaCacheEntry {
         }
         // enum references stored as pointers
         bytes += columnTypes.length * (long) Long.BYTES;
-        bytes += columnNullabilities.length * (long) Long.BYTES;
-        bytes += columnSynthetics.length;
+        // one byte per boolean
+        bytes += columnNullabilities.length;
         bytes += estimatedStringBytes(sourceType);
         bytes += estimatedStringBytes(location);
         for (String warning : warnings) {

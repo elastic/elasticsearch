@@ -64,10 +64,10 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * uses a type-appropriate default and is represented as a {@code null} fill value; an explicit {@code NULL} means "do
  * not fill" and is the one form that reports nothing.
  * <p>
- * An {@link UnsupportedAttribute} column has no type to fill it as. A {@code *} leaves it alone, and reports it if it may hold
- * values, as a type conflict between indices or subqueries does (see {@link #conflictingTargets}); a column of a type ES|QL does
- * not support is {@link UnsupportedAttribute#isAlwaysNull() always null}, so nothing is lost and it is skipped silently. Naming
- * such a column, or matching it with a pattern, is the one way to select a column that fails, as reading it does in other commands.
+ * An {@link UnsupportedAttribute} column has no type to fill it as. A {@code *} leaves it alone, and reports it like any other
+ * column the value could not be applied to, unless it is {@link UnsupportedAttribute#isAlwaysNull() always null}: then nothing is
+ * lost and it is skipped silently. Naming such a column, or matching it with a pattern, is the one way to select a column that
+ * fails, as reading it does in other commands.
  * <p>
  * A column's type is never changed, only its null positions - which is why {@link #fillExpression} wraps a {@code text}
  * column's {@link Coalesce} in {@code TO_TEXT}: {@code Coalesce} normalizes its own type to {@code keyword}.
@@ -550,9 +550,11 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
     /**
      * The targeted columns that were left unchanged - whatever the reason: the type has no default under
      * {@code DEFAULT}, the value's type is incompatible, the value is out of range for the column, a string could not be
-     * parsed into it, or the column is {@code null}-typed. {@code FILLNULL} never fails over any of these; they are all
-     * reported by {@code WarnUnfillableFillNull}. The {@link UnsupportedAttribute} columns a {@code *} sweeps up are not in this list,
-     * see {@link #conflictingTargets}. Only meaningful once the node is resolved.
+     * parsed into it, the column is {@code null}-typed, or it is an {@link UnsupportedAttribute} that a {@code *} swept up.
+     * {@code FILLNULL} never fails over any of these; they are all reported by {@code WarnUnfillableFillNull}, so this list is what it
+     * warns about. An unsupported column that is {@link UnsupportedAttribute#isAlwaysNull() always null} is not in it: nothing was
+     * left unfilled. Naming an unsupported column, or matching it with a pattern, fails verification before this is asked. Only
+     * meaningful once the node is resolved.
      */
     public List<Attribute> unfillableTargets() {
         Set<String> filled = new HashSet<>();
@@ -568,7 +570,8 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                 if (leftAloneByAllFields(attr, namedTargets)) {
                     continue;
                 }
-                if (attr.resolved() && filled.contains(attr.name()) == false) {
+                boolean mayHoldValues = attr.resolved() || (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false);
+                if (mayHoldValues && filled.contains(attr.name()) == false) {
                     result.add(attr);
                 }
             }
@@ -583,32 +586,6 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                 if (ne instanceof Attribute attr && filled.contains(attr.name()) == false) {
                     result.add(attr);
                 }
-            }
-        }
-        return result;
-    }
-
-    /**
-     * The columns a {@code *} swept up that have no single type and may hold values: a field that the queried indices map to
-     * conflicting types, or a column that subqueries disagree on. {@code FILLNULL} cannot fill them, and the remedy is to convert
-     * them to one type rather than to pick another fill value, so {@code WarnUnfillableFillNull} reports them apart from
-     * {@link #unfillableTargets}. A column of a type ES|QL does not support is {@link UnsupportedAttribute#isAlwaysNull() always
-     * null}: there is nothing to fill, so it is not reported. Naming either kind, or matching it with a pattern, fails verification
-     * before this is asked, so only a {@code *} brings them here. Only meaningful once the node is resolved.
-     */
-    public List<UnsupportedAttribute> conflictingTargets() {
-        if (fillsAllColumns() == false) {
-            return List.of();
-        }
-        Set<String> namedTargets = targetNames(targetFields);
-        List<UnsupportedAttribute> result = new ArrayList<>();
-        for (Attribute attr : child().output()) {
-            // Mirrors unfillableTargets: `*` never sweeps up the internals.
-            if (leftAloneByAllFields(attr, namedTargets)) {
-                continue;
-            }
-            if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull() == false) {
-                result.add(unsupported);
             }
         }
         return result;

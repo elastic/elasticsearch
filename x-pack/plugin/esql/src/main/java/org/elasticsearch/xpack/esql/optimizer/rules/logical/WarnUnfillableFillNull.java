@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.StringJoiner;
 
@@ -28,12 +29,14 @@ import static org.elasticsearch.common.logging.HeaderWarning.addWarning;
  * it with a pattern and sweeping it up with {@code *} all leave it unchanged and warn. The column keeps whatever it had,
  * null or not.
  * <p>
- * A {@code *} also sweeps up columns that have conflicting types across the queried indices or subqueries. They cannot be filled
- * either, but casting them, not another fill value, is what fills them, so they get a summary warning of their own; see
- * {@link FillNull#conflictingTargets}. A column of a type ES|QL does not support is always null and is not reported.
+ * A {@code *} also sweeps up {@link UnsupportedAttribute} columns, which no value can fill. They are reported as columns the fill
+ * value could not be applied to, unless they are {@link UnsupportedAttribute#isAlwaysNull() always null}; see
+ * {@link FillNull#unfillableTargets}.
  * <p>
- * At most <em>one</em> summary warning per kind, whatever the target form, so the response headers stay bounded and the shape
- * is predictable. Each lists at most {@link #MAX_FIELDS_IN_WARNING} names and then reports how many of how many are shown.
+ * A <em>single</em> summary warning listing the columns, whatever the target form, so the response headers stay bounded and the
+ * shape is predictable. The one exception is {@code DEFAULT}: its advice to provide an explicit value does not hold for an
+ * unsupported column, so those columns are listed in a second warning. Each lists at most {@link #MAX_FIELDS_IN_WARNING} names and
+ * then reports how many of how many are shown.
  * <p>
  * The one silent form is an explicit {@code NULL} value, which means "do not fill": nothing is unexpectedly left
  * unchanged, so there is nothing to report.
@@ -74,39 +77,37 @@ public final class WarnUnfillableFillNull extends Rule<LogicalPlan, LogicalPlan>
         }
 
         List<Attribute> unfillable = fillNull.unfillableTargets();
-        if (unfillable.isEmpty() == false) {
-            if (fillNull.fillValue() == null) {
-                // DEFAULT: the type simply has no default, so the actionable advice is to pass a value.
-                addWarning(
-                    "Line {}:{}: [FILLNULL] the following fields have no default fill value for their type and were left "
-                        + "unchanged: [{}]; provide an explicit value{}",
-                    line,
-                    column,
-                    names(unfillable),
-                    shownSuffix(unfillable)
-                );
+        if (unfillable.isEmpty()) {
+            return;
+        }
+        List<Attribute> withoutDefault = new ArrayList<>();
+        List<Attribute> notApplied = new ArrayList<>();
+        for (Attribute attr : unfillable) {
+            // DEFAULT: a type without a default calls for an explicit value, which does not help an unsupported column.
+            if (fillNull.fillValue() == null && attr instanceof UnsupportedAttribute == false) {
+                withoutDefault.add(attr);
             } else {
-                addWarning(
-                    "Line {}:{}: [FILLNULL] the fill value could not be applied to the following fields, which were left "
-                        + "unchanged: [{}]{}",
-                    line,
-                    column,
-                    names(unfillable),
-                    shownSuffix(unfillable)
-                );
+                notApplied.add(attr);
             }
         }
-
-        // Whatever the fill value, a column without a single type takes none of them; it has to be cast first.
-        List<UnsupportedAttribute> conflicting = fillNull.conflictingTargets();
-        if (conflicting.isEmpty() == false) {
+        if (withoutDefault.isEmpty() == false) {
             addWarning(
-                "Line {}:{}: [FILLNULL] the following fields have conflicting types and were left unchanged: [{}]; "
-                    + "cast them to a single type to fill them{}",
+                "Line {}:{}: [FILLNULL] the following fields have no default fill value for their type and were left "
+                    + "unchanged: [{}]; provide an explicit value{}",
                 line,
                 column,
-                names(conflicting),
-                shownSuffix(conflicting)
+                names(withoutDefault),
+                shownSuffix(withoutDefault)
+            );
+        }
+        if (notApplied.isEmpty() == false) {
+            addWarning(
+                "Line {}:{}: [FILLNULL] the fill value could not be applied to the following fields, which were left "
+                    + "unchanged: [{}]{}",
+                line,
+                column,
+                names(notApplied),
+                shownSuffix(notApplied)
             );
         }
     }

@@ -207,8 +207,9 @@ public class CsvFillNullIT extends CsvIT {
     }
 
     /**
-     * Whether the result has a column of type {@code unsupported}. {@code DEFAULT ON *} warns about one whose type conflicts across the
-     * indices or subqueries and not about one of a type ES|QL does not support, and the spec does not tell the two apart.
+     * Whether the result has a column of type {@code unsupported}. {@code DEFAULT ON *} warns about one that may hold values, such as a
+     * type conflict across indices, and not about one that is always null, such as a field of a type ES|QL does not support, and the
+     * spec does not tell the two apart.
      */
     private static boolean hasUnsupportedColumn(CsvSpecReader.CsvTestCase testCase) {
         return rawColumnTypes(testCase).contains("unsupported");

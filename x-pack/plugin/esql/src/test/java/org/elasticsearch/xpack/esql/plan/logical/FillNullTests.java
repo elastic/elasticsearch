@@ -334,8 +334,7 @@ public class FillNullTests extends ESTestCase {
         for (DataType type : DataType.values()) {
             if (DataType.isRepresentableInOutput(type) == false
                 || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
-                || type == DataType.UNSUPPORTED      // only an UnsupportedAttribute has it, see
-                                                     // testUnsupportedColumnsAreReportedIfConflicting
+                || type == DataType.UNSUPPORTED      // only an UnsupportedAttribute, see testUnsupportedColumnIsReportedUnlessAlwaysNull
                 || type == DataType.SOURCE           // _source/_tsid: a bare `*` skips them by their underscore names and no mapped
                 || type == DataType.TSID_DATA_TYPE) {// field carries them; the renamed case is testRenamedSourceAndTsidColumnsAreReported
                 continue;
@@ -353,29 +352,28 @@ public class FillNullTests extends ESTestCase {
     }
 
     /**
-     * An {@link UnsupportedAttribute} column has no type to fill it as. One that may hold values, like a field the indices map to
-     * conflicting types, is reported on its own, since casting it is what fills it; one of a type ES|QL does not support is null in
-     * every row, so it is left unchanged without a report. Neither is ever among the columns the fill value did not fit.
+     * An {@link UnsupportedAttribute} column has no type to fill it as, so it is never filled. One that may hold values, like a field the
+     * indices map to conflicting types, is reported as left unchanged; one that is {@link UnsupportedAttribute#isAlwaysNull() always
+     * null}, like a field of a type ES|QL does not support, holds nothing a fill would replace, so it is not.
      */
-    public void testUnsupportedColumnsAreReportedIfConflicting() {
-        Attribute conflicting = new UnsupportedAttribute(
+    public void testUnsupportedColumnIsReportedUnlessAlwaysNull() {
+        Attribute mayHoldValues = new UnsupportedAttribute(
             Source.EMPTY,
-            "conflicting",
-            new UnsupportedEsField("conflicting", List.of("keyword", "long")),
-            "Cannot use field [conflicting] due to ambiguities being mapped as [2] incompatible types"
+            "may_hold_values",
+            new UnsupportedEsField("may_hold_values", List.of("keyword", "long")),
+            "Cannot use field [may_hold_values] due to ambiguities being mapped as [2] incompatible types"
         );
-        Attribute unsupported = UnsupportedAttribute.ofUnsupportedType(
+        Attribute alwaysNull = UnsupportedAttribute.ofUnsupportedType(
             Source.EMPTY,
-            "unsupported",
-            new UnsupportedEsField("unsupported", List.of("flattened"))
+            "always_null",
+            new UnsupportedEsField("always_null", List.of("flattened"))
         );
-        List<Attribute> output = List.of(conflicting, unsupported);
+        List<Attribute> output = List.of(mayHoldValues, alwaysNull);
         for (Expression fill : Arrays.asList(null, keyword("x"), new Literal(Source.EMPTY, 0, DataType.INTEGER))) {
             FillNull fillNull = new FillNull(Source.EMPTY, childWith(output), fill, List.of(), true);
             FillNull materialized = materialize(fillNull, output, TEST_CFG);
             assertTrue("an unsupported column is never filled", materialized.fillAliases().isEmpty());
-            assertTrue("an unsupported column is not one the value did not fit", unfillableNames(materialized).isEmpty());
-            assertEquals(List.of(conflicting), materialized.conflictingTargets());
+            assertEquals(Set.of("may_hold_values"), unfillableNames(materialized));
         }
     }
 

@@ -4687,11 +4687,12 @@ public class EsqlCapabilities {
         FILLNULL_ALL_COLUMNS_SKIPS_UNDERSCORE_COLUMNS(FILLNULL.isEnabled()),
 
         /**
-         * {@code FILLNULL ... ON *} warns about the columns that it leaves unchanged because they have conflicting types across the
-         * queried indices or subqueries. A column of a type ES|QL does not support is still skipped without a warning.
+         * {@code FILLNULL ... ON *} lists an unsupported column, such as one with conflicting types across the queried indices or
+         * subqueries, among the columns the fill value could not be applied to. One that is always null, such as a field of a type
+         * ES|QL does not support, is still skipped without a warning.
          * See <a href="https://github.com/elastic/elasticsearch/issues/167575">#167575</a>.
          */
-        FILLNULL_WARNS_ON_CONFLICTING_TYPES(FILLNULL.isEnabled()),
+        FILLNULL_REPORTS_UNSUPPORTED_COLUMNS(FILLNULL.isEnabled()),
 
         /**
          * {@link org.elasticsearch.xpack.esql.session.IndexResolver} applies {@code -nested} on the

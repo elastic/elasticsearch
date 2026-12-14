@@ -108,7 +108,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
         // log carries the same I/O / row / CPU cost signal that {@code profile=true} would show
         // under the top-level {@code profile.*} keys. Field names mirror the JSON profile so log
         // and profile readers see the same vocabulary.
-        context.getRollupCounters().ifPresent(rollup -> {
+        var rollupCounters = context.getRollupCounters();
+        rollupCounters.ifPresent(rollup -> {
             msg.field(PROFILE_PREFIX + "documents_found", rollup.documentsFound());
             msg.field(PROFILE_PREFIX + "values_loaded", rollup.valuesLoaded());
             msg.field(PROFILE_PREFIX + "rows_emitted", rollup.rowsEmitted());
@@ -118,6 +119,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "cpu_nanos", rollup.cpuNanos());
             msg.field(PROFILE_PREFIX + "driver_nanos", rollup.driverNanos());
             QueryLogging.addSearchLoad(msg, rollup.searchLoad());
+            msg.field(QueryLogging.QUERY_FIELD_RESOURCES_PEAK_MEMORY, rollup.peakMemoryBytes());
         });
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);

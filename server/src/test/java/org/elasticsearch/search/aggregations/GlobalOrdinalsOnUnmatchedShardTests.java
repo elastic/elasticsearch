@@ -20,6 +20,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.StringTerms;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 
@@ -84,6 +85,31 @@ public class GlobalOrdinalsOnUnmatchedShardTests extends ESSingleNodeTestCase {
             }
         );
         assertNoGlobalOrdinals("old");
+    }
+
+    public void testCompositeAfterKeyOnUnmappedField() {
+        client().admin().indices().prepareCreate("dates").setMapping("key", "type=date").get();
+        client().admin().indices().prepareCreate("missing").setMapping("other", "type=keyword").get();
+        client().prepareIndex("dates")
+            .setSource("key", "2022-12-17T00:00:00Z")
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        client().prepareIndex("missing").setSource("other", "a").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        assertResponse(
+            client().prepareSearch("dates", "missing")
+                .setSize(0)
+                .setQuery(QueryBuilders.existsQuery("key"))
+                .addAggregation(
+                    new CompositeAggregationBuilder("keys", List.of(new TermsValuesSourceBuilder("key").field("key"))).aggregateAfter(
+                        Map.of("key", 1L)
+                    )
+                ),
+            response -> {
+                assertEquals(0, response.getFailedShards());
+                CompositeAggregation composite = response.getAggregations().get("keys");
+                assertEquals(1, composite.getBuckets().size());
+            }
+        );
     }
 
     private void assertNoGlobalOrdinals(String index) {

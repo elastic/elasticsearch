@@ -172,7 +172,9 @@ public class TermsValuesSourceBuilder extends CompositeValuesSourceBuilder<Terms
                     boolean queryMatchesNoDocs,
                     CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
 
-                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader && queryMatchesNoDocs == false) {
+                    // An unmapped field has no global ordinals to build, and its source takes an after key of any type
+                    boolean skipGlobalOrdinals = queryMatchesNoDocs && compositeValuesSourceConfig.fieldType() != null;
+                    if (valuesSourceConfig.hasOrdinals() && reader instanceof DirectoryReader && skipGlobalOrdinals == false) {
                         ValuesSource.Bytes.WithOrdinals vs = (ValuesSource.Bytes.WithOrdinals) compositeValuesSourceConfig.valuesSource();
                         long maxOrd;
                         try {

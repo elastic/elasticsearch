@@ -579,9 +579,10 @@ final class PreloadedRowGroupMetadata implements Releasable {
             }
         }
 
-        // No byte ranges to fetch. For a full scan this is the expected, optimized outcome (no
-        // plan consumes the page indexes), so return empty metadata directly rather than falling
-        // back to the sequential reader — that fallback would re-fetch every column's indexes
+        // No byte ranges to fetch. This is the expected, optimized outcome for a full scan (no
+        // plan consumes the page indexes) and when statistics dropped every row group (the
+        // survivor mask skips them all), so return empty metadata directly rather than falling
+        // back to the sequential reader — that fallback would re-fetch the indexes
         // synchronously, defeating the gating.
         if (ranges.isEmpty()) {
             return new PreloadedRowGroupMetadata(Map.of(), Map.of(), reader.getFileMetaData().getSchema());

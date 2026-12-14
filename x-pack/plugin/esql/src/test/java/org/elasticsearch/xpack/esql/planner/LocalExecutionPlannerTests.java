@@ -267,6 +267,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -1953,7 +1954,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.DEFAULTS.aggregationPartitioningMemoryThreshold(),
             PlannerSettings.DEFAULTS.tsInfoSampleMinRows(),
             PlannerSettings.DEFAULTS.tsInfoSampleLimitMultiplier(),
-            PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold()
+            PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold(),
+            PlannerSettings.DEFAULTS.minPlannedPageSize()
         );
         LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
             "test",
@@ -2205,10 +2207,71 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private Matcher<Integer> maxPageSizeMatcher(boolean estimatedRowSizeIsHuge, int estimatedRowSize) {
+        int byTarget = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
+        long byJumbo = PlannerSettings.DEFAULTS.valuesLoadingJumboSize().getBytes() / estimatedRowSize;
+        int floor = (int) Math.min(PlannerSettings.DEFAULTS.minPlannedPageSize(), byJumbo);
         if (estimatedRowSizeIsHuge) {
-            return equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE);
+            // Huge rows get no more than MIN_TARGET_PAGE_SIZE rows from the target size alone
+            return equalTo(Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor));
         }
-        return equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+        return equalTo(Math.max(byTarget, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor)));
+    }
+
+    public void testPlannedPageSizeNarrowRows() {
+        int estimatedRowSize = between(1, SourceOperator.TARGET_PAGE_SIZE / 256);
+        assertThat(
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(between(1, 100)).getBytes()),
+            equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
+        );
+    }
+
+    public void testPlannedPageSizeWideRowsUseFloor() {
+        // 385 keyword fields at 50 bytes each
+        int estimatedRowSize = 385 * 50;
+        assertThat(LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(8).getBytes()), equalTo(256));
+    }
+
+    public void testPlannedPageSizeWideRowsCappedByJumbo() {
+        int estimatedRowSize = 385 * 50;
+        long jumboBytes = ByteSizeValue.ofMb(1).getBytes();
+        assertThat(
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, jumboBytes),
+            equalTo((int) (jumboBytes / estimatedRowSize))
+        );
+    }
+
+    public void testPlannedPageSizeVeryWideRowsUseMinTarget() {
+        int estimatedRowSize = between(ByteSizeValue.ofMb(1).bytesAsInt(), Integer.MAX_VALUE);
+        assertThat(
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, 256, ByteSizeValue.ofMb(1).getBytes()),
+            equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
+        );
+    }
+
+    public void testPlannedPageSizeFloorDisabled() {
+        int estimatedRowSize = between(SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE, Integer.MAX_VALUE);
+        assertThat(
+            LocalExecutionPlanner.plannedPageSize(estimatedRowSize, between(0, SourceOperator.MIN_TARGET_PAGE_SIZE), Long.MAX_VALUE),
+            equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
+        );
+    }
+
+    public void testPlannedPageSizeNeverBelowTarget() {
+        int estimatedRowSize = between(1, Integer.MAX_VALUE);
+        int minPlannedPageSize = between(0, 10_000);
+        long jumboBytes = randomLongBetween(0, ByteSizeValue.ofGb(1).getBytes());
+        int pageSize = LocalExecutionPlanner.plannedPageSize(estimatedRowSize, minPlannedPageSize, jumboBytes);
+        assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
+        assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize));
+        assertThat(
+            pageSize,
+            lessThanOrEqualTo(
+                Math.max(
+                    SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize,
+                    Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, minPlannedPageSize)
+                )
+            )
+        );
     }
 
     /**

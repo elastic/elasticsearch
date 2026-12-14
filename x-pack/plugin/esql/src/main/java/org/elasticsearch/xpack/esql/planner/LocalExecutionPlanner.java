@@ -4155,9 +4155,29 @@ public class LocalExecutionPlanner {
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
             } else {
-                return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+                return plannedPageSize(
+                    estimatedRowSize,
+                    plannerSettings.minPlannedPageSize(),
+                    plannerSettings.valuesLoadingJumboSize().getBytes()
+                );
             }
         }
+    }
+
+    /**
+     * The rows in a page for rows of {@code estimatedRowSize} bytes. Usually this targets
+     * {@link SourceOperator#TARGET_PAGE_SIZE} bytes. Pages of wide rows, such as rows with
+     * hundreds of fields, would then get very few rows, but much of the work on a page, such
+     * as building a reader for each field, does not depend on its row count. So we use at
+     * least {@code minPlannedPageSize} rows if the page is expected to stay below
+     * {@code jumboBytes}, and never fewer than {@link SourceOperator#MIN_TARGET_PAGE_SIZE}.
+     * Like the rest of this rule, the cap uses the estimated row size, not the loaded bytes.
+     */
+    static int plannedPageSize(int estimatedRowSize, int minPlannedPageSize, long jumboBytes) {
+        int byTarget = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
+        long byJumbo = jumboBytes / estimatedRowSize;
+        int floor = (int) Math.min(minPlannedPageSize, byJumbo);
+        return Math.max(byTarget, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor));
     }
 
     record DriverSupplier(

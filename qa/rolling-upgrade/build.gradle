@@ -41,8 +41,10 @@ buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
 }
 
 tasks.withType(Test).configureEach {
-  // CI doesn't like it when there's multiple clusters running at once
-  maxParallelForks = 1
+  // Each class starts its own 3-node cluster, so classes can run in parallel forks. Use 3 rather than the
+  // REST test default of max-workers / 2 to limit CPU contention at cluster start, which once made these
+  // clusters time out (#99727).
+  maxParallelForks = 3
 }
 
 tasks.named("yamlRestTest") {

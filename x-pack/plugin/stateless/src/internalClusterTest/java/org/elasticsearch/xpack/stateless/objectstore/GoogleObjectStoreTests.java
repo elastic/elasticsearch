@@ -30,6 +30,7 @@ import org.elasticsearch.repositories.gcs.GoogleCloudStorageClientsManager;
 import org.elasticsearch.repositories.gcs.GoogleCloudStoragePlugin;
 import org.elasticsearch.repositories.gcs.GoogleCloudStorageService;
 import org.elasticsearch.repositories.gcs.MeteredStorage;
+import org.elasticsearch.repositories.gcs.StorageReference;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -220,25 +221,29 @@ public class GoogleObjectStoreTests extends AbstractMockObjectStoreIntegTestCase
         }
 
         @Override
-        public MeteredStorage client(
+        public StorageReference client(
             ProjectId projectId,
             String clientName,
             String repositoryName,
             GcsRepositoryStatsCollector statsCollector
-        ) throws IOException {
-            final MeteredStorage original = super.client(projectId, clientName, repositoryName, statsCollector);
+        ) {
+            final StorageReference original = super.client(projectId, clientName, repositoryName, statsCollector);
 
             final var shouldInjectError = shouldInjectErrorRef.get();
             if (shouldInjectError != null && shouldInjectError.getAsBoolean()) {
-                final MeteredStorage spied = Mockito.spy(original);
-                doAnswer(invocation -> {
-                    final OperationPurpose purpose = invocation.getArgument(0);
-                    if (purpose == OperationPurpose.INDICES) {
-                        throw new UnknownHostException("simulated");
-                    }
-                    return invocation.callRealMethod();
-                }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
-                return spied;
+                final MeteredStorage spied = Mockito.spy(original.storage());
+                try {
+                    doAnswer(invocation -> {
+                        final OperationPurpose purpose = invocation.getArgument(0);
+                        if (purpose == OperationPurpose.INDICES) {
+                            throw new UnknownHostException("simulated");
+                        }
+                        return invocation.callRealMethod();
+                    }).when(spied).meteredList(any(OperationPurpose.class), any(String.class), any(Storage.BlobListOption[].class));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+                return new StorageReference(spied, original::close);
             } else {
                 return original;
             }

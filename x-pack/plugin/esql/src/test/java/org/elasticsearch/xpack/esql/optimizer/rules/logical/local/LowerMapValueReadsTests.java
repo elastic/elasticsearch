@@ -78,13 +78,13 @@ public class LowerMapValueReadsTests extends ESTestCase {
 
     /**
      * Where the key is not loaded from the index, the lowered form is evaluated as the read it stands for: a key that the value
-     * lacks is {@code null} without a warning. A {@code FIELD_EXTRACT} of the same key warns.
+     * lacks is {@code null} without a warning. A {@code FIELD_EXTRACT} of a key that the value lacks warns.
      */
     public void testLoweredFormEvaluatesAsTheRead() {
         Literal map = new Literal(Source.EMPTY, new BytesRef("{\"host\":\"a\"}"), DataType.FLATTENED);
         assertThat(new FlattenedKeyRead(Source.EMPTY, map, key("host")).fold(FoldContext.small()), equalTo(new BytesRef("a")));
-        assertThat(new FlattenedKeyRead(Source.EMPTY, map, key("port")).fold(FoldContext.small()), nullValue());
-        // No warning up to here, or the test would have to expect it as it does for the next line
+        assertThat(new FlattenedKeyRead(Source.EMPTY, map, key("user")).fold(FoldContext.small()), nullValue());
+        // The keys differ, so a warning about [user] would be one that the test does not expect
         assertThat(new FieldExtract(Source.EMPTY, map, key("port")).fold(FoldContext.small()), nullValue());
         assertWarnings(
             "Line -1:-1: evaluation of [] failed, treating result as null. Only first 20 failures recorded.",
@@ -101,8 +101,7 @@ public class LowerMapValueReadsTests extends ESTestCase {
     }
 
     /**
-     * A value that is no field, such as a constant or the column of a {@code STATS} or a {@code RENAME}, has no index to read
-     * the key from.
+     * A value that is no field, such as a constant or a column that the query computed, has no index to read the key from.
      */
     public void testKeepsAReadFromAnotherValue() {
         MapValueRead overLiteral = read(new Literal(Source.EMPTY, new BytesRef("{\"host\":\"a\"}"), DataType.FLATTENED), "host");

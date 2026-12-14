@@ -30,13 +30,13 @@ import java.util.List;
  * warning either way, unlike in a {@code FIELD_EXTRACT} that a query wrote.
  * <p>
  * Only a data node makes one, from a {@link MapValueRead} that it received, and it has no form of its own on the wire: it is
- * written as that {@link MapValueRead}. Its key is always a literal.
+ * written as that {@link MapValueRead}. {@link #lower} makes it with a literal as the key, which it has to stay.
  */
 public final class FlattenedKeyRead extends FieldExtract {
 
     /**
-     * Use {@link #lower}, which only makes one where a key can be read from the index. This is public for the copies that the
-     * transformations of a plan make.
+     * Use {@link #lower}, which only makes one where a key can be read from the index. This is public for tests, among them the
+     * test of all node classes, which makes every node through a public constructor.
      */
     public FlattenedKeyRead(Source source, Expression field, Expression key) {
         super(source, field, key);

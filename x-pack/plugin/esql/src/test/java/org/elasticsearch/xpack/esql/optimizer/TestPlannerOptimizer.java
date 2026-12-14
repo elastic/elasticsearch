@@ -92,7 +92,7 @@ public class TestPlannerOptimizer {
 
     /**
      * The plan of the query, with {@code afterAnalysis} applied to the analyzed plan before it is optimized. This is for plans
-     * with an expression that only the analyzer makes and that no query can write.
+     * with an expression that no query can write.
      */
     public PhysicalPlan plan(String query, UnaryOperator<LogicalPlan> afterAnalysis, SearchStats stats) {
         LogicalPlan analyzed = afterAnalysis.apply(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));

@@ -872,7 +872,7 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
         );
     }
 
-    // ---- the read of a key from a flattened field (MapValueRead), which a data node lowers to a field_extract ----
+    // ---- the read of a key from a flattened field (MapValueRead), which a data node lowers to a FlattenedKeyRead ----
 
     public void testMapValueReadInEvalIsLoadedAsAKey() {
         assumeTrue("field_extract must be part of this build", FieldExtract.isFnFieldExtractCapabilityMet());
@@ -923,8 +923,8 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     }
 
     /**
-     * The analyzed plan with every {@code field_extract} replaced by the {@link MapValueRead} of the same key, as the analyzer
-     * makes it for a name under a map column. No query can write a {@link MapValueRead}.
+     * The analyzed plan with every {@code field_extract} replaced by the {@link MapValueRead} of the same key, which no query
+     * can write.
      */
     private static LogicalPlan asMapValueReads(LogicalPlan analyzed) {
         return analyzed.transformExpressionsDown(

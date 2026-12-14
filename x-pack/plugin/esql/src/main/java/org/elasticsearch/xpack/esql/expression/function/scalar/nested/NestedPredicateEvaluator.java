@@ -21,8 +21,9 @@ import org.elasticsearch.core.Releasables;
 
 /**
  * Evaluates a {@link NestedPredicate} for each parent of a page by reading the parent's child documents through
- * {@link NestedChildren}, running the body over each child, and ORing the results per parent. A parent stops being read once
- * a page of its children has matched it.
+ * {@link NestedChildren}, running the body over each child, and reducing the results per parent with three-valued OR: {@code true}
+ * when a child is, else {@code null} when a child's result is {@code null} or multivalued, else {@code false}, which a parent
+ * without children is too. A parent stops being read once a page of its children has matched it.
  */
 final class NestedPredicateEvaluator implements ExpressionEvaluator {
     private final DriverContext context;
@@ -41,12 +42,19 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
     public Block eval(Page page) {
         DocVector docs = docs(page);
         boolean[] matched = new boolean[docs.getPositionCount()];
-        children.read(docs, position -> true, position -> matched[position] == false, loaded -> accept(loaded, matched));
+        boolean[] unknown = new boolean[docs.getPositionCount()];
+        children.read(docs, position -> true, position -> matched[position] == false, loaded -> accept(loaded, matched, unknown));
         BooleanBlock.Builder builder = context.blockFactory().newBooleanBlockBuilder(matched.length);
         Block result = null;
         try {
-            for (boolean bit : matched) {
-                builder.appendBoolean(bit);
+            for (int position = 0; position < matched.length; position++) {
+                if (matched[position]) {
+                    builder.appendBoolean(true);
+                } else if (unknown[position]) {
+                    builder.appendNull();
+                } else {
+                    builder.appendBoolean(false);
+                }
             }
             result = builder.build();
             return result;
@@ -57,7 +65,7 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
         }
     }
 
-    private void accept(Page loaded, boolean[] matched) {
+    private void accept(Page loaded, boolean[] matched, boolean[] unknown) {
         IntVector parents = loaded.<IntBlock>getBlock(0).asVector();
         if (parents == null) {
             throw new IllegalStateException("NESTED_ANY expected one parent position per child");
@@ -65,9 +73,8 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
         if (fieldChannels.length == 0) {
             Block constant = predicate.eval(new Page(1));
             try {
-                boolean childMatched = Boolean.TRUE.equals(BlockUtils.toJavaObject(constant, 0));
                 for (int c = 0; c < parents.getPositionCount(); c++) {
-                    matched[parents.getInt(c)] |= childMatched;
+                    record(constant, 0, parents.getInt(c), matched, unknown);
                 }
             } finally {
                 constant.close();
@@ -79,18 +86,22 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
         try {
             values = predicate.eval(fields);
             for (int c = 0; c < values.getPositionCount(); c++) {
-                // As for a WHERE, a null or multivalued result is like false
-                if (values.getValueCount(c) != 1) {
-                    continue;
-                }
-                boolean childMatched = Boolean.TRUE.equals(BlockUtils.toJavaObject(values, c));
-                matched[parents.getInt(c)] |= childMatched;
+                record(values, c, parents.getInt(c), matched, unknown);
             }
         } finally {
             if (values != null) {
                 values.close();
             }
             fields.releaseBlocks();
+        }
+    }
+
+    /** A null or multivalued result is unknown, as it is for the boolean operators. */
+    private static void record(Block values, int child, int parent, boolean[] matched, boolean[] unknown) {
+        if (values.getValueCount(child) != 1) {
+            unknown[parent] = true;
+        } else if (Boolean.TRUE.equals(BlockUtils.toJavaObject(values, child))) {
+            matched[parent] = true;
         }
     }
 

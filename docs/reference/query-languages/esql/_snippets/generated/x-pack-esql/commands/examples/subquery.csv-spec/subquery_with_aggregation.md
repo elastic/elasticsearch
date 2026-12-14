@@ -6,12 +6,12 @@ FROM employees,
       | STATS cnt = count(*) by _index, client_ip)
      metadata _index
 | WHERE (emp_no >= 10091 AND emp_no < 10094) OR emp_no IS NULL
-| EVAL _index = MV_LAST(SPLIT(_index, ":"))
-| SORT _index, emp_no, client_ip
-| KEEP _index, emp_no, languages, cnt, client_ip
+| EVAL index_name = MV_LAST(SPLIT(_index, ":"))
+| SORT index_name, emp_no, client_ip
+| KEEP index_name, emp_no, languages, cnt, client_ip
 ```
 
-| _index:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip |
+| index_name:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip |
 | --- | --- | --- | --- | --- |
 | employees | 10091 | 3 | null | null |
 | employees | 10092 | 1 | null | null |

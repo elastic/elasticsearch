@@ -1,11 +1,14 @@
 ---
 setup:
   - requires:
-      test_runner_features: [allowed_warnings]
+      test_runner_features: [warnings]
   - do:
       cluster.health:
         wait_for_events: languid
   - do:
+      # otel@mappings sets dynamic: false on the root, which columnar ignores with a warning
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       cluster.put_component_template:
         name: logs-otel@custom
         body:
@@ -22,6 +25,8 @@ teardown:
 ---
 "Default data_stream.type must be logs":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -39,6 +44,8 @@ teardown:
 ---
 "Multi value fields":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -71,6 +78,8 @@ teardown:
 ---
 "Exception aliases":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -93,6 +102,8 @@ teardown:
       cluster_features: ["mapper.columnar.ignore_above_no_op"]
       reason: "ignore_above is a no-op in logsdb_columnar from IGNORE_ABOVE_NO_OP_IN_COLUMNAR; _ignored is now empty for wildcard fields with the LOGSDB default of 8191"
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -280,6 +291,8 @@ teardown:
 ---
 "resource.attributes.host.name @timestamp should be used as sort fields":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -300,6 +313,8 @@ teardown:
 ---
 Event body:
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -330,6 +345,8 @@ Event body:
 ---
 Structured log body:
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -356,6 +373,8 @@ Structured log body:
 ---
 "event.dataset alias must point to data_stream.dataset":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -374,6 +393,8 @@ Structured log body:
 ---
 host.name pass-through:
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -398,6 +419,8 @@ host.name pass-through:
 ---
 "kubernetes.* -> resource.attributes.k8s.* aliases":
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-generic.otel-default
         refresh: true
@@ -441,6 +464,8 @@ host.name pass-through:
       test_runner_features: ["headers", "close_to"]
 
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       headers:
         Content-Type: application/json
       simulate.ingest:
@@ -463,6 +488,8 @@ host.name pass-through:
   - is_false: docs.0.doc.error
 
   - do:
+      warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-test.otel-default
         refresh: true

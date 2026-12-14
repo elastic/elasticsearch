@@ -12,6 +12,7 @@ package org.elasticsearch.gradle.internal
 import spock.lang.Unroll
 
 import org.elasticsearch.gradle.fixtures.AbstractGradleFuncTest
+import org.elasticsearch.gradle.internal.test.RandomizedRunnerSources
 import org.gradle.testkit.runner.TaskOutcome
 
 class ElasticsearchTestBasePluginFuncTest extends AbstractGradleFuncTest {
@@ -205,8 +206,7 @@ class ElasticsearchTestBasePluginFuncTest extends AbstractGradleFuncTest {
         given:
         // The fixture compiles a copy of the runner of the Elasticsearch tests, as it cannot be a dependency of this build, see the
         // integTest task definition in build.gradle
-        file("src/test/java/org/elasticsearch/test/junit/runner/ESRandomizedRunner.java").text =
-            new File(System.getProperty("es.randomized.runner.source")).text
+        RandomizedRunnerSources.sources().each { path, source -> file("src/test/java/${path}").text = source }
         file("src/test/java/org/acme/ParameterizedTests.java").text = """
             package org.acme;
 

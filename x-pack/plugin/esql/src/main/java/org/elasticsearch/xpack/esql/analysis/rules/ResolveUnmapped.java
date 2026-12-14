@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -51,8 +52,10 @@ import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -571,14 +574,17 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * written in a view body fails resolution exactly as it would without the setting, which does not reach through the view boundary.
      */
     private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan) {
-        Set<String> aliasedGroupings = aliasNamesInAggregateGroupings(plan);
+        Set<UnresolvedAttribute> exportedGroupingAliases = exportedGroupingAliases(plan);
 
         LinkedHashMap<String, List<UnresolvedAttribute>> unresolved = new LinkedHashMap<>();
         Consumer<UnresolvedAttribute> sink = ua -> {
             if (leaveUnresolved(ua) == false
                 // The aggs will "export" the aliases as UnresolvedAttributes part of their .aggregates(); we don't need to consider those
-                // as they'll be resolved as refs once the aliased expression is resolved.
-                && aliasedGroupings.contains(ua.name()) == false) {
+                // as they'll be resolved as refs once the aliased expression is resolved. Only those exports are skipped, and not every
+                // reference with the name of a grouping alias: a reference inside the definition of a grouping alias, as in
+                // `BY tag = TO_UPPER(tag)`, or a bare grouping, as in `BY tag = TO_UPPER(x), tag`, names an input field, which may be
+                // unmapped, and so does a reference outside the aggregation that has the name of an alias that another one exports.
+                && exportedGroupingAliases.contains(ua) == false) {
                 unresolved.computeIfAbsent(ua.name(), k -> new ArrayList<>()).add(ua);
             }
         };
@@ -627,6 +633,11 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                 }
             }
             for (Expression expr : node.expressions()) {
+                // The name of an ENRICH policy that cannot be resolved is a placeholder that carries the policy error. It is not a field
+                // to load or nullify, which would replace the policy error with "Unknown column".
+                if (node instanceof Enrich enrich && expr == enrich.policyName()) {
+                    continue;
+                }
                 expr.forEachUp(UnresolvedAttribute.class, ua -> {
                     if (childOutputNames.contains(ua.name()) == false) {
                         sink.accept(ua);
@@ -669,19 +680,39 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * @return the names of the aliases used in the grouping expressions of any Aggregate found in the plan outside view bodies.
+     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
+     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
+     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
+     * {@code STATS s = SUM(x) + alias BY alias = expression}. A grouping that is also one of the aggregates is left out, as its references
+     * are input references: that is a bare grouping, which is the same reference in both, and the groupings of an INLINE STATS, which
+     * are in the aggregates themselves. So are the references of other nodes, even when they have the name of an alias that an Aggregate
+     * exports: they are looked for in the output of their own children.
      */
-    private static Set<String> aliasNamesInAggregateGroupings(LogicalPlan plan) {
-        Set<String> aliasNames = new HashSet<>();
+    private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
+        Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
         ViewUtils.forEachOutsideViews(plan, p -> {
             if (p instanceof Aggregate agg) {
+                Set<String> aliasNames = new HashSet<>();
+                Set<Expression> groupings = Collections.newSetFromMap(new IdentityHashMap<>());
                 for (var grouping : agg.groupings()) {
+                    groupings.add(grouping);
                     if (grouping instanceof Alias alias) {
                         aliasNames.add(alias.name());
                     }
                 }
+                if (aliasNames.isEmpty() == false) {
+                    for (NamedExpression aggregate : agg.aggregates()) {
+                        if (groupings.contains(aggregate) == false) {
+                            aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
+                                if (aliasNames.contains(ua.name())) {
+                                    exported.add(ua);
+                                }
+                            });
+                        }
+                    }
+                }
             }
         });
-        return aliasNames;
+        return exported;
     }
 }

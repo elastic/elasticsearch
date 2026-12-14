@@ -11,6 +11,7 @@ package org.elasticsearch.search.heappressure;
 
 import org.elasticsearch.client.Request;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.SearchHeapPressureTestCase;
 import org.junit.Before;
@@ -26,7 +27,7 @@ import java.util.function.IntFunction;
  * <li>{@code significant_terms} with a {@code background_filter}: {@code FilterableTermsEnum} runs the filter on a plain
  * {@code IndexSearcher} and keeps a bit set of {@code maxDoc} bits per segment for the aggregation's lifetime;
  * <li>{@code terms} with {@code include}: the accepted global ordinals are a {@code LongBitSet} of one bit per distinct value of the field,
- * kept by the aggregator.
+ * kept by the aggregator. They are charged under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL}, so these cases must trip under it.
  * </ul>
  * Each case is one request of {@link #AGGS} aggregations over one segment of {@link #DOCS} documents, about 62kb of bit set each and more
  * than the heap in total. The query selects few documents, so that collecting them costs next to nothing. A case passes if the request
@@ -74,8 +75,24 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
 
     /** Each aggregation includes one value of {@code k}, which has a distinct value per document. */
     public void testTermsIncludeLists() throws IOException {
-        assertOnlyTripsOrSucceeds(n -> search(INDEX, searchBody(aggs(n, i -> Strings.format("""
-            {"terms": {"field": "k", "size": 1, "include": ["k-%06d"]}}""", i * SELECTED)))));
+        assertTripsOnlyWhenLarge(
+            n -> search(INDEX, searchBody(aggs(n, i -> Strings.format("""
+                {"terms": {"field": "k", "size": 1, "include": ["k-%06d"]}}""", i * SELECTED)))),
+            FEW_AGGS,
+            AGGS,
+            IncludeExclude.ACCEPTED_ORDINALS_LABEL
+        );
+    }
+
+    /** As {@link #testTermsIncludeLists}, with the value written as a pattern, which always keeps one bit per value of the field. */
+    public void testTermsIncludePatterns() throws IOException {
+        assertTripsOnlyWhenLarge(
+            n -> search(INDEX, searchBody(aggs(n, i -> Strings.format("""
+                {"terms": {"field": "k", "size": 1, "include": "k-%06d"}}""", i * SELECTED)))),
+            FEW_AGGS,
+            AGGS,
+            IncludeExclude.ACCEPTED_ORDINALS_LABEL
+        );
     }
 
     /**

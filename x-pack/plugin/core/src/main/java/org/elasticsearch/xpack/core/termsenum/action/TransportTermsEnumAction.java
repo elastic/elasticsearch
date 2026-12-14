@@ -754,8 +754,9 @@ public class TransportTermsEnumAction extends HandledTransportAction<TermsEnumRe
         private void onRemoteClusterFailure(String clusterAlias, int opsIndex, Exception exc) {
             logger.trace("received failure {} for cluster {}", exc, clusterAlias);
             // the coordinator cannot see remote index settings, so a remote slice rejection must fail the request, not be dropped
-            if (exc != null && sliceMissing == null) {
-                sliceMissing = (SearchSliceMissingException) ExceptionsHelper.unwrap(exc, SearchSliceMissingException.class);
+            // remote failures can arrive concurrently, so only ever assign a rejection, never null over one recorded by another thread
+            if (exc != null && ExceptionsHelper.unwrap(exc, SearchSliceMissingException.class) instanceof SearchSliceMissingException e) {
+                sliceMissing = e;
             }
             if (exc != null && resolveCrossProject) {
                 remoteExceptions.put(clusterAlias, exc);

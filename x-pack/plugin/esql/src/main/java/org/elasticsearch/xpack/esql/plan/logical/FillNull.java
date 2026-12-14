@@ -570,8 +570,11 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                 if (leftAloneByAllFields(attr, namedTargets)) {
                     continue;
                 }
-                boolean mayHoldValues = attr.resolved() || (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false);
-                if (mayHoldValues && filled.contains(attr.name()) == false) {
+                // An unsupported column that is always null holds nothing a fill would replace, so nothing was left unfilled.
+                if (attr instanceof UnsupportedAttribute unsupported && unsupported.isAlwaysNull()) {
+                    continue;
+                }
+                if ((attr.resolved() || attr instanceof UnsupportedAttribute) && filled.contains(attr.name()) == false) {
                     result.add(attr);
                 }
             }

@@ -476,3 +476,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testGroupingAggregate {TestCase=<random exponential histograms> temporality=CUMULATIVE}
   issue: https://github.com/elastic/elasticsearch/issues/170052
+- class: org.elasticsearch.xpack.security.transport.netty4.SecurityNetty4HttpServerTransportTlsHandshakeThrottleTests
+  tasks:
+  - :x-pack:plugin:security:test
+  method: testThrottleHandlersOmittedWhenDisabled
+  issue: https://github.com/elastic/elasticsearch/issues/170172

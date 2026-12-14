@@ -370,7 +370,7 @@ public enum RangeType {
 
         @Override
         public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
-            return BinaryRangeUtil.writeFloatRanges(ranges);
+            return BinaryRangeUtil.encodeFloatRangesInOrder(ranges);
         }
 
         @Override
@@ -483,7 +483,7 @@ public enum RangeType {
 
         @Override
         public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
-            return BinaryRangeUtil.writeDoubleRanges(ranges);
+            return BinaryRangeUtil.encodeDoubleRangesInOrder(ranges);
         }
 
         @Override
@@ -694,7 +694,7 @@ public enum RangeType {
 
         @Override
         public BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException {
-            return BinaryRangeUtil.writeLongRanges(ranges);
+            return BinaryRangeUtil.encodeLongRangesInOrder(ranges);
         }
 
         @Override

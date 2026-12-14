@@ -59,14 +59,14 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingLong(range -> ((Number) range.from).longValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingLong(range -> ((Number) range.to).longValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
-        return writeLongRanges(sortedRanges);
+        return encodeLongRangesInOrder(sortedRanges);
     }
 
     /**
-     * Writes the ranges in the order given, keeping duplicates. Strict columnar indices write them in source
-     * order; everything else sorts and deduplicates them first.
+     * Encodes the ranges in the order given, keeping duplicates, where {@link #encodeLongRanges} sorts them. Strict
+     * columnar indices use it to keep source order.
      */
-    static BytesRef writeLongRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    static BytesRef encodeLongRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput(5 + (9 * 2) * ranges.size());
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
@@ -87,11 +87,11 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).doubleValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).doubleValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
-        return writeDoubleRanges(sortedRanges);
+        return encodeDoubleRangesInOrder(sortedRanges);
     }
 
-    /** Writes the ranges in the order given, keeping duplicates. */
-    static BytesRef writeDoubleRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeDoubleRanges} sorts them. */
+    static BytesRef encodeDoubleRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput(5 + (8 * 2) * ranges.size());
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {
@@ -154,11 +154,11 @@ public enum BinaryRangeUtil {
         Comparator<RangeFieldMapper.Range> fromComparator = Comparator.comparingDouble(range -> ((Number) range.from).floatValue());
         Comparator<RangeFieldMapper.Range> toComparator = Comparator.comparingDouble(range -> ((Number) range.to).floatValue());
         sortedRanges.sort(fromComparator.thenComparing(toComparator));
-        return writeFloatRanges(sortedRanges);
+        return encodeFloatRangesInOrder(sortedRanges);
     }
 
-    /** Writes the ranges in the order given, keeping duplicates. */
-    static BytesRef writeFloatRanges(Collection<RangeFieldMapper.Range> ranges) throws IOException {
+    /** Encodes the ranges in the order given, keeping duplicates, where {@link #encodeFloatRanges} sorts them. */
+    static BytesRef encodeFloatRangesInOrder(Collection<RangeFieldMapper.Range> ranges) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput(5 + (4 * 2) * ranges.size());
         out.writeVInt(ranges.size());
         for (RangeFieldMapper.Range range : ranges) {

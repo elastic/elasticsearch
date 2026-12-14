@@ -5224,6 +5224,18 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
+         * rejects it.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
+         * A runtime field named under a nested path is a column of the parent documents, rather than hidden with the nested object's
+         * children.
+         */
+        RUNTIME_FIELDS_UNDER_NESTED_PATH,
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
@@ -5354,6 +5366,14 @@ public class EsqlCapabilities {
         USAGE_SOURCE_COMMANDS,
 
         /**
+         * The usage information for ESQL breaks {@code FILLNULL} down into {@code fillnull.*} counters: the target form
+         * ({@code target.all_columns}, {@code target.pattern}, {@code target.names}), the fill value
+         * ({@code value.default}, {@code value.null}, {@code value.literal}), and {@code rejected} for queries the
+         * {@code esql.query.max_fillnull_fields} cap turns away.
+         */
+        USAGE_CONTAINS_FILLNULL_DETAIL,
+
+        /**
          * The usage information for ESQL reports the size of the files found by external-source listing as
          * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
          * suggested bytes read: nothing is read to list files, and what a query reads is
@@ -5405,6 +5425,12 @@ public class EsqlCapabilities {
          * other values: a PromQL {@code vector(1) or x} filtered on {@code result == 1.0} kept every series of {@code x}.
          */
         FIX_FOLDING_AT_LEFT_JOIN_AND_UNION,
+
+        /**
+         * {@code DESCRIBE} describes a dataset column like an index field: a {@code METADATA} column, such as
+         * {@code _file.path}, reads no field, and a column's role follows from its type.
+         */
+        DESCRIBE_DATASET_FIELD_SEMANTICS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

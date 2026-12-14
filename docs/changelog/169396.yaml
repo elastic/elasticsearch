@@ -2,5 +2,5 @@ area: Columnar
 issues:
  - 168799
 pr: 169396
-summary: Log a deprecation warning instead of failing on `enabled false` in strict columnar index modes
+summary: Logs a deprecation warning if an index or index-template creation request contains a mapping subobject with enabled set to false.
 type: feature

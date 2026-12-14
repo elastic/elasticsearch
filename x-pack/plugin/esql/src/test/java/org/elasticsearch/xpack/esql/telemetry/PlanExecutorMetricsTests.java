@@ -51,6 +51,7 @@ import org.elasticsearch.search.crossproject.ProjectRoutingRequestInfo;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
@@ -58,6 +59,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.usage.UsageService;
 import org.elasticsearch.useragent.api.UserAgentParserRegistry;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -286,6 +288,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("direct_clients.curl.failed"));
             assertEquals(1, planExecutor.metrics().stats().get("direct_clients.curl.total"));
             assertEquals(0, planExecutor.metrics().stats().get("direct_clients.other.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("kibana_features.other_kibana.total"));
             assertEquals(0, planExecutor.metrics().stats().get("features.stats"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.total"));
@@ -339,6 +342,96 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(2, planExecutor.metrics().stats().get("source_commands.from.total"));
         }
+    }
+
+    public void testKibanaFeatureMetrics() throws Exception {
+        String opaqueId =
+            "7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20alerting%3Asiem.esqlRule:abc;alert:execute%20siem.esqlRule:abc";
+
+        try (DataSourceModule dataSourceModule = makeDataSourceModule(); var ignored = THREAD_CONTEXT.stashContext()) {
+            THREAD_CONTEXT.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "kibana");
+            THREAD_CONTEXT.putHeader(Task.X_OPAQUE_ID_HTTP_HEADER, opaqueId);
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+
+            var request = new EsqlQueryRequest();
+            request.query("from test | stats m = max(xyz)");
+            request.allowPartialResults(false);
+            EsqlExecutionInfo failingInfo = createEsqlExecutionInfo(randomBoolean());
+            executeEsql(planExecutor, request, failingInfo, (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
+                fail("this shouldn't happen");
+            }, ActionListener.wrap(result -> fail("this shouldn't happen"), e -> assertThat(e, instanceOf(VerificationException.class))));
+
+            assertEquals(1, planExecutor.metrics().stats().get("kibana_features.security_rule.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("kibana_features.security_rule.failed"));
+
+            request.query("from test | stats m = max(foo)");
+            EsqlExecutionInfo successInfo = createEsqlExecutionInfo(randomBoolean());
+            executeEsql(planExecutor, request, successInfo, planRunnerFor(successInfo), ActionListener.running(() -> {}));
+
+            Counters stats = planExecutor.metrics().stats();
+            assertEquals(2, stats.get("kibana_features.security_rule.total"));
+            assertEquals(1, stats.get("kibana_features.security_rule.failed"));
+            assertKibanaFeaturesSumToKibanaOrigin(stats, 2, 1);
+        }
+    }
+
+    public void testCancelledKibanaQueryCountsAsFailedInItsFeature() throws Exception {
+        try (DataSourceModule dataSourceModule = makeDataSourceModule(); var ignored = THREAD_CONTEXT.stashContext()) {
+            THREAD_CONTEXT.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "kibana");
+            THREAD_CONTEXT.putHeader(Task.X_OPAQUE_ID_HTTP_HEADER, "7ILKRePsQYSo7SYXe0UjRg;kibana:application:discover:new");
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+
+            var request = new EsqlQueryRequest();
+            request.query("from test | stats m = max(foo)");
+            request.allowPartialResults(false);
+            EsqlExecutionInfo info = createEsqlExecutionInfo(randomBoolean());
+            executeEsql(
+                planExecutor,
+                request,
+                info,
+                (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> r.onFailure(
+                    new TaskCancelledException("cancelled")
+                ),
+                ActionListener.wrap(result -> fail("this shouldn't happen"), e -> assertThat(e, instanceOf(TaskCancelledException.class)))
+            );
+
+            Counters stats = planExecutor.metrics().stats();
+            assertEquals(1, stats.get("kibana_features.discover.total"));
+            assertEquals(1, stats.get("kibana_features.discover.failed"));
+            assertKibanaFeaturesSumToKibanaOrigin(stats, 1, 1);
+        }
+    }
+
+    public void testQueriesThatDoNotComeFromKibanaAreNotCountedByKibanaFeature() throws Exception {
+        try (DataSourceModule dataSourceModule = makeDataSourceModule(); var ignored = THREAD_CONTEXT.stashContext()) {
+            String origin = randomFrom("fleet", "cloud", "beats", "");
+            if (origin.isEmpty() == false) {
+                THREAD_CONTEXT.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, origin);
+            }
+            THREAD_CONTEXT.putHeader(Task.X_OPAQUE_ID_HTTP_HEADER, "7ILKRePsQYSo7SYXe0UjRg;kibana:application:discover:new");
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+
+            var request = new EsqlQueryRequest();
+            request.query("from test | stats m = max(foo)");
+            EsqlExecutionInfo info = createEsqlExecutionInfo(randomBoolean());
+            executeEsql(planExecutor, request, info, planRunnerFor(info), ActionListener.running(() -> {}));
+
+            assertEquals(1, planExecutor.metrics().stats().get("queries._all.total"));
+            assertKibanaFeaturesSumToKibanaOrigin(planExecutor.metrics().stats(), 0, 0);
+        }
+    }
+
+    private static void assertKibanaFeaturesSumToKibanaOrigin(Counters stats, long total, long failed) {
+        long featureTotals = 0;
+        long featureFailures = 0;
+        for (KibanaFeature feature : KibanaFeature.values()) {
+            featureTotals += stats.get("kibana_features." + feature + ".total");
+            featureFailures += stats.get("kibana_features." + feature + ".failed");
+        }
+        assertEquals(total, stats.get("rest_origins.kibana.total"));
+        assertEquals(failed, stats.get("rest_origins.kibana.failed"));
+        assertEquals(total, featureTotals);
+        assertEquals(failed, featureFailures);
     }
 
     /**

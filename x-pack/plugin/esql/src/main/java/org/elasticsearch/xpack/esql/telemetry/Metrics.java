@@ -47,6 +47,7 @@ public class Metrics {
     protected static final String QUERIES_PREFIX = "queries.";
     protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
     protected static final String DIRECT_CLIENTS_PREFIX = "direct_clients.";
+    protected static final String KIBANA_FEATURES_PREFIX = "kibana_features.";
     protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
@@ -61,6 +62,7 @@ public class Metrics {
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
     private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
     private final Map<DirectClient, Map<OperationType, CounterMetric>> directClientMetrics;
+    private final Map<KibanaFeature, Map<OperationType, CounterMetric>> kibanaFeatureMetrics;
     private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
@@ -104,6 +106,7 @@ public class Metrics {
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
         restOriginMetrics = initOperationMetrics(RestOrigin.values());
         directClientMetrics = initOperationMetrics(DirectClient.values());
+        kibanaFeatureMetrics = initOperationMetrics(KibanaFeature.values());
         sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
@@ -220,6 +223,26 @@ public class Metrics {
     }
 
     /**
+     * Counts a started query under the Kibana feature that sent it. Queries that do not come from Kibana are not counted.
+     */
+    public void incKibanaFeatureTotal(RestOrigin origin, KibanaFeature feature) {
+        incKibanaFeature(origin, feature, OperationType.TOTAL);
+    }
+
+    /**
+     * Counts a failed query under the Kibana feature that sent it. Queries that do not come from Kibana are not counted.
+     */
+    public void incKibanaFeatureFailed(RestOrigin origin, KibanaFeature feature) {
+        incKibanaFeature(origin, feature, OperationType.FAILED);
+    }
+
+    private void incKibanaFeature(RestOrigin origin, KibanaFeature feature, OperationType op) {
+        if (origin == RestOrigin.KIBANA) {
+            kibanaFeatureMetrics.get(feature).get(op).inc();
+        }
+    }
+
+    /**
      * Counts a succeeded query under the source command it reads.
      */
     public void incSourceCommandSucceeded(QuerySourceCommand sourceCommand) {
@@ -321,6 +344,12 @@ public class Metrics {
         for (Entry<DirectClient, Map<OperationType, CounterMetric>> entry : directClientMetrics.entrySet()) {
             for (OperationType type : OperationType.values()) {
                 counters.inc(DIRECT_CLIENTS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
+            }
+        }
+
+        for (Entry<KibanaFeature, Map<OperationType, CounterMetric>> entry : kibanaFeatureMetrics.entrySet()) {
+            for (OperationType type : OperationType.values()) {
+                counters.inc(KIBANA_FEATURES_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
             }
         }
 

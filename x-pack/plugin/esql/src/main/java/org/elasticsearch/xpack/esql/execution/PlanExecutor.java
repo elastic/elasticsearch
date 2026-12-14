@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.elasticsearch.xpack.esql.telemetry.KibanaFeature;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -337,6 +338,7 @@ public class PlanExecutor {
         final ThreadContext threadContext = services.transportService().getThreadPool().getThreadContext();
         final String client = clientOf(threadContext);
         final RestOrigin restOrigin = RestOrigin.of(threadContext);
+        final KibanaFeature kibanaFeature = restOrigin == RestOrigin.KIBANA ? KibanaFeature.of(threadContext) : KibanaFeature.OTHER_KIBANA;
         // Resolution (glob expansion, footer reads, schema reconciliation) runs on the caller-supplied
         // executor rather than the SEARCH pool, so a wildcard external query cannot starve regular ES
         // searches or other ES|QL queries. The per-query multi-file metadata fan-out is bounded by
@@ -394,6 +396,7 @@ public class PlanExecutor {
         if (request.analyzeOnly() == false) {
             metrics.total(restOrigin);
             metrics.incDirectClientTotal(restOrigin, request.directClient());
+            metrics.incKibanaFeatureTotal(restOrigin, kibanaFeature);
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -403,6 +406,7 @@ public class PlanExecutor {
                     releasingListener,
                     ex,
                     restOrigin,
+                    kibanaFeature,
                     planTelemetry,
                     executionInfo,
                     begin,
@@ -484,6 +488,7 @@ public class PlanExecutor {
         ActionListener<Versioned<Result>> listener,
         Exception ex,
         RestOrigin restOrigin,
+        KibanaFeature kibanaFeature,
         PlanTelemetry planTelemetry,
         EsqlExecutionInfo executionInfo,
         long begin,
@@ -495,6 +500,7 @@ public class PlanExecutor {
         // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
         metrics.failed(restOrigin);
         metrics.incDirectClientFailed(restOrigin, request.directClient());
+        metrics.incKibanaFeatureFailed(restOrigin, kibanaFeature);
         metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));

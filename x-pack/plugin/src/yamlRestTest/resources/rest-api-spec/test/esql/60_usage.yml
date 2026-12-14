@@ -1239,3 +1239,188 @@ took:
   - match: { esql.direct_clients.other.failed: $other_failed }
   - match: { esql.direct_clients.none.total: $none_total }
   - match: { esql.direct_clients.none.failed: $none_failed }
+
+---
+"Queries by kibana feature":
+  - requires:
+      test_runner_features: [ capabilities, headers ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_kibana_features ]
+      reason: "kibana_features splits the queries from Kibana by the execution context in the X-Opaque-Id header"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - length: { esql.kibana_features: 15 }
+  - set: { esql.kibana_features.discover.total: discover_total }
+  - set: { esql.kibana_features.discover.failed: discover_failed }
+  - set: { esql.kibana_features.dashboards.total: dashboards_total }
+  - set: { esql.kibana_features.dashboards.failed: dashboards_failed }
+  - set: { esql.kibana_features.lens.total: lens_total }
+  - set: { esql.kibana_features.lens.failed: lens_failed }
+  - set: { esql.kibana_features.maps.total: maps_total }
+  - set: { esql.kibana_features.maps.failed: maps_failed }
+  - set: { esql.kibana_features.canvas.total: canvas_total }
+  - set: { esql.kibana_features.canvas.failed: canvas_failed }
+  - set: { esql.kibana_features.dev_tools.total: dev_tools_total }
+  - set: { esql.kibana_features.dev_tools.failed: dev_tools_failed }
+  - set: { esql.kibana_features.stack_rule.total: stack_rule_total }
+  - set: { esql.kibana_features.stack_rule.failed: stack_rule_failed }
+  - set: { esql.kibana_features.security_rule.total: security_rule_total }
+  - set: { esql.kibana_features.security_rule.failed: security_rule_failed }
+  - set: { esql.kibana_features.observability_rule.total: observability_rule_total }
+  - set: { esql.kibana_features.observability_rule.failed: observability_rule_failed }
+  - set: { esql.kibana_features.alerting_v2.total: alerting_v2_total }
+  - set: { esql.kibana_features.alerting_v2.failed: alerting_v2_failed }
+  - set: { esql.kibana_features.entity_store.total: entity_store_total }
+  - set: { esql.kibana_features.entity_store.failed: entity_store_failed }
+  - set: { esql.kibana_features.reporting.total: reporting_total }
+  - set: { esql.kibana_features.reporting.failed: reporting_failed }
+  - set: { esql.kibana_features.agent_builder.total: agent_builder_total }
+  - set: { esql.kibana_features.agent_builder.failed: agent_builder_failed }
+  - set: { esql.kibana_features.other_task_manager.total: other_task_manager_total }
+  - set: { esql.kibana_features.other_task_manager.failed: other_task_manager_failed }
+  - set: { esql.kibana_features.other_kibana.total: other_kibana_total }
+  - set: { esql.kibana_features.other_kibana.failed: other_kibana_failed }
+  - set: { esql.rest_origins.kibana.total: kibana_total }
+  - set: { esql.rest_origins.kibana.failed: kibana_failed }
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:application:discover:new;application:discover:new;lens:lnsXY:unifiedHistogramLensComponent'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:dashboard:dashboards:new;dashboard:dashboards:new;lens:lnsXY:volume-by-month-2026'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20alerting%3Asiem.esqlRule:dd9cf0ee;alert:execute%20siem.esqlRule:dd9cf0ee'
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20alerting_v2%3Adispatcher:alerting_v2%3Adispatcher%3A1.0.0'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20entity_store%3Av2%3Aextract_entity_task%3Ahost:x'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20workflow%3Ascheduled:x'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20agent-builder%3Arun-agent:abc'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:application:agent_builder:;application:agent_builder:'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:task%20manager:run%20alerting%3Aexample.new-rule-type:x'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+        X-Opaque-Id: 'my-pipeline-run-42'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: fleet
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:application:maps:new'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-Opaque-Id: '7ILKRePsQYSo7SYXe0UjRg;kibana:application:maps:new'
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.kibana_features.discover.total: $discover_total }
+  - match: { esql.kibana_features.discover.failed: $discover_failed }
+  - gt: { esql.kibana_features.dashboards.total: $dashboards_total }
+  - match: { esql.kibana_features.dashboards.failed: $dashboards_failed }
+  - match: { esql.kibana_features.lens.total: $lens_total }
+  - match: { esql.kibana_features.lens.failed: $lens_failed }
+  - match: { esql.kibana_features.maps.total: $maps_total }
+  - match: { esql.kibana_features.maps.failed: $maps_failed }
+  - match: { esql.kibana_features.canvas.total: $canvas_total }
+  - match: { esql.kibana_features.canvas.failed: $canvas_failed }
+  - match: { esql.kibana_features.dev_tools.total: $dev_tools_total }
+  - match: { esql.kibana_features.dev_tools.failed: $dev_tools_failed }
+  - match: { esql.kibana_features.stack_rule.total: $stack_rule_total }
+  - match: { esql.kibana_features.stack_rule.failed: $stack_rule_failed }
+  - gt: { esql.kibana_features.security_rule.total: $security_rule_total }
+  - gt: { esql.kibana_features.security_rule.failed: $security_rule_failed }
+  - match: { esql.kibana_features.observability_rule.total: $observability_rule_total }
+  - match: { esql.kibana_features.observability_rule.failed: $observability_rule_failed }
+  - gt: { esql.kibana_features.alerting_v2.total: $alerting_v2_total }
+  - match: { esql.kibana_features.alerting_v2.failed: $alerting_v2_failed }
+  - gt: { esql.kibana_features.entity_store.total: $entity_store_total }
+  - match: { esql.kibana_features.entity_store.failed: $entity_store_failed }
+  - match: { esql.kibana_features.reporting.total: $reporting_total }
+  - match: { esql.kibana_features.reporting.failed: $reporting_failed }
+  - gt: { esql.kibana_features.agent_builder.total: $agent_builder_total }
+  - match: { esql.kibana_features.agent_builder.failed: $agent_builder_failed }
+  - gt: { esql.kibana_features.other_task_manager.total: $other_task_manager_total }
+  - match: { esql.kibana_features.other_task_manager.failed: $other_task_manager_failed }
+  - gt: { esql.kibana_features.other_kibana.total: $other_kibana_total }
+  - match: { esql.kibana_features.other_kibana.failed: $other_kibana_failed }
+  - gt: { esql.rest_origins.kibana.total: $kibana_total }
+  - gt: { esql.rest_origins.kibana.failed: $kibana_failed }

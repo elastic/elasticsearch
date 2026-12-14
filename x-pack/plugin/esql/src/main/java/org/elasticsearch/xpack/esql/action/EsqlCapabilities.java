@@ -5476,6 +5476,11 @@ public class EsqlCapabilities {
          */
         USAGE_DIRECT_CLIENTS,
 
+        /**
+         * The usage information for ESQL has a {@code kibana_features} section.
+         */
+        USAGE_KIBANA_FEATURES,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

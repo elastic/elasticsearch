@@ -20,6 +20,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
@@ -48,8 +49,10 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
@@ -923,7 +926,45 @@ public final class SplitDiscoveryPhase {
     ) {
         ExternalSourceFactory factory = traversal.sourceFactories().get(exec.sourceType());
         SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
+        SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, traversal);
 
+        SplitDiscoveryResult result;
+        try {
+            result = splitProvider.discoverSplits(context);
+        } catch (Exception e) {
+            throw wrapDiscoveryFailure(exec, e);
+        }
+        return applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context);
+    }
+
+    private static void resolveExternalSourceAsync(
+        ExternalSourceExec exec,
+        List<Expression> ancestorFilters,
+        int rowLimit,
+        Traversal traversal,
+        Executor executor,
+        ActionListener<PhysicalPlan> listener
+    ) {
+        ExternalSourceFactory factory = traversal.sourceFactories().get(exec.sourceType());
+        SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
+        SplitDiscoveryContext context = discoveryContext(exec, ancestorFilters, rowLimit, traversal);
+
+        splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
+            try {
+                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), exec.fileList(), context));
+            } catch (Exception e) {
+                closeDiscoveryResult(result);
+                listener.onFailure(wrapDiscoveryFailure(exec, e));
+            }
+        }, e -> listener.onFailure(wrapDiscoveryFailure(exec, e))));
+    }
+
+    private static SplitDiscoveryContext discoveryContext(
+        ExternalSourceExec exec,
+        List<Expression> ancestorFilters,
+        int rowLimit,
+        Traversal traversal
+    ) {
         FileList fileList = exec.fileList();
         PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
 
@@ -939,7 +980,7 @@ public final class SplitDiscoveryPhase {
         List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
         Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
 
-        SplitDiscoveryContext context = new SplitDiscoveryContext(
+        return new SplitDiscoveryContext(
             new SimpleSourceMetadata(
                 querySchema.attributes(),
                 exec.sourceType(),
@@ -965,74 +1006,12 @@ public final class SplitDiscoveryPhase {
             traversal.listingMemory(),
             traversal.taskConcurrency(),
             traversal.minTransportVersion(),
-            traversal.filteredLimit()
-        ).withPagedListing(traversal.pagedListing()).withReducingScan(traversal.reducingScan());
-
-        SplitDiscoveryResult result;
-        try {
-            result = splitProvider.discoverSplits(context);
-        } catch (Exception e) {
-            throw wrapDiscoveryFailure(exec, e);
-        }
-        return applyDiscoveryResult(exec, result, traversal.stats(), fileList, context);
-    }
-
-    private static void resolveExternalSourceAsync(
-        ExternalSourceExec exec,
-        List<Expression> ancestorFilters,
-        int rowLimit,
-        Traversal traversal,
-        Executor executor,
-        ActionListener<PhysicalPlan> listener
-    ) {
-        ExternalSourceFactory factory = traversal.sourceFactories().get(exec.sourceType());
-        SplitProvider splitProvider = factory != null ? factory.splitProvider() : SplitProvider.SINGLE;
-
-        FileList fileList = exec.fileList();
-        PartitionMetadata partitionInfo = fileList != null ? fileList.partitionMetadata() : null;
-
-        // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
-        ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
-        List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
-        Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
-
-        SplitDiscoveryContext context = new SplitDiscoveryContext(
-            new SimpleSourceMetadata(
-                querySchema.attributes(),
-                exec.sourceType(),
-                exec.sourcePath(),
-                null,
-                null,
-                exec.sourceMetadata(),
-                exec.config()
-            ),
-            fileList != null ? fileList : FileList.UNRESOLVED,
-            exec.schemaMap(),
-            exec.config(),
-            partitionInfo,
-            boundFilters,
-            querySchema,
-            exec.unifiedSchema(),
-            traversal.maxRecordBytes(),
-            traversal.isCancelled(),
-            exec.declaredReadSpec(),
-            metadataColumnNames,
-            PartitionValueLayout.retainedKeys(querySchema, partitionInfo, metadataColumnNames),
-            rowLimit,
-            traversal.listingMemory(),
-            traversal.taskConcurrency(),
-            traversal.minTransportVersion(),
-            traversal.filteredLimit()
-        ).withPagedListing(traversal.pagedListing()).withReducingScan(traversal.reducingScan());
-
-        splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
-            try {
-                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), fileList, context));
-            } catch (Exception e) {
-                closeDiscoveryResult(result);
-                listener.onFailure(wrapDiscoveryFailure(exec, e));
-            }
-        }, e -> listener.onFailure(wrapDiscoveryFailure(exec, e))));
+            traversal.filteredLimit(),
+            null,
+            traversal.pagedListing(),
+            traversal.reducingScan(),
+            boundPruningConditions(exec.pruningConditions(), exec.output())
+        );
     }
 
     public static void closeContinuations(@Nullable PhysicalPlan plan) {
@@ -1205,5 +1184,43 @@ public final class SplitDiscoveryPhase {
             }
         }
         return bound;
+    }
+
+    static List<Expression> boundPruningConditions(List<Expression> conditions, List<Attribute> output) {
+        if (conditions.isEmpty() || output.isEmpty()) {
+            return List.of();
+        }
+        Map<NameId, FieldAttribute> fieldsById = HashMap.newHashMap(output.size());
+        for (Attribute attr : output) {
+            if (attr.getClass() == FieldAttribute.class) {
+                FieldAttribute fa = (FieldAttribute) attr;
+                fieldsById.put(fa.id(), fa);
+            }
+        }
+        if (fieldsById.isEmpty()) {
+            return List.of();
+        }
+        List<Expression> bound = new ArrayList<>(conditions.size());
+        for (Expression cond : conditions) {
+            var refs = cond.references();
+            if (refs.isEmpty() == false && refs.stream().allMatch(ref -> matchesBoundField(ref, fieldsById))) {
+                bound.add(cond.transformDown(FieldAttribute.class, fa -> fieldsById.getOrDefault(fa.id(), fa)));
+            }
+        }
+        return bound;
+    }
+
+    private static boolean matchesBoundField(Attribute ref, Map<NameId, FieldAttribute> fieldsById) {
+        if (ref.getClass() != FieldAttribute.class) {
+            return false;
+        }
+        FieldAttribute refFa = (FieldAttribute) ref;
+        FieldAttribute current = fieldsById.get(refFa.id());
+        return current != null
+            && current.dataType() == refFa.dataType()
+            && Objects.equals(current.fieldName(), refFa.fieldName())
+            && Objects.equals(current.parentName(), refFa.parentName())
+            && Objects.equals(current.field().getName(), refFa.field().getName())
+            && current.synthetic() == refFa.synthetic();
     }
 }

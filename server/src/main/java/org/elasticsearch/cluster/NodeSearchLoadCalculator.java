@@ -19,6 +19,7 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -139,7 +140,7 @@ public final class NodeSearchLoadCalculator {
                     }
                     nodeLoads.put(entry.getKey(), nodeLoad(entry.getKey(), nodeState.cpuCharge(), nodeState.threadCharge()));
                 }
-                calculation = Map.copyOf(nodeLoads);
+                calculation = Collections.unmodifiableMap(nodeLoads);
             }
 
             // If we've cached a previous calculation, just return that

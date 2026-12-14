@@ -210,7 +210,9 @@ public class GoogleCloudStorageThirdPartyTests extends AbstractThirdPartyReposit
                 blobBytes.length(),
                 null
             );
-            return destinationBlobContainer.readBlob(randomPurpose(), destinationBlobName).readAllBytes();
+            try (var stream = destinationBlobContainer.readBlob(randomPurpose(), destinationBlobName)) {
+                return stream.readAllBytes();
+            }
         });
         assertArrayEquals(BytesReference.toBytes(blobBytes), targetBytes);
     }

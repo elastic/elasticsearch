@@ -709,7 +709,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
      * {@code start} but its own, unrelated column named {@code ts}. A scan reads {@code start} in both, so that file's
      * {@code ts} is null on every row. MIN, MAX and COUNT of {@code ts} answered from statistics must agree with the
      * scan rather than answer from the other file's {@code ts} column. The WHERE cases classify each file against its
-     * own split statistics and are the ones that fail without the fix; the case with no WHERE is a control.
+     * own split statistics, so they check that the other file's own {@code ts} column does not reach that
+     * classification; the case with no WHERE answers from the dataset-level statistics and is a control.
      */
     public void testRenamedColumnStatsIgnoreAnUnrelatedColumnOfTheSameName() throws Exception {
         Path root = createTempDir().resolve("rename_shadow");
@@ -739,8 +740,8 @@ public class ExternalParquetCountPushdownIT extends AbstractExternalDataSourceIT
                 equalTo(List.of(List.of(100L), List.of(200L), List.of(300L), nullRow(), nullRow(), nullRow()))
             );
         }
-        // Control: with no WHERE, main already answers from the dataset-level fold, where start's family overwrites the
-        // shadow's under ts. Only the WHERE cases, classified against each file's own split statistics, fail on main.
+        // Control: with no WHERE, the answer comes from the dataset-level fold, where start's family overwrites the
+        // shadow's under ts. The WHERE cases are classified against each file's own split statistics.
         assertRenamedStats(dataset, "", 100L, 300L, 3L);
         assertRenamedStats(dataset, "WHERE ts < 1000 | ", 100L, 300L, 3L);
         assertRenamedStats(dataset, "WHERE ts < 50 | ", null, null, 0L);

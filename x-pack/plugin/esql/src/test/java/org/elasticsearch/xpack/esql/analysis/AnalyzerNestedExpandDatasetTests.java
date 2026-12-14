@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -44,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
@@ -437,6 +439,19 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertTrue(plan.anyMatch(NestedExpand.class::isInstance) == false);
         ExternalRelation relation = relation(plan);
         assertThat(names(relation.output()), equalTo(names(Analyzer.datasetFieldsAsAttributes(Source.EMPTY, SCHEMA))));
+        serializeDeserialize(relation, PlanStreamOutput::writeNamedWriteable, in -> in.readNamedWriteable(LogicalPlan.class));
+    }
+
+    /**
+     * The optimizer prunes a relation's unused columns, scope included, except under a union it does not descend into. There
+     * only the analyzer's removal keeps the scope from reaching a data node, which cannot read it.
+     */
+    public void testScopeIsGoneFromTheOptimizedUnionBranch() {
+        LogicalPlan optimized = new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(
+            analyze(datasetAnalyzer(), "FROM ne, (FROM ds | NESTED_EXPAND items)")
+        );
+        ExternalRelation relation = relation(optimized);
+        assertThat(names(relation.output()), everyItem(not(startsWith(NestedField.PREFIX))));
         serializeDeserialize(relation, PlanStreamOutput::writeNamedWriteable, in -> in.readNamedWriteable(LogicalPlan.class));
     }
 

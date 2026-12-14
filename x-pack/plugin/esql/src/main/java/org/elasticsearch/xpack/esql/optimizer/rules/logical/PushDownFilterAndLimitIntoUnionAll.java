@@ -292,7 +292,7 @@ public class PushDownFilterAndLimitIntoUnionAll extends OptimizerRules.Parameter
             String originalName = attr.name().startsWith(prefix) ? attr.name().substring(prefix.length()) : attr.name();
             for (NamedExpression ne : namedExpressions) {
                 if (ne.name().equals(originalName)) {
-                    return ne.toAttribute().withLocation(attr.source());
+                    return ne.toAttribute();
                 }
             }
             return attr;

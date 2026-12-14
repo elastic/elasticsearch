@@ -6471,22 +6471,32 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
-    public void testFullTextFunctionOnLookupFieldAfterMerge() {
-        analyzerWithLanguagesLookup().query("""
+    public void testFullTextFunctionRejectedOnLookupFieldAfterMerge() {
+        String error =
+            "[MATCH] function cannot operate on [language_name], supplied by an index [languages_lookup] in non-STANDARD mode [lookup]";
+        analyzerWithLanguagesLookup().error("""
             FROM test
             | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
             | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
             | WHERE MATCH(language_name, "English")
-            """);
-        analyzerWithLanguagesLookup().addLanguages().query("""
+            """, containsString(error));
+        analyzerWithLanguagesLookup().addLanguages().error("""
             FROM
               (FROM languages),
               (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code)
             | SORT language_code
             | LIMIT 5
             | WHERE MATCH(language_name, "English")
-            """);
+            """, containsString(error));
+        analyzerWithLanguagesLookup().addLanguages().error("""
+            FROM
+              (FROM test | EVAL language_code = languages | LOOKUP JOIN languages_lookup ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "English")
+            """, containsString(error));
     }
 
     public void testHighlightAnalyzerOption() {

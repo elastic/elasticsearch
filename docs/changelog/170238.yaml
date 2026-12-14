@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170238
+summary: Reject full-text searches on joined columns after `FORK` or `UNION ALL` regardless of branch order or limits
+type: bug

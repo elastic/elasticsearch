@@ -279,7 +279,8 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
         }
     }
 
-    public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
+    public void testFullTextFunctionOnSubqueryColumnAfterMergeIsRejected() {
+        String expectedError = matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES);
         for (String query : List.of(JOIN_LANGUAGES + """
             | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
             | WHERE MATCH(language_name, "French")
@@ -304,9 +305,56 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | SORT language_code
             | LIMIT 5
             | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_name = "French"),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+            | WHERE MATCH(language_name, "French")
             """)) {
-            analyzer().query(query);
+            analyzer().error(query, containsString(expectedError));
         }
+    }
+
+    public void testFullTextErrorPointsAtRenamedColumnAfterMerge() {
+        String error = "line 5:15: " + matchOnSubqueryColumnError("i", LEFT_JOIN_LANGUAGES);
+        analyzer().error("""
+            FROM test | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FORK (WHERE emp_no > 10050) (WHERE emp_no < 10010)
+            | RENAME language_name AS i
+            | WHERE MATCH(i, "French")
+            """, containsString(error));
+        analyzer().error("""
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | RENAME language_name AS i
+            | WHERE MATCH(i, "French")
+            """, containsString(error));
+    }
+
+    public void testFullTextFunctionOnRenamedSubqueryColumnInForkBranch() {
+        analyzer().error(JOIN_LANGUAGES + """
+            | FORK (RENAME language_name AS l | LIMIT 5) (EVAL l = "French" | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, containsString(matchOnSubqueryColumnError("l", LEFT_JOIN_LANGUAGES)));
+    }
+
+    public void testFullTextFunctionOnJoinedColumnInNestedMerge() {
+        analyzer().error("""
+            FROM
+              (FROM test
+               | EVAL language_code = languages
+               | LEFT OUTER JOIN (FROM languages) ON language_code
+               | FORK (MV_EXPAND language_name | LIMIT 5) (DROP language_name | LIMIT 5)),
+              (FROM languages)
+            | WHERE MATCH(language_name, "French")
+            """, containsString(matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES)));
     }
 
     /**

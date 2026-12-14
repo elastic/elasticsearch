@@ -100,27 +100,19 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
         );
     }
 
-    public void testFullTextFunctionPushedIntoUnionAllBranch() {
-        assertSearchPushedIntoJoinBranchRejected("""
-            FROM
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
-              (FROM languages)
-            | WHERE MATCH(language_name, "French")
+    public void testFullTextFunctionAfterForkOnEvalCopyOfSubqueryColumn() {
+        LogicalPlan analyzed = analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
             """);
-        assertSearchPushedIntoJoinBranchRejected("""
-            FROM
-              (FROM languages),
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
-            | WHERE MATCH(language_name, "French")
-            """);
-    }
-
-    private void assertSearchPushedIntoJoinBranchRejected(String query) {
-        LogicalPlan analyzed = analyzer().addEmployees("test").addLanguages().query(query);
         expectThrows(
             VerificationException.class,
             containsString(
-                "[MATCH] function cannot operate on [language_name], "
+                "[MATCH] function cannot operate on [l], "
                     + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
             ),
             () -> optimize(analyzed)

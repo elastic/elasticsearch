@@ -524,36 +524,6 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     }
 
     /**
-     * After a {@code UNION ALL}, the column of the last branch decides, as for a field of a {@code LOOKUP JOIN}. Here it is a field
-     * of {@code languages}, so the search is of that field. The {@code LIMIT} keeps the search above the merge.
-     */
-    public void testFullTextFunctionAfterUnionAllOnFieldOfLastBranch() {
-        runGoldenTest("""
-            FROM
-              (FROM employees | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
-              (FROM languages)
-            | SORT language_code
-            | LIMIT 5
-            | WHERE MATCH(language_name, "French")
-            """, STAGES);
-    }
-
-    /**
-     * Each branch of the {@code FORK} outputs a copy of the subquery column, which is searched row by row, as a copy of a field of a
-     * {@code LOOKUP JOIN} is.
-     */
-    public void testFullTextFunctionAfterForkOnEvalCopyOfSubqueryColumn() {
-        runGoldenTest("""
-            FROM employees
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            | EVAL l = language_name
-            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
-            | WHERE MATCH(l, "French")
-            """, STAGES);
-    }
-
-    /**
      * Each branch of the {@code FORK} outputs the subquery column as {@code FILLNULL} filled it, which is searched row by row.
      */
     public void testFullTextFunctionAfterForkOnFilledSubqueryColumn() {

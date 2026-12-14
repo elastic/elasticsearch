@@ -639,25 +639,13 @@ public abstract class FullTextFunction extends Function
         if (Expressions.isGuaranteedNull(field)) {
             return;
         }
-        var searched = resolveSearchedColumn(plan, field);
-        if (searched.subqueryJoin() != null) {
-            // As for a LOOKUP JOIN field below, HIGHLIGHT analyzes the values of each row and doesn't search an index.
-            if (plan instanceof Highlight == false) {
-                failures.add(
-                    fail(
-                        field,
-                        "[{}] {} cannot operate on [{}], supplied by a JOIN on a subquery [{}]",
-                        function.functionName(),
-                        function.functionType(),
-                        field.sourceText(),
-                        searched.subqueryJoin().sourceText()
-                    )
-                );
-            }
+        // HIGHLIGHT analyzes the values of each row and doesn't search an index.
+        if (plan instanceof Highlight) {
             return;
         }
-        var fieldAttribute = searched.field();
-        if (fieldAttribute == null) {
+        List<SearchedColumn> sources = new ArrayList<>(1);
+        resolveSearchedColumns(plan, field, sources);
+        if (sources.isEmpty()) {
             if (function.isRuntimeSearch()) {
                 return;
             }
@@ -680,22 +668,33 @@ public abstract class FullTextFunction extends Function
                     );
                 }
             });
-        } else {
+            return;
+        }
+        for (SearchedColumn searched : sources) {
+            if (searched.subqueryJoin() != null) {
+                failures.add(
+                    fail(
+                        field,
+                        "[{}] {} cannot operate on [{}], supplied by a JOIN on a subquery [{}]",
+                        function.functionName(),
+                        function.functionType(),
+                        field.sourceText(),
+                        searched.subqueryJoin().sourceText()
+                    )
+                );
+                return;
+            }
             if (plan instanceof Join && plan instanceof InlineJoin == false) {
                 // Full Text Functions are allowed in LOOKUP JOIN ON conditions
                 // We are only running this code for the node containing the Full Text Function
                 // So if it is a Lookup Join we know the function is in the join on condition
                 // When LogicalVerifier checks the plan, LookupJoin becomes Join.
-                return;
+                continue;
             }
-            // Full-text functions inside a HIGHLIGHT query expression are used to define highlighting
-            // terms, not as Lucene filter predicates, so the LOOKUP JOIN restriction does not apply here.
-            if (plan instanceof Highlight) {
-                return;
-            }
+            FieldAttribute fieldAttribute = searched.field();
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
-            if (isExpandedNestedChild(plan, fieldAttribute)) {
+            if (isExpandedNestedChild(searched.plan(), fieldAttribute)) {
                 failures.add(
                     fail(
                         field,
@@ -710,7 +709,7 @@ public abstract class FullTextFunction extends Function
             // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
             // runs against the main index shards and silently matches nothing.
             // Traverse the plan to find the EsRelation outputting the field
-            plan.forEachDown(p -> {
+            searched.plan().forEachDown(p -> {
                 if (p instanceof EsRelation esRelation && esRelation.indexMode() == IndexMode.LOOKUP) {
                     // Check if this EsRelation supplies the field
                     if (esRelation.outputSet().contains(fieldAttribute)) {
@@ -764,21 +763,19 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Where the column that a full-text function searches comes from: a {@code field} of an index the query reads, or the
-     * {@code subqueryJoin} whose subquery supplies it. Neither is set when the column is computed.
+     * One source of the searched column: a mapped field in its own branch or the join that supplies the column.
      */
-    private record SearchedColumn(@Nullable FieldAttribute field, @Nullable Join subqueryJoin) {}
+    private record SearchedColumn(LogicalPlan plan, @Nullable FieldAttribute field, @Nullable Join subqueryJoin) {}
 
     /**
-     * Resolves the given field expression to a {@link SearchedColumn} (either a {@link FieldAttribute} or the supplying subquery
-     * {@link Join}) by following rename alias chains through {@link Project} nodes in the plan. A column that a {@code JOIN} on a
-     * subquery outputs from its subquery holds the subquery's result, not a field of the indices the main query reads, so the chain
-     * ends at that join.
+     * Follow renames and expansions to the sources of the searched column. A computed value contributes no indexed field.
+     * A subquery column holds the subquery's result, not a field of the indices the main query reads, so the walk ends at that join.
      */
-    private SearchedColumn resolveSearchedColumn(LogicalPlan plan, Expression field) {
+    private void resolveSearchedColumns(LogicalPlan plan, Expression field, List<SearchedColumn> sources) {
         FieldAttribute fa = fieldAsFieldAttribute(field);
         if (fa != null) {
-            return new SearchedColumn(fa, null);
+            sources.add(new SearchedColumn(plan, fa, null));
+            return;
         }
 
         Expression fieldExpression = field;
@@ -786,20 +783,18 @@ public abstract class FullTextFunction extends Function
             fieldExpression = convertFunction.field();
         }
         if (fieldExpression instanceof Attribute == false) {
-            return new SearchedColumn(null, null);
+            return;
         }
         // A conversion that changes how the values match, like TO_TEXT of a keyword, searches the converted values of each row.
         boolean searchesConvertedValues = field instanceof AbstractConvertFunction convert
             && isUnsafeAnalysisConversion(convert.dataType(), convert.field());
 
         Holder<Attribute> current = new Holder<>((Attribute) fieldExpression);
-        Holder<FieldAttribute> resolved = new Holder<>();
-        Holder<Join> subqueryJoin = new Holder<>();
         plan.forEachDownMayReturnEarly((p, breakEarly) -> {
             Join suppliedBy = subqueryJoinSupplying(p, current.get());
             if (suppliedBy != null) {
                 if (searchesConvertedValues == false) {
-                    subqueryJoin.set(suppliedBy);
+                    sources.add(new SearchedColumn(plan, null, suppliedBy));
                 }
                 breakEarly.set(true);
                 return;
@@ -814,7 +809,7 @@ public abstract class FullTextFunction extends Function
                     if (ne instanceof Alias alias && alias.toAttribute().id().equals(current.get().id())) {
                         FieldAttribute candidate = fieldAsFieldAttribute(alias.child());
                         if (candidate != null) {
-                            resolved.set(candidate);
+                            sources.add(new SearchedColumn(plan, candidate, null));
                             breakEarly.set(true);
                         } else if (alias.child() instanceof Attribute next) {
                             current.set(next);
@@ -826,9 +821,10 @@ public abstract class FullTextFunction extends Function
                 }
             }
 
-            // A search above FORK or UNION ALL runs on the merged values, not on any branch's index.
-            // Post-optimization verification checks filters pushed into a branch against that branch's columns.
-            if (p instanceof MergePlan) {
+            if (p instanceof MergePlan merge) {
+                if (searchesConvertedValues == false && merge.outputSet().contains(current.get())) {
+                    resolveMergedColumn(merge, current.get().name(), sources);
+                }
                 breakEarly.set(true);
                 return;
             }
@@ -838,18 +834,30 @@ public abstract class FullTextFunction extends Function
             if (p instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(current.get().id())) {
                 FieldAttribute candidate = fieldAsFieldAttribute(mvExpand.target());
                 if (candidate != null) {
-                    resolved.set(candidate);
+                    sources.add(new SearchedColumn(plan, candidate, null));
                     breakEarly.set(true);
                 } else if (mvExpand.target() instanceof Attribute next) {
                     current.set(next);
                 } else {
                     breakEarly.set(true);
                 }
-                return;
             }
-
         });
-        return new SearchedColumn(resolved.get(), subqueryJoin.get());
+    }
+
+    /**
+     * A merge assigns fresh ids. Follow the column by name in each branch so that a missing or computed column in one
+     * branch cannot hide a joined column in another, even when a limit prevents pushing the search into the branches.
+     */
+    private void resolveMergedColumn(MergePlan merge, String name, List<SearchedColumn> sources) {
+        for (LogicalPlan branch : merge.children()) {
+            for (Attribute column : branch.output()) {
+                if (column.name().equals(name)) {
+                    resolveSearchedColumns(branch, column, sources);
+                    break;
+                }
+            }
+        }
     }
 
     @Override

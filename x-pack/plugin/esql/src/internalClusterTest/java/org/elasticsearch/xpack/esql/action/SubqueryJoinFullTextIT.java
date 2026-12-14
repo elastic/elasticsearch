@@ -119,20 +119,16 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    /**
-     * The {@code LIMIT}s keep the search above the {@code FORK}, so it runs on the merged values.
-     */
-    public void testSearchOnSubqueryColumnAfterFork() {
-        assertRowsForEachJoin("""
+    public void testSearchOnSubqueryColumnAfterBoundedForkIsRejected() {
+        assertRejectedForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
             | WHERE MATCH(info, "Britain")
-            | KEEP key, info
-            """, List.of(List.of("uk", "Britain")));
+            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    public void testSearchOnSubqueryColumnPushedIntoForkIsRejected() {
+    public void testSearchOnSubqueryColumnAfterUnboundedForkIsRejected() {
         assertRejectedForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
@@ -141,15 +137,62 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
-    public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
+    public void testSearchOnComputedColumnAfterFork() {
         assertRowsForEachJoin("""
             FROM data
             | %s JOIN (FROM lookup) ON key
-            | EVAL i = info
+            | EVAL i = CONCAT(info, "!")
             | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
-            | WHERE MATCH(i, "Britain")
+            | WHERE MATCH(i, "Britain!")
             | KEEP key, i
-            """, List.of(List.of("uk", "Britain")));
+            """, List.of(List.of("uk", "Britain!")));
+    }
+
+    public void testSearchOnConvertedSubqueryColumnAfterFork() {
+        try (var response = run("""
+            FROM data
+            | LEFT OUTER JOIN (FROM lookup) ON key
+            | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
+            | WHERE MATCH(TO_TEXT(info), "britain")
+            | KEEP key, info
+            """, TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("uk", "Britain"))));
+        }
+    }
+
+    public void testSearchOnJoinedTextAfterForkCannotSubstituteStandardAnalyzer() {
+        assertAcked(
+            client().admin().indices().prepareCreate("mapped").setMapping("key", "type=keyword", "info", "type=text,analyzer=whitespace")
+        );
+        prepareIndex("mapped").setSource(Map.of("key", "uk", "info", "Britain"))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        expectThrows(
+            VerificationException.class,
+            containsString("[MATCH] function cannot operate on [info], supplied by a JOIN"),
+            () -> run("""
+                FROM data
+                | LEFT OUTER JOIN (FROM mapped) ON key
+                | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
+                | WHERE MATCH(info, "britain")
+                """, TIMEOUT)
+        );
+    }
+
+    public void testAggregateFilterOnJoinedTextRejectedInBothUnionOrders() {
+        String error = "[MATCH] function cannot operate on [t], supplied by a JOIN on a subquery";
+        expectThrows(VerificationException.class, containsString(error), () -> run("""
+            FROM
+              (FROM data | LEFT OUTER JOIN (FROM lookup | EVAL t = TO_TEXT(CONCAT(info, " suffix"), {"analyzer":"whitespace"})) ON key),
+              (FROM data | LEFT OUTER JOIN (FROM lookup | EVAL t = TO_TEXT(CONCAT(info, " suffix"), {"analyzer":"standard"})) ON key)
+            | STATS c = COUNT(*) WHERE MATCH(t, "britain"), total = COUNT(*)
+            """, TIMEOUT));
+        expectThrows(VerificationException.class, containsString(error), () -> run("""
+            FROM
+              (FROM data | LEFT OUTER JOIN (FROM lookup | EVAL t = TO_TEXT(CONCAT(info, " suffix"), {"analyzer":"standard"})) ON key),
+              (FROM data | LEFT OUTER JOIN (FROM lookup | EVAL t = TO_TEXT(CONCAT(info, " suffix"), {"analyzer":"whitespace"})) ON key)
+            | STATS c = COUNT(*) WHERE MATCH(t, "britain"), total = COUNT(*)
+            """, TIMEOUT));
     }
 
     public void testSearchOnConvertedSubqueryColumn() {

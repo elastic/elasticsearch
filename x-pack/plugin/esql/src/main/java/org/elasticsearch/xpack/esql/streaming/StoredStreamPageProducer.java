@@ -121,7 +121,7 @@ public class StoredStreamPageProducer {
     public void start() {
         StreamMetadata metadata = latest;
         if (metadata.status() == StreamMetadata.Status.COMPLETE && metadata.completionInfo() != null) {
-            long totalRows = metadata.completionInfo().rows() == null ? Long.MAX_VALUE : metadata.completionInfo().rows();
+            long totalRows = metadata.completionInfo().rows();
             if (request.offset() > totalRows) {
                 failRequestBeforeStart(
                     new IllegalArgumentException("offset [" + request.offset() + "] is beyond the end of the result [" + totalRows + "]")
